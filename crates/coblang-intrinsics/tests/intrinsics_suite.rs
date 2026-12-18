@@ -71,6 +71,10 @@ fn dec(lit: &str) -> FixedDecimal {
 ///
 /// * `err` - Test `&CoblangError` err argument.
 /// * `fn_name` - Test `&str` fn name argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_ec_arg_fn(err: &CoblangError, fn_name: &str) {
     assert!(matches!(
         err,
@@ -83,6 +87,14 @@ fn assert_ec_arg_fn(err: &CoblangError, fn_name: &str) {
 }
 
 /// Verifies `IntrinsicId` catalog lookups, ABI codes, categories, arity bounds, and return kinds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn intrinsic_id_catalog_and_metadata_round_trips() -> Result<()> {
     assert_eq!(IntrinsicId::ALL.len(), 116);
@@ -146,6 +158,14 @@ fn intrinsic_id_catalog_and_metadata_round_trips() -> Result<()> {
 }
 
 /// Verifies trigonometric, exponential, logarithmic, square-root, and factorial math intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn math_trig_exp_log_sqrt_and_factorial_coverage() -> Result<()> {
     assert_eq!(math_abs(&dec("-42.75")), dec("42.75"));
@@ -256,6 +276,14 @@ fn math_trig_exp_log_sqrt_and_factorial_coverage() -> Result<()> {
 }
 
 /// Verifies integer/fraction truncation, algebraic limits, and `MOD`/`REM` intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn math_integer_algebraic_mod_and_rem_coverage() -> Result<()> {
     assert_eq!(math_integer(&dec("1.9")), FixedDecimal::from_i64(1));
@@ -341,6 +369,14 @@ fn math_integer_algebraic_mod_and_rem_coverage() -> Result<()> {
 }
 
 /// Verifies `ANNUITY`, `PRESENT-VALUE`, and variadic/`ALL`-slice `MAX`/`MIN`/`ORD-*`/`SUM`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stats_financial_extrema_and_series_coverage() -> Result<()> {
     let tiny_rate = FixedDecimal::try_new(SignedInt256::ONE, 30)?;
@@ -404,6 +440,14 @@ fn stats_financial_extrema_and_series_coverage() -> Result<()> {
 }
 
 /// Verifies `MEAN`, `MEDIAN`, `MIDRANGE`, `RANGE`, `VARIANCE`, `STANDARD-DEVIATION`, and `RANDOM`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stats_moments_overflow_and_random_coverage() -> Result<()> {
     let odd = [dec("30"), dec("10"), dec("20")];
@@ -472,6 +516,14 @@ fn stats_moments_overflow_and_random_coverage() -> Result<()> {
 }
 
 /// Verifies `CURRENT-DATE`, `WHEN-COMPILED`, `SECONDS-PAST-MIDNIGHT`, Lilian bijections, and sliding windows.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn datetime_clock_lilian_and_sliding_window_coverage() -> Result<()> {
     let live = ClockSnapshot::now_system_utc();
@@ -582,6 +634,14 @@ fn datetime_clock_lilian_and_sliding_window_coverage() -> Result<()> {
 }
 
 /// Verifies ISO 8601 `FORMATTED-*`, `INTEGER-OF-FORMATTED-DATE`, and `SECONDS-FROM-FORMATTED-TIME`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn datetime_iso8601_formatting_and_parsing_coverage() -> Result<()> {
     let clk = ClockSnapshot {
@@ -692,6 +752,14 @@ fn datetime_iso8601_formatting_and_parsing_coverage() -> Result<()> {
 }
 
 /// Verifies `TEST-FORMATTED-DATETIME` error pinpointing and `LOCALE-*` intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn datetime_test_formatted_and_locale_coverage() -> Result<()> {
     assert!(dt_test_formatted_datetime("NOT-A-FORMAT", "2026").is_err());
@@ -783,6 +851,14 @@ fn datetime_test_formatted_and_locale_coverage() -> Result<()> {
 }
 
 /// Verifies length, `CHAR`/`ORD`, case, `REVERSE`, `TRIM`, and `SUBSTITUTE*` intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_lengths_case_trim_and_substitute_coverage() -> Result<()> {
     assert_eq!(str_byte_length(b"COBOL"), 5);
@@ -851,6 +927,14 @@ fn strings_lengths_case_trim_and_substitute_coverage() -> Result<()> {
 }
 
 /// Verifies ISO 2023 `FIND-STRING` modes (`FIRST`, `LAST`, `Occurrence`, `ANY`, `ALL`, `INSENSITIVE`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_find_string_modes_coverage() -> Result<()> {
     let def = FindStringSpec::first_sensitive();
@@ -946,6 +1030,14 @@ fn strings_find_string_modes_coverage() -> Result<()> {
 }
 
 /// Verifies `NUMVAL`, `NUMVAL-C`, `NUMVAL-F`, and `TEST-NUMVAL*` valid and invalid grammars.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_numval_family_valid_and_error_coverage() -> Result<()> {
     assert_eq!(str_test_numval(b"   ", DecimalPointKind::Period), 4);
@@ -997,6 +1089,14 @@ fn strings_numval_family_valid_and_error_coverage() -> Result<()> {
 }
 
 /// Verifies `NUMVAL-C` and `TEST-NUMVAL-C` monetary parsing, `ANYCASE`, and currency validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_numval_c_coverage() -> Result<()> {
     assert_eq!(
@@ -1085,6 +1185,14 @@ fn strings_numval_c_coverage() -> Result<()> {
 }
 
 /// Verifies `NUMVAL-F` and `TEST-NUMVAL-F` floating-point parsing and exponent bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_numval_f_coverage() -> Result<()> {
     assert_eq!(str_test_numval_f(b"   ", DecimalPointKind::Period), 4);
@@ -1126,6 +1234,14 @@ fn strings_numval_f_coverage() -> Result<()> {
 }
 
 /// Verifies `BASECONVERT`, `BOOLEAN-OF-INTEGER`, `INTEGER-OF-BOOLEAN`, `BIT-*`, and `HEX-*`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_base_boolean_bit_and_hex_coverage() -> Result<()> {
     assert!(NumericBase::try_new(1).is_err());
@@ -1171,6 +1287,14 @@ fn strings_base_boolean_bit_and_hex_coverage() -> Result<()> {
 }
 
 /// Verifies ISO 2023 `CONVERT`, `STANDARD-COMPARE`, and `LOCALE-COMPARE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_convert_and_collation_compare_coverage() -> Result<()> {
     assert_eq!(
@@ -1258,6 +1382,14 @@ fn strings_convert_and_collation_compare_coverage() -> Result<()> {
 }
 
 /// Verifies `STANDARD-COMPARE` and `LOCALE-COMPARE` cultural and custom collation ordering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_collation_compare_coverage() -> Result<()> {
     assert_eq!(CompareIndicator::Less.as_byte(), b'<');
@@ -1309,6 +1441,14 @@ fn strings_collation_compare_coverage() -> Result<()> {
 }
 
 /// Verifies `CHAR-NATIONAL`, `DISPLAY-OF`, `NATIONAL-OF`, and ISO 2023 `U*` Unicode intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn meta_national_and_unicode_intrinsics_coverage() -> Result<()> {
     assert_eq!(
@@ -1365,6 +1505,14 @@ fn meta_national_and_unicode_intrinsics_coverage() -> Result<()> {
 }
 
 /// Verifies ISO 2023 `ULENGTH`, `UPOS`, `USUBSTR`, `USUPPLEMENTARY`, `UVALID`, and `UWIDTH`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn meta_unicode_u_family_coverage() -> Result<()> {
     let sample = "A\u{00E9}\u{1F600}B";
@@ -1430,6 +1578,14 @@ fn meta_unicode_u_family_coverage() -> Result<()> {
 }
 
 /// Verifies `CONTENT-OF`, `CURRENCY-SYMBOL`, `MODULE-*`, `EXCEPTION-*`, and `UUID4`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn meta_reflection_exceptions_and_uuid4_coverage() -> Result<()> {
     assert_eq!(meta_content_of(Some(b"HELLO\0WORLD"), None)?, b"HELLO");
@@ -1522,6 +1678,14 @@ fn meta_reflection_exceptions_and_uuid4_coverage() -> Result<()> {
 }
 
 /// Covers high-precision fixed-point transcendental, statistical, ISO-8601, and `NUMVAL` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn high_precision_math_stats_datetime_and_numval_branch_coverage() -> Result<()> {
     let half = FixedDecimal::parse_str("0.5")?;
@@ -1595,6 +1759,14 @@ fn high_precision_math_stats_datetime_and_numval_branch_coverage() -> Result<()>
 }
 
 /// Covers ISO-8601 trailing-space / `'0'`-offset checks and `NUMVAL` / `NUMVAL-C` / `NUMVAL-F` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso8601_and_numval_branch_coverage() -> Result<()> {
     let dt_fmt = "YYYY-MM-DDThh:mm:ss+hh:mm";
@@ -1683,6 +1855,14 @@ fn iso8601_and_numval_branch_coverage() -> Result<()> {
 }
 
 /// Verifies ISO 2023 / `gcobol` datetime extensions (`MAXX`/`MINN`, `SECONDS-PAST-MIDNIGHT`, `COMBINED-DATETIME`, `FORMATTED-TIME`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso2023_gcobol_datetime_extensions() -> Result<()> {
     use coblang_intrinsics::datetime::{
@@ -1769,6 +1949,10 @@ fn iso2023_gcobol_datetime_extensions() -> Result<()> {
 }
 
 /// Verifies ISO 2023 `MODULE-NAME` selector modes and `EXCEPTION-STATEMENT` / `EXCEPTION-STATUS` trimming.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso2023_gcobol_meta_reflection_extensions() {
     use coblang_intrinsics::meta_unicode::{
@@ -1839,6 +2023,14 @@ fn iso2023_gcobol_meta_reflection_extensions() {
 }
 
 /// Verifies ISO 2023 / `gcobol` `SUBSTITUTE` occurrence modifiers and `TRIM` set/sequential stripping.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso2023_gcobol_substitute_and_trim_extensions() -> Result<()> {
     use coblang_intrinsics::strings::{
@@ -1915,6 +2107,14 @@ fn iso2023_gcobol_substitute_and_trim_extensions() -> Result<()> {
 }
 
 /// Verifies `f128` nearest-even formatting and `NUMVAL-F` edge cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso2023_gcobol_f128_formatting_coverage() -> Result<()> {
     use coblang_intrinsics::math::math_format_decimal_f128;
@@ -1981,6 +2181,14 @@ fn iso2023_gcobol_f128_formatting_coverage() -> Result<()> {
 }
 
 /// Exercises `meta_display_of_codepage` and `meta_national_of_codepage` across BE/LE byte orders and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn meta_display_and_national_codepage_variants_and_errors() -> Result<()> {
     use coblang_common::CodepageId;
@@ -2044,6 +2252,14 @@ fn meta_display_and_national_codepage_variants_and_errors() -> Result<()> {
 
 /// Covers ASCII fast paths in `str_upper_case` / `str_lower_case`, `FindStringMode::LastOccurrence`,
 /// and `CaseSensitivity::InsensitiveEbcdic` folding across all three EBCDIC letter bands.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strings_ascii_case_last_occurrence_and_ebcdic_insensitive_branches() -> Result<()> {
     use coblang_intrinsics::strings::{
@@ -2118,4 +2334,73 @@ fn strings_ascii_case_last_occurrence_and_ebcdic_insensitive_branches() -> Resul
         6
     );
     Ok(())
+}
+
+/// Covers [`IntrinsicId::standard_era`] and every remaining validation error propagation path in `datetime`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn intrinsic_era_and_datetime_error_branches_coverage() {
+    use coblang_common::StandardEra;
+
+    assert_eq!(IntrinsicId::Acos.standard_era(), Some(StandardEra::Cobol85));
+    assert_eq!(IntrinsicId::Uuid4.standard_era(), None);
+
+    let valid_clock = ClockSnapshot {
+        year: 2026,
+        month: 5,
+        day: 14,
+        hour: 10,
+        minute: 30,
+        second: 0,
+        nanosecond: 0,
+        offset: UtcOffsetSpec::Minutes(0),
+    };
+    let bad_month_clock = ClockSnapshot {
+        month: 13,
+        ..valid_clock
+    };
+    let min_lilian_plus_1h = ClockSnapshot {
+        year: 1601,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 10,
+        second: 0,
+        nanosecond: 0,
+        offset: UtcOffsetSpec::Minutes(60),
+    };
+
+    assert!(dt_current_date(bad_month_clock, None).is_err());
+    assert!(dt_date_to_yyyymmdd(260_101, None, 1500).is_err());
+    assert!(dt_day_to_yyyyddd(26_001, None, 1500).is_err());
+
+    assert!(dt_formatted_current_date("YYYY-MM-DD", valid_clock, Some("@@@bad@@@")).is_err());
+    assert!(dt_formatted_current_date("YYYY-MM-DD", bad_month_clock, None).is_err());
+    assert!(dt_formatted_current_date("INVALID-FMT", valid_clock, None).is_err());
+    assert!(dt_formatted_current_date("hh:mm:ssZ", min_lilian_plus_1h, None).is_err());
+    assert!(dt_formatted_current_date("YYYY-MM-DDThh:mm:ssZ", min_lilian_plus_1h, None).is_err());
+
+    assert!(dt_formatted_date("YYYY-MM-DD", 0).is_err());
+    assert!(dt_formatted_time("hh:mm:ss", &FixedDecimal::from_i64(-1), None, None).is_err());
+    assert!(
+        dt_formatted_datetime("YYYY-MM-DDThh:mm:ss", 0, &FixedDecimal::ZERO, None, None).is_err()
+    );
+    assert!(
+        dt_formatted_datetime(
+            "YYYY-MM-DDThh:mm:ss",
+            1,
+            &FixedDecimal::from_i64(90_000),
+            None,
+            None,
+        )
+        .is_err()
+    );
+
+    assert!(dt_integer_of_formatted_date("INVALID-FMT", "2026-01-01").is_err());
+    assert!(dt_seconds_from_formatted_time("INVALID-FMT", "12:00:00").is_err());
+    assert!(dt_locale_time("123045", Some("   ")).is_err());
+    assert!(dt_locale_time_from_seconds(&FixedDecimal::from_i64(3600), Some("   ")).is_err());
 }

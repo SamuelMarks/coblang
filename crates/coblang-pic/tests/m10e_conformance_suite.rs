@@ -25,6 +25,14 @@ use coblang_pic::{
 };
 
 /// Exercises `PIC B99` simple insertion prior to suppression/float and `-fdefaultbyte` `INITIALIZE` modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_edit_simple_insertion_and_defaultbyte_initialize() -> Result<()> {
     let prog = PictureProgram::try_numeric(
@@ -115,6 +123,10 @@ fn m10e_edit_simple_insertion_and_defaultbyte_initialize() -> Result<()> {
 }
 
 /// Exercises `INSPECT BACKWARD` `TALLYING` (`Leading`, `Trailing`, `First`, `All`, `Characters`) and `FigurativeAll`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_inspect_backward_and_signed_zoned_targets() {
     assert_eq!(InspectDirection::default(), InspectDirection::Forward);
@@ -187,6 +199,10 @@ fn m10e_inspect_backward_and_signed_zoned_targets() {
 }
 
 /// Exercises `INSPECT BACKWARD` consumed-`Leading`, short-window, odd-`Trailing`, and multi-`First` boundaries.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_inspect_backward_edge_boundaries() {
     let mut d_edge = [0_i64; 4];
@@ -285,6 +301,14 @@ fn m10e_inspect_backward_edge_boundaries() {
 }
 
 /// Exercises `INSPECT BACKWARD` empty-pattern/window edges, `REPLACING`, `CONVERTING`, and signed zoned targets.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_inspect_backward_replacing_converting_and_zoned() -> Result<()> {
     let win = |after, before| InspectWindowSpec { after, before };
@@ -379,6 +403,14 @@ fn m10e_inspect_backward_replacing_converting_and_zoned() -> Result<()> {
 }
 
 /// Helper exercising signed `ZonedDecimal` and non-zoned `Some(desc)` targets in `INSPECT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `decode_numeric_field` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn m10e_inspect_signed_zoned_helper() -> Result<()> {
     let d2 = DigitCount::try_new(2)?;
     let s0 = ScaleFactor::ZERO;
@@ -437,6 +469,14 @@ fn m10e_inspect_signed_zoned_helper() -> Result<()> {
 }
 
 /// Exercises `execute_move_overlapping_mode`, `execute_move_with_currency`, group/EBCDIC moves, and `decode_numeric_edited_field`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_overlap_currency_and_edited_de_edit_moves() -> Result<()> {
     let a6 = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
@@ -538,6 +578,14 @@ fn m10e_overlap_currency_and_edited_de_edit_moves() -> Result<()> {
 }
 
 /// Exercises EBCDIC currency moves, figurative currency moves, and `Group` -> `Zoned`/`Utf8` moves.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_ebcdic_currency_and_group_moves() -> Result<()> {
     let eur = CurrencySignSpec::try_new('$', "EUR")?;
@@ -618,6 +666,14 @@ fn m10e_ebcdic_currency_and_group_moves() -> Result<()> {
 }
 
 /// Exercises `decode_numeric_edited_field` for `DB`, implied-`V`, `IsoPicWidth`, and explicit `.`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_numeric_edited_de_edit_db_and_implied_v() -> Result<()> {
     let db_desc = MoveFieldDesc::standard_gnu(HirType::NumericEdited {
@@ -673,6 +729,14 @@ fn m10e_numeric_edited_de_edit_db_and_implied_v() -> Result<()> {
 }
 
 /// Exercises all IEEE-754 binary & BID decimal float-to-float moves, ASCII float encoding, and ISO float->binary moves.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_float_to_float_and_ascii_float_encoding() -> Result<()> {
     let f_short = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
@@ -763,6 +827,10 @@ fn m10e_float_to_float_and_ascii_float_encoding() -> Result<()> {
 }
 
 /// Exercises BID decimal float-to-float and cross binary/BID float conversions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m10e_bid_and_cross_float_moves() -> Result<()> {
     let f_short = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
@@ -852,6 +920,14 @@ fn m10e_bid_and_cross_float_moves() -> Result<()> {
 }
 
 /// Exercises short-buffer error guards and ISO float-to-binary moves across IEEE-754 and BID float descriptors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_float_to_float_errors_and_iso_binary_moves() -> Result<()> {
     let f_short = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
@@ -931,12 +1007,20 @@ fn m10e_float_to_float_errors_and_iso_binary_moves() -> Result<()> {
         &mut bin_out,
         &gnu_bin,
     )?;
-    let _ = decode_numeric_field(&b8, &iso_long)?;
-    let _ = decode_numeric_field(&b16, &iso_ext)?;
+    let _ignored = decode_numeric_field(&b8, &iso_long)?;
+    let _ignored = decode_numeric_field(&b16, &iso_ext)?;
     Ok(())
 }
 
 /// Exercises `format_field_for_display` and `format_float_for_ibm_display` across ISO, Gnu, and IBM HFP styles.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_display_formatters_iso_gnu_and_ibm() -> Result<()> {
     let z3_gnu = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
@@ -1031,6 +1115,14 @@ fn m10e_display_formatters_iso_gnu_and_ibm() -> Result<()> {
 }
 
 /// Exercises `format_float_for_ibm_display` across `COMP-1`, `COMP-2`, and `FLOAT-EXTENDED`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_ibm_float_display_formatters() -> Result<()> {
     assert_eq!(
@@ -1056,6 +1148,14 @@ fn m10e_ibm_float_display_formatters() -> Result<()> {
 }
 
 /// Exercises `decode_zoned_nibble_fallback`, EBCDIC zoned->alpha moves, and `IsoPicWidth` `store_decimal_to_field`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_zoned_nibble_fallback_and_iso_truncation() -> Result<()> {
     let pk_hw = MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
@@ -1144,7 +1244,7 @@ fn m10e_zoned_nibble_fallback_and_iso_truncation() -> Result<()> {
 
     let bit_desc = MoveFieldDesc::standard_gnu(HirType::Bit { bit_len: 2 });
     let mut bit_buf = [0_u8; 1];
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(9),
         &mut bit_buf,
         &bit_desc,
@@ -1155,6 +1255,14 @@ fn m10e_zoned_nibble_fallback_and_iso_truncation() -> Result<()> {
 }
 
 /// Exercises EBCDIC zoned->alpha moves, `IsoPicWidth` `store_decimal_to_field`, `Comp3` `+0`, and `Comp6` class checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_ebcdic_zoned_iso_truncation_and_comp6_class() -> Result<()> {
     let ebc_u = MoveFieldDesc {
@@ -1205,28 +1313,28 @@ fn m10e_ebcdic_zoned_iso_truncation_and_comp6_class() -> Result<()> {
     });
     iso_bin2.display_style = HirDisplayStyle::IsoPicWidth;
     let mut b2 = [0_u8; 2];
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(123),
         &mut b2,
         &iso_bin2,
         RoundingMode::Truncation,
         HighOrderPolicy::FlagOverflow,
     )?;
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(123),
         &mut b2,
         &iso_bin2,
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
     )?;
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::parse_str("1.5")?,
         &mut b2,
         &iso_bin2,
         RoundingMode::Prohibited,
         HighOrderPolicy::ModuloTruncate,
     )?;
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(5),
         &mut b2,
         &iso_bin2,
@@ -1237,6 +1345,14 @@ fn m10e_ebcdic_zoned_iso_truncation_and_comp6_class() -> Result<()> {
 }
 
 /// Exercises `Comp3` `+0` canonical sign and `Gnu`/`MicroFocus` `Comp6` numeric class checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_comp3_zero_and_comp6_numeric_class() -> Result<()> {
     let pk_s = MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
@@ -1280,6 +1396,10 @@ fn m10e_comp3_zero_and_comp6_numeric_class() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `DigitCount` construction, `format_numeric_edited`, or `execute_initialize` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pic_remaining_edit_numeric_and_initialize_closure() -> Result<()> {
     use coblang_hir::DataCategory;
@@ -1368,6 +1488,10 @@ fn pic_remaining_edit_numeric_and_initialize_closure() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if field decoding or display formatting fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pic_remaining_move_engine_closure() -> Result<()> {
     // 1. `move_engine`: `extract_currency_bytes_from_ops` non-ASCII `FixedCurrency` and ASCII/non-ASCII `FloatingCurrency`.
@@ -1440,6 +1564,10 @@ fn pic_remaining_move_engine_closure() -> Result<()> {
 
 /// Covers empty-prefix skipping in `execute_string`, multi-byte partial-head mismatch in `find_subslice`,
 /// and `Some((0, ..))` immediate break in `scan_next_unstring_token`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_string_verbs_empty_prefix_partial_head_and_zero_offset_delim() {
     use coblang_pic::{

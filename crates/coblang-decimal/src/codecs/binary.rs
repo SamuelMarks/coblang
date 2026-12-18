@@ -70,7 +70,7 @@ impl BinaryLayout {
     pub fn validate(self) -> Result<Self> {
         if !(1..=16).contains(&self.byte_width) {
             return Err(CoblangError::DecimalDomain {
-                operation: "BinaryLayout::validate",
+                operation: coblang_common::DecimalOpKind::BinaryCodec,
                 message: format!("binary byte_width {} outside 1..=16", self.byte_width),
             });
         }
@@ -104,8 +104,13 @@ pub fn encode_binary(
     };
 
     if layout.trunc == BinaryTruncMode::TruncateToPic {
-        let (fitted, pic_status) =
-            value.fit_to_picture(layout.digits, layout.scale, signed_policy, mode, high_order)?;
+        let (fitted, pic_status) = value.fit_to_picture_infallible(
+            layout.digits,
+            layout.scale,
+            signed_policy,
+            mode,
+            high_order,
+        );
         if pic_status.is_error() && high_order == HighOrderPolicy::FlagOverflow {
             return Ok((vec![0_u8; width], pic_status));
         }
@@ -117,7 +122,7 @@ pub fn encode_binary(
         ));
     }
 
-    let (rescaled, round_status) = value.rescale(layout.scale.get(), mode)?;
+    let (rescaled, round_status) = value.rescale_scale_factor(layout.scale, mode);
     if round_status.is_error() {
         return Ok((vec![0_u8; width], round_status));
     }
@@ -149,7 +154,7 @@ pub fn decode_binary(bytes: &[u8], layout: BinaryLayout) -> Result<FixedDecimal>
     let width = usize::from(layout.byte_width);
     if bytes.len() != width {
         return Err(CoblangError::DecimalDomain {
-            operation: "decode_binary",
+            operation: coblang_common::DecimalOpKind::BinaryCodec,
             message: format!("expected {width} binary bytes, found {}", bytes.len()),
         });
     }

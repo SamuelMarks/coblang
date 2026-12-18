@@ -1,11 +1,8 @@
-/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
- *
- * Thin C++17 shim exposing:
- * 1. `llvm::GlobalValue::{isDSOLocal,setDSOLocal}` without colliding with `<llvm-c/Core.h>`.
- * 2. Targeted MLIR dialect, LLVM-conversion extension, and `builtin`+`llvm` translation
- *    registration (avoiding `MLIRCAPIRegisterEverything` / `MLIRCAPIConversion` link bloat
- *    across 45+ unused GPU/ML/SPIR-V dialects).
- * 3. Direct C++ pass constructors normalized across MLIR 20 and MLIR 23.
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
+/**
+ * @file llvm_global_shim.cpp
+ * @brief Thin C++17 shim exposing `llvm::GlobalValue` DSO-locality accessors, targeted MLIR
+ * dialect/translation registration, and direct pass constructors across MLIR 20 and MLIR 23.
  */
 
 #include <llvm/Config/llvm-config.h>
@@ -40,16 +37,30 @@
 #include <mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h>
 #include <mlir/Transforms/Passes.h>
 
+/**
+ * @brief Queries whether `global_val` is marked `dso_local` in LLVM IR.
+ * @param global_val Non-null `LLVMValueRef` wrapping an `llvm::GlobalValue`.
+ * @return `1` if `global_val` is `dso_local`, or `0` otherwise.
+ */
 extern "C" LLVMBool coblang_llvm_is_dso_local(LLVMValueRef global_val) {
     const llvm::GlobalValue *gv = llvm::unwrap<llvm::GlobalValue>(global_val);
     return gv->isDSOLocal() ? 1 : 0;
 }
 
+/**
+ * @brief Sets or clears the `dso_local` attribute on `global_val` in LLVM IR.
+ * @param global_val Non-null `LLVMValueRef` wrapping an `llvm::GlobalValue`.
+ * @param is_local Non-zero to mark `dso_local`, or `0` to clear `dso_local`.
+ */
 extern "C" void coblang_llvm_set_dso_local(LLVMValueRef global_val, LLVMBool is_local) {
     llvm::GlobalValue *gv = llvm::unwrap<llvm::GlobalValue>(global_val);
     gv->setDSOLocal(is_local != 0);
 }
 
+/**
+ * @brief Registers only the MLIR dialects and LLVM-conversion interfaces required by `coblang`.
+ * @param c_registry Target `MlirDialectRegistry` handle to populate.
+ */
 extern "C" void coblang_mlir_register_dialects(MlirDialectRegistry c_registry) {
     mlir::DialectRegistry &registry = *unwrap(c_registry);
     registry.insert<
@@ -74,6 +85,10 @@ extern "C" void coblang_mlir_register_dialects(MlirDialectRegistry c_registry) {
     mlir::ub::registerConvertUBToLLVMInterface(registry);
 }
 
+/**
+ * @brief Registers `builtin` and `llvm` MLIR-to-LLVM-IR dialect translations on `c_ctx`.
+ * @param c_ctx Active `MlirContext` receiving the translation interfaces.
+ */
 extern "C" void coblang_mlir_register_llvm_translations(MlirContext c_ctx) {
     mlir::DialectRegistry registry;
     mlir::registerBuiltinDialectTranslation(registry);
@@ -81,23 +96,42 @@ extern "C" void coblang_mlir_register_llvm_translations(MlirContext c_ctx) {
     unwrap(c_ctx)->appendDialectRegistry(registry);
 }
 
+/**
+ * @brief Retains C-ABI pass-registration hook compatibility without linking unused dialects.
+ */
 extern "C" void coblang_mlir_register_passes(void) {
     /* Passes are instantiated directly via `coblang_mlir_create_*_pass` below;
      * avoiding `registerAllPasses()` eliminates transitive linkage to 45+ unused dialects. */
 }
 
+/**
+ * @brief Instantiates an MLIR Canonicalizer optimization pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_canonicalizer_pass(void) {
     return wrap(mlir::createCanonicalizerPass().release());
 }
 
+/**
+ * @brief Instantiates an MLIR Common Subexpression Elimination (CSE) pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_cse_pass(void) {
     return wrap(mlir::createCSEPass().release());
 }
 
+/**
+ * @brief Instantiates an MLIR Sparse Conditional Constant Propagation (SCCP) pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_sccp_pass(void) {
     return wrap(mlir::createSCCPPass().release());
 }
 
+/**
+ * @brief Instantiates the SCF-to-ControlFlow lowering pass across MLIR 20 and MLIR 23.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_scf_to_control_flow_pass(void) {
 #if LLVM_VERSION_MAJOR >= 23
     return wrap(mlir::createSCFToControlFlowPass().release());
@@ -106,22 +140,42 @@ extern "C" MlirPass coblang_mlir_create_scf_to_control_flow_pass(void) {
 #endif
 }
 
+/**
+ * @brief Instantiates the `arith`-to-`llvm` conversion pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_arith_to_llvm_pass(void) {
     return wrap(mlir::createArithToLLVMConversionPass().release());
 }
 
+/**
+ * @brief Instantiates the `cf` (ControlFlow)-to-`llvm` conversion pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_control_flow_to_llvm_pass(void) {
     return wrap(mlir::createConvertControlFlowToLLVMPass().release());
 }
 
+/**
+ * @brief Instantiates the `func`-to-`llvm` conversion pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_func_to_llvm_pass(void) {
     return wrap(mlir::createConvertFuncToLLVMPass().release());
 }
 
+/**
+ * @brief Instantiates the `finalize-memref-to-llvm` conversion pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_finalize_memref_to_llvm_pass(void) {
     return wrap(mlir::createFinalizeMemRefToLLVMConversionPass().release());
 }
 
+/**
+ * @brief Instantiates the `reconcile-unrealized-casts` cleanup pass.
+ * @return Owned `MlirPass` handle transferred to the caller.
+ */
 extern "C" MlirPass coblang_mlir_create_reconcile_unrealized_casts_pass(void) {
     return wrap(mlir::createReconcileUnrealizedCastsPass().release());
 }

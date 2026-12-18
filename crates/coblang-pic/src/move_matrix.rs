@@ -432,11 +432,70 @@ pub fn pad_or_truncate_utf8_bytes_lossless(
     byte_len: usize,
     justification: Justification,
 ) -> Vec<u8> {
-    if let Ok(valid_str) = core::str::from_utf8(src) {
-        pad_or_truncate_utf8(valid_str, byte_len, byte_len, justification)
-    } else {
-        format_alphanumeric(src, byte_len, justification.to_hir(), b' ')
+    pad_or_truncate_utf8_chars_lossless(src, byte_len, byte_len, justification)
+}
+
+/// Pads or truncates raw bytes into a `PIC U(max_chars)` (`USAGE UTF-8`) field of `byte_len` bytes,
+/// capping logical Unicode scalars at `max_chars` and filling remaining storage bytes with `0x20`.
+///
+/// # Arguments
+///
+/// * `src` - Source byte slice.
+/// * `max_chars` - Maximum Unicode scalar character count (`PIC U(max_chars)`).
+/// * `byte_len` - Target `UTF-8` storage byte capacity (`4 * max_chars`).
+/// * `justification` - [`Justification::Left`] or [`Justification::Right`].
+#[must_use]
+pub fn pad_or_truncate_utf8_chars_lossless(
+    src: &[u8],
+    max_chars: usize,
+    byte_len: usize,
+    justification: Justification,
+) -> Vec<u8> {
+    core::str::from_utf8(src).map_or_else(
+        |_| {
+            let trimmed = src.get(..max_chars.min(src.len())).unwrap_or(src);
+            format_alphanumeric(trimmed, byte_len, justification.to_hir(), b' ')
+        },
+        |valid_str| pad_or_truncate_utf8(valid_str, max_chars, byte_len, justification),
+    )
+}
+
+/// Returns the byte prefix of `bytes` spanning at most `max_chars` UTF-8 scalar characters.
+///
+/// # Arguments
+///
+/// * `bytes` - Backing `PIC U(max_chars)` storage slice (`4 * max_chars` bytes).
+/// * `max_chars` - Declared character capacity `n`.
+#[must_use]
+pub fn utf8_active_prefix(bytes: &[u8], max_chars: u32) -> &[u8] {
+    let cap = max_chars as usize;
+    if bytes.len() <= cap {
+        return bytes;
     }
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        let end = s
+            .char_indices()
+            .nth(cap)
+            .map_or(bytes.len(), |(byte_idx, _)| byte_idx);
+        return bytes.get(..end).unwrap_or(bytes);
+    }
+    let mut idx = 0_usize;
+    let mut count = 0_usize;
+    while idx < bytes.len() && count < cap {
+        let lead = bytes.get(idx).copied().unwrap_or(0);
+        let step = if lead < 0x80 {
+            1
+        } else if lead < 0xE0 {
+            2
+        } else if lead < 0xF0 {
+            3
+        } else {
+            4
+        };
+        idx = (idx + step).min(bytes.len());
+        count += 1;
+    }
+    bytes.get(..idx).unwrap_or(bytes)
 }
 
 /// Transcodes `src` from `src_codepage` into a `UTF-16LE` `NATIONAL` buffer of `char_len` 16-bit units.

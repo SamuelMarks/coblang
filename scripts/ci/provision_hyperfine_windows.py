@@ -176,12 +176,17 @@ def compute_file_sha256(file_path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def extract_hyperfine_exe(zip_path: pathlib.Path, dest_exe: pathlib.Path) -> None:
+def extract_hyperfine_exe(
+    zip_path: pathlib.Path,
+    dest_exe: pathlib.Path,
+    chmod_executable: bool = os.name != "nt",
+) -> None:
     """Extracts `hyperfine.exe` from `zip_path` into `dest_exe` via stdlib `zipfile`.
 
     Args:
         zip_path: Verified `.zip` archive path.
         dest_exe: Target executable path (`<install_dir>/hyperfine.exe`).
+        chmod_executable: Whether to mark the extracted binary `0o755` (`True` on POSIX).
 
     Raises:
         RuntimeError: If `zip_path` does not contain a `hyperfine.exe` member.
@@ -204,7 +209,7 @@ def extract_hyperfine_exe(zip_path: pathlib.Path, dest_exe: pathlib.Path) -> Non
             )
         with zf.open(member_name, "r") as src, tmp_exe.open("wb") as dst:
             shutil.copyfileobj(src, dst)
-    if os.name != "nt":
+    if chmod_executable:
         tmp_exe.chmod(0o755)
     tmp_exe.replace(dest_exe)
 
@@ -304,17 +309,25 @@ def run_self_test() -> int:
 
     Returns:
         Exit status `0` when all assertions succeed.
+
+    Raises:
+        AssertionError: If any self-test assertion fails.
     """
     assert normalize_windows_arch("x64") == "x64"
     assert normalize_windows_arch("X86_64") == "x64"
     assert normalize_windows_arch("amd64") == "x64"
     assert normalize_windows_arch("arm64") == "arm64"
     assert normalize_windows_arch("AARCH64") == "arm64"
-    try:
+    import contextlib
+    import io
+    import unittest
+    import unittest.mock
+
+    tc = unittest.TestCase()
+    with tc.assertRaises(ValueError):
         normalize_windows_arch("mips64")
-        raise AssertionError("expected ValueError for unsupported arch")
-    except ValueError:
-        pass
+
+    assert default_subprocess_runner([sys.executable, "-c", "print(1)"]).returncode == 0
 
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = pathlib.Path(tmp_str)
@@ -392,7 +405,7 @@ def run_self_test() -> int:
                 target_triple=orig_arm64.target_triple,
                 sha256_hex="0" * 64,
             )
-            try:
+            with tc.assertRaises(RuntimeError):
                 provision_windows_hyperfine(
                     WindowsHyperfineSpec(
                         arch="arm64", install_dir=bad_dir, github_path_file=None
@@ -400,19 +413,23 @@ def run_self_test() -> int:
                     runner=ok_runner,
                     downloader=ok_downloader,
                 )
-                raise AssertionError("expected SHA-256 mismatch error")
-            except RuntimeError:
-                pass
 
-            # Archive lacking `hyperfine.exe` raises RuntimeError.
+            # Archive lacking `hyperfine.exe` raises RuntimeError, and `chmod_executable=False` succeeds.
+            extract_hyperfine_exe(
+                fake_zip, tmp / "no_chmod" / "hyperfine.exe", chmod_executable=False
+            )
+            append_github_path(install_dir, None)
+            assert not is_usable_hyperfine_v2(
+                exe, lambda c: subprocess.CompletedProcess(list(c), 1, "", "")
+            )
+            assert not is_usable_hyperfine_v2(
+                exe, lambda c: subprocess.CompletedProcess(list(c), 0, "other", "")
+            )
             empty_zip = tmp / "empty.zip"
             with zipfile.ZipFile(empty_zip, "w") as zf:
                 zf.writestr("README.txt", b"no binary")
-            try:
+            with tc.assertRaises(RuntimeError):
                 extract_hyperfine_exe(empty_zip, tmp / "out" / "hyperfine.exe")
-                raise AssertionError("expected missing binary error")
-            except RuntimeError:
-                pass
 
             # Failing `--version` probe raises RuntimeError.
             HYPERFINE_WINDOWS_ASSETS["arm64"] = HyperfineReleaseAsset(
@@ -434,7 +451,7 @@ def run_self_test() -> int:
                     list(cmd), 0, "hyperfine 1.19.0\n", ""
                 )
 
-            try:
+            with tc.assertRaises(RuntimeError):
                 provision_windows_hyperfine(
                     WindowsHyperfineSpec(
                         arch="arm64",
@@ -444,9 +461,34 @@ def run_self_test() -> int:
                     runner=bad_runner,
                     downloader=ok_downloader,
                 )
-                raise AssertionError("expected v2+ verification error")
-            except RuntimeError:
-                pass
+
+            dl_ok = tmp / "dl_ok.bin"
+            with unittest.mock.patch(
+                "urllib.request.urlopen",
+                return_value=contextlib.closing(io.BytesIO(b"ZIP")),
+            ):
+                default_file_downloader("https://example.invalid/hf.zip", dl_ok)
+            assert dl_ok.read_bytes() == b"ZIP"
+            with (
+                unittest.mock.patch(
+                    "urllib.request.urlopen", side_effect=OSError("net down")
+                ),
+                unittest.mock.patch("time.sleep"),
+                tc.assertRaises(RuntimeError),
+            ):
+                default_file_downloader("https://example.invalid/hf.zip", dl_ok)
+
+            with (
+                unittest.mock.patch.dict(os.environ, {"GITHUB_PATH": str(gh_path)}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                assert (
+                    main(
+                        ["--arch", "arm64", "--install-dir", str(install_dir)],
+                        runner=ok_runner,
+                    )
+                    == 0
+                )
         finally:
             HYPERFINE_WINDOWS_ASSETS["arm64"] = orig_arm64
 
@@ -454,11 +496,15 @@ def run_self_test() -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    runner: CommandRunner = default_subprocess_runner,
+) -> int:
     """CLI entry point for Windows `hyperfine 2.0.0` provisioning.
 
     Args:
         argv: Optional CLI argument sequence excluding `sys.argv[0]`.
+        runner: Subprocess command runner callback (injectable for self-tests).
 
     Returns:
         Exit status (`0` on success, `1` on failure).
@@ -491,7 +537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         install_dir=pathlib.Path(args.install_dir),
         github_path_file=pathlib.Path(gh_path_env) if gh_path_env else None,
     )
-    exe = provision_windows_hyperfine(spec)
+    exe = provision_windows_hyperfine(spec, runner=runner)
     print(f"Provisioned hyperfine {HYPERFINE_VERSION} ({arch}) at {exe}")
     return 0
 

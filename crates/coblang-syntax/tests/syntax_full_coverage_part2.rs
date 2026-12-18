@@ -44,7 +44,7 @@ fn run_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> 
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("p2.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -54,7 +54,7 @@ fn run_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> 
 ///
 /// * `sym` - Interned symbol identifier for the word token.
 /// * `sp` - Source span attached to the token.
-fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
+const fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
     Token {
         kind: TokenKind::Word {
             sym,
@@ -104,7 +104,7 @@ fn cover_ident_and_config_section_branches() -> Result<()> {
             tail[0].clone(),
             tail[1].clone(),
         ];
-        let _ = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
+        let _ignored = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
     }
 
     let s_env = interner.intern("ENVIRONMENT")?;
@@ -132,7 +132,7 @@ fn cover_ident_and_config_section_branches() -> Result<()> {
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&alpha_eof, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&alpha_eof, eof_sp, &gnu, &mut interner, &mut sink)?;
     let sw_eof = [
         mk_word(s_env, eof_sp),
         mk_word(s_div, eof_sp),
@@ -141,7 +141,7 @@ fn cover_ident_and_config_section_branches() -> Result<()> {
         dot,
         mk_word(sym_switch, eof_sp),
     ];
-    let _ = parse_tokens(&sw_eof, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&sw_eof, eof_sp, &gnu, &mut interner, &mut sink)?;
 
     for s in [
         "PROGRAM-ID. PROCEDURE DIVISION.\n",
@@ -249,9 +249,10 @@ SPECIAL-NAMES.
         )?;
     }
     let mut c85_ok = DialectConfig::for_dialect(Dialect::Cobol85);
-    c85_ok
-        .feature_rules
-        .insert(String::from("symbolic-constant"), FeatureDisposition::Ok);
+    c85_ok.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SymbolicConstant,
+        FeatureDisposition::Ok,
+    );
     run_src(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. ISO2.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSPECIAL-NAMES. SYMBOLIC CONSTANT S1 1.\n",
         SourceFormat::Free,
@@ -269,13 +270,17 @@ SPECIAL-NAMES.
 fn cover_select_and_assign_branches() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cfg.feature_rules.insert(
-        String::from("assign-using-variable"),
+        coblang_diag::FeatureRuleKey::AssignUsingVariable,
         FeatureDisposition::Warning,
     );
-    cfg.feature_rules
-        .insert(String::from("assign-disk-from"), FeatureDisposition::Error);
-    cfg.feature_rules
-        .insert(String::from("assign-ext-dyn"), FeatureDisposition::Ok);
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AssignDiskFrom,
+        FeatureDisposition::Error,
+    );
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AssignExtDyn,
+        FeatureDisposition::Ok,
+    );
 
     run_src(
         "       IDENTIFICATION DIVISION.
@@ -464,7 +469,7 @@ fn cover_data_dialect_and_token_edges(gnu: &DialectConfig) -> Result<()> {
         },
         dot,
     ];
-    let _ = parse_tokens(&toks, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&toks, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let mut unres_const = gnu.clone();
     unres_const

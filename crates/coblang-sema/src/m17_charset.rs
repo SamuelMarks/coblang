@@ -66,6 +66,7 @@ pub fn build_m17_program_formatting(
         display_style,
         default_byte: dialect.default_byte,
         internal_charset,
+        target_endianness: dialect.target_arch.endianness(),
     }
 }
 
@@ -171,22 +172,24 @@ pub fn atom_to_hir_const_m17(
         }
         ValueAtom::Float(sym) => Some(HirConstValue::Float(*sym)),
         ValueAtom::Figurative(fig) => {
-            let default_extremes =
-                if let Some(ext) = symtab.scope(scope).and_then(|sc| sc.collating_extremes) {
-                    ext
-                } else if dialect.default_colseq == DefaultColSeqMode::Ebcdic
-                    && dialect.internal_charset == InternalCharsetMode::Ascii
-                    && symtab.scope(scope).is_none_or(|sc| sc.alphabets.is_empty())
-                {
-                    let style = match dialect.pretty_display {
-                        DisplayFormatMode::IsoStandard => HirDisplayStyle::IsoPicWidth,
-                        DisplayFormatMode::GnuPretty => HirDisplayStyle::GnuPrettyWidth,
-                        DisplayFormatMode::GnuHardware => HirDisplayStyle::GnuHardwareWidth,
-                    };
-                    collation_extremes_from_ranks(&dialect.ebcdic_tables.ascii_to_ebcdic, style)
-                } else {
-                    (0x00, 0xFF)
-                };
+            let default_extremes = symtab
+                .scope(scope)
+                .and_then(|sc| sc.collating_extremes)
+                .unwrap_or_else(|| {
+                    if dialect.default_colseq == DefaultColSeqMode::Ebcdic
+                        && dialect.internal_charset == InternalCharsetMode::Ascii
+                        && symtab.scope(scope).is_none_or(|sc| sc.alphabets.is_empty())
+                    {
+                        let style = match dialect.pretty_display {
+                            DisplayFormatMode::IsoStandard => HirDisplayStyle::IsoPicWidth,
+                            DisplayFormatMode::GnuPretty => HirDisplayStyle::GnuPrettyWidth,
+                            DisplayFormatMode::GnuHardware => HirDisplayStyle::GnuHardwareWidth,
+                        };
+                        collation_extremes_from_ranks(&dialect.ebcdic_tables.ascii_to_ebcdic, style)
+                    } else {
+                        (0x00, 0xFF)
+                    }
+                });
             Some(resolve_figurative_with_collating_extremes(
                 fig,
                 default_extremes,
@@ -485,7 +488,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Verifies `build_m17_program_formatting`, `atom_to_hir_const_m17`, and `compile_builtin_alphabet_ranks`.
@@ -511,9 +514,9 @@ mod tests {
         let mut int_ebcdic = DialectConfig::for_dialect(Dialect::Cobol2023);
         int_ebcdic.internal_charset = InternalCharsetMode::Ebcdic;
         int_ebcdic.default_colseq = DefaultColSeqMode::Ebcdic;
-        let _ = build_m17_program_formatting(PictureContext::default(), &int_ebcdic);
+        let _ignored = build_m17_program_formatting(PictureContext::default(), &int_ebcdic);
         let ibm_cfg = DialectConfig::for_dialect(Dialect::Ibm);
-        let _ = build_m17_program_formatting(PictureContext::default(), &ibm_cfg);
+        let _ignored = build_m17_program_formatting(PictureContext::default(), &ibm_cfg);
 
         for kind in [
             AlphabetKind::Native,
@@ -522,8 +525,8 @@ mod tests {
             AlphabetKind::Ebcdic,
             AlphabetKind::Custom(Vec::new()),
         ] {
-            let _ = compile_builtin_alphabet_ranks(&kind, &mf_ascii);
-            let _ = compile_builtin_alphabet_ranks(&kind, &int_ebcdic);
+            let _ignored = compile_builtin_alphabet_ranks(&kind, &mf_ascii);
+            let _ignored = compile_builtin_alphabet_ranks(&kind, &int_ebcdic);
         }
 
         let empty_symtab = SymbolTable::default();
@@ -552,7 +555,8 @@ mod tests {
             ValueAtom::Identifier(SymbolId::new(99)),
             ValueAtom::Figurative(FigurativeValue::HighValue),
         ] {
-            let _ = atom_to_hir_const_m17(&atom, ScopeId::new(0), &empty_symtab, &int_ebcdic);
+            let _ignored =
+                atom_to_hir_const_m17(&atom, ScopeId::new(0), &empty_symtab, &int_ebcdic);
         }
     }
 
@@ -581,9 +585,9 @@ mod tests {
 
         let mut symtab_with_alpha = SymbolTable::default();
         let root_scope = symtab_with_alpha.create_scope(None);
-        let _ = symtab_with_alpha.scope_mut(root_scope).map(|sc| {
-            let _ = sc.alphabets.insert(SymbolId::new(1));
-            let _ = sc.by_name.insert(
+        let _ignored = symtab_with_alpha.scope_mut(root_scope).map(|sc| {
+            let _ignored = sc.alphabets.insert(SymbolId::new(1));
+            let _ignored = sc.by_name.insert(
                 SymbolId::new(2),
                 vec![crate::symbols::SymbolCandidate {
                     target: crate::symbols::ResolvedSymbol::Constant(HirConstValue::Bytes(
@@ -593,7 +597,7 @@ mod tests {
                     visibility: coblang_syntax::ast::GlobalVisibility::Local,
                 }],
             );
-            let _ = sc.by_name.insert(
+            let _ignored = sc.by_name.insert(
                 SymbolId::new(3),
                 vec![crate::symbols::SymbolCandidate {
                     target: crate::symbols::ResolvedSymbol::DataItem(
@@ -632,7 +636,7 @@ mod tests {
                 &dcfg_eb,
             ) == Some(HirConstValue::Figurative(HirFigurative::HighValue)),
         );
-        let _ = symtab_with_alpha.scope_mut(root_scope).map(|sc| {
+        let _ignored = symtab_with_alpha.scope_mut(root_scope).map(|sc| {
             sc.collating_extremes = Some((b'A', b'Z'));
         });
         must(
@@ -693,7 +697,7 @@ mod tests {
         );
 
         let mut broken_tail = native_ranks;
-        let _ = broken_tail.first_mut().map(|s0| *s0 = 5);
+        let _ignored = broken_tail.first_mut().map(|s0| *s0 = 5);
         must(
             collation_extremes_from_ranks(&broken_tail, HirDisplayStyle::IsoPicWidth) == (1, 0xFF),
         );
@@ -718,12 +722,12 @@ mod tests {
             FigurativeValue::Null,
             FigurativeValue::All(b"X".to_vec()),
         ] {
-            let _ = resolve_figurative_with_collating_extremes(&fig, (0x00, 0xFF), &dcfg);
-            let _ = resolve_figurative_with_collating_extremes(&fig, (b'A', b'9'), &dcfg);
+            let _ignored = resolve_figurative_with_collating_extremes(&fig, (0x00, 0xFF), &dcfg);
+            let _ignored = resolve_figurative_with_collating_extremes(&fig, (b'A', b'9'), &dcfg);
         }
         let mut eb_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
         eb_cfg.internal_charset = InternalCharsetMode::Ebcdic;
-        let _ = resolve_figurative_with_collating_extremes(
+        let _ignored = resolve_figurative_with_collating_extremes(
             &FigurativeValue::All(b"X".to_vec()),
             (0x00, 0xFF),
             &eb_cfg,

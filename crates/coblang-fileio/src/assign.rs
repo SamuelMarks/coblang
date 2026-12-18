@@ -36,7 +36,7 @@ impl EnvLookup for ProcessEnv {
     ///
     /// * `key` - Environment variable identifier.
     fn get_var(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok()
+        coblang_common::host_env_var(key)
     }
 }
 
@@ -223,6 +223,23 @@ pub struct IoFileFormatOverride {
     pub with_rollback: Option<bool>,
 }
 
+/// Whether `SELECT ... ASSIGN TO LINE ADVANCING` was declared on a sequential connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancingDeclaration {
+    /// No `LINE ADVANCING` clause was declared on `SELECT`.
+    Unspecified,
+    /// `SELECT ... ASSIGN TO LINE ADVANCING` was declared.
+    DeclaredLineAdvancing,
+}
+
+impl AdvancingDeclaration {
+    /// Returns `true` when `ASSIGN TO LINE ADVANCING` was declared.
+    #[must_use]
+    pub const fn is_declared(self) -> bool {
+        matches!(self, Self::DeclaredLineAdvancing)
+    }
+}
+
 impl IoFileFormatOverride {
     /// Overlays any `Some(...)` fields from `other` onto `self`.
     ///
@@ -248,17 +265,17 @@ impl IoFileFormatOverride {
     }
 
     /// Resolves the effective [`SequentialAdvancingMode`] given a compile-time `default_mf` flag
-    /// and whether `ASSIGN TO LINE ADVANCING` was declared.
+    /// and [`AdvancingDeclaration`].
     ///
     /// # Arguments
     ///
     /// * `default_mf` - `true` when compiled under `-ffile-format=mf` / `-std=mf`.
-    /// * `declared_line_advancing` - `true` when `SELECT ... ASSIGN TO LINE ADVANCING` was used.
+    /// * `declared_advancing` - Whether `SELECT ... ASSIGN TO LINE ADVANCING` was used.
     #[must_use]
     pub const fn resolve_advancing_mode(
         self,
         default_mf: bool,
-        declared_line_advancing: bool,
+        declared_advancing: AdvancingDeclaration,
     ) -> SequentialAdvancingMode {
         let is_mf = match self.is_mf_format {
             Some(v) => v,
@@ -266,7 +283,7 @@ impl IoFileFormatOverride {
         };
         let is_sa = match self.is_advancing_type {
             Some(v) => v,
-            None => declared_line_advancing || is_mf,
+            None => declared_advancing.is_declared() || is_mf,
         };
         match (is_mf, is_sa) {
             (true, true) => SequentialAdvancingMode::CarriageControlBytes,
@@ -384,10 +401,9 @@ pub fn parse_io_file_override(file_stem: &str, env: &dyn EnvLookup) -> IoFileFor
         .get_var(&format!("IO_{sanitized}"))
         .or_else(|| env.get_var(&format!("IO_{upper}")))
         .or_else(|| env.get_var(&format!("io_{lower}")));
-    match raw {
-        Some(val) => parse_io_file_override_str(&val),
-        None => IoFileFormatOverride::default(),
-    }
+    raw.map_or_else(IoFileFormatOverride::default, |val| {
+        parse_io_file_override_str(&val)
+    })
 }
 
 /// Splits `raw_path` into component file paths when `COB_SEQ_CONCAT_NAME` is enabled and the
@@ -497,7 +513,7 @@ fn lookup_dd_environment(
             AssignResolutionOrigin::DdLowerEnv,
         ),
         (format!("dd_{lower}"), AssignResolutionOrigin::DdLowerEnv),
-        (sanitized.clone(), AssignResolutionOrigin::DirectEnv),
+        (sanitized, AssignResolutionOrigin::DirectEnv),
         (String::from(stem), AssignResolutionOrigin::DirectEnv),
         (upper, AssignResolutionOrigin::DirectEnv),
     ];
@@ -582,6 +598,7 @@ fn apply_cob_file_path(raw_path: &str, env: &dyn EnvLookup) -> PathBuf {
 }
 
 /// Resolves an unanchored relative `raw_path` against colon-separated `COB_FILE_PATH` directories,
+///
 /// preferring the first directory containing an existing file when `prefer_existing` is `true` and
 /// falling back to the first non-empty directory.
 ///
@@ -667,7 +684,7 @@ fn starts_with_explicit_anchor(raw_path: &str) -> bool {
 ///
 /// * `trimmed` - Trimmed path candidate.
 #[must_use]
-fn match_colon_device(trimmed: &str) -> Option<StandardDevice> {
+const fn match_colon_device(trimmed: &str) -> Option<StandardDevice> {
     if trimmed.eq_ignore_ascii_case(":CI:") {
         Some(StandardDevice::KeyboardStdin)
     } else if trimmed.eq_ignore_ascii_case(":CO:") {
@@ -890,10 +907,10 @@ fn resolve_dynamic_assign(
     allow_mapping: bool,
     env: &dyn EnvLookup,
 ) -> Result<ResolvedAssign> {
-    let pre_nul = match bytes.iter().position(|&b| b == ASCII_NUL) {
-        Some(idx) => bytes.get(..idx).unwrap_or(&[]),
-        None => bytes,
-    };
+    let pre_nul = bytes
+        .iter()
+        .position(|&b| b == ASCII_NUL)
+        .map_or(bytes, |idx| bytes.get(..idx).unwrap_or(&[]));
     if pre_nul.is_empty() {
         return Err(CoblangError::RuntimeFileIo {
             file_name: String::from(file_name),
@@ -901,7 +918,7 @@ fn resolve_dynamic_assign(
             message: String::new(),
         });
     }
-    let raw_str = core::str::from_utf8(pre_nul).map_err(|_| CoblangError::RuntimeFileIo {
+    let raw_str = core::str::from_utf8(pre_nul).map_err(|_err| CoblangError::RuntimeFileIo {
         file_name: String::from(file_name),
         status: FileStatusKind::PermanentError30.code(),
         message: String::from("dynamic ASSIGN TO variable contains invalid UTF-8 path bytes"),

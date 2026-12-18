@@ -22,6 +22,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Free-format COBOL source text.
 /// * `dcfg` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Returns `Err(DiagnosticSink))` when validation, decoding, or execution fails.
 fn sema_with_cfg(
     src: &str,
     dcfg: &DialectConfig,
@@ -52,6 +56,14 @@ fn sema_with_cfg(
 
 /// Exercises `m17_charset` EBCDIC/ASCII literal & figurative encoding, built-in alphabets,
 /// `SYMBOLIC CHARACTERS`, `const_value_category`, `refmod_max_positions`, and `MOVE` category errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_charset_ebcdic_unicode_alphabets_and_move_rules() -> Result<()> {
     let mut ebc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -105,15 +117,27 @@ PROCEDURE DIVISION.
         "diags: {:?}",
         sink_ebc.diagnostics()
     );
-    let _ = res_ebc?;
+    let _ignored = res_ebc?;
 
     let asc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     let (_, sink_asc) = sema_with_cfg(pos_src, &asc_cfg)?;
-    assert!(!sink_asc.has_errors());
+    assert!(
+        !sink_asc.has_errors(),
+        "diags: {:?}",
+        sink_asc.diagnostics()
+    );
     Ok(())
 }
 
 /// Exercises `const_value_category` arms and invalid `National`/`NationalEdited` `MOVE` diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_const_categories_and_bad_move_diagnostics() -> Result<()> {
     let asc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -167,6 +191,7 @@ PROCEDURE DIVISION.
 }
 
 /// Positive M18 Report Writer fixture exercising `RD`, all 7 group `TYPE`s, `CONTROLS`, `SUM` rolling/`UPON`/`RESET`,
+///
 /// `OCCURS VARYING`, multi-`COLUMN` / multi-`VALUE`, alignments, `PRESENT WHEN` / `AFTER NEW`, and `USE BEFORE REPORTING`.
 const M18_POS_SRC: &str = r#"
 IDENTIFICATION DIVISION.
@@ -258,6 +283,14 @@ MAIN-SEC SECTION.
 "#;
 
 /// Verifies positive M18 Report Writer semantic lowering and negative report diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_report_positive_and_negative_sema_coverage() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -361,12 +394,20 @@ PROCEDURE DIVISION.
 "#;
 
 /// Verifies positive M19 `SCREEN SECTION` semantic lowering and dialect/negative diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m19_screen_positive_rules_and_negative_diagnostics() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Gnu);
     let (res, sink) = sema_with_cfg(M19_POS_SRC, &cfg)?;
     assert!(!sink.has_errors(), "diags: {:?}", sink.diagnostics());
-    let _ = res?;
+    let _ignored = res?;
 
     // Strict screen clause rules + accept-display-extensions = Warning & Error
     for (rule, disp) in [
@@ -378,9 +419,9 @@ fn m19_screen_positive_rules_and_negative_diagnostics() -> Result<()> {
     ] {
         let mut rcfg = DialectConfig::for_dialect(Dialect::Gnu);
         rcfg.screen_section_rules = rule;
-        let _ = rcfg
+        let _ignored = rcfg
             .feature_rules
-            .insert(String::from("accept-display-extensions"), disp);
+            .insert(coblang_diag::FeatureRuleKey::AcceptDisplayExtensions, disp);
         let ext_src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. M19-EXT.
@@ -417,6 +458,14 @@ PROCEDURE DIVISION.
 
 /// Exercises M18 nested `IS GLOBAL` inheritance, `EBCDIC` encoding, dynamic/device `ASSIGN`,
 /// untyped `01` super-groups, `ABSENT`, and implicit `VARYING`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_report_global_inheritance_and_ebcdic_encoding() -> Result<()> {
     let mut ebc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -496,11 +545,19 @@ END PROGRAM OUTER-RPT.
 "#;
     let (res_ge, sink_ge) = sema_with_cfg(global_ebc_src, &ebc_cfg)?;
     assert!(!sink_ge.has_errors(), "diags: {:?}", sink_ge.diagnostics());
-    let _ = res_ge?;
+    let _ignored = res_ge?;
     Ok(())
 }
 
 /// Exercises missing `REPORT SECTION` and `MicroFocus`/`Cobol2002`/`Cobol85` dialect report diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_report_dialect_and_layout_edge_diagnostics() -> Result<()> {
     let no_rs_src = r#"
@@ -594,8 +651,17 @@ END DECLARATIVES.
 }
 
 /// Exercises all 6 `ScreenSectionRules` (`Gc`, `Std`, `Acu`, `Mf`, `Rm`, `Xopen`) under both
+///
 /// `StrictError` and `RelaxedWarning`, missing `ENVIRONMENT DIVISION`, `IS SPECIAL-NAMES` registers,
 /// and duplicate/invalid `SCREEN` & `DISPLAY`/`ACCEPT` clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m19_screen_vendor_matrices_special_regs_and_conflicts() -> Result<()> {
     use coblang_diag::ScreenConflictPolicy;
@@ -631,7 +697,7 @@ PROCEDURE DIVISION.
 "#;
     let (r_ne, s_ne) = sema_with_cfg(no_env_src, &DialectConfig::for_dialect(Dialect::Gnu))?;
     assert!(!s_ne.has_errors(), "diags: {:?}", s_ne.diagnostics());
-    let _ = r_ne?;
+    let _ignored = r_ne?;
 
     // 2. Vendor conflict matrix across all 6 rule sets x {StrictError, RelaxedWarning}
     let conflict_src = r#"
@@ -686,6 +752,14 @@ PROCEDURE DIVISION.
 }
 
 /// Covers remaining `m17_charset` branches (`ordinal 256` unmapped in duplicate-rank custom alphabet and non-National `refmod_max_positions`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unmapped_symbolic_rank_and_alpha_refmod() -> Result<()> {
     use coblang_hir::{HirType, JustifiedSpec};
@@ -875,7 +949,16 @@ END PROGRAM M18-EDGES-A.
 "#;
 
 /// Covers writable elementary report items (ASCII & EBCDIC), orphan/unselected `RD`s, page-limit ordering matrix,
+///
 /// `SUM` rolling/type diagnostics, qualified counters, and non-global nested hooks in `m18_report`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_report_writable_items_page_bounds_and_sum_edges() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -889,6 +972,10 @@ fn m18_report_writable_items_page_bounds_and_sum_edges() -> Result<()> {
 }
 
 /// Covers remaining `m18_report` dialect `FD` rules (`MicroFocus`, `Cobol2002`, `Cobol85`) and `FOOTING` / `LAST DETAIL` combinations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m18_report_fd_dialects_and_footing_combinations() -> Result<()> {
     let mf_src = r#"
@@ -919,7 +1006,7 @@ PROCEDURE DIVISION.
 "#;
     for d in [Dialect::MicroFocus, Dialect::Cobol2002, Dialect::Cobol85] {
         let (_, sink) = sema_with_cfg(mf_src, &DialectConfig::for_dialect(d))?;
-        let _ = sink.diagnostics();
+        let _ignored = sink.diagnostics();
     }
     Ok(())
 }
@@ -1050,6 +1137,14 @@ PROCEDURE DIVISION.
 
 /// Covers remaining `m19_screen` clauses, `88`/`FILLER`/duplicate screens, `CRT`/`SYSOUT` mixing,
 /// MS `(r, c)` coordinates, vendor matrix items, and `SET ATTRIBUTE` / `FeatureDisposition` modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m19_screen_clauses_devices_and_vendor_edges() -> Result<()> {
     for rules in [
@@ -1068,7 +1163,7 @@ fn m19_screen_clauses_devices_and_vendor_edges() -> Result<()> {
             let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
             cfg.screen_section_rules = rules;
             cfg.feature_rules
-                .insert(String::from("accept-display-extensions"), disp);
+                .insert(coblang_diag::FeatureRuleKey::AcceptDisplayExtensions, disp);
             let (_, sink) = sema_with_cfg(M19_EDGES_A_SRC, &cfg)?;
             assert_ne!(sink.diagnostics(), []);
         }
@@ -1100,7 +1195,7 @@ END PROGRAM M19-CRT-CON.
 "#;
     let mut crt_cfg = DialectConfig::for_dialect(Dialect::Cobol2002);
     crt_cfg.feature_rules.insert(
-        String::from("accept-display-extensions"),
+        coblang_diag::FeatureRuleKey::AcceptDisplayExtensions,
         FeatureDisposition::Warning,
     );
     let (_, crt_sink) = sema_with_cfg(crt_src, &crt_cfg)?;

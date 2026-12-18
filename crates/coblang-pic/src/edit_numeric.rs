@@ -75,7 +75,7 @@ pub fn format_numeric_edited(
         Signedness::Unsigned => SignednessPolicy::Unsigned,
     };
     let (fitted, status) =
-        value.fit_to_picture(cfg.digits, cfg.scale, signed_pol, mode, high_order)?;
+        value.fit_to_picture_infallible(cfg.digits, cfg.scale, signed_pol, mode, high_order);
     let display_len = compute_display_byte_len(edit_ops);
 
     if fitted.is_zero() && cfg.blank_zero == BlankZeroSpec::BlankWhenZero {
@@ -161,6 +161,15 @@ fn extract_aligned_digits(fitted: &FixedDecimal, digit_count: usize) -> Vec<u8> 
     buf
 }
 
+/// Tracks whether the leading anchor `Floating*` instruction has already been processed in [`EditRenderState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatAnchorProgress {
+    /// No `Floating*` anchor slot has been visited yet.
+    Unseen,
+    /// The leading `Floating*` anchor slot has been visited.
+    Seen,
+}
+
 /// State machine executing `edit_ops` against `digit_chars`.
 struct EditRenderState {
     /// Whether a significant digit (`1..9`) or `DigitSlot` or `.` has started unsuppressed output.
@@ -173,8 +182,8 @@ struct EditRenderState {
     pending_float_bytes: Vec<u8>,
     /// Index of the most recent output byte written by a suppressed floating slot, so the float symbol can be placed ending there.
     last_float_out_idx: Option<usize>,
-    /// Whether the first anchor `Floating*` op has already been seen.
-    seen_float_anchor: bool,
+    /// Progress of the leading `Floating*` anchor slot.
+    float_anchor: FloatAnchorProgress,
     /// Current index into `digit_chars`.
     digit_idx: usize,
 }
@@ -206,7 +215,7 @@ fn render_edited_ops(
         suppress_fill: fill,
         pending_float_bytes,
         last_float_out_idx: None,
-        seen_float_anchor: false,
+        float_anchor: FloatAnchorProgress::Unseen,
         digit_idx: 0,
     };
 
@@ -282,7 +291,7 @@ fn emit_simple_insertion(literal_byte: u8, st: &mut EditRenderState, out: &mut V
     if st.started || !st.seen_suppress_or_float {
         out.push(literal_byte);
     } else {
-        if st.seen_float_anchor {
+        if st.float_anchor == FloatAnchorProgress::Seen {
             st.last_float_out_idx = Some(out.len());
         }
         out.push(st.suppress_fill);
@@ -334,7 +343,7 @@ fn render_single_op(
         | PicEditOp::FloatingSignMinus
         | PicEditOp::FloatingCurrency(_) => {
             st.seen_suppress_or_float = true;
-            if st.seen_float_anchor {
+            if st.float_anchor == FloatAnchorProgress::Seen {
                 let d = next_digit(digit_chars, &mut st.digit_idx);
                 if st.started || d != b'0' {
                     flush_float_on_start(st, out);
@@ -344,7 +353,7 @@ fn render_single_op(
                     out.push(b' ');
                 }
             } else {
-                st.seen_float_anchor = true;
+                st.float_anchor = FloatAnchorProgress::Seen;
                 st.last_float_out_idx = Some(out.len());
                 out.push(b' ');
             }
@@ -573,10 +582,6 @@ impl FastNumericEditTemplate {
     /// * `edit_ops` - Compiled [`PicEditOp`] slice from HIR.
     /// * `cfg` - [`NumericEditConfig`] specifying digits, scale, sign, `BLANK WHEN ZERO`, and separators.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Exhaustively translates all 24 PicEditOp variants into FastEditSlotOp instructions."
-    )]
     pub fn try_compile(edit_ops: &[PicEditOp], cfg: NumericEditConfig) -> Option<Self> {
         if cfg.digits.get() > 37 {
             return None;
@@ -590,15 +595,15 @@ impl FastNumericEditTemplate {
         let mut float_sym = FastFloatSymbol::None;
         let mut seen_anchor = false;
         let mut has_suppress = false;
-        let mut has_asterisk = false;
-        let mut has_hard = false;
+        let mut suppress_fill = SuppressFillKind::Space;
+        let mut hard_digit = HardDigitPresence::AllSuppressed;
 
         for &op in edit_ops {
             match op {
                 PicEditOp::ScalingPosition => {}
                 PicEditOp::ImpliedDecimal => slots.push(FastEditSlotOp::ImpliedDecimal),
                 PicEditOp::DigitSlot => {
-                    has_hard = true;
+                    hard_digit = HardDigitPresence::HasHardDigit;
                     slots.push(FastEditSlotOp::DigitSlot);
                 }
                 PicEditOp::ZeroSuppressSpace => {
@@ -607,7 +612,7 @@ impl FastNumericEditTemplate {
                 }
                 PicEditOp::ZeroSuppressAsterisk => {
                     has_suppress = true;
-                    has_asterisk = true;
+                    suppress_fill = SuppressFillKind::Asterisk;
                     slots.push(FastEditSlotOp::ZeroSuppress);
                 }
                 PicEditOp::FloatingSignPlus => {
@@ -647,36 +652,14 @@ impl FastNumericEditTemplate {
             }
         }
 
-        let mask_kind = match float_sym {
-            FastFloatSymbol::AsciiCurrency(_) => FastNumericEditMaskKind::FloatingCurrencyMask,
-            FastFloatSymbol::SignPlusOrMinus | FastFloatSymbol::SignMinusOrSpace => {
-                FastNumericEditMaskKind::ZeroSuppressMask
-            }
-            FastFloatSymbol::None => {
-                if has_suppress {
-                    FastNumericEditMaskKind::ZeroSuppressMask
-                } else {
-                    FastNumericEditMaskKind::PureFixedDigitsDotMask
-                }
-            }
-        };
-
         Some(Self {
-            mask_kind,
+            mask_kind: classify_fast_edit_mask_kind(float_sym, has_suppress),
             digits: cfg.digits,
             scale: cfg.scale,
             sign_capability: cfg.sign_capability,
             blank_zero: cfg.blank_zero,
-            suppress_fill: if has_asterisk {
-                SuppressFillKind::Asterisk
-            } else {
-                SuppressFillKind::Space
-            },
-            hard_digit: if has_hard {
-                HardDigitPresence::HasHardDigit
-            } else {
-                HardDigitPresence::AllSuppressed
-            },
+            suppress_fill,
+            hard_digit,
             decimal_char: cfg.decimal_char,
             group_sep_char: cfg.group_sep_char,
             float_sym,
@@ -712,6 +695,31 @@ impl FastNumericEditTemplate {
             out.push(slot.to_wire_byte());
         }
         out
+    }
+}
+
+/// Classifies the [`FastNumericEditMaskKind`] of a compiled template from its floating symbol and suppression state.
+///
+/// # Arguments
+///
+/// * `float_sym` - Active [`FastFloatSymbol`] discovered in the mask.
+/// * `has_suppress` - Whether any zero-suppression or floating-sign slot appeared in the mask.
+const fn classify_fast_edit_mask_kind(
+    float_sym: FastFloatSymbol,
+    has_suppress: bool,
+) -> FastNumericEditMaskKind {
+    match float_sym {
+        FastFloatSymbol::AsciiCurrency(_) => FastNumericEditMaskKind::FloatingCurrencyMask,
+        FastFloatSymbol::SignPlusOrMinus | FastFloatSymbol::SignMinusOrSpace => {
+            FastNumericEditMaskKind::ZeroSuppressMask
+        }
+        FastFloatSymbol::None => {
+            if has_suppress {
+                FastNumericEditMaskKind::ZeroSuppressMask
+            } else {
+                FastNumericEditMaskKind::PureFixedDigitsDotMask
+            }
+        }
     }
 }
 
@@ -793,7 +801,7 @@ fn write_u64_digits_backward(mut chunk: u64, dst_slice: &mut [u8]) {
         let pair_off = rem * 2;
         chunk /= 100;
         cursor -= 2;
-        let _ = dst_slice
+        let _ignored = dst_slice
             .get_mut(cursor..cursor + 2)
             .zip(DIGIT_PAIRS_100.get(pair_off..pair_off + 2))
             .map(|(out2, src2)| out2.copy_from_slice(src2));
@@ -801,14 +809,14 @@ fn write_u64_digits_backward(mut chunk: u64, dst_slice: &mut [u8]) {
     if chunk >= 10 {
         let pair_off = usize::try_from(chunk).unwrap_or(0) * 2;
         cursor = cursor.saturating_sub(2);
-        let _ = dst_slice
+        let _ignored = dst_slice
             .get_mut(cursor..cursor + 2)
             .zip(DIGIT_PAIRS_100.get(pair_off..pair_off + 2))
             .map(|(out2, src2)| out2.copy_from_slice(src2));
     } else if chunk > 0 {
         cursor = cursor.saturating_sub(1);
         let dig = u8::try_from(chunk).unwrap_or(0);
-        let _ = dst_slice.get_mut(cursor).map(|slot| *slot = b'0' + dig);
+        let _ignored = dst_slice.get_mut(cursor).map(|slot| *slot = b'0' + dig);
     }
 }
 
@@ -826,7 +834,7 @@ fn extract_u128_digits_pairs(mut fitted_mag: u128, digits: u8, buf: &mut [u8; 38
     if end <= 19 {
         let mag64 = u64::try_from(fitted_mag).unwrap_or(0);
         if mag64 > 0 {
-            let _ = buf
+            let _ignored = buf
                 .get_mut(..end)
                 .map(|sub| write_u64_digits_backward(mag64, sub));
         }
@@ -835,20 +843,21 @@ fn extract_u128_digits_pairs(mut fitted_mag: u128, digits: u8, buf: &mut [u8; 38
     while end > 18 && fitted_mag > 0 {
         let lo = u64::try_from(fitted_mag % POW10_18).unwrap_or(0);
         fitted_mag /= POW10_18;
-        let _ = buf
+        let _ignored = buf
             .get_mut(end - 18..end)
             .map(|sub| write_u64_digits_backward(lo, sub));
         end -= 18;
     }
     if fitted_mag > 0 {
         let hi = u64::try_from(fitted_mag).unwrap_or(0);
-        let _ = buf
+        let _ignored = buf
             .get_mut(..end)
             .map(|sub| write_u64_digits_backward(hi, sub));
     }
 }
 
 /// Rescales `raw_signed` by `scale_diff` (`dst_scale - src_scale`) with ISO `MOVE` truncation and modulo-`10^digits` wrapping,
+///
 /// using hardware 64-bit integer division whenever `digits <= 19` and `|raw_signed| <= u64::MAX`.
 ///
 /// # Arguments
@@ -933,13 +942,213 @@ fn render_wire_all_suppressed_zero(
             match op {
                 0 => {}
                 5 => {
-                    let _ = dst.get_mut(out_pos).map(|slot| *slot = decimal_char);
+                    let _ignored = dst.get_mut(out_pos).map(|slot| *slot = decimal_char);
                     out_pos += 1;
                 }
                 12 | 13 => out_pos += 2,
                 _ => out_pos += 1,
             }
         }
+    }
+}
+
+/// Tracks whether a floating anchor slot (`FloatAnchor`) has been visited during wire rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireAnchorState {
+    /// No `FloatAnchor` slot visited yet.
+    Unseen,
+    /// At least one `FloatAnchor` slot visited.
+    Seen,
+}
+
+/// Immutable per-call formatting parameters shared across slot opcodes in [`format_i128_fast_wire`].
+#[derive(Debug, Clone, Copy)]
+struct FastWireRenderParams<'a> {
+    /// Unpacked 38-byte ASCII digit buffer.
+    dig_buf: &'a [u8; 38],
+    /// Zero-suppression fill byte (`b' '` or `b'*'`).
+    fill: u8,
+    /// Decimal point character (`b'.'` or `b','`).
+    decimal_char: u8,
+    /// Group separator character (`b','` or `b'.'`).
+    group_sep_char: u8,
+    /// Whether the formatted value is strictly negative and signed.
+    is_neg: bool,
+}
+
+/// Mutable cursor state tracking digit consumption, floating-symbol placement, and output offset during [`format_i128_fast_wire`].
+#[derive(Debug)]
+struct FastWireCursor {
+    /// Pending floating currency or sign byte waiting to be flushed into `last_float_idx`.
+    pending_float: Option<u8>,
+    /// Whether significant digit or decimal output has started.
+    started: bool,
+    /// Whether any suppression or floating slot has been encountered.
+    seen_sup_or_float: bool,
+    /// Whether a `FloatAnchor` slot has been encountered.
+    anchor: WireAnchorState,
+    /// Destination index of the most recent floating slot.
+    last_float_idx: usize,
+    /// Read index into `dig_buf`.
+    dig_idx: usize,
+    /// Write index into `dst`.
+    out_pos: usize,
+}
+
+impl FastWireCursor {
+    /// Marks significance as started and writes any `pending_float` byte to `dst[self.last_float_idx]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - Destination output slice.
+    fn flush_float(&mut self, dst: &mut [u8]) {
+        if !self.started {
+            self.started = true;
+            if let Some(fb) = self.pending_float.take() {
+                let _ignored = dst.get_mut(self.last_float_idx).map(|slot| *slot = fb);
+            }
+        }
+    }
+
+    /// Executes one digit, suppression, floating, or decimal-point wire opcode (`0..=5`), returning `true` when matched.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Wire slot opcode byte.
+    /// * `params` - Shared [`FastWireRenderParams`].
+    /// * `dst` - Destination output slice.
+    fn try_step_digit_or_float_op(
+        &mut self,
+        op: u8,
+        params: &FastWireRenderParams<'_>,
+        dst: &mut [u8],
+    ) -> bool {
+        match op {
+            0 => self.flush_float(dst),
+            1 => {
+                let d = params.dig_buf.get(self.dig_idx).copied().unwrap_or(b'0');
+                self.dig_idx += 1;
+                self.flush_float(dst);
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = d);
+                self.out_pos += 1;
+            }
+            2 => {
+                self.seen_sup_or_float = true;
+                let d = params.dig_buf.get(self.dig_idx).copied().unwrap_or(b'0');
+                self.dig_idx += 1;
+                let out_b = if self.started || d != b'0' {
+                    self.flush_float(dst);
+                    d
+                } else {
+                    params.fill
+                };
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = out_b);
+                self.out_pos += 1;
+            }
+            3 => {
+                self.seen_sup_or_float = true;
+                self.anchor = WireAnchorState::Seen;
+                self.last_float_idx = self.out_pos;
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = b' ');
+                self.out_pos += 1;
+            }
+            4 => {
+                self.seen_sup_or_float = true;
+                let d = params.dig_buf.get(self.dig_idx).copied().unwrap_or(b'0');
+                self.dig_idx += 1;
+                let out_b = if self.started || d != b'0' {
+                    self.flush_float(dst);
+                    d
+                } else {
+                    self.last_float_idx = self.out_pos;
+                    b' '
+                };
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = out_b);
+                self.out_pos += 1;
+            }
+            5 => {
+                self.flush_float(dst);
+                let _ignored = dst
+                    .get_mut(self.out_pos)
+                    .map(|slot| *slot = params.decimal_char);
+                self.out_pos += 1;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Executes one insertion, fixed-sign, `CR`/`DB`, or fixed-currency wire opcode (`6..`).
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Wire slot opcode byte (`>= 6`).
+    /// * `params` - Shared [`FastWireRenderParams`].
+    /// * `dst` - Destination output slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::PictureCodec`] when `op` is not a recognized wire slot opcode.
+    fn step_insert_or_fixed_op(
+        &mut self,
+        op: u8,
+        params: &FastWireRenderParams<'_>,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        match op {
+            6..=9 => {
+                let lit = match op {
+                    6 => params.group_sep_char,
+                    7 => b' ',
+                    8 => b'0',
+                    _ => b'/',
+                };
+                let out_b = if self.started || !self.seen_sup_or_float {
+                    lit
+                } else {
+                    if self.anchor == WireAnchorState::Seen {
+                        self.last_float_idx = self.out_pos;
+                    }
+                    params.fill
+                };
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = out_b);
+                self.out_pos += 1;
+            }
+            10 => {
+                let sgn_b = if params.is_neg { b'-' } else { b'+' };
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = sgn_b);
+                self.out_pos += 1;
+            }
+            11 => {
+                let sgn_b = if params.is_neg { b'-' } else { b' ' };
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = sgn_b);
+                self.out_pos += 1;
+            }
+            12 | 13 => {
+                let pair: &[u8; 2] = if !params.is_neg {
+                    b"  "
+                } else if op == 12 {
+                    b"CR"
+                } else {
+                    b"DB"
+                };
+                let _ignored = dst
+                    .get_mut(self.out_pos..self.out_pos + 2)
+                    .map(|sub| sub.copy_from_slice(pair));
+                self.out_pos += 2;
+            }
+            other if (other & 0x80) != 0 => {
+                let _ignored = dst.get_mut(self.out_pos).map(|slot| *slot = other & 0x7F);
+                self.out_pos += 1;
+            }
+            unknown => {
+                return Err(CoblangError::PictureCodec {
+                    picture: String::from("<fast-edit-wire>"),
+                    message: format!("invalid slot opcode {unknown}"),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -955,10 +1164,6 @@ fn render_wire_all_suppressed_zero(
 /// # Errors
 ///
 /// Returns [`CoblangError::PictureCodec`] if `wire` is truncated/invalid or `dst.len()` mismatches `expected_byte_len`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Single-pass zero-allocation wire interpreter covering all numeric-edited slot opcodes."
-)]
 pub fn format_i128_fast_wire(
     raw_signed: i128,
     scale_diff: i32,
@@ -985,7 +1190,7 @@ pub fn format_i128_fast_wire(
             message: String::from("truncated FastNumericEditTemplate header"),
         });
     };
-    let _ = FastNumericEditMaskKind::from_wire_tag(kind_tag)?;
+    let _ignored = FastNumericEditMaskKind::from_wire_tag(kind_tag)?;
     if !(1..=37).contains(&digits) || usize::from(expected_len) != dst.len() {
         return Err(CoblangError::PictureCodec {
             picture: String::from("<fast-edit-wire>"),
@@ -1013,136 +1218,35 @@ pub fn format_i128_fast_wire(
     let mut dig_buf = [b'0'; 38];
     extract_u128_digits_pairs(fitted_mag, digits, &mut dig_buf);
 
-    let fill = if is_asterisk { b'*' } else { b' ' };
-    let float_char: Option<u8> = match float_tag {
-        1 => Some(if is_neg { b'-' } else { b'+' }),
-        2 => Some(if is_neg { b'-' } else { b' ' }),
-        3 => Some(float_cur),
-        _ => None,
+    let params = FastWireRenderParams {
+        dig_buf: &dig_buf,
+        fill: if is_asterisk { b'*' } else { b' ' },
+        decimal_char,
+        group_sep_char,
+        is_neg,
+    };
+    let mut cursor = FastWireCursor {
+        pending_float: match float_tag {
+            1 => Some(if is_neg { b'-' } else { b'+' }),
+            2 => Some(if is_neg { b'-' } else { b' ' }),
+            3 => Some(float_cur),
+            _ => None,
+        },
+        started: false,
+        seen_sup_or_float: false,
+        anchor: WireAnchorState::Unseen,
+        last_float_idx: 0,
+        dig_idx: 0,
+        out_pos: 0,
     };
 
-    let mut pending_float = float_char;
-    let mut started = false;
-    let mut seen_sup_or_float = false;
-    let mut seen_anchor = false;
-    let mut last_float_idx = 0_usize;
-    let mut dig_idx = 0_usize;
-    let mut out_pos = 0_usize;
-
-    let flush_float =
-        |started_flag: &mut bool, pending: &mut Option<u8>, last_idx: usize, out_buf: &mut [u8]| {
-            if !*started_flag {
-                *started_flag = true;
-                if let Some(fb) = pending.take() {
-                    let _ = out_buf.get_mut(last_idx).map(|slot| *slot = fb);
-                }
-            }
-        };
-
     for &op in slot_bytes {
-        match op {
-            0 => flush_float(&mut started, &mut pending_float, last_float_idx, dst),
-            1 => {
-                let d = dig_buf.get(dig_idx).copied().unwrap_or(b'0');
-                dig_idx += 1;
-                flush_float(&mut started, &mut pending_float, last_float_idx, dst);
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = d);
-                out_pos += 1;
-            }
-            2 => {
-                seen_sup_or_float = true;
-                let d = dig_buf.get(dig_idx).copied().unwrap_or(b'0');
-                dig_idx += 1;
-                let out_b = if started || d != b'0' {
-                    flush_float(&mut started, &mut pending_float, last_float_idx, dst);
-                    d
-                } else {
-                    fill
-                };
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = out_b);
-                out_pos += 1;
-            }
-            3 => {
-                seen_sup_or_float = true;
-                seen_anchor = true;
-                last_float_idx = out_pos;
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = b' ');
-                out_pos += 1;
-            }
-            4 => {
-                seen_sup_or_float = true;
-                let d = dig_buf.get(dig_idx).copied().unwrap_or(b'0');
-                dig_idx += 1;
-                let out_b = if started || d != b'0' {
-                    flush_float(&mut started, &mut pending_float, last_float_idx, dst);
-                    d
-                } else {
-                    last_float_idx = out_pos;
-                    b' '
-                };
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = out_b);
-                out_pos += 1;
-            }
-            5 => {
-                flush_float(&mut started, &mut pending_float, last_float_idx, dst);
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = decimal_char);
-                out_pos += 1;
-            }
-            6..=9 => {
-                let lit = match op {
-                    6 => group_sep_char,
-                    7 => b' ',
-                    8 => b'0',
-                    _ => b'/',
-                };
-                let out_b = if started || !seen_sup_or_float {
-                    lit
-                } else {
-                    if seen_anchor {
-                        last_float_idx = out_pos;
-                    }
-                    fill
-                };
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = out_b);
-                out_pos += 1;
-            }
-            10 => {
-                let sgn_b = if is_neg { b'-' } else { b'+' };
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = sgn_b);
-                out_pos += 1;
-            }
-            11 => {
-                let sgn_b = if is_neg { b'-' } else { b' ' };
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = sgn_b);
-                out_pos += 1;
-            }
-            12 | 13 => {
-                let pair: &[u8; 2] = if !is_neg {
-                    b"  "
-                } else if op == 12 {
-                    b"CR"
-                } else {
-                    b"DB"
-                };
-                let _ = dst
-                    .get_mut(out_pos..out_pos + 2)
-                    .map(|sub| sub.copy_from_slice(pair));
-                out_pos += 2;
-            }
-            other if (other & 0x80) != 0 => {
-                let _ = dst.get_mut(out_pos).map(|slot| *slot = other & 0x7F);
-                out_pos += 1;
-            }
-            unknown => {
-                return Err(CoblangError::PictureCodec {
-                    picture: String::from("<fast-edit-wire>"),
-                    message: format!("invalid slot opcode {unknown}"),
-                });
-            }
+        if !cursor.try_step_digit_or_float_op(op, &params, dst) {
+            cursor.step_insert_or_fixed_op(op, &params, dst)?;
         }
     }
-    if let Some(fb) = pending_float {
-        let _ = dst.get_mut(last_float_idx).map(|slot| *slot = fb);
+    if let Some(fb) = cursor.pending_float {
+        let _ignored = dst.get_mut(cursor.last_float_idx).map(|slot| *slot = fb);
     }
     Ok(())
 }

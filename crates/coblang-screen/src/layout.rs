@@ -102,14 +102,8 @@ impl AtCompactSpec {
     /// * `raw_line` - Bounded line component in `0..=999`.
     /// * `raw_col` - Bounded column component in `0..=999`.
     fn from_raw_components(raw_line: u16, raw_col: u16) -> Self {
-        let line = match ScreenRow::try_new(raw_line) {
-            Ok(r) => LineSpec::Absolute(r),
-            Err(_) => LineSpec::Zero,
-        };
-        let col = match ScreenCol::try_new(raw_col) {
-            Ok(c) => ColSpec::Absolute(c),
-            Err(_) => ColSpec::Zero,
-        };
+        let line = ScreenRow::try_new(raw_line).map_or(LineSpec::Zero, LineSpec::Absolute);
+        let col = ScreenCol::try_new(raw_col).map_or(ColSpec::Zero, ColSpec::Absolute);
         Self { line, col }
     }
 }
@@ -430,7 +424,7 @@ pub enum ScreenNode {
         /// Group-level visual/editing attributes and entry directives (`BLANK SCREEN`, `BELL`, etc.).
         attrs: ScreenAttributeSet,
         /// Ordered child group/elementary nodes.
-        children: Vec<ScreenNode>,
+        children: Vec<Self>,
     },
     /// Elementary screen item (`ActionOnly`, `Literal`, `From`, `To`, `Using`).
     Elementary(ScreenFieldSpec),
@@ -667,7 +661,7 @@ impl LayoutCursorState {
             } => {
                 let merged = inherited_attrs.inherit_into_child(attrs);
                 if !matches!(line, LineSpec::Omitted) || !matches!(col, ColSpec::Omitted) {
-                    let _ = self.resolve_coords(*line, *col);
+                    let _ignored = self.resolve_coords(*line, *col);
                 }
                 let entry_dirs = ScreenAttrFlags::from_bits_retain(
                     attrs.flags.bits() & ScreenAttrFlags::GROUP_ENTRY_DIRECTIVES.bits(),

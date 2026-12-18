@@ -1,10 +1,14 @@
-      *> Clean-room 216-byte 64-bit FCD3 External File Handler copybook (`xfhfcd3.cpy`).
+      *> Clean-room 180/216-byte pointer-width-adaptive FCD3 External File Handler copybook (`xfhfcd3.cpy`).
        03  fcd-file-status.
            05  fcd-status-key-1            PIC X.
            05  fcd-status-key-2            PIC X.
            05  fcd-binary                  REDEFINES fcd-status-key-2
                                            PIC X COMP-X.
+      >>IF %64-BIT-POINTER IS DEFINED
        03  fcd-length                      PIC X(2) COMP-X VALUE 216.
+      >>ELSE
+       03  fcd-length                      PIC X(2) COMP-X VALUE 180.
+      >>END-IF
        03  fcd-version                     PIC X COMP-X VALUE 1.
            78  fcd--version-number         VALUE 1.
        03  fcd-organization                PIC X COMP-X.

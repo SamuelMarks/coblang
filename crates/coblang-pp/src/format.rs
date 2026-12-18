@@ -314,8 +314,8 @@ fn resolve_initial_ref_format(
 /// * `dialect_cfg` - Active [`DialectConfig`].
 #[must_use]
 fn resolve_comment_options(dialect_cfg: &DialectConfig) -> CommentOptions {
-    let is_enabled = |key: &str| {
-        dialect_cfg.feature_rules.get(key).is_some_and(|d| {
+    let is_enabled = |key: coblang_diag::FeatureRuleKey| {
+        dialect_cfg.feature_rules.get(&key).is_some_and(|d| {
             matches!(
                 d,
                 FeatureDisposition::Ok | FeatureDisposition::Warning | FeatureDisposition::Archaic
@@ -323,12 +323,12 @@ fn resolve_comment_options(dialect_cfg: &DialectConfig) -> CommentOptions {
         })
     };
     CommentOptions {
-        mf_col1: if is_enabled("mfcomment") {
+        mf_col1: if is_enabled(coblang_diag::FeatureRuleKey::Mfcomment) {
             MfCol1Comment::Enabled
         } else {
             MfCol1Comment::Disabled
         },
-        acu: if is_enabled("acucomment") {
+        acu: if is_enabled(coblang_diag::FeatureRuleKey::Acucomment) {
             AcuCommentMode::Enabled
         } else {
             AcuCommentMode::Disabled
@@ -401,6 +401,8 @@ pub fn normalize_text(
         }
         let expanded =
             expand_tabs_with_stops(clean_line, dialect_cfg.tab_width, &dialect_cfg.tab_stops);
+        let gate_snap = (meta.active_format, out.len(), sink.diagnostics().len());
+        let was_in_block = meta.block_comment == BlockCommentState::Inside;
 
         if try_consume_format_meta_line(
             &expanded,
@@ -410,10 +412,20 @@ pub fn normalize_text(
             &mut out,
             sink,
         ) {
+            if !was_in_block {
+                check_format_line_era_gates(
+                    &expanded,
+                    gate_snap,
+                    &out,
+                    line_span,
+                    dialect_cfg,
+                    sink,
+                );
+            }
             continue;
         }
 
-        let prev_quote = check_prev_fixed_quote(div_phase, meta.active_format, &out);
+        let prev_quote = check_prev_fixed_quote(div_phase, meta.active_format, dialect_cfg, &out);
         let prev_code_idx = last_nonblank_code_index(&out);
         dispatch_line_by_format(
             &expanded,
@@ -423,6 +435,7 @@ pub fn normalize_text(
             &mut out,
             sink,
         );
+        check_format_line_era_gates(&expanded, gate_snap, &out, line_span, dialect_cfg, sink);
 
         let current_code_idx = last_nonblank_code_index(&out);
         if let Some(last) = current_code_idx
@@ -550,7 +563,18 @@ fn try_consume_format_meta_line(
 ) -> bool {
     let (default_right_col, dialect_cfg, comment_opts) = ctx;
     let trimmed_lead = expanded.trim_start();
+    let was_outside_block = meta.block_comment == BlockCommentState::Outside;
     if try_consume_block_comment(trimmed_lead, loc, &mut meta.block_comment, out) {
+        if was_outside_block && dialect_cfg.is_strict_standard_cobol() {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(loc.1),
+                format!(
+                    "`*<< ... *>>` block comment does not conform to {}",
+                    dialect_cfg.base_dialect.display_label()
+                ),
+            ));
+        }
         return true;
     }
     if let Some(stack_op) = detect_push_pop_source_format(trimmed_lead) {
@@ -620,17 +644,20 @@ fn try_consume_format_meta_line(
     false
 }
 
-/// Checks whether the preceding non-empty fixed/col-1 line outside `IDENTIFICATION DIVISION` left an unclosed quote.
+/// Checks whether the preceding non-empty fixed/col-1 line outside `IDENTIFICATION DIVISION`
+/// and `COBOL-60`..=`COBOL-68` `NOTE` commentary left an unclosed quote.
 ///
 /// # Arguments
 ///
 /// * `div_phase` - Current [`DivPhase`].
 /// * `active_format` - Active [`ActiveRefFormat`].
+/// * `dialect_cfg` - Active [`DialectConfig`].
 /// * `out` - Already normalized lines.
 #[must_use]
 fn check_prev_fixed_quote(
     div_phase: DivPhase,
     active_format: ActiveRefFormat,
+    dialect_cfg: &DialectConfig,
     out: &[NormalizedLine],
 ) -> PrevQuoteState {
     if !matches!(div_phase, DivPhase::Ident | DivPhase::IdentComment)
@@ -647,12 +674,71 @@ fn check_prev_fixed_quote(
             .find(|l| {
                 l.indicator != LineIndicator::VendorDirectiveDollar && !l.code.trim().is_empty()
             })
-            .is_some_and(|prev| unclosed_quote_delimiter(&prev.code).is_some())
+            .is_some_and(|prev| {
+                !(div_phase == DivPhase::Procedure
+                    && dialect_cfg.reserved_words.contains("NOTE")
+                    && is_fixed_line_in_note_commentary(out))
+                    && unclosed_quote_delimiter(&prev.code).is_some()
+            })
     {
         PrevQuoteState::Unclosed
     } else {
         PrevQuoteState::Closed
     }
+}
+
+/// Checks whether the trailing non-empty code line in `out` lies inside a fixed-format `NOTE` sentence or paragraph.
+///
+/// # Arguments
+///
+/// * `out` - Already normalized lines up to the previous line.
+#[must_use]
+fn is_fixed_line_in_note_commentary(out: &[NormalizedLine]) -> bool {
+    let non_empty: Vec<&NormalizedLine> =
+        out.iter().filter(|l| !l.code.trim().is_empty()).collect();
+    if non_empty
+        .last()
+        .is_some_and(|last| starts_with_note_verb(&last.code))
+    {
+        return true;
+    }
+    if let Some(area_a_pos) = non_empty.iter().rposition(|l| l.zone == MarginZone::AreaA) {
+        let hdr = non_empty.get(area_a_pos).map_or("", |l| l.code.as_str());
+        let is_para_hdr = !hdr.to_ascii_uppercase().contains("SECTION")
+            && !hdr.to_ascii_uppercase().contains("DIVISION");
+        if is_para_hdr
+            && non_empty
+                .get(area_a_pos + 1)
+                .is_some_and(|first_body| starts_with_note_verb(&first_body.code))
+        {
+            return true;
+        }
+    }
+    for &line in non_empty.iter().rev().skip(1) {
+        if line.zone == MarginZone::AreaA || line.code.trim_end().ends_with('.') {
+            break;
+        }
+        if starts_with_note_verb(&line.code) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `code` begins with the standalone keyword `NOTE`.
+///
+/// # Arguments
+///
+/// * `code` - Normalized line code slice.
+#[must_use]
+fn starts_with_note_verb(code: &str) -> bool {
+    let trimmed = code.trim_start();
+    trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("NOTE"))
+        && trimmed
+            .get(4..5)
+            .is_none_or(|c| c.starts_with(char::is_whitespace) || c == ".")
 }
 
 /// Dispatches a non-meta line to its active reference-format normalizer.
@@ -1075,10 +1161,9 @@ fn try_consume_set_sourceformat(
     if rest_raw.is_empty() {
         return true;
     }
-    let (arg_raw, had_period) = match rest_raw.strip_suffix('.') {
-        Some(before) => (before.trim(), true),
-        None => (rest_raw, false),
-    };
+    let (arg_raw, had_period) = rest_raw
+        .strip_suffix('.')
+        .map_or((rest_raw, false), |before| (before.trim(), true));
     if had_period {
         if dialect_cfg.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed {
             sink.emit(Diagnostic::warning(
@@ -1264,7 +1349,10 @@ fn try_consume_source_directive(
     }
     let opt = rest.split_whitespace().next().unwrap_or("");
     if opt.eq_ignore_ascii_case("FREE")
-        && dialect_cfg.feature_rules.get("free-format").copied()
+        && dialect_cfg
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::FreeFormat)
+            .copied()
             == Some(FeatureDisposition::Unconformable)
     {
         sink.emit(Diagnostic::error(
@@ -1471,7 +1559,7 @@ fn parse_title_directive(trimmed: &str) -> Option<ListingControl> {
     }
     let lit = after_kw.trim_start().trim_end_matches('.').trim_end();
     let quote = lit.chars().next().filter(|&c| c == DQ || c == SQ)?;
-    let inner = lit.strip_prefix(quote)?.strip_suffix(quote)?;
+    let inner = lit.strip_prefix(quote).unwrap_or("").strip_suffix(quote)?;
     let unescaped = if quote == DQ {
         inner.replace(r#""""#, r#"""#)
     } else {
@@ -2437,7 +2525,7 @@ fn emit_word_continuation_warning(
 ) {
     let disp = dialect_cfg
         .feature_rules
-        .get("word-continuation")
+        .get(&coblang_diag::FeatureRuleKey::WordContinuation)
         .copied()
         .unwrap_or(FeatureDisposition::Ok);
     match disp {
@@ -2534,7 +2622,7 @@ fn process_cobolx_line(
     let (comment_opts, debug_policy) = opts;
     let lead = expanded.trim_start();
     if lead.starts_with("*>") || lead.starts_with(">>") {
-        let _ = try_process_fixed_prefix_line(expanded, 0, loc, opts, out);
+        let _ignored = try_process_fixed_prefix_line(expanded, 0, loc, opts, out);
         return;
     }
     let Some(ind) = expanded.chars().next() else {
@@ -3011,14 +3099,12 @@ fn try_process_free_directive(
             let mut words = trimmed_clean.split_whitespace();
             let first = words.next().unwrap_or("$");
             let snippet = if first == "$" {
-                if let Some(second) = words.next() {
+                words.next().map_or("$", |second| {
                     let prefix_len = trimmed_clean
                         .find(second)
                         .map_or(1, |idx| idx + second.len());
                     trimmed_clean.get(..prefix_len).unwrap_or("$")
-                } else {
-                    "$"
-                }
+                })
             } else {
                 first
             };
@@ -3177,4 +3263,182 @@ fn unclosed_quote_delimiter(code: &str) -> Option<char> {
         }
     }
     active
+}
+
+/// Checks chronological COBOL standard era boundaries on column-7 `*`/`/`/`D` indicators (`>= COBOL-74`),
+/// floating `*>` comments (`>= COBOL-2002`), and format-phase `>>` compiler directives (`>= COBOL-2002`).
+///
+/// # Arguments
+///
+/// * `expanded` - Tab-expanded source line.
+/// * `snap` - `(active_format, prev_out_len, prev_diag_len)` snapshot prior to processing `expanded`.
+/// * `out` - Accumulated [`NormalizedLine`] vector.
+/// * `span` - Source span of `expanded`.
+/// * `dialect_cfg` - Active [`DialectConfig`].
+/// * `sink` - [`DiagnosticSink`] receiving [`DiagnosticCode::E0009DialectUnconformable`] errors.
+fn check_format_line_era_gates(
+    expanded: &str,
+    snap: (ActiveRefFormat, usize, usize),
+    out: &[NormalizedLine],
+    span: SourceSpan,
+    dialect_cfg: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    let (active_format, prev_out_len, prev_diag_len) = snap;
+    let emitted = out.get(prev_out_len..).unwrap_or(&[]);
+    if !dialect_cfg.is_strict_standard_cobol() || dialect_cfg.is_cobc_flavor() {
+        return;
+    }
+    let label = dialect_cfg.base_dialect.display_label();
+    let is_fixed_like = matches!(
+        active_format,
+        ActiveRefFormat::Fixed { .. } | ActiveRefFormat::Variable
+    );
+    let body_for_scan: String = if is_fixed_like {
+        let ind = expanded.chars().nth(6).unwrap_or(' ');
+        if matches!(ind, '*' | '/') {
+            String::new()
+        } else {
+            expanded.chars().skip(7).collect()
+        }
+    } else {
+        String::from(expanded)
+    };
+    let trimmed_after_seq: String = if is_fixed_like {
+        expanded.chars().skip(6).collect()
+    } else {
+        String::from(expanded)
+    };
+    let is_chev_line =
+        trimmed_after_seq.trim_start().starts_with(">>") || expanded.trim_start().starts_with(">>");
+
+    if matches!(
+        dialect_cfg.base_dialect,
+        Dialect::Cobol60
+            | Dialect::Cobol61
+            | Dialect::Cobol61Extended
+            | Dialect::Cobol65
+            | Dialect::Cobol68
+    ) && !is_chev_line
+        && emitted.iter().any(|l| {
+            matches!(
+                l.indicator,
+                LineIndicator::CommentAsterisk
+                    | LineIndicator::CommentSlashPageEject
+                    | LineIndicator::DebugD
+            )
+        })
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!("column-7 comment/debugging indicator does not conform to {label}"),
+        ));
+    }
+
+    if !is_chev_line && emitted.iter().any(|l| l.indicator == LineIndicator::DebugD) {
+        check_debug_d_line_era_gate(span, label, dialect_cfg, sink);
+    }
+
+    if !dialect_cfg.base_dialect.is_cobol85_or_earlier() {
+        return;
+    }
+
+    let has_floating_star_gt =
+        trimmed_after_seq.trim_start().starts_with("*>") || has_unquoted_star_gt(&body_for_scan);
+    if has_floating_star_gt {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!("floating `*>` comment does not conform to {label}"),
+        ));
+    }
+
+    let delegated_to_cdf = emitted
+        .iter()
+        .any(|l| l.code.trim_start().starts_with(">>"));
+    let already_rejected = sink
+        .diagnostics()
+        .get(prev_diag_len..)
+        .unwrap_or(&[])
+        .iter()
+        .any(|d| d.code == DiagnosticCode::E0009DialectUnconformable);
+    if is_chev_line && !delegated_to_cdf && !already_rejected {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!("compiler directive `>>` does not conform to {label}"),
+        ));
+    }
+}
+
+/// Emits `Obsolete` (`COBOL-85`) or `Unconformable` (`COBOL-2002`+) diagnostics on fixed-format column-7 `D` lines.
+///
+/// # Arguments
+///
+/// * `span` - Line source span.
+/// * `label` - Human-readable standard label.
+/// * `dialect_cfg` - Active [`DialectConfig`].
+/// * `sink` - [`DiagnosticSink`] receiving obsolete/unconformable diagnostics.
+fn check_debug_d_line_era_gate(
+    span: SourceSpan,
+    label: &str,
+    dialect_cfg: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    if matches!(
+        dialect_cfg.base_dialect,
+        Dialect::Cobol60
+            | Dialect::Cobol61
+            | Dialect::Cobol61Extended
+            | Dialect::Cobol65
+            | Dialect::Cobol68
+    ) {
+        return;
+    }
+    match dialect_cfg
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::DebuggingLine)
+        .copied()
+    {
+        Some(FeatureDisposition::Obsolete) => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0002Obsolete,
+                WarningGroup::Obsolete,
+                Some(span),
+                format!("debugging line indicator 'D' is obsolete in {label}"),
+            ));
+        }
+        Some(FeatureDisposition::Unconformable | FeatureDisposition::Error) => {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!("column-7 debugging indicator 'D' does not conform to {label}"),
+            ));
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` if `text` contains an inline `*>` floating-comment opener outside string literals.
+///
+/// # Arguments
+///
+/// * `text` - Source code slice to inspect.
+#[must_use]
+fn has_unquoted_star_gt(text: &str) -> bool {
+    let mut active_quote: Option<char> = None;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        if let Some(q) = active_quote {
+            if ch == q {
+                active_quote = None;
+            }
+        } else if ch == DQ || ch == SQ {
+            active_quote = Some(ch);
+        } else if ch == '*' && bytes.get(idx + 1) == Some(&b'>') {
+            return true;
+        }
+    }
+    false
 }

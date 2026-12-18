@@ -17,6 +17,10 @@ use coblang_pic::{
 /// # Errors
 ///
 /// Returns an error if `DigitCount`, `ScaleFactor`, or `format_numeric_edited` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn edit_numeric_floating_currency_prefix_and_anchor_edge_cases() -> Result<()> {
     let d2 = DigitCount::try_new(2)?;
@@ -82,6 +86,10 @@ fn edit_numeric_floating_currency_prefix_and_anchor_edge_cases() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `DigitCount` construction or `execute_initialize` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn initialize_value_only_skip_unvalued_preserves_unvalued_fields() -> Result<()> {
     let d3 = DigitCount::try_new(3)?;
@@ -126,6 +134,10 @@ fn initialize_value_only_skip_unvalued_preserves_unvalued_fields() -> Result<()>
 /// # Errors
 ///
 /// Returns an error if field decoding or display formatting fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_engine_unicode_currency_iso_index_and_wide_binary_display() -> Result<()> {
     let d2 = DigitCount::try_new(2)?;
@@ -216,6 +228,10 @@ fn move_engine_unicode_currency_iso_index_and_wide_binary_display() -> Result<()
 /// # Errors
 ///
 /// Returns an error if valid moves or numeric decodes fail.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_or_iso_wide_big_endian_binary_ones_complement() -> Result<()> {
     let d38 = DigitCount::try_new(38)?;
     let gnu_be16_signed = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
@@ -305,17 +321,19 @@ fn exercise_gnu_or_iso_wide_big_endian_binary_ones_complement() -> Result<()> {
     Ok(())
 }
 
-/// Covers Phase 5 `DIGIT_PAIRS_100`, `FastNumericEditTemplate::try_compile`, and `format_i128_fast_wire` across all masks and error paths.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustive Phase 5 fast numeric-edited template & zero-allocation wire interpreter test matrix."
-)]
-fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
+/// Verifies Phase 5 wire tag roundtrips and `FastNumericEditTemplate::try_compile` rejection cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if digit-count construction or wire tag decoding fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn assert_phase5_wire_tags_and_rejections() -> Result<()> {
     use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
     use coblang_pic::{
-        DIGIT_PAIRS_100, FastNumericEditMaskKind, FastNumericEditTemplate, HardDigitPresence,
-        NumericEditConfig, SuppressFillKind, format_i128_fast_wire,
+        DIGIT_PAIRS_100, FastNumericEditMaskKind, FastNumericEditTemplate, NumericEditConfig,
     };
 
     assert_eq!(DIGIT_PAIRS_100.get(0..2), Some(b"00".as_slice()));
@@ -330,7 +348,6 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     }
     assert!(FastNumericEditMaskKind::from_wire_tag(9).is_err());
 
-    // Rejection branches in `try_compile`.
     let cfg_38 = NumericEditConfig::standard(
         DigitCount::try_new(38)?,
         ScaleFactor::ZERO,
@@ -361,8 +378,25 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
             FastNumericEditTemplate::try_compile(&[PicEditOp::DigitSlot, bad_op], cfg_1).is_none()
         );
     }
+    Ok(())
+}
 
-    // Floating currency (`$$$,$$$,$$9.99CR`) + parity check.
+/// Verifies Phase 5 floating-currency, zero-suppression, `BLANK WHEN ZERO`, and asterisk-fill templates.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if template compilation or wire formatting fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn assert_phase5_currency_and_zero_suppress() -> Result<()> {
+    use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
+    use coblang_pic::{
+        FastNumericEditMaskKind, FastNumericEditTemplate, HardDigitPresence, NumericEditConfig,
+        SuppressFillKind, format_i128_fast_wire,
+    };
+
     let ops_cur = vec![
         PicEditOp::FloatingCurrency('$'),
         PicEditOp::FloatingCurrency('$'),
@@ -407,7 +441,6 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     format_i128_fast_wire(9_999_999_999, 0, &wire_cur, &mut out16)?;
     assert_eq!(&out16, b"$99,999,999.99  ");
 
-    // Zero-suppress (`ZZZ,ZZZ,ZZ9.99-`), asterisk all-suppressed (`***,***.**DB`), `BLANK WHEN ZERO`, floating `+` / `-`, fixed `+` / `$`, `B` / `0` / `/`, `V` / `P`.
     let ops_zs = vec![
         PicEditOp::ZeroSuppressSpace,
         PicEditOp::InsertBlank,
@@ -442,8 +475,25 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     assert_eq!(&out9, b"      05-");
     format_i128_fast_wire(12345, 0, &wire_zs, &mut out9)?;
     assert_eq!(&out9, b"1 203/45 ");
+    Ok(())
+}
 
-    // Asterisk all-suppressed (`***.**DB`) + `ImpliedDecimal` inside asterisk zero.
+/// Verifies Phase 5 asterisk all-suppressed masks, floating `+`/`-` signs, and trailing pending-float flushes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if template compilation or wire formatting fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn assert_phase5_all_suppressed_and_floating_signs() -> Result<Vec<u8>> {
+    use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
+    use coblang_pic::{
+        FastNumericEditTemplate, HardDigitPresence, NumericEditConfig, SuppressFillKind,
+        format_i128_fast_wire,
+    };
+
     let ops_ast = vec![
         PicEditOp::ZeroSuppressAsterisk,
         PicEditOp::ZeroSuppressAsterisk,
@@ -473,7 +523,6 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     format_i128_fast_wire(-7, 0, &wire_ast, &mut ast_buf)?;
     assert_eq!(&ast_buf, b"**.7DB");
 
-    // All-suppressed space fill (`ZZZ`) and floating `+` / `-` with no hard digit (`+++`, `---`) so pending_float flushes at end when non-zero or suppressed.
     let ops_z_only = vec![PicEditOp::ZeroSuppressSpace, PicEditOp::ZeroSuppressSpace];
     let uns_two_cfg = NumericEditConfig::standard(
         DigitCount::try_new(2)?,
@@ -514,34 +563,28 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
         format_i128_fast_wire(-5, 0, &w, &mut flt_buf)?;
         assert_eq!(&flt_buf, neg_exp);
     }
+    Ok(wire_all_z)
+}
 
-    // Floating currency with HardDigit = true where all float digits are 0 and no `.`/`9` follows (`PIC $$$` with `flags |= 8` synthetic) to cover trailing `pending_float` flush.
-    let mut syn_float_wire = FastNumericEditTemplate::try_compile(
-        &[
-            PicEditOp::FloatingCurrency('$'),
-            PicEditOp::InsertGroupSep,
-            PicEditOp::FloatingCurrency('$'),
-        ],
-        NumericEditConfig::standard(
-            DigitCount::ONE,
-            ScaleFactor::ZERO,
-            Signedness::Unsigned,
-            BlankZeroSpec::RetainZero,
-        ),
-    )
-    .ok_or_else(|| coblang_common::CoblangError::PictureCodec {
-        picture: String::from("sf"),
-        message: String::from("sf"),
-    })?
-    .encode_wire();
-    if let Some(fl) = syn_float_wire.get_mut(4) {
-        *fl |= 8;
-    }
-    let mut syn_buf = [0_u8; 3];
-    format_i128_fast_wire(0, 0, &syn_float_wire, &mut syn_buf)?;
-    assert_eq!(&syn_buf, b"  $");
+/// Verifies Phase 5 `PureFixedDigitsDotMask`, leading insertion literals, and malformed wire header/opcode errors.
+///
+/// # Arguments
+///
+/// * `wire_all_z` - Encoded 2-byte `ZZ` wire template used for length-mismatch and zero-digit validation checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if valid template compilation or wire formatting fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn assert_phase5_pure_fixed_and_wire_errors(wire_all_z: &[u8]) -> Result<()> {
+    use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
+    use coblang_pic::{
+        FastNumericEditMaskKind, FastNumericEditTemplate, NumericEditConfig, format_i128_fast_wire,
+    };
 
-    // PureFixedDigitsDotMask (`+$9(20).99`) covering >18-digit `extract_u128_digits_pairs`, `FixedSignPlus`, `FixedCurrencyByte`, and `scale_diff` (>0, >=digits, <0, <=-39).
     let mut ops_pure = vec![PicEditOp::FixedSignPlus, PicEditOp::FixedCurrency('$')];
     ops_pure.extend(core::iter::repeat_n(PicEditOp::DigitSlot, 20));
     ops_pure.push(PicEditOp::InsertDecimalPoint);
@@ -580,11 +623,9 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     assert_eq!(&pure_buf, b"+$00000000000000000001.23");
     format_i128_fast_wire(12345, -40, &wire_pure, &mut pure_buf)?;
     assert_eq!(&pure_buf, b"+$00000000000000000000.00");
-
     format_i128_fast_wire(5_000_000_000_000_000_000_i128, 0, &wire_pure, &mut pure_buf)?;
     assert_eq!(&pure_buf, b"+$00050000000000000000.00");
 
-    // Insertion literal (`B`) preceding any suppression/float position (`!seen_sup_or_float`).
     let tpl_lead_ins = FastNumericEditTemplate::try_compile(
         &[
             PicEditOp::InsertBlank,
@@ -606,14 +647,15 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     format_i128_fast_wire(5, 0, &tpl_lead_ins.encode_wire(), &mut lead_ins_buf)?;
     assert_eq!(&lead_ins_buf, b"  5");
 
-    // Wire validation errors: truncated header, digits=0, dst len mismatch, unknown slot opcode.
+    let mut z2_buf = [0_u8; 2];
+    let mut syn_buf = [0_u8; 3];
     assert!(format_i128_fast_wire(0, 0, &[0_u8; 5], &mut z2_buf).is_err());
-    let mut bad_digits_wire = wire_all_z.clone();
+    let mut bad_digits_wire = wire_all_z.to_vec();
     if let Some(d) = bad_digits_wire.get_mut(1) {
         *d = 0;
     }
     assert!(format_i128_fast_wire(0, 0, &bad_digits_wire, &mut z2_buf).is_err());
-    assert!(format_i128_fast_wire(0, 0, &wire_all_z, &mut syn_buf).is_err());
+    assert!(format_i128_fast_wire(0, 0, wire_all_z, &mut syn_buf).is_err());
     let mut bad_op_wire = wire_pure;
     if let Some(last) = bad_op_wire.last_mut() {
         *last = 99;
@@ -622,7 +664,57 @@ fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
     Ok(())
 }
 
+/// Covers Phase 5 `DIGIT_PAIRS_100`, `FastNumericEditTemplate::try_compile`, and `format_i128_fast_wire` across all masks and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
+    use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
+    use coblang_pic::{FastNumericEditTemplate, NumericEditConfig, format_i128_fast_wire};
+
+    assert_phase5_wire_tags_and_rejections()?;
+    assert_phase5_currency_and_zero_suppress()?;
+    let wire_all_z = assert_phase5_all_suppressed_and_floating_signs()?;
+
+    let mut syn_float_wire = FastNumericEditTemplate::try_compile(
+        &[
+            PicEditOp::FloatingCurrency('$'),
+            PicEditOp::InsertGroupSep,
+            PicEditOp::FloatingCurrency('$'),
+        ],
+        NumericEditConfig::standard(
+            DigitCount::ONE,
+            ScaleFactor::ZERO,
+            Signedness::Unsigned,
+            BlankZeroSpec::RetainZero,
+        ),
+    )
+    .ok_or_else(|| coblang_common::CoblangError::PictureCodec {
+        picture: String::from("sf"),
+        message: String::from("sf"),
+    })?
+    .encode_wire();
+    if let Some(fl) = syn_float_wire.get_mut(4) {
+        *fl |= 8;
+    }
+    let mut syn_buf = [0_u8; 3];
+    format_i128_fast_wire(0, 0, &syn_float_wire, &mut syn_buf)?;
+    assert_eq!(&syn_buf, b"  $");
+
+    assert_phase5_pure_fixed_and_wire_errors(&wire_all_z)
+}
+
 /// Covers Phase 6 `unstring_single_delim_alpha_fast` and `UnstringFastOutcome` byte scanning.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase6_fast_unstring_byte_scanner() {
     use coblang_pic::{UnstringFastOutcome, UnstringMatchMode, unstring_single_delim_alpha_fast};
@@ -720,6 +812,10 @@ fn phase6_fast_unstring_byte_scanner() {
 }
 
 /// Covers Phase 6 zero-allocation single-clause `INSPECT TALLYING` and `REPLACING` fastpaths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase6_fast_inspect_single_clause_paths() {
     use coblang_pic::{
@@ -813,6 +909,10 @@ fn phase6_fast_inspect_single_clause_paths() {
 }
 
 /// Covers Phase 6 `INSPECT` window (`BEFORE` / `AFTER`) and `Backward` direction fallback paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase6_fast_inspect_window_and_backward_fallbacks() {
     use coblang_pic::{
@@ -869,6 +969,14 @@ fn phase6_fast_inspect_window_and_backward_fallbacks() {
 }
 
 /// Covers 64-bit `rescale_and_fit_i128` positive and negative `scale_diff` branches in `format_i128_fast_wire`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase6_fast_wire_rescale_positive_and_negative_scale_diff() -> Result<()> {
     use coblang_pic::{FastNumericEditTemplate, format_i128_fast_wire};
@@ -900,5 +1008,353 @@ fn phase6_fast_wire_rescale_positive_and_negative_scale_diff() -> Result<()> {
 
     format_i128_fast_wire(12345, -25, &wire, &mut dst)?;
     assert_eq!(&dst, b"00000");
+    assert!(format_i128_fast_wire(0, 0, &[0xFF; 12], &mut [0_u8; 2]).is_err());
+    Ok(())
+}
+
+/// Covers `utf8_active_prefix`, `execute_initialize` numeric move failure, and `execute_unstring` delimiter move failure.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn utf8_active_prefix_initialize_and_unstring_error_paths() -> Result<()> {
+    use coblang_hir::JustifiedSpec;
+    use coblang_pic::{
+        UnstringDelimSpec, UnstringIntoSlot, UnstringMatchMode, execute_unstring,
+        utf8_active_prefix,
+    };
+
+    assert_eq!(utf8_active_prefix(b"ab", 5), b"ab");
+    let bad_utf8 = [
+        b'A', 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80, 0xFF,
+    ];
+    assert_eq!(
+        utf8_active_prefix(&bad_utf8, 3),
+        bad_utf8.get(..6).unwrap_or(&[])
+    );
+    assert_eq!(utf8_active_prefix(&bad_utf8, 20), &bad_utf8);
+
+    let bad_bin_desc = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 0,
+        digits: DigitCount::ONE,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Unsigned,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+    let mut init_buf = [0_u8; 1];
+    let fields = [InitTargetField {
+        offset: 0,
+        byte_len: 1,
+        desc: bad_bin_desc,
+        is_filler: false,
+        is_redefined: false,
+        value_bytes: None,
+    }];
+    assert!(execute_initialize(&mut init_buf, &fields, &InitializeSpec::default()).is_err());
+
+    let alpha_desc = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    let zoned_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let mut into_buf = [0_u8; 2];
+    let mut delim_buf = [0_u8; 2];
+    let mut ptr = 1_i64;
+    let mut tally = 0_i64;
+    let delims = [UnstringDelimSpec {
+        mode: UnstringMatchMode::Single,
+        pattern: b":",
+    }];
+    let mut slots = [UnstringIntoSlot {
+        into_buf: &mut into_buf,
+        into_desc: &alpha_desc,
+        delim_in: Some((&mut delim_buf, &zoned_desc)),
+        count_out: None,
+    }];
+    assert!(execute_unstring(b"12:34", &delims, &mut slots, &mut ptr, &mut tally).is_err());
+    Ok(())
+}
+
+/// Covers `execute_move_with_currency` error paths and `IsoPicWidth` float-to-binary error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or `CurrencySignSpec::try_new` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn move_engine_currency_and_iso_float_to_binary_error_paths() -> Result<()> {
+    use coblang_hir::{FloatBinaryWidth, JustifiedSpec};
+    use coblang_pic::{CurrencySignSpec, execute_move_with_currency};
+
+    let d2 = DigitCount::try_new(2)?;
+    let cur = CurrencySignSpec::try_new('$', "$")?;
+    let zoned_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: d2,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let alpha_desc = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 3,
+        justified: JustifiedSpec::Left,
+    });
+    let empty_ne_desc = MoveFieldDesc::standard_gnu(HirType::NumericEdited {
+        byte_len: 1,
+        digits: DigitCount::ONE,
+        scale: ScaleFactor::ZERO,
+        sign_capability: Signedness::Unsigned,
+        edit_ops: Vec::new(),
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let mut zbuf = [0_u8; 2];
+    assert!(
+        execute_move_with_currency(
+            MoveSource::AlphanumericLiteral(b"XYZ"),
+            &mut zbuf,
+            &zoned_desc,
+            &cur
+        )
+        .is_err()
+    );
+    assert!(
+        execute_move_with_currency(
+            MoveSource::Field {
+                bytes: b"XYZ",
+                desc: &alpha_desc
+            },
+            &mut zbuf,
+            &zoned_desc,
+            &cur
+        )
+        .is_err()
+    );
+    assert!(
+        execute_move_with_currency(
+            MoveSource::Decimal(FixedDecimal::ZERO),
+            &mut [0_u8; 1],
+            &empty_ne_desc,
+            &cur
+        )
+        .is_err()
+    );
+
+    let f32_desc = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits32,
+    });
+    let mut iso_good = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 2,
+        digits: d2,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+    iso_good.display_style = HirDisplayStyle::IsoPicWidth;
+    let mut iso_bad = iso_good.clone();
+    iso_bad.ty = HirType::BinaryInt {
+        byte_width: 0,
+        digits: d2,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
+    };
+    assert!(
+        execute_move(
+            MoveSource::Field {
+                bytes: &f32::NAN.to_ne_bytes(),
+                desc: &f32_desc
+            },
+            &mut [0_u8; 2],
+            &iso_good
+        )
+        .is_err()
+    );
+    assert!(
+        execute_move(
+            MoveSource::Field {
+                bytes: &1.0_f32.to_ne_bytes(),
+                desc: &f32_desc
+            },
+            &mut [0_u8; 1],
+            &iso_bad
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Covers `move_engine` `Utf8Chars`, edited, bit, and index error/decode branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or valid `MOVE`/`decode_numeric_field` calls fail.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn move_engine_utf8_chars_edited_bit_and_index_error_paths() -> Result<()> {
+    use coblang_hir::{Comp6Mode, JustifiedSpec};
+
+    let alpha_desc = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 3,
+        justified: JustifiedSpec::Left,
+    });
+    let packed_desc = MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
+        digits: DigitCount::try_new(3)?,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        unsigned_comp6: Comp6Mode::StandardComp3,
+    });
+    let ae_desc = MoveFieldDesc::standard_gnu(HirType::AlphanumericEdited {
+        byte_len: 2,
+        edit_ops: vec![PicEditOp::AnyCharSlot, PicEditOp::InsertBlank],
+    });
+    let ne_nat_desc = MoveFieldDesc::standard_gnu(HirType::NationalEdited {
+        char_len: 1,
+        edit_ops: vec![PicEditOp::AnyCharSlot],
+    });
+    let utf8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 });
+    let utf8_chars_desc = MoveFieldDesc::standard_gnu(HirType::Utf8Chars {
+        max_chars: 2,
+        byte_len: 8,
+    });
+    let bit_desc = MoveFieldDesc::standard_gnu(HirType::Bit { bit_len: 4 });
+    let idx_desc = MoveFieldDesc::standard_gnu(HirType::Index);
+    let bad_packed = MoveSource::Field {
+        bytes: &[0xFF, 0xFF],
+        desc: &packed_desc,
+    };
+    assert!(execute_move(bad_packed.clone(), &mut [0_u8; 2], &ae_desc).is_err());
+    assert!(
+        execute_move(
+            MoveSource::Utf8Literal(&[0xFF]),
+            &mut [0_u8; 2],
+            &ne_nat_desc
+        )
+        .is_err()
+    );
+    assert!(
+        execute_move(
+            MoveSource::NationalLiteralUtf16Le(&[0x00]),
+            &mut [0_u8; 4],
+            &utf8_desc
+        )
+        .is_err()
+    );
+    assert!(execute_move(bad_packed.clone(), &mut [0_u8; 3], &alpha_desc).is_err());
+    assert!(execute_move(bad_packed, &mut [0_u8; 1], &bit_desc).is_err());
+    assert!(format_field_for_display(&[], &idx_desc).is_err());
+    assert_eq!(
+        decode_numeric_field(b"42      ", &utf8_chars_desc)?,
+        FixedDecimal::from_i64(42)
+    );
+    let mut dst_alpha = [0_u8; 3];
+    execute_move(
+        MoveSource::Field {
+            bytes: b"AB      ",
+            desc: &utf8_chars_desc,
+        },
+        &mut dst_alpha,
+        &alpha_desc,
+    )?;
+    assert_eq!(&dst_alpha, b"AB ");
+    let mut dst_u8c = [0_u8; 8];
+    execute_move(
+        MoveSource::Utf8Literal("éZ".as_bytes()),
+        &mut dst_u8c,
+        &utf8_chars_desc,
+    )?;
+    assert_eq!(
+        format_field_for_display(&dst_u8c, &utf8_chars_desc)?,
+        "éZ".as_bytes()
+    );
+    let raw_4b = [0xF0_u8, 0x9F, 0x98, 0x80, 0xFF];
+    assert_eq!(coblang_pic::utf8_active_prefix(&raw_4b, 4), &raw_4b[..]);
+    Ok(())
+}
+
+/// Covers non-finite and out-of-range IEEE binary/decimal floating-point error propagations in `move_engine`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `FixedDecimal::try_new` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn move_engine_float_binary_and_decimal_error_paths() -> Result<()> {
+    use coblang_decimal::{DecimalSign, SignedInt256, Uint256};
+    use coblang_hir::{FloatBinaryWidth, FloatDecimalWidth};
+    use coblang_pic::encode_ascii_into_float_field;
+
+    let f32_desc = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits32,
+    });
+    let f64_desc = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits64,
+    });
+    let f128_desc = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits128,
+    });
+    let d64_desc = MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+        width: FloatDecimalWidth::Decimal64,
+    });
+    let d128_desc = MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+        width: FloatDecimalWidth::Decimal128,
+    });
+
+    assert!(decode_numeric_field(&f32::NAN.to_ne_bytes(), &f32_desc).is_err());
+    assert!(decode_numeric_field(&f64::NAN.to_ne_bytes(), &f64_desc).is_err());
+    let nan_d64 = MoveSource::Field {
+        bytes: &[0xFF; 8],
+        desc: &d64_desc,
+    };
+    let nan_d128 = MoveSource::Field {
+        bytes: &[0xFF; 16],
+        desc: &d128_desc,
+    };
+    let bin_nan128 = MoveSource::Field {
+        bytes: &[0xFF; 16],
+        desc: &f128_desc,
+    };
+    let bin_nan64 = MoveSource::Field {
+        bytes: &f64::NAN.to_ne_bytes(),
+        desc: &f64_desc,
+    };
+    assert!(execute_move(nan_d64.clone(), &mut [0_u8; 16], &d128_desc).is_err());
+    assert!(execute_move(nan_d128.clone(), &mut [0_u8; 8], &d64_desc).is_err());
+    assert!(execute_move(bin_nan128.clone(), &mut [0_u8; 8], &f64_desc).is_err());
+    assert!(execute_move(bin_nan64, &mut [0_u8; 16], &f128_desc).is_err());
+    assert!(execute_move(bin_nan128, &mut [0_u8; 8], &d64_desc).is_err());
+    assert!(execute_move(nan_d64, &mut [0_u8; 8], &f64_desc).is_err());
+    assert!(execute_move(nan_d128, &mut [0_u8; 8], &f64_desc).is_err());
+
+    assert!(encode_ascii_into_float_field("bad", &mut [0_u8; 16], &f128_desc.ty).is_err());
+    assert!(encode_ascii_into_float_field("bad", &mut [0_u8; 8], &d64_desc.ty).is_err());
+    assert!(encode_ascii_into_float_field("bad", &mut [0_u8; 16], &d128_desc.ty).is_err());
+
+    let extreme = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
+        -76,
+    )?;
+    assert!(execute_move(MoveSource::Decimal(extreme), &mut [0_u8; 8], &d64_desc).is_err());
+    assert!(execute_move(MoveSource::Decimal(extreme), &mut [0_u8; 16], &d128_desc).is_err());
     Ok(())
 }

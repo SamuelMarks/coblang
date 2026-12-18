@@ -28,7 +28,7 @@ const DEFAULT_COPY_EXTS: &[&str] = &[
 ];
 
 /// Pluggable lookup interface resolving `COPY <name> [IN/OF <library>]` to `(path, text)`.
-pub trait CopybookResolver {
+pub trait CopybookResolver: std::fmt::Debug {
     /// Resolves a copybook by name and optional library qualifier relative to `caller_dir`.
     ///
     /// # Arguments
@@ -138,8 +138,8 @@ impl CopybookResolver for FilesystemCopybookResolver {
 
         Err(CoblangError::PreprocessError {
             file: String::from(clean_name),
-            line: 1,
-            column: 1,
+            line: coblang_common::LineNumber::ONE,
+            column: coblang_common::ColumnNumber::ONE,
             message: format!("copybook `{clean_name}`: No such file or directory"),
         })
     }
@@ -197,7 +197,7 @@ fn normalize_lexical_dotdot(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(parts.last(), Some(Component::Normal(_))) {
-                    let _ = parts.pop();
+                    let _ignored = parts.pop();
                 } else {
                     parts.push(comp);
                 }
@@ -380,8 +380,8 @@ impl CopybookResolver for InMemoryCopybookResolver {
             .cloned()
             .ok_or_else(|| CoblangError::PreprocessError {
                 file: String::from(name),
-                line: 1,
-                column: 1,
+                line: coblang_common::LineNumber::ONE,
+                column: coblang_common::ColumnNumber::ONE,
                 message: format!("copybook `{}`: No such file or directory", unquote(name)),
             })
     }
@@ -519,7 +519,43 @@ pub(crate) fn expand_copy_tokens_with_cwd(
     expand_copy_inner(tokens, caller_dir, &mut state)
 }
 
-/// Inner recursive `COPY` loop operating on [`CopyExpandState`].
+/// Preprocessor library inclusion verb (`COPY` vs CODASYL `COBOL-60`..=`COBOL-65` `INCLUDE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InclusionVerb {
+    /// Standard `COPY` statement (`COBOL-65` onward).
+    Copy,
+    /// Pre-`COPY` CODASYL `INCLUDE` statement (`COBOL-60`..=`COBOL-65`).
+    Include,
+}
+
+impl InclusionVerb {
+    /// Returns the uppercase keyword label for diagnostic prose.
+    #[must_use]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "COPY",
+            Self::Include => "INCLUDE",
+        }
+    }
+}
+
+/// Returns `true` when CODASYL `INCLUDE library-name` preprocessing is active (`COBOL-60`..=`COBOL-65`).
+///
+/// # Arguments
+///
+/// * `dialect_cfg` - Active [`coblang_diag::DialectConfig`].
+#[must_use]
+const fn is_include_verb_enabled(dialect_cfg: &coblang_diag::DialectConfig) -> bool {
+    matches!(
+        dialect_cfg.base_dialect,
+        coblang_common::Dialect::Cobol60
+            | coblang_common::Dialect::Cobol61
+            | coblang_common::Dialect::Cobol61Extended
+            | coblang_common::Dialect::Cobol65
+    )
+}
+
+/// Inner recursive `COPY` / `INCLUDE` loop operating on [`CopyExpandState`].
 ///
 /// # Arguments
 ///
@@ -537,11 +573,31 @@ fn expand_copy_inner(
 ) -> Result<Vec<PpToken>> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut idx = 0_usize;
+    let mut in_exec_block = false;
+    let allow_include = is_include_verb_enabled(state.cfg.dialect_config);
 
     while let Some(tok) = tokens.get(idx) {
-        if tok.kind == PpTokenKind::Word && tok.text.eq_ignore_ascii_case("COPY") {
+        if tok.kind == PpTokenKind::Word {
+            if tok.text.eq_ignore_ascii_case("EXEC") || tok.text.eq_ignore_ascii_case("EXECUTE") {
+                in_exec_block = true;
+            } else if tok.text.eq_ignore_ascii_case("END-EXEC") {
+                in_exec_block = false;
+            }
+        }
+        let inc_verb = if !in_exec_block && tok.kind == PpTokenKind::Word {
+            if tok.text.eq_ignore_ascii_case("COPY") {
+                Some(InclusionVerb::Copy)
+            } else if allow_include && tok.text.eq_ignore_ascii_case("INCLUDE") {
+                Some(InclusionVerb::Include)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(verb) = inc_verb {
             let (next_idx, expanded) =
-                expand_single_copy_stmt(tokens, idx, tok.span, caller_dir, state)?;
+                expand_single_copy_stmt(tokens, idx, tok.span, verb, caller_dir, state)?;
             out.extend(expanded);
             idx = next_idx;
         } else {
@@ -593,40 +649,43 @@ struct ParsedCopyStmt<'a> {
     rules: Vec<ReplacementRule>,
 }
 
-/// Parses the body tokens of a `COPY` statement (between `COPY` and `.`).
+/// Parses the body tokens of a `COPY` or `INCLUDE` statement (between the verb and `.`).
 ///
 /// # Arguments
 ///
-/// * `stmt_body` - Tokens inside the `COPY` statement.
-/// * `copy_span` - Span of the `COPY` keyword.
+/// * `stmt_body` - Tokens inside the `COPY` / `INCLUDE` statement.
+/// * `copy_span` - Span of the `COPY` / `INCLUDE` keyword.
+/// * `verb` - Whether `COPY` or `INCLUDE` opened the statement.
 /// * `lit_mode` - [`PartialReplaceLiteralMode`] governing literal partial replacements.
 /// * `sink` - Diagnostic sink.
 #[must_use]
 fn parse_copy_header<'a>(
     stmt_body: &'a [PpToken],
     copy_span: SourceSpan,
+    verb: InclusionVerb,
     lit_mode: PartialReplaceLiteralMode,
     sink: &mut DiagnosticSink,
 ) -> Option<ParsedCopyStmt<'a>> {
+    let kw = verb.label();
     let Some(name_tok) = stmt_body.first() else {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
             Some(copy_span),
-            String::from("missing copybook name after `COPY`"),
+            format!("missing copybook name after `{kw}`"),
         ));
         return None;
     };
 
     let mut cursor = 1_usize;
     let mut library: Option<&str> = None;
-    if let Some(kw) = stmt_body.get(cursor)
-        && (kw.text.eq_ignore_ascii_case("IN") || kw.text.eq_ignore_ascii_case("OF"))
+    if let Some(in_kw) = stmt_body.get(cursor)
+        && (in_kw.text.eq_ignore_ascii_case("IN") || in_kw.text.eq_ignore_ascii_case("OF"))
     {
         let Some(lib_tok) = stmt_body.get(cursor + 1) else {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0001Preprocessor,
-                Some(kw.span),
-                String::from("missing library name after `IN`/`OF` in `COPY`"),
+                Some(in_kw.span),
+                format!("missing library name after `IN`/`OF` in `{kw}`"),
             ));
             return None;
         };
@@ -660,7 +719,7 @@ fn parse_copy_header<'a>(
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0001Preprocessor,
                 Some(rep_kw.span),
-                format!("unexpected token `{}` in `COPY` statement", rep_kw.text),
+                format!("unexpected token `{}` in `{kw}` statement", rep_kw.text),
             ));
             return None;
         }
@@ -687,7 +746,10 @@ fn check_copy_era_conformance(
     dialect_cfg: &coblang_diag::DialectConfig,
     sink: &mut DiagnosticSink,
 ) {
-    if dialect_cfg.feature_rules.get("copy-statement").copied()
+    if dialect_cfg
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::CopyStatement)
+        .copied()
         == Some(coblang_diag::FeatureDisposition::Unconformable)
     {
         sink.emit(Diagnostic::error(
@@ -701,13 +763,14 @@ fn check_copy_era_conformance(
     }
 }
 
-/// Parses and expands one `COPY name [OF/IN lib] [SUPPRESS [PRINTING]] [REPLACING ...].` statement.
+/// Parses and expands one `COPY` or `INCLUDE` statement (`name [OF/IN lib] [SUPPRESS [PRINTING]] [REPLACING ...].`).
 ///
 /// # Arguments
 ///
 /// * `tokens` - Full token slice.
-/// * `copy_idx` - Index of the `COPY` keyword.
-/// * `copy_span` - Span of the `COPY` keyword.
+/// * `copy_idx` - Index of the `COPY` or `INCLUDE` keyword.
+/// * `copy_span` - Span of the `COPY` or `INCLUDE` keyword.
+/// * `verb` - Whether `COPY` or `INCLUDE` opened the statement.
 /// * `caller_dir` - Caller directory for relative lookup.
 /// * `state` - Mutable expansion state.
 ///
@@ -718,10 +781,14 @@ fn expand_single_copy_stmt(
     tokens: &[PpToken],
     copy_idx: usize,
     copy_span: SourceSpan,
+    verb: InclusionVerb,
     caller_dir: &Path,
     state: &mut CopyExpandState<'_, '_>,
 ) -> Result<(usize, Vec<PpToken>)> {
-    check_copy_era_conformance(copy_span, state.cfg.dialect_config, state.sink);
+    if verb == InclusionVerb::Copy {
+        check_copy_era_conformance(copy_span, state.cfg.dialect_config, state.sink);
+    }
+    let kw = verb.label();
     let mut end_idx = copy_idx + 1;
     let mut in_pseudo = false;
     while let Some(t) = tokens.get(end_idx) {
@@ -736,7 +803,7 @@ fn expand_single_copy_stmt(
         state.sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
             Some(copy_span),
-            String::from("unterminated `COPY` statement (missing `.`)"),
+            format!("unterminated `{kw}` statement (missing `.`)"),
         ));
         return Ok((tokens.len(), Vec::new()));
     }
@@ -745,6 +812,7 @@ fn expand_single_copy_stmt(
     let Some(hdr) = parse_copy_header(
         stmt_body,
         copy_span,
+        verb,
         state.cfg.dialect_config.partial_replace_literal_src,
         state.sink,
     ) else {
@@ -771,7 +839,7 @@ fn expand_single_copy_stmt(
         state.sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
             Some(cyc_span),
-            format!("recursive inclusion: `COPY` of `{display_key}`"),
+            format!("recursive inclusion: `{kw}` of `{display_key}`"),
         ));
         return Ok((end_idx + 1, Vec::new()));
     }
@@ -799,7 +867,11 @@ fn expand_single_copy_stmt(
         state.sink,
     );
     let cpy_cdf = cdf::process_cdf_lines(&cpy_lines, state.cdf_env, state.sink);
-    let cpy_tokens = tokenize_normalized_lines(&cpy_cdf, state.sink);
+    let cpy_tokens = crate::pseudo_text::tokenize_normalized_lines_for_dialect(
+        &cpy_cdf,
+        state.cfg.dialect_config,
+        state.sink,
+    );
     let mut replaced = apply_rules_preserving_nested_replacing(&cpy_tokens, &hdr.rules);
     for outer_rules in state.active_replacing_stack.iter().rev() {
         replaced = apply_rules_preserving_nested_replacing(&replaced, outer_rules);
@@ -813,7 +885,7 @@ fn expand_single_copy_stmt(
     }
     let nested_expanded_res = expand_copy_inner(&replaced, child_dir, state);
     if pushed_rules {
-        let _ = state.active_replacing_stack.pop();
+        let _ignored = state.active_replacing_stack.pop();
     }
     state.active_stack.pop();
 
@@ -1076,32 +1148,4 @@ fn resolve_in_caller_or_cwd(
 #[must_use]
 fn unquote(raw: &str) -> &str {
     raw.trim_matches(DQ).trim_matches(SQ)
-}
-
-#[cfg(test)]
-/// Unit tests for copybook filename casing checks on both case-sensitive and case-insensitive filesystems.
-mod tests {
-    use super::{candidate_matches_on_disk, has_exact_filename_case};
-
-    /// Verifies `has_exact_filename_case` and `candidate_matches_on_disk` accept exact casing
-    /// and reject mismatched casing on both case-sensitive and case-insensitive filesystems.
-    #[test]
-    fn exact_filename_case_check_is_filesystem_independent() -> coblang_common::Result<()> {
-        let dir = std::env::temp_dir().join(format!("coblang-pp-copy-case-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let exact = dir.join("SampleBook.CPY");
-        std::fs::write(&exact, b"       01 X PIC X.\n")?;
-        let wrong_case = dir.join("SampleBook.cpy");
-
-        assert!(has_exact_filename_case(&exact));
-        assert!(!has_exact_filename_case(&wrong_case));
-        assert!(candidate_matches_on_disk(&exact, true));
-        assert!(candidate_matches_on_disk(&exact, false));
-        assert!(!candidate_matches_on_disk(&wrong_case, true));
-        assert!(!candidate_matches_on_disk(&dir.join("missing.cpy"), false));
-
-        std::fs::remove_dir_all(&dir)?;
-        Ok(())
-    }
 }

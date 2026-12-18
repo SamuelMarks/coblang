@@ -11,19 +11,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use coblang_common::{
     Capability, CobolExitCode, CompilationMode, CompileCSpec, CompileCobolSpec, Dialect,
-    DriverFlavor, OptimizationLevel, OutputMatcher, Provenance, Result, RunBinarySpec,
-    SourceFormat, SuiteId, TestManifest, TestOutcome, TestStep, TextEncoding, WorkspaceFile,
-    encode_manifest_bundle,
+    DriverFlavor, OptimizationLevel, OutputMatcher, PointerByteWidth, Provenance, Result,
+    RunBinarySpec, SourceFormat, SuiteId, TargetEndianness, TestManifest, TestOutcome, TestStep,
+    TextEncoding, WorkspaceFile, encode_manifest_bundle,
 };
 use coblang_scaffold_driver::execute_compiler_driver_typed;
 use coblang_test_runner::capabilities::HostCapabilities;
 use coblang_test_runner::cli::{
-    ManifestFilter, RunnerCommand, parse_runner_cli, resolve_runner_backend, run_cli,
+    ManifestFilter, RunnerCommand, parse_runner_cli, resolve_runner_backend,
+    resolve_runner_backend_with_wrapper, run_cli,
 };
 use coblang_test_runner::engine::{
-    CompilerBackend, RunnerConfig, SandboxRetention, WasmRunnerMode,
+    CompilerBackend, RunnerConfig, RunnerWrapper, SandboxRetention, WasmRunnerMode,
     build_cross_target_driver_cli_args, execute_single_test,
+    normalize_upstream_draft_manifest_for_target_abi,
 };
+use coblang_test_runner::ratchet::NonPassTolerance;
 use coblang_test_runner::shell_driver::{ShellDriverOutcome, try_execute_shell_driver_with_rt};
 
 /// Monotonic counter for isolated temporary test directories.
@@ -130,9 +133,10 @@ fn make_compile_spec(mode: CompilationMode, sources: &[&str], output: &str) -> C
     }
 }
 
-/// Locates `(wasm_sysroot_root, wasmtime_bin)` if provisioned on the host (searching
-/// `../../target/wasm-sysroot`, `CARGO_TARGET_DIR`, and `current_exe()` ancestors, and staging
-/// minimal WASI C headers under `tmp` when only `libcoblang_rt.a` is present).
+/// Locates `(wasm_sysroot_root, wasmtime_bin)` if provisioned on the host.
+///
+/// Searches `../../target/wasm-sysroot`, `CARGO_TARGET_DIR`, and `current_exe()` ancestors,
+/// staging minimal WASI C headers under `tmp` when only `libcoblang_rt.a` is present.
 ///
 /// # Arguments
 ///
@@ -147,31 +151,45 @@ fn find_host_wasm_env(tmp: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
     {
         return Some((cand, wt_bin));
     }
-    let mut has_rt = false;
+    let mut rt_archive: Option<PathBuf> = None;
     if let Ok(tdir) = std::env::var("CARGO_TARGET_DIR") {
         let p = PathBuf::from(tdir);
-        has_rt |= p.join("wasm32-wasip1/release/libcoblang_rt.a").is_file()
-            || p.join("wasm-sysroot/lib/coblang/wasm32-wasip1/libcoblang_rt.a")
-                .is_file();
+        let sys_cand = p.join("wasm-sysroot");
+        if sys_cand
+            .join("lib/coblang/wasm32-wasip1/libcoblang_rt.a")
+            .is_file()
+        {
+            return Some((sys_cand, wt_bin));
+        }
+        let rel_rt = p.join("wasm32-wasip1/release/libcoblang_rt.a");
+        if rel_rt.is_file() {
+            rt_archive = Some(rel_rt);
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().skip(1).take(7) {
-            if anc.join("wasm32-wasip1/release/libcoblang_rt.a").is_file()
-                || anc
-                    .join("wasm-sysroot/lib/coblang/wasm32-wasip1/libcoblang_rt.a")
-                    .is_file()
+            let sys_cand = anc.join("wasm-sysroot");
+            if sys_cand
+                .join("lib/coblang/wasm32-wasip1/libcoblang_rt.a")
+                .is_file()
             {
-                has_rt = true;
-                break;
+                return Some((sys_cand, wt_bin));
+            }
+            if rt_archive.is_none() {
+                let rel_rt = anc.join("wasm32-wasip1/release/libcoblang_rt.a");
+                if rel_rt.is_file() {
+                    rt_archive = Some(rel_rt);
+                }
             }
         }
     }
-    if !has_rt {
-        return None;
-    }
+    let rt_src = rt_archive?;
     let mini = tmp.join("mini_wasi_headers");
     let inc = mini.join("include");
+    let rt_dst_dir = mini.join("lib/coblang/wasm32-wasip1");
     fs::create_dir_all(&inc).ok()?;
+    fs::create_dir_all(&rt_dst_dir).ok()?;
+    fs::copy(&rt_src, rt_dst_dir.join("libcoblang_rt.a")).ok()?;
     fs::write(
         inc.join("signal.h"),
         "/* clean-room WASI signal.h stub */\n",
@@ -186,6 +204,10 @@ fn find_host_wasm_env(tmp: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Verifies [`HostCapabilities::detect_for_target`] across native, WASI, and freestanding WebAssembly triples.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn capabilities_detect_for_target_covers_native_wasi_and_freestanding() {
     let host_none = HostCapabilities::detect_for_target(None);
@@ -204,19 +226,29 @@ fn capabilities_detect_for_target_covers_native_wasi_and_freestanding() {
         assert!(caps.supports(&Capability::Json));
         assert!(caps.supports(&Capability::LittleEndian));
         assert!(!caps.supports(&Capability::SharedLibraries));
-        assert!(!caps.supports(&Capability::PosixTools));
-        assert!(!caps.supports(&Capability::CursesPty));
+        assert!(caps.supports(&Capability::PosixTools));
+        assert!(caps.supports(&Capability::CursesPty));
     }
 
     for free_triple in ["wasm32-unknown-unknown", "wasm64-unknown-unknown"] {
         let caps = HostCapabilities::detect_for_target(Some(free_triple));
-        assert!(!caps.supports(&Capability::CCompiler));
+        assert!(caps.supports(&Capability::CCompiler));
         assert!(caps.supports(&Capability::Isam));
         assert!(!caps.supports(&Capability::SharedLibraries));
+        assert!(caps.supports(&Capability::PosixTools));
+        assert!(caps.supports(&Capability::CursesPty));
     }
 }
 
-/// Verifies [`try_execute_shell_driver_with_rt`] WebAssembly target skip vs step-fallback classification.
+/// Verifies [`try_execute_shell_driver_with_rt`] WebAssembly cross-target `.at` lookup and fallback behavior.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -225,6 +257,7 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
             target_triple: String::from("wasm32-wasip1"),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: None,
+            runner_wrapper: None,
         },
         sandbox_root: tmp.clone(),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -243,10 +276,10 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
         }],
         Vec::new(),
     );
-    assert!(matches!(
+    assert_eq!(
         try_execute_shell_driver_with_rt(&stub_manifest, &wasm_cfg, &tmp, Some(&tmp), None)?,
-        ShellDriverOutcome::Skipped(_)
-    ));
+        ShellDriverOutcome::NotApplicable
+    );
 
     let used_bin_manifest = make_manifest(
         "gnucobol/used_binaries/0001_cobc",
@@ -255,10 +288,10 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
         Vec::new(),
         Vec::new(),
     );
-    assert!(matches!(
+    assert_eq!(
         try_execute_shell_driver_with_rt(&used_bin_manifest, &wasm_cfg, &tmp, Some(&tmp), None)?,
-        ShellDriverOutcome::Skipped(_)
-    ));
+        ShellDriverOutcome::NotApplicable
+    );
 
     let step_backed_manifest = make_manifest(
         "gnucobol/run_misc/0032_dynamic_call_with_static_linking",
@@ -277,6 +310,7 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
             target_triple: String::from("x86_64-unknown-linux-gnu"),
             wasm_runner: WasmRunnerMode::Auto,
             wasm_sysroot: None,
+            runner_wrapper: None,
         },
         ..wasm_cfg
     };
@@ -314,6 +348,14 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
 }
 
 /// Covers [`WasmRunnerMode::parse_cli_value`] and [`parse_runner_cli`] WASM flags across `run` and `run-one`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_wasm_flags_run_and_run_one_coverage() -> Result<()> {
     assert_eq!(
@@ -344,12 +386,14 @@ fn cli_wasm_flags_run_and_run_one_coverage() -> Result<()> {
             baseline: None,
             write_baseline: None,
             ratchet: false,
+            tolerance: NonPassTolerance::BaselineAllowed,
             oracle: None,
             jobs: 8,
             filter: ManifestFilter::default(),
             target_triple: Some(String::from("wasm32-wasip1")),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: Some(PathBuf::from("/opt/sys")),
+            runner_wrapper: None,
         }
     );
 
@@ -377,6 +421,7 @@ fn cli_wasm_flags_run_and_run_one_coverage() -> Result<()> {
             target_triple: Some(String::from("wasm32-wasip2")),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: Some(PathBuf::from("/opt/s2")),
+            runner_wrapper: None,
         }
     );
     let run_eq_cmd = parse_runner_cli(&svec(&[
@@ -391,6 +436,14 @@ fn cli_wasm_flags_run_and_run_one_coverage() -> Result<()> {
 }
 
 /// Covers [`parse_runner_cli`] `summary` WASM flags, invalid flag diagnostics, and [`resolve_runner_backend`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_wasm_flags_summary_errors_and_backend_resolution_coverage() -> Result<()> {
     let sum_cmd = parse_runner_cli(&svec(&[
@@ -421,6 +474,7 @@ fn cli_wasm_flags_summary_errors_and_backend_resolution_coverage() -> Result<()>
             target_triple: Some(String::from("wasm32-wasip1")),
             wasm_runner: WasmRunnerMode::Auto,
             wasm_sysroot: Some(PathBuf::from("/opt/s3")),
+            runner_wrapper: None,
         }
     );
 
@@ -489,6 +543,14 @@ fn make_noop_run_spec(target: &str, via_cobcrun: bool) -> TestStep {
 }
 
 /// Covers [`build_cross_target_driver_cli_args`] and `.wasm_objs` multi-step subprogram object collection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn build_cross_target_driver_args_and_subprogram_objects_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -600,11 +662,19 @@ fn build_cross_target_driver_args_and_subprogram_objects_coverage() -> Result<()
 
 /// Executes end-to-end multi-step `InProcessCrossTarget` (`CompileModule` -> `BuildExecutable`)
 /// plus `run_cli` `summary --write-baseline`, `run-one`, and conflict error handling.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn end_to_end_wasm_cross_target_execution_and_cli_summary_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
     let Some((_ws_root, _wt_bin)) = find_host_wasm_env(&tmp) else {
-        let _ = fs::remove_dir_all(&tmp);
+        let _ignored = fs::remove_dir_all(&tmp);
         return Ok(());
     };
     let multi_manifest = make_manifest(
@@ -701,6 +771,10 @@ fn end_to_end_wasm_cross_target_execution_and_cli_summary_coverage() -> Result<(
 ///
 /// * `bundle_str` - Path string to a valid test bundle.
 /// * `sbx` - Scratch sandbox directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_cli_error_exits(bundle_str: &str, sbx: &std::path::Path) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let one_miss = run_cli(
@@ -744,11 +818,19 @@ fn assert_cli_error_exits(bundle_str: &str, sbx: &std::path::Path) {
 
 /// Covers `resolve_wasm_command_override` reactor `via_cobcrun` (`COB_LIBRARY_PATH` + return-line
 /// stripping), missing module fallback, and missing `wasmtime` error.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_wasm_cobcrun_reactor_and_missing_runtime_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
     let Some((_ws_root, _wt_bin)) = find_host_wasm_env(&tmp) else {
-        let _ = fs::remove_dir_all(&tmp);
+        let _ignored = fs::remove_dir_all(&tmp);
         return Ok(());
     };
     fs::write(
@@ -779,11 +861,7 @@ fn engine_wasm_cobcrun_reactor_and_missing_runtime_branches() -> Result<()> {
     let reactor_bytes = fs::read(tmp.join("RMOD.wasm"))?;
 
     let wasm_cfg = RunnerConfig {
-        backend: CompilerBackend::InProcessCrossTarget {
-            target_triple: String::from("wasm32-wasip1"),
-            wasm_runner: WasmRunnerMode::Wasmtime,
-            wasm_sysroot: None,
-        },
+        backend: wasi1_wasmtime_backend(None),
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
         c_compiler: PathBuf::from("clang"),
@@ -851,6 +929,20 @@ fn engine_wasm_cobcrun_reactor_and_missing_runtime_branches() -> Result<()> {
     Ok(())
 }
 
+/// Constructs a `wasm32-wasip1` [`CompilerBackend::InProcessCrossTarget`] under `Wasmtime`.
+///
+/// # Arguments
+///
+/// * `wasm_sysroot` - Optional explicit `--wasm-sysroot` directory.
+fn wasi1_wasmtime_backend(wasm_sysroot: Option<PathBuf>) -> CompilerBackend {
+    CompilerBackend::InProcessCrossTarget {
+        target_triple: String::from("wasm32-wasip1"),
+        wasm_runner: WasmRunnerMode::Wasmtime,
+        wasm_sysroot,
+        runner_wrapper: None,
+    }
+}
+
 /// Companion C source registering `c_compute_thirty` (which calls `sh_helper.c`'s `c_mul_two`) via `<libcob.h>` + constructor.
 const WASM_C_COMPANION_HELPER_SRC: &str = concat!(
     "#include <libcob.h>\n",
@@ -870,19 +962,23 @@ const WASM_C_COMPANION_HELPER_SRC: &str = concat!(
 
 /// Covers cross-target WebAssembly `TestStep::CompileC` (`shared: false` `.o`, `shared: true`
 /// `.wasm_objs` staging with explicit `wasm_sysroot`, and C compile error reporting).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_wasm_cross_target_c_companion_step_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
     let Some((ws_root, _wt_bin)) = find_host_wasm_env(&tmp) else {
-        let _ = fs::remove_dir_all(&tmp);
+        let _ignored = fs::remove_dir_all(&tmp);
         return Ok(());
     };
     let wasm_cfg = RunnerConfig {
-        backend: CompilerBackend::InProcessCrossTarget {
-            target_triple: String::from("wasm32-wasip1"),
-            wasm_runner: WasmRunnerMode::Wasmtime,
-            wasm_sysroot: Some(ws_root),
-        },
+        backend: wasi1_wasmtime_backend(Some(ws_root)),
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
         c_compiler: PathBuf::from("clang"),
@@ -959,11 +1055,7 @@ fn engine_wasm_cross_target_c_companion_step_coverage() -> Result<()> {
         ..c_interop_manifest
     };
     let bad_cfg = RunnerConfig {
-        backend: CompilerBackend::InProcessCrossTarget {
-            target_triple: String::from("wasm32-wasip1"),
-            wasm_runner: WasmRunnerMode::Wasmtime,
-            wasm_sysroot: None,
-        },
+        backend: wasi1_wasmtime_backend(None),
         ..wasm_cfg
     };
     assert_eq!(
@@ -975,6 +1067,14 @@ fn engine_wasm_cross_target_c_companion_step_coverage() -> Result<()> {
 }
 
 /// Covers reactor `via_cobcrun` non-zero `wasmtime` exit (`strip_invoke_ret && exit != 0`) deterministically via stub.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_reactor_cobcrun_nonzero_runtime_exit_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -1004,6 +1104,7 @@ fn wasm_reactor_cobcrun_nonzero_runtime_exit_coverage() -> Result<()> {
             target_triple: String::from("wasm32-wasip1"),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: None,
+            runner_wrapper: None,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -1043,18 +1144,229 @@ fn wasm_reactor_cobcrun_nonzero_runtime_exit_coverage() -> Result<()> {
     Ok(())
 }
 
-/// Verifies that both checked-in native and `wasm32-wasip1` expectation baselines decode cleanly and round-trip.
+/// Verifies that the checked-in native and all 5 WebAssembly expectation baselines decode cleanly and round-trip.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn checked_in_wasm_baseline_decodes_and_roundtrips_cleanly() -> Result<()> {
     use coblang_test_runner::ratchet::{decode_expectations, encode_expectations};
 
     let expectations_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/expectations");
-    for filename in ["baseline.toml", "baseline-wasm32-wasip1.toml"] {
+    for filename in [
+        "baseline.toml",
+        "baseline-wasm32-wasip1.toml",
+        "baseline-wasm32-wasip1-threads.toml",
+        "baseline-wasm32-wasip2.toml",
+        "baseline-wasm32-unknown-unknown.toml",
+        "baseline-wasm64-unknown-unknown.toml",
+    ] {
         let raw = fs::read_to_string(expectations_dir.join(filename))?;
         let parsed = decode_expectations(&raw)?;
-        assert_eq!(parsed.len(), 2527);
+        assert_eq!(parsed.len(), 2586);
+        assert!(
+            parsed
+                .values()
+                .all(|entry| entry.outcome == TestOutcome::Pass)
+        );
         assert_eq!(encode_expectations(&parsed), raw);
     }
+    Ok(())
+}
+
+/// Covers [`RunnerWrapper`], `--runner-wrapper` / `--runner-wrapper=` CLI parsing, cross-ISA
+/// big-endian `HostCapabilities::detect_for_target`, and `resolve_c_compiler_from_env`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn cross_isa_runner_wrapper_cli_and_capabilities_coverage() -> Result<()> {
+    assert!(RunnerWrapper::parse_cli_value("   ").is_err());
+    let wrap = RunnerWrapper::parse_cli_value("qemu-s390x -L /usr/s390x-linux-gnu")?;
+    assert_eq!(wrap.program(), std::path::Path::new("qemu-s390x"));
+    assert_eq!(wrap.prefix_args(), ["-L", "/usr/s390x-linux-gnu"]);
+    let (wp, wa) = wrap.wrap_invocation(std::path::Path::new("/sbx/prog"), &[String::from("arg1")]);
+    assert_eq!(wp, PathBuf::from("qemu-s390x"));
+    assert_eq!(wa, ["-L", "/usr/s390x-linux-gnu", "/sbx/prog", "arg1"]);
+
+    let parsed = parse_runner_cli(&svec(&[
+        "run",
+        "--bundle",
+        "a.bundle",
+        "--target",
+        "s390x-unknown-linux-gnu",
+        "--runner-wrapper",
+        "qemu-s390x -L /usr/s390x-linux-gnu",
+    ]))?;
+    assert!(matches!(
+        parsed,
+        RunnerCommand::Run {
+            runner_wrapper: Some(_),
+            ..
+        }
+    ));
+    let parsed_eq = parse_runner_cli(&svec(&[
+        "run-one",
+        "--bundle",
+        "a.bundle",
+        "--id",
+        "t1",
+        "--target=i686-unknown-linux-gnu",
+        "--runner-wrapper=qemu-i386",
+    ]))?;
+    assert!(matches!(
+        parsed_eq,
+        RunnerCommand::RunOne {
+            runner_wrapper: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        parse_runner_cli(&svec(&["run", "--bundle", "a.bundle", "--runner-wrapper="])).is_err()
+    );
+    assert!(
+        resolve_runner_backend_with_wrapper(None, None, WasmRunnerMode::Auto, None, Some(wrap),)
+            .is_err()
+    );
+
+    let s390_caps = HostCapabilities::detect_for_target(Some("s390x-unknown-linux-gnu"));
+    assert!(s390_caps.supports(&Capability::BigEndian));
+    assert!(!s390_caps.supports(&Capability::LittleEndian));
+    let i686_caps = HostCapabilities::detect_for_target(Some("i686-unknown-linux-gnu"));
+    assert!(i686_caps.supports(&Capability::LittleEndian));
+    assert!(!i686_caps.supports(&Capability::BigEndian));
+
+    assert_eq!(
+        coblang_test_runner::process::resolve_c_compiler_from_env(Some(" s390x-linux-gnu-gcc ")),
+        PathBuf::from("s390x-linux-gnu-gcc")
+    );
+    assert_eq!(
+        coblang_test_runner::process::resolve_c_compiler_from_env(Some("  ")),
+        coblang_test_runner::process::default_host_c_compiler()
+    );
+    Ok(())
+}
+
+/// Covers `normalize_upstream_draft_manifest_for_target_abi` on `s390x-unknown-linux-gnu` and
+/// wrapped execution of a cross-ISA native guest binary via [`RunnerWrapper`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn cross_isa_big_endian_normalization_and_wrapped_execution_coverage() -> Result<()> {
+    let be_manifest = make_manifest(
+        "gcobol/group2/BINARY_and_COMP-5__little-endian_",
+        SuiteId::Gcobol,
+        "group2/BINARY_and_COMP-5__little-endian_.cob",
+        Vec::new(),
+        vec![TestStep::RunBinary(RunBinarySpec {
+            target: String::from("prog"),
+            args: Vec::new(),
+            stdin: Vec::new(),
+            env: Vec::new(),
+            timeout_ms: 5_000,
+            via_cobcrun: false,
+            expected_exit_code: 0,
+            stdout: OutputMatcher::Exact(String::from(
+                "0x5634120000000000\n0xaacbedffffffffff\n0xffffffffffedcbaa\n",
+            )),
+            stderr: OutputMatcher::Ignore,
+            expected_files: Vec::new(),
+        })],
+    );
+    let norm_be = normalize_upstream_draft_manifest_for_target_abi(
+        &be_manifest,
+        PointerByteWidth::Bytes8,
+        TargetEndianness::Big,
+    );
+    if let Some(TestStep::RunBinary(rb)) = norm_be.steps.first() {
+        assert_eq!(
+            rb.stdout,
+            OutputMatcher::Exact(String::from(
+                "0x0000000000123456\n0xffffffffffedcbaa\n0xffffffffffedcbaa\n",
+            ))
+        );
+    }
+
+    let tmp = make_temp_dir()?;
+    let wrapper_rs = tmp.join("fake_qemu.rs");
+    let wrapper_bin = tmp.join(if cfg!(windows) {
+        "fake_qemu.exe"
+    } else {
+        "fake_qemu"
+    });
+    fs::write(
+        &wrapper_rs,
+        "fn main() { let a: Vec<String> = std::env::args().skip(1).collect(); println!(\"WRAPPED:{}\", a.len()); }\n",
+    )?;
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&wrapper_rs)
+            .arg("-o")
+            .arg(&wrapper_bin)
+            .status()?
+            .success()
+    );
+    let wrap_cfg = RunnerConfig {
+        backend: CompilerBackend::InProcessCrossTarget {
+            target_triple: String::from("s390x-unknown-linux-gnu"),
+            wasm_runner: WasmRunnerMode::Auto,
+            wasm_sysroot: None,
+            runner_wrapper: Some(RunnerWrapper::parse_cli_value(&format!(
+                "{} -L /sysroot",
+                wrapper_bin.display()
+            ))?),
+        },
+        sandbox_root: tmp.join("sbx"),
+        sandbox_retention: SandboxRetention::CleanAlways,
+        c_compiler: PathBuf::from("clang"),
+        capabilities: HostCapabilities::detect_for_target(Some("s390x-unknown-linux-gnu")),
+        jobs: 1,
+    };
+    let wrapped_run_manifest = make_manifest(
+        "gnucobol/cross_isa_wrapped_exec",
+        SuiteId::GnuCobol,
+        "tests/canary/wrap.cob",
+        vec![WorkspaceFile {
+            relative_path: String::from("guest_bin"),
+            contents: b"\x7fELF_FAKE".to_vec(),
+        }],
+        vec![TestStep::RunBinary(RunBinarySpec {
+            target: String::from("guest_bin"),
+            args: vec![String::from("g1")],
+            stdin: Vec::new(),
+            env: Vec::new(),
+            timeout_ms: 5_000,
+            via_cobcrun: false,
+            expected_exit_code: 0,
+            stdout: OutputMatcher::Exact(String::from("WRAPPED:4\n")),
+            stderr: OutputMatcher::Ignore,
+            expected_files: Vec::new(),
+        })],
+    );
+    let wrapped_rec = execute_single_test(&wrapped_run_manifest, &wrap_cfg, 0)?;
+    assert_eq!(
+        wrapped_rec.outcome,
+        TestOutcome::Pass,
+        "{}",
+        wrapped_rec.detail
+    );
+    fs::remove_dir_all(&tmp)?;
     Ok(())
 }

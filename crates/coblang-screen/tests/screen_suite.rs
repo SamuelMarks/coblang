@@ -60,6 +60,10 @@ impl StepWriter {
     }
 
     /// Increments call counter and returns `Err` when `fail_on_call` matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if an underlying filesystem or I/O stream operation fails.
     fn check_step(&self) -> io::Result<()> {
         let cur = *self.calls.borrow();
         *self.calls.borrow_mut() = cur.saturating_add(1);
@@ -155,7 +159,7 @@ impl FaultyBackend {
     ///
     /// * `inner` - Test `VirtualGridBackend` inner argument.
     /// * `fail_at` - Test `usize` fail at argument.
-    fn new(inner: VirtualGridBackend, fail_at: usize) -> Self {
+    const fn new(inner: VirtualGridBackend, fail_at: usize) -> Self {
         Self {
             inner,
             calls: 0,
@@ -164,6 +168,10 @@ impl FaultyBackend {
     }
 
     /// Checks whether the current backend operation should fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::ScreenBackend` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn step(&mut self) -> Result<()> {
         let cur = self.calls;
         self.calls = cur.saturating_add(1);
@@ -321,6 +329,14 @@ impl FieldStorage for ReadOnlyFaultStorage {
 }
 
 /// Verifies `ScreenRow`, `ScreenCol`, `ScreenDimensions`, and `ScreenColor` domain bounds and codecs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn domain_coordinates_dimensions_and_colors() -> Result<()> {
     assert!(ScreenRow::try_new(0).is_err());
@@ -421,6 +437,14 @@ fn domain_coordinates_dimensions_and_colors() -> Result<()> {
 }
 
 /// Verifies `CrtStatusCode`, `ScreenAttrFlags`, and `PromptSpec` operations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn domain_crt_status_and_attribute_flags() -> Result<()> {
     assert!(CrtStatusCode::try_new(10_000).is_err());
@@ -512,6 +536,14 @@ fn domain_crt_status_and_attribute_flags() -> Result<()> {
 }
 
 /// Verifies `CursorPosition`, `CursorFormat`, `KeyEvent`, and `ScreenExceptionKind`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn domain_cursor_codecs_key_events_and_exceptions() -> Result<()> {
     let r5 = ScreenRow::try_new(5)?;
@@ -616,6 +648,14 @@ fn domain_cursor_codecs_key_events_and_exceptions() -> Result<()> {
 }
 
 /// Verifies `AtCompactSpec`, `ScreenDataBinding`, and `ScreenAttributeSet` inheritance/override rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_bindings_compact_specs_and_inheritance() -> Result<()> {
     assert!(AtCompactSpec::from_four_digit_llcc(10_000).is_err());
@@ -719,6 +759,14 @@ fn layout_bindings_compact_specs_and_inheritance() -> Result<()> {
 }
 
 /// Verifies `ScreenLayout::from_level_entries`, `BLANK SCREEN`/`BLANK LINE` resets, and `EC-SCREEN-*` detection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_level_hierarchies_and_ec_screen_detection() -> Result<()> {
     let pic5 = ScreenFieldPic::alphanumeric(5)?;
@@ -805,6 +853,14 @@ fn layout_level_hierarchies_and_ec_screen_detection() -> Result<()> {
 }
 
 /// Verifies `EC-SCREEN-FIELD-OVERLAP`, `EC-SCREEN-LINE-NUMBER`, and `EC-SCREEN-STARTING-COLUMN` detection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_ec_screen_overlap_and_bounds() -> Result<()> {
     let small_dims = ScreenDimensions::new(ScreenRow::try_new(4)?, ScreenCol::try_new(10)?);
@@ -885,6 +941,14 @@ fn layout_ec_screen_overlap_and_bounds() -> Result<()> {
 }
 
 /// Verifies `VirtualGridBackend` frame buffer operations, SGR formatting, and DEC graphics translation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn virtual_grid_backend_and_graphics_cells() -> Result<()> {
     assert_eq!(ScreenCell::default(), ScreenCell::BLANK);
@@ -939,7 +1003,7 @@ fn virtual_grid_backend_and_graphics_cells() -> Result<()> {
 
     let r1 = ScreenRow::ONE;
     let r2 = ScreenRow::try_new(2)?;
-    let _ = grid.write_span(CursorPosition::HOME, "HELLO WORLD", full_style)?;
+    let _ignored = grid.write_span(CursorPosition::HOME, "HELLO WORLD", full_style)?;
     assert_eq!(grid.row_trimmed_end(r1)?, "HELLO WORLD");
     assert_eq!(grid.cell_at(CursorPosition::HOME)?.ch, 'H');
     assert!(grid.cell_at(CursorPosition::try_from_raw(25, 1)?).is_err());
@@ -949,7 +1013,7 @@ fn virtual_grid_backend_and_graphics_cells() -> Result<()> {
 
     grid.erase_to_end_of_line(CursorPosition::try_from_raw(1, 6)?, CellStyle::DEFAULT)?;
     assert_eq!(grid.row_trimmed_end(r1)?, "HELLO");
-    let _ = grid.write_span(
+    let _ignored = grid.write_span(
         CursorPosition::new(r2, ScreenCol::ONE),
         "ROW2",
         CellStyle::DEFAULT,
@@ -983,6 +1047,14 @@ fn virtual_grid_backend_and_graphics_cells() -> Result<()> {
 }
 
 /// Verifies VT100/CSI/SS3/UTF-8 keystroke decoding, `AnsiVt100Backend`, and stream I/O error propagation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ansi_vt100_backend_and_escape_sequence_decoder() -> Result<()> {
     let mut grid = VirtualGridBackend::new_24x80();
@@ -1071,6 +1143,14 @@ fn ansi_vt100_backend_and_escape_sequence_decoder() -> Result<()> {
 }
 
 /// Verifies truncated escape/UTF-8 handling at EOF and `StepReader` I/O error propagation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ansi_truncated_and_reader_faults() -> Result<()> {
     for truncated in [
@@ -1082,11 +1162,11 @@ fn ansi_truncated_and_reader_faults() -> Result<()> {
         &b"\x1bO"[..],
         &[0xE2_u8, 0x82][..],
     ] {
-        let _ = decode_next_key_event(&mut Cursor::new(truncated), &mut VecDeque::new())?;
+        let _ignored = decode_next_key_event(&mut Cursor::new(truncated), &mut VecDeque::new())?;
     }
     for fail_step in 0..5 {
         let mut bad_reader = StepReader::new(&[0xE2, 0x82, 0xAC], Some(fail_step));
-        let _ = VirtualGridBackend::new_24x80().read_ansi_keys(&mut bad_reader);
+        let _ignored = VirtualGridBackend::new_24x80().read_ansi_keys(&mut bad_reader);
     }
     for (seq, max_steps) in [
         (&[0x0D_u8, 0x0A][..], 2_usize),
@@ -1108,11 +1188,20 @@ fn ansi_truncated_and_reader_faults() -> Result<()> {
 }
 
 /// Verifies `AnsiVt100Backend` escape emission, stdio constructor, and step-by-step writer errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ansi_vt100_backend_io_and_faults() -> Result<()> {
     let stdio_backend = AnsiVt100Backend::stdio(ScreenDimensions::STANDARD_24X80);
+    assert!(format!("{stdio_backend:?}").contains("AnsiVt100Backend"));
     assert_eq!(stdio_backend.dimensions(), ScreenDimensions::STANDARD_24X80);
-    let _ = stdio_backend.into_streams();
+    let _ignored = stdio_backend.into_streams();
 
     let (writer, captured) = StepWriter::capture();
     let mut ansi = AnsiVt100Backend::new(
@@ -1133,7 +1222,7 @@ fn ansi_vt100_backend_io_and_faults() -> Result<()> {
     ansi.erase_to_end_of_line(CursorPosition::HOME, CellStyle::DEFAULT)?;
     ansi.erase_to_end_of_screen(CursorPosition::HOME, CellStyle::DEFAULT)?;
     ansi.ring_bell()?;
-    let _ = ansi.write_span(CursorPosition::HOME, "HI", CellStyle::DEFAULT)?;
+    let _ignored = ansi.write_span(CursorPosition::HOME, "HI", CellStyle::DEFAULT)?;
     ansi.flush()?;
     assert_eq!(
         (ansi.read_key()?, ansi.read_key()?),
@@ -1166,6 +1255,10 @@ fn ansi_vt100_backend_io_and_faults() -> Result<()> {
 }
 
 /// Builds a standard 4-digit unsigned zoned decimal [`HirType`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
 fn zoned_u4_type() -> Result<HirType> {
     Ok(HirType::ZonedDecimal {
         digits: DigitCount::try_new(4)?,
@@ -1183,6 +1276,10 @@ fn zoned_u4_type() -> Result<HirType> {
 /// * `col` - Test `u16` col argument.
 /// * `attrs` - Test `ScreenAttributeSet` attrs argument.
 /// * `binding` - Test `ScreenDataBinding` binding argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
 fn elem_at(
     row: u16,
     col: u16,
@@ -1199,6 +1296,14 @@ fn elem_at(
 }
 
 /// Verifies unbound `MapFieldStorage` errors and `ActionOnly` formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn storage_errors_and_action_only_display() -> Result<()> {
     let mut storage = MapFieldStorage::new();
@@ -1222,6 +1327,14 @@ fn storage_errors_and_action_only_display() -> Result<()> {
 }
 
 /// Verifies `ScreenEngine::display_layout` across `PICTURE` programs, `RepeatAll`, `SECURE`, and `JUSTIFIED RIGHT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_display_picture_and_accept_blank_ignored() -> Result<()> {
     let mut storage = MapFieldStorage::new();
@@ -1308,7 +1421,7 @@ fn engine_display_picture_and_accept_blank_ignored() -> Result<()> {
         (CrtStatusCode::NORMAL_COMPLETION, CursorPosition::HOME, None)
     );
     let mut grid = VirtualGridBackend::new_24x80();
-    let _ = engine.display_layout(
+    let _ignored = engine.display_layout(
         &ScreenLayout::compile(ScreenDimensions::STANDARD_24X80, &disp_nodes),
         &storage,
         &mut grid,
@@ -1320,6 +1433,14 @@ fn engine_display_picture_and_accept_blank_ignored() -> Result<()> {
 }
 
 /// Verifies numeric edited `BLANK WHEN ZERO` and `ZERO-FILL` display formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_display_numeric_edited_blank_zero_and_zero_fill() -> Result<()> {
     let id_num = DataItemId::new(13);
@@ -1370,7 +1491,7 @@ fn engine_display_numeric_edited_blank_zero_and_zero_fill() -> Result<()> {
         )?,
     ];
     let mut grid = VirtualGridBackend::new_24x80();
-    let _ = ScreenEngine::new().display_layout(
+    let _ignored = ScreenEngine::new().display_layout(
         &ScreenLayout::compile(ScreenDimensions::STANDARD_24X80, &nodes),
         &storage,
         &mut grid,
@@ -1380,6 +1501,14 @@ fn engine_display_numeric_edited_blank_zero_and_zero_fill() -> Result<()> {
 }
 
 /// Verifies `TO` display with `UPDATE` and `PROMPT` and confirms `BLANK SCREEN` is ignored during `ACCEPT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_display_to_update_prompt_and_accept_blank_ignored() -> Result<()> {
     let id_to = DataItemId::new(11);
@@ -1419,7 +1548,7 @@ fn engine_display_to_update_prompt_and_accept_blank_ignored() -> Result<()> {
             },
         )?,
     ];
-    let _ = engine.display_layout(
+    let _ignored = engine.display_layout(
         &ScreenLayout::compile(ScreenDimensions::STANDARD_24X80, &to_nodes),
         &storage,
         &mut grid,
@@ -1461,6 +1590,10 @@ fn engine_display_to_update_prompt_and_accept_blank_ignored() -> Result<()> {
 /// * `id_using` - Test `DataItemId` id using argument.
 /// * `id_num` - Test `DataItemId` id num argument.
 /// * `id_to` - Test `DataItemId` id to argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `zoned_u4_type`, `alphanumeric` or a downstream fallible operation fails.
 fn build_multifield_form(
     id_using: DataItemId,
     id_num: DataItemId,
@@ -1523,6 +1656,14 @@ fn build_multifield_form(
 
 /// Verifies multi-field `ACCEPT` editing, `CURSOR` register focus, `Insert`, word/arrow motion,
 /// `AUTO`, `REQUIRED`, `FULL`, `ZERO-FILL`, `UPDATE`, and `INITIAL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_accept_multifield_navigation_and_validation() -> Result<()> {
     let mut storage = MapFieldStorage::new();
@@ -1613,6 +1754,14 @@ fn engine_accept_multifield_navigation_and_validation() -> Result<()> {
 
 /// Verifies single-field `ACCEPT` termination keys (`Escape`, `Tab`, `BackTab`, `PageUp`, `Eof`),
 /// `AUTO` validation failure, and invalid numeric de-edit fallback.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_accept_single_field_terminators_and_eof_validation() -> Result<()> {
     let mut storage = MapFieldStorage::new();
@@ -1641,7 +1790,7 @@ fn engine_accept_single_field_terminators_and_eof_validation() -> Result<()> {
                 .with_flags(ScreenAttrFlags::AUTO.union(ScreenAttrFlags::REQUIRED)),
             ScreenDataBinding::To {
                 target_id: id_num,
-                pic: raw_num_pic.clone(),
+                pic: raw_num_pic,
                 explicit_size: None,
             },
         )?],
@@ -1678,6 +1827,14 @@ fn engine_accept_single_field_terminators_and_eof_validation() -> Result<()> {
 }
 
 /// Verifies `Tab`, `BackTab`, `PageUp`, `Eof`, malformed numeric de-edit, and `AUTO` re-validation across fields.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_accept_optional_numeric_and_auto_recheck() -> Result<()> {
     let mut storage = MapFieldStorage::new();
@@ -1780,6 +1937,14 @@ fn engine_accept_optional_numeric_and_auto_recheck() -> Result<()> {
 }
 
 /// Exercises `display_layout` backend, unbound storage, and malformed numeric storage error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_display_and_codec_fault_injection() -> Result<()> {
     let id1 = DataItemId::new(1);
@@ -1859,6 +2024,14 @@ fn engine_display_and_codec_fault_injection() -> Result<()> {
 }
 
 /// Exercises malformed `PackedDecimal` storage error propagation during `display_layout`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_packed_codec_fault_injection() -> Result<()> {
     let mut storage = MapFieldStorage::new();
@@ -1912,6 +2085,14 @@ fn engine_packed_codec_fault_injection() -> Result<()> {
 }
 
 /// Exercises `accept_layout` backend step failures, write-back storage errors, and out-of-bounds tracking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_accept_backend_and_writeback_fault_injection() -> Result<()> {
     let id1 = DataItemId::new(1);
@@ -1984,7 +2165,7 @@ fn engine_accept_backend_and_writeback_fault_injection() -> Result<()> {
             KeyEvent::Char('O'),
             KeyEvent::Char('K'),
         ]);
-        let _ = ScreenEngine::new().accept_layout(
+        let _ignored = ScreenEngine::new().accept_layout(
             &edit_lay,
             &mut storage,
             &mut FaultyBackend::new(inner, step),
@@ -1994,6 +2175,14 @@ fn engine_accept_backend_and_writeback_fault_injection() -> Result<()> {
 }
 
 /// Exercises write-back storage errors and out-of-bounds layout exception recording.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_writeback_and_oob_fault_injection() -> Result<()> {
     let id1 = DataItemId::new(1);
@@ -2041,7 +2230,7 @@ fn engine_writeback_and_oob_fault_injection() -> Result<()> {
         )?],
     );
     let mut eng = ScreenEngine::new();
-    let _ = eng.display_layout(&oob_lay, &storage, &mut VirtualGridBackend::new_24x80())?;
+    let _ignored = eng.display_layout(&oob_lay, &storage, &mut VirtualGridBackend::new_24x80())?;
     assert_eq!(
         eng.last_exception(),
         Some(ScreenExceptionKind::LineOutOfBounds {
@@ -2053,8 +2242,17 @@ fn engine_writeback_and_oob_fault_injection() -> Result<()> {
 }
 
 /// Covers remaining group column-only coordinate, directive flag combinations, `UPDATE`+`INITIAL` display,
+///
 /// `DEL` sanitization, left-padding, non-zero `BLANK WHEN ZERO`, word motion boundaries, standalone `FULL`,
 /// alphanumeric `ZERO-FILL` commit, and non-alphanumeric `JUSTIFIED RIGHT` commit branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn branch_completion_edge_cases() -> Result<()> {
     let (id_alpha, id_nz) = (DataItemId::new(20), DataItemId::new(22));
@@ -2129,7 +2327,7 @@ fn branch_completion_edge_cases() -> Result<()> {
     }];
     let mut eng = ScreenEngine::new();
     let mut grid = VirtualGridBackend::new_24x80();
-    let _ = eng.display_layout(
+    let _ignored = eng.display_layout(
         &ScreenLayout::compile(ScreenDimensions::STANDARD_24X80, &disp_nodes),
         &storage,
         &mut grid,
@@ -2139,6 +2337,14 @@ fn branch_completion_edge_cases() -> Result<()> {
 }
 
 /// Covers word-motion boundaries, standalone `FULL`, alphanumeric `ZERO-FILL` commit, and alphabetic `JUSTIFIED RIGHT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn branch_completion_accept_edge_cases() -> Result<()> {
     let (id_alpha, id_grp) = (DataItemId::new(20), DataItemId::new(21));
@@ -2223,5 +2429,133 @@ fn branch_completion_accept_edge_cases() -> Result<()> {
     )?;
     assert_eq!(sum.crt_status, CrtStatusCode::NORMAL_COMPLETION);
     assert_eq!(storage.get(id_alpha), Some(&b"A000"[..]));
+    Ok(())
+}
+
+/// Covers `ScreenEngine` cursor-register decode errors and `FaultyBackend` faults during `accept_layout`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if layout setup fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn screen_engine_cursor_register_and_faulty_backend_paths() -> Result<()> {
+    let mut eng = ScreenEngine::new();
+    assert!(
+        eng.load_cursor_register(CursorFormat::FourDigitLlCc, b"12")
+            .is_err()
+    );
+
+    let empty_layout = ScreenLayout::compile(ScreenDimensions::STANDARD_24X80, &[]);
+    let mut empty_storage = MapFieldStorage::new();
+    for fail_step in 0..4 {
+        let mut grid = VirtualGridBackend::new_24x80();
+        grid.push_keys(&[KeyEvent::Mouse {
+            position: CursorPosition::HOME,
+            status: CrtStatusCode::NORMAL_COMPLETION,
+        }]);
+        let mut faulty = FaultyBackend::new(grid, fail_step);
+        if fail_step <= 2 {
+            assert!(
+                eng.accept_layout(&empty_layout, &mut empty_storage, &mut faulty)
+                    .is_err()
+            );
+        }
+    }
+
+    let id_req = DataItemId::new(40);
+    let req_nodes = vec![elem_at(
+        2,
+        2,
+        ScreenAttributeSet::new()
+            .with_flags(ScreenAttrFlags::REQUIRED.union(ScreenAttrFlags::AUTO)),
+        ScreenDataBinding::To {
+            target_id: id_req,
+            pic: ScreenFieldPic::alphanumeric(1)?,
+            explicit_size: None,
+        },
+    )?];
+    let req_layout = ScreenLayout::compile(ScreenDimensions::STANDARD_24X80, &req_nodes);
+    for fail_step in 0..25 {
+        let mut st = MapFieldStorage::new();
+        st.insert(id_req, b" ".to_vec());
+        let mut grid = VirtualGridBackend::new_24x80();
+        grid.push_keys(&[KeyEvent::Char(' '), KeyEvent::Enter, KeyEvent::Char('Z')]);
+        let mut faulty = FaultyBackend::new(grid, fail_step);
+        let res = eng.accept_layout(&req_layout, &mut st, &mut faulty);
+        if fail_step == 24 {
+            assert!(res.is_ok());
+        }
+    }
+    Ok(())
+}
+
+/// Covers corrupt initial `USING` numeric storage and non-numeric `execute_move` failure in `accept_layout`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if layout setup fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn screen_engine_corrupt_using_and_short_commit_buffer_errors() -> Result<()> {
+    let mut eng = ScreenEngine::new();
+    let id_bad_packed = DataItemId::new(41);
+    let packed_ty = HirType::PackedDecimal {
+        digits: DigitCount::try_new(3)?,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+    };
+    let packed_pic = ScreenFieldPic::try_new(3, MoveFieldDesc::standard_gnu(packed_ty), None)?;
+    let bad_using_layout = ScreenLayout::compile(
+        ScreenDimensions::STANDARD_24X80,
+        &[elem_at(
+            1,
+            1,
+            ScreenAttributeSet::new(),
+            ScreenDataBinding::Using {
+                target_id: id_bad_packed,
+                pic: packed_pic,
+                explicit_size: None,
+            },
+        )?],
+    );
+    let mut bad_st = MapFieldStorage::new();
+    bad_st.insert(id_bad_packed, vec![0xFF, 0xFF]);
+    let mut grid_ok = VirtualGridBackend::new_24x80();
+    assert!(
+        eng.accept_layout(&bad_using_layout, &mut bad_st, &mut grid_ok)
+            .is_err()
+    );
+
+    let id_idx = DataItemId::new(42);
+    let idx_pic = ScreenFieldPic::try_new(4, MoveFieldDesc::standard_gnu(HirType::Index), None)?;
+    let idx_layout = ScreenLayout::compile(
+        ScreenDimensions::STANDARD_24X80,
+        &[elem_at(
+            1,
+            1,
+            ScreenAttributeSet::new(),
+            ScreenDataBinding::To {
+                target_id: id_idx,
+                pic: idx_pic,
+                explicit_size: None,
+            },
+        )?],
+    );
+    let mut idx_st = MapFieldStorage::new();
+    idx_st.insert(id_idx, vec![0; 4]);
+    let mut grid_enter = VirtualGridBackend::new_24x80();
+    grid_enter.push_keys(&[KeyEvent::Char('X'), KeyEvent::Enter]);
+    assert!(
+        eng.accept_layout(&idx_layout, &mut idx_st, &mut grid_enter)
+            .is_err()
+    );
     Ok(())
 }

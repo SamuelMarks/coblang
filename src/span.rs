@@ -186,10 +186,52 @@ impl LineNumber {
         Self(NonZeroU32::MIN.saturating_add(zero_based))
     }
 
+    /// Constructs a 1-based [`LineNumber`] from a `u32`, clamping `0` to `1`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - One-based `u32` line index (`0` clamps to `1`).
+    #[must_use]
+    pub const fn from_one_based_u32_clamped(raw: u32) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(raw.saturating_sub(1)))
+    }
+
+    /// Constructs a 1-based [`LineNumber`] from a `usize`, clamping `0` to `1` and values above `u32::MAX` to `u32::MAX`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - One-based `usize` line index.
+    #[must_use]
+    pub const fn from_one_based_clamped(raw: usize) -> Self {
+        let capped = if raw > u32::MAX as usize {
+            u32::MAX
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Guarded by `raw <= u32::MAX as usize`."
+            )]
+            {
+                raw as u32
+            }
+        };
+        Self::from_one_based_u32_clamped(capped)
+    }
+
     /// Returns the underlying one-based `u32` line number.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+}
+
+impl core::fmt::Display for LineNumber {
+    /// Formats the one-based line number as a decimal integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0.get())
     }
 }
 
@@ -234,10 +276,52 @@ impl ColumnNumber {
         Self(NonZeroU32::MIN.saturating_add(zero_based))
     }
 
+    /// Constructs a 1-based [`ColumnNumber`] from a `u32`, clamping `0` to `1`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - One-based `u32` column index (`0` clamps to `1`).
+    #[must_use]
+    pub const fn from_one_based_u32_clamped(raw: u32) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(raw.saturating_sub(1)))
+    }
+
+    /// Constructs a 1-based [`ColumnNumber`] from a `usize`, clamping `0` to `1` and values above `u32::MAX` to `u32::MAX`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - One-based `usize` column index.
+    #[must_use]
+    pub const fn from_one_based_clamped(raw: usize) -> Self {
+        let capped = if raw > u32::MAX as usize {
+            u32::MAX
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Guarded by `raw <= u32::MAX as usize`."
+            )]
+            {
+                raw as u32
+            }
+        };
+        Self::from_one_based_u32_clamped(capped)
+    }
+
     /// Returns the underlying one-based `u32` column number.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+}
+
+impl core::fmt::Display for ColumnNumber {
+    /// Formats the one-based column number as a decimal integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0.get())
     }
 }
 

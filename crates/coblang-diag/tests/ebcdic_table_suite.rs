@@ -12,6 +12,10 @@ use coblang_diag::{
 };
 
 /// Verifies all built-in `-febcdic-table=` presets and bidirectional transcoding.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn builtin_ebcdic_presets_and_transcoding() {
     let def = EbcdicTranslationTables::default();
@@ -52,6 +56,10 @@ fn builtin_ebcdic_presets_and_transcoding() {
 }
 
 /// Verifies `.ttbl` parsing across 256-entry, 512-entry, comment, invalid-hex, and wrong-length inputs.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn parse_ttbl_all_branches() {
     // 256-entry ebcdic->ascii (0x40 -> 0x20)
@@ -60,7 +68,7 @@ fn parse_ttbl_all_branches() {
 ",
     );
     for (i, b) in DEFAULT_EBCDIC_TO_ASCII.iter().enumerate() {
-        let _ = write!(valid_256, "{b:02X} ");
+        let _ignored = write!(valid_256, "{b:02X} ");
         if i % 16 == 15 {
             valid_256.push(char::from(0x0A));
         }
@@ -72,7 +80,7 @@ fn parse_ttbl_all_branches() {
     let def = EbcdicTranslationTables::default();
     let mut valid_a2e = String::new();
     for b in def.ascii_to_ebcdic {
-        let _ = write!(valid_a2e, "{b:02x} ");
+        let _ignored = write!(valid_a2e, "{b:02x} ");
     }
     let parsed_a2e = EbcdicTranslationTables::parse_ttbl_text(&valid_a2e, "a2e.ttbl");
     assert!(parsed_a2e.is_ok_and(|t| t.ebcdic_to_ascii[0x40] == b' '));
@@ -120,6 +128,14 @@ ABC",
 }
 
 /// Verifies `internal-ebcdic` and `ebcdic-table` `.conf` keys on [`DialectConfig`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_conf_ebcdic_keys() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -142,5 +158,96 @@ fn dialect_conf_ebcdic_keys() -> Result<()> {
         cfg.apply_conf_key_value("ebcdic-table", "missing", "test.conf", 5)
             .is_err()
     );
+    Ok(())
+}
+
+/// Verifies symmetrical bijections (`IBM037`, `IBM500`, `IBM1047`, `ISO8859-1`) and round-trip parsing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if table generation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn generate_symmetrical_tables_for_all_ebcdic_pages() -> Result<()> {
+    use coblang_diag::ebcdic_table::generate_translation_table;
+
+    let out_037 = generate_translation_table("IBM037,ISO8859-1")?;
+    assert!(out_037.stderr_note.is_none());
+    assert!(
+        out_037
+            .table_text
+            .contains("As this translation is symmetrical")
+    );
+    assert_eq!(
+        EbcdicTranslationTables::parse_ttbl_text(&out_037.table_text, "037.ttbl")
+            .map(|t| t.ebcdic_to_ascii),
+        Ok(DEFAULT_EBCDIC_TO_ASCII)
+    );
+
+    let out_500 = generate_translation_table("IBM500,IBM1047")?;
+    assert!(out_500.stderr_note.is_none());
+    assert!(EbcdicTranslationTables::parse_ttbl_text(&out_500.table_text, "500_1047.ttbl").is_ok());
+    Ok(())
+}
+
+/// Verifies non-reversible, `+` forced-reversible, and invalid `--gentable` specifications.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if valid table generation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn generate_non_reversible_forced_and_invalid_tables() -> Result<()> {
+    use coblang_diag::ebcdic_table::generate_translation_table;
+
+    let non_rev = generate_translation_table("IBM500,ASCII")?;
+    assert!(
+        non_rev
+            .stderr_note
+            .as_deref()
+            .is_some_and(|n| n.contains("non-reversible conversions have been performed"))
+    );
+    assert!(
+        !non_rev
+            .table_text
+            .contains("As this translation is symmetrical")
+    );
+
+    let forced = generate_translation_table("ASCII,IBM037+")?;
+    assert!(
+        forced
+            .stderr_note
+            .as_deref()
+            .is_some_and(|n| n.contains("arbitrarily made reversible"))
+    );
+    assert!(
+        forced
+            .table_text
+            .contains("As this translation is symmetrical")
+    );
+    assert!(EbcdicTranslationTables::parse_ttbl_text(&forced.table_text, "forced.ttbl").is_ok());
+
+    for bad in [
+        "nocomma",
+        ",ASCII",
+        "ASCII,",
+        "ASCII,+",
+        "NOPE,ASCII",
+        "ASCII,NOPE",
+        "ISO8859-1,UTF-8",
+        "ASCII,UTF-8",
+        "UTF-8,ISO8859-1",
+    ] {
+        assert!(
+            generate_translation_table(bad).is_err(),
+            "expected error for {bad}"
+        );
+    }
     Ok(())
 }

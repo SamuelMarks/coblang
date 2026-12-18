@@ -10,8 +10,10 @@ use coblang_hir::{
     JustifiedSpec, NumericSignSpec, PicEditOp, Signedness, TruncationPolicy,
 };
 use coblang_syntax::ast::{
-    BlankWhenZeroMode, DecimalPointKind, JustificationMode, SignClause, SignPlacement,
-    SignSeparation, SpecialNamesParagraph, UsageKind,
+    BlankWhenZeroMode, Cobol60ClassKind, Cobol60EditKind, Cobol60ElementarySpec,
+    Cobol60PointDirection, Cobol60PointUnit, Cobol60SignPresence, Cobol60SizeUnit,
+    DecimalPointKind, JustificationMode, SignClause, SignPlacement, SignSeparation,
+    SpecialNamesParagraph, UsageKind,
 };
 
 /// Single compiled `CURRENCY SIGN IS <lit> [WITH PICTURE SYMBOL <sym>]` binding in [`PictureContext`].
@@ -117,15 +119,19 @@ impl PictureContext {
             let Ok(sign_str) = interner.resolve_original(cs.sign_literal) else {
                 continue;
             };
-            let pic_opt = match cs.picture_symbol {
-                Some(ps) => interner
-                    .resolve_original(ps)
-                    .ok()
-                    .and_then(|s| s.chars().next()),
-                None => (sign_str.chars().count() == 1)
-                    .then(|| sign_str.chars().next())
-                    .flatten(),
-            };
+            let pic_opt = cs.picture_symbol.map_or_else(
+                || {
+                    (sign_str.chars().count() == 1)
+                        .then(|| sign_str.chars().next())
+                        .flatten()
+                },
+                |ps| {
+                    interner
+                        .resolve_original(ps)
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                },
+            );
             let Some(pic_ch) = pic_opt else {
                 continue;
             };
@@ -267,7 +273,29 @@ pub fn compile_elementary_type(
     dialect: &DialectConfig,
     sink: &mut DiagnosticSink,
 ) -> HirType {
+    compile_elementary_type_with_cobol60(clauses, None, dialect, sink)
+}
+
+/// Expands, validates, and compiles [`ElementaryClauses`] plus optional pre-`PICTURE` `COBOL-60`/`61`
+/// elementary clauses (`SIZE`, `CLASS`, `POINT LOCATION`, `SIGNED`, editing) into a canonical [`HirType`].
+///
+/// # Arguments
+///
+/// * `clauses` - Bundled item clauses (`PICTURE`, `USAGE`, `SIGN`, `JUSTIFIED`, `BLANK WHEN ZERO`).
+/// * `cobol60` - Optional `COBOL-60` / `COBOL-61` elementary specification (`SIZE`, `CLASS`, `POINT`, `SIGNED`, editing).
+/// * `dialect` - Active [`DialectConfig`].
+/// * `sink` - Diagnostic sink receiving `E0006InvalidPicture` / `E0007InvalidLayout` errors.
+#[must_use]
+pub fn compile_elementary_type_with_cobol60(
+    clauses: &ElementaryClauses<'_>,
+    cobol60: Option<&Cobol60ElementarySpec>,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) -> HirType {
     let Some((pic_str, pic_span)) = clauses.raw_pic else {
+        if let Some(c60) = cobol60 {
+            return compile_cobol60_pictureless_spec(c60, clauses, dialect, sink);
+        }
         return resolve_pictureless_usage(clauses.usage, clauses.entry_span, dialect, sink);
     };
 
@@ -281,8 +309,11 @@ pub fn compile_elementary_type(
         ));
     }
 
-    let parsed = try_parse_large_vendor_picture(pic_str)
+    let mut parsed = try_parse_large_vendor_picture(pic_str)
         .unwrap_or_else(|| parse_picture_string(pic_str, pic_span, clauses.pic_ctx, dialect, sink));
+    if let Some(c60) = cobol60 {
+        cross_check_cobol61_clauses_with_picture(c60, &mut parsed, pic_span, sink);
+    }
     combine_picture_and_usage(parsed, pic_span, clauses, dialect, sink)
 }
 
@@ -330,7 +361,7 @@ fn resolve_pictureless_usage(
             width: FloatDecimalWidth::Decimal128,
         },
         UsageKind::Index => HirType::Index,
-        UsageKind::Pointer => HirType::Pointer,
+        UsageKind::Pointer | UsageKind::AsyncHandle => HirType::Pointer,
         UsageKind::ProgramPointer | UsageKind::FunctionPointer => HirType::ProgramPointer,
         UsageKind::ObjectReference(cls) => HirType::ObjectRef { class_sym: *cls },
         UsageKind::BinaryCharSigned => {
@@ -522,9 +553,13 @@ fn combine_picture_and_usage(
             char_len: parsed.display_len.max(1),
             edit_ops: parsed.ops,
         },
-        PictureFlavor::Utf8 => HirType::Utf8 {
-            byte_len: parsed.display_len.max(1),
-        },
+        PictureFlavor::Utf8 => {
+            let mc = parsed.display_len.max(1);
+            HirType::Utf8Chars {
+                max_chars: mc,
+                byte_len: mc.saturating_mul(4),
+            }
+        }
         PictureFlavor::Bit => HirType::Bit {
             bit_len: parsed.display_len.max(1),
         },
@@ -551,7 +586,12 @@ fn combine_picture_and_usage(
             )
         }
     };
-    if matches!(dialect.base_dialect, Dialect::Gnu | Dialect::Cobol2014) {
+    if dialect.base_dialect == Dialect::Gnu
+        || (dialect.base_dialect == Dialect::Cobol2014
+            && dialect
+                .driver_flags
+                .contains(coblang_diag::DriverDialectFlag::CobcFlavor))
+    {
         emit_gnu_unfinished_usage_warnings(&ty, span, sink);
     }
     ty
@@ -573,7 +613,11 @@ fn validate_picture_l_rules(
     dialect: &DialectConfig,
     sink: &mut DiagnosticSink,
 ) {
-    match dialect.feature_rules.get("picture-l").copied() {
+    match dialect
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::PictureL)
+        .copied()
+    {
         Some(
             coblang_diag::FeatureDisposition::Warning
             | coblang_diag::FeatureDisposition::Archaic
@@ -782,9 +826,13 @@ fn resolve_alphanumeric_with_usage(
             char_len: display_len.max(1),
             justified,
         },
-        Some(UsageKind::Utf8) => HirType::Utf8 {
-            byte_len: display_len.max(1),
-        },
+        Some(UsageKind::Utf8) => {
+            let mc = display_len.max(1);
+            HirType::Utf8Chars {
+                max_chars: mc,
+                byte_len: mc.saturating_mul(4),
+            }
+        }
         Some(u) if !matches!(u, UsageKind::Display) => {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0006InvalidPicture,
@@ -873,7 +921,9 @@ fn resolve_numeric_storage(
             } else {
                 TruncationPolicy::TruncateToPic
             };
-            let bin_policy = if dialect.feature_rules.get("ibmcomp")
+            let bin_policy = if dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::Ibmcomp)
                 == Some(&coblang_diag::FeatureDisposition::Ok)
             {
                 BinarySizePolicy::TwoFourEight
@@ -983,16 +1033,20 @@ pub fn parse_picture_string(
     dialect: &DialectConfig,
     sink: &mut DiagnosticSink,
 ) -> ParsedPicture {
-    let max_pic_chars = match dialect.base_dialect {
-        Dialect::Cobol60
-        | Dialect::Cobol61
-        | Dialect::Cobol61Extended
-        | Dialect::Cobol65
-        | Dialect::Cobol68
-        | Dialect::Cobol74 => 30_usize,
-        Dialect::Cobol85 => 50_usize,
-        Dialect::Cobol2002 | Dialect::Cobol2014 => 63_usize,
-        _ => 255_usize,
+    let max_pic_chars = if dialect.is_gcobol_flavor() {
+        255_usize
+    } else {
+        match dialect.base_dialect {
+            Dialect::Cobol60
+            | Dialect::Cobol61
+            | Dialect::Cobol61Extended
+            | Dialect::Cobol65
+            | Dialect::Cobol68
+            | Dialect::Cobol74 => 30_usize,
+            Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014 => 50_usize,
+            Dialect::Cobol2023 => 63_usize,
+            _ => 255_usize,
+        }
     };
     if raw.len() > max_pic_chars {
         sink.emit(Diagnostic::error(
@@ -1389,12 +1443,12 @@ impl PicScanState {
     /// # Arguments
     ///
     /// * `mask` - `PIC_*` bitmask to set.
-    fn set(&mut self, mask: u16) {
+    const fn set(&mut self, mask: u16) {
         self.flags |= mask;
     }
 
     /// Increments `frac_digits` if past decimal point, else `int_digits`.
-    fn add_digit_slot(&mut self) {
+    const fn add_digit_slot(&mut self) {
         if self.has(PIC_DEC) {
             self.frac_digits += 1;
         } else {
@@ -1618,12 +1672,11 @@ fn scan_sign_or_currency_char(
                 for &b in bytes.iter().take(bytes.len().saturating_sub(1)) {
                     st.ops.push(PicEditOp::FloatingCurrencyPrefixByte(b));
                 }
-                st.ops.push(PicEditOp::FloatingCurrency(last_ch));
             } else {
                 st.display_len += 1;
                 st.add_digit_slot();
-                st.ops.push(PicEditOp::FloatingCurrency(last_ch));
             }
+            st.ops.push(PicEditOp::FloatingCurrency(last_ch));
         } else {
             st.display_len += u32::try_from(bytes.len()).unwrap_or(1);
             for &b in bytes {
@@ -2111,8 +2164,267 @@ const fn usage_forbids_picture(u: &UsageKind) -> bool {
             | UsageKind::Pointer
             | UsageKind::ProgramPointer
             | UsageKind::FunctionPointer
+            | UsageKind::AsyncHandle
             | UsageKind::ObjectReference(_)
     )
+}
+
+/// Synthesizes a [`HirType`] from pre-`PICTURE` `COBOL-60` elementary clauses (`SIZE`, `CLASS`, `POINT LOCATION`, `SIGNED`, editing).
+///
+/// # Arguments
+///
+/// * `c60` - Parsed [`Cobol60ElementarySpec`].
+/// * `clauses` - Enclosing [`ElementaryClauses`] (`USAGE`, `SIGN`, `JUSTIFIED`, `BLANK WHEN ZERO`).
+/// * `dialect` - Active [`DialectConfig`].
+/// * `sink` - Diagnostic sink.
+#[must_use]
+fn compile_cobol60_pictureless_spec(
+    c60: &Cobol60ElementarySpec,
+    clauses: &ElementaryClauses<'_>,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) -> HirType {
+    let Some(sz) = c60.size else {
+        if clauses.usage.is_some_and(usage_forbids_picture) {
+            return resolve_pictureless_usage(clauses.usage, clauses.entry_span, dialect, sink);
+        }
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(clauses.entry_span),
+            String::from("elementary data item requires a `SIZE` clause in COBOL-60"),
+        ));
+        return HirType::Alphanumeric {
+            byte_len: 1,
+            justified: JustifiedSpec::Left,
+        };
+    };
+    if sz.count == 0 {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(sz.span),
+            String::from("`SIZE` clause must specify a positive integer count"),
+        ));
+        return HirType::Alphanumeric {
+            byte_len: 1,
+            justified: JustifiedSpec::Left,
+        };
+    }
+
+    let is_comp_usage = clauses.usage.is_some_and(|u| {
+        matches!(
+            u,
+            UsageKind::Binary
+                | UsageKind::Comp5
+                | UsageKind::PackedDecimal
+                | UsageKind::Comp6
+                | UsageKind::CompX
+                | UsageKind::CompN
+        )
+    });
+    let eff_class = c60.class.map_or_else(
+        || {
+            if c60.edit.is_some()
+                || c60.point.is_some()
+                || c60.sign == Cobol60SignPresence::Signed
+                || sz.unit == Cobol60SizeUnit::Digits
+                || is_comp_usage
+            {
+                Cobol60ClassKind::Numeric
+            } else {
+                Cobol60ClassKind::Alphanumeric
+            }
+        },
+        |(k, _)| k,
+    );
+    let synth_pic = synthesize_cobol60_picture_string(sz.count, eff_class, c60, clauses.pic_ctx);
+    let parsed = parse_picture_string(&synth_pic, sz.span, clauses.pic_ctx, dialect, sink);
+    combine_picture_and_usage(parsed, sz.span, clauses, dialect, sink)
+}
+
+/// Synthesizes an equivalent canonical `PICTURE` string from pre-`PICTURE` `COBOL-60` clauses.
+///
+/// # Arguments
+///
+/// * `count` - Positive `SIZE` count (`>= 1`).
+/// * `eff_class` - Effective [`Cobol60ClassKind`].
+/// * `c60` - Parsed [`Cobol60ElementarySpec`].
+/// * `pic_ctx` - Active [`PictureContext`] providing decimal-point and currency symbols.
+#[must_use]
+fn synthesize_cobol60_picture_string(
+    count: u32,
+    eff_class: Cobol60ClassKind,
+    c60: &Cobol60ElementarySpec,
+    pic_ctx: PictureContext,
+) -> String {
+    match eff_class {
+        Cobol60ClassKind::Alphanumeric => format!("X({count})"),
+        Cobol60ClassKind::Alphabetic => format!("A({count})"),
+        Cobol60ClassKind::Numeric => {
+            let cur = pic_ctx.currency_symbol;
+            let dec_ch = match pic_ctx.decimal_point {
+                DecimalPointKind::Period => '.',
+                DecimalPointKind::Comma => ',',
+            };
+            let frac = match c60.point {
+                Some(pt) if pt.direction == Cobol60PointDirection::Left => {
+                    if pt.unit == Cobol60PointUnit::Bits {
+                        (pt.count / 3).max(u32::from(pt.count > 0))
+                    } else {
+                        pt.count
+                    }
+                }
+                _ => 0,
+            };
+            let right_p = match c60.point {
+                Some(pt) if pt.direction == Cobol60PointDirection::Right => {
+                    if pt.unit == Cobol60PointUnit::Bits {
+                        (pt.count / 3).max(u32::from(pt.count > 0))
+                    } else {
+                        pt.count
+                    }
+                }
+                _ => 0,
+            };
+            if let Some((edit_kind, _)) = c60.edit {
+                let int_slots = count.saturating_sub(frac);
+                return match edit_kind {
+                    Cobol60EditKind::ZeroSuppress => {
+                        if frac > 0 {
+                            format!("Z({}){dec_ch}9({frac})", int_slots.max(1))
+                        } else {
+                            format!("Z({count})")
+                        }
+                    }
+                    Cobol60EditKind::CheckProtect => {
+                        if frac > 0 {
+                            format!("*({}){dec_ch}9({frac})", int_slots.max(1))
+                        } else {
+                            format!("*({count})")
+                        }
+                    }
+                    Cobol60EditKind::FloatDollarSign => {
+                        let float_cnt = int_slots.max(1).saturating_add(1);
+                        if frac > 0 {
+                            format!("{cur}({float_cnt}){dec_ch}9({frac})")
+                        } else {
+                            format!("{cur}({})", count.saturating_add(1).max(2))
+                        }
+                    }
+                    Cobol60EditKind::DollarSign => {
+                        if frac > 0 {
+                            format!("{cur}9({}){dec_ch}9({frac})", int_slots.max(1))
+                        } else {
+                            format!("{cur}9({count})")
+                        }
+                    }
+                };
+            }
+            let sign_pfx = if c60.sign == Cobol60SignPresence::Signed {
+                "S"
+            } else {
+                ""
+            };
+            if right_p > 0 {
+                format!("{sign_pfx}9({count})P({right_p})")
+            } else if frac == 0 {
+                format!("{sign_pfx}9({count})")
+            } else if frac < count {
+                format!("{sign_pfx}9({})V9({frac})", count - frac)
+            } else if frac == count {
+                format!("{sign_pfx}V9({count})")
+            } else {
+                format!("{sign_pfx}VP({})9({count})", frac - count)
+            }
+        }
+    }
+}
+
+/// Cross-checks `COBOL-61` optional `SIZE`, `CLASS`, `POINT LOCATION`, and `SIGNED` clauses against an explicit `PICTURE`.
+///
+/// # Arguments
+///
+/// * `c60` - Parsed [`Cobol60ElementarySpec`].
+/// * `parsed` - Mutable [`ParsedPicture`] compiled from the item's `PICTURE` string.
+/// * `pic_span` - Span of the `PICTURE` string.
+/// * `sink` - Diagnostic sink receiving conflict diagnostics.
+fn cross_check_cobol61_clauses_with_picture(
+    c60: &Cobol60ElementarySpec,
+    parsed: &mut ParsedPicture,
+    pic_span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    if let Some(sz) = c60.size {
+        let expected = match sz.unit {
+            Cobol60SizeUnit::Digits => parsed.digit_positions,
+            Cobol60SizeUnit::Characters => parsed.display_len,
+            Cobol60SizeUnit::Unspecified => {
+                if parsed.kind == PictureFlavor::Numeric {
+                    parsed.digit_positions
+                } else {
+                    parsed.display_len
+                }
+            }
+        };
+        if sz.count != expected {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0006InvalidPicture,
+                Some(sz.span),
+                format!(
+                    "`SIZE` clause ({}) conflicts with `PICTURE` size ({expected})",
+                    sz.count
+                ),
+            ));
+        }
+    }
+    if let Some((cls, cls_sp)) = c60.class {
+        let matches_cls = match cls {
+            Cobol60ClassKind::Alphanumeric => matches!(
+                parsed.kind,
+                PictureFlavor::Alphanumeric | PictureFlavor::AlphanumericEdited
+            ),
+            Cobol60ClassKind::Alphabetic => parsed.kind == PictureFlavor::Alphabetic,
+            Cobol60ClassKind::Numeric => matches!(
+                parsed.kind,
+                PictureFlavor::Numeric | PictureFlavor::NumericEdited
+            ),
+        };
+        if !matches_cls {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0006InvalidPicture,
+                Some(cls_sp),
+                String::from("`CLASS` clause conflicts with `PICTURE` category"),
+            ));
+        }
+    }
+    if c60.sign == Cobol60SignPresence::Signed {
+        if parsed.kind == PictureFlavor::Numeric {
+            parsed.signed = Signedness::Signed;
+        } else if parsed.kind != PictureFlavor::NumericEdited {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0006InvalidPicture,
+                c60.sign_span.or(Some(pic_span)),
+                String::from("`SIGNED` clause requires a numeric item"),
+            ));
+        }
+    }
+    if let Some(pt) = c60.point {
+        let pt_scale = match pt.direction {
+            Cobol60PointDirection::Left => i16::try_from(pt.count).unwrap_or(0),
+            Cobol60PointDirection::Right => -i16::try_from(pt.count).unwrap_or(0),
+        };
+        if parsed.scale == 0 {
+            parsed.scale = pt_scale;
+        } else if parsed.scale != pt_scale {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0006InvalidPicture,
+                Some(pt.span),
+                format!(
+                    "`POINT LOCATION` scale ({pt_scale}) conflicts with `PICTURE` scale ({})",
+                    parsed.scale
+                ),
+            ));
+        }
+    }
 }
 
 /// Unit tests for `PICTURE` parsing, `COMP-X`/`COMP-N` sizing, and clause compatibility diagnostics.
@@ -2128,7 +2440,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Creates a synthetic test [`SourceSpan`].
@@ -2364,7 +2676,8 @@ mod tests {
             "9V9V9",
         ] {
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-            let _ = parse_picture_string(bad, sp, PictureContext::default(), &gnu, &mut sink);
+            let _ignored =
+                parse_picture_string(bad, sp, PictureContext::default(), &gnu, &mut sink);
             must(sink.has_errors());
         }
         let (_, errs_39) = run_elem(
@@ -2381,7 +2694,8 @@ mod tests {
             "99PP", "VPP9", ".PP9", "99CR", "99DB", "9,9",
         ] {
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-            let _ = parse_picture_string(valid, sp, PictureContext::default(), &gnu, &mut sink);
+            let _ignored =
+                parse_picture_string(valid, sp, PictureContext::default(), &gnu, &mut sink);
             must(!sink.has_errors());
         }
         for more_bad in [
@@ -2397,7 +2711,7 @@ mod tests {
             "999999999999999999999999999999999999999999999999999",
         ] {
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-            let _ = parse_picture_string(
+            let _ignored = parse_picture_string(
                 more_bad,
                 sp,
                 PictureContext {
@@ -2471,10 +2785,10 @@ mod tests {
                 &iso,
             ),
         ] {
-            let _ = run_elem(pic, u, s, j, b, d);
+            let _ignored = run_elem(pic, u, s, j, b, d);
         }
         for pic in ["N(2)", "NB", "U(2)", "1(4)", "AB", "A(2)", "Z9", "***9.99"] {
-            let _ = run_elem(
+            let _ignored = run_elem(
                 Some(pic),
                 None,
                 None,
@@ -2510,7 +2824,7 @@ mod tests {
             UsageKind::Index,
             UsageKind::Pointer,
         ] {
-            let _ = run_elem(
+            let _ignored = run_elem(
                 Some("9(4)"),
                 Some(&u),
                 None,
@@ -2518,7 +2832,7 @@ mod tests {
                 BlankWhenZeroMode::Normal,
                 &gnu,
             );
-            let _ = run_elem(
+            let _ignored = run_elem(
                 Some("X(4)"),
                 Some(&u),
                 None,
@@ -2601,7 +2915,7 @@ mod tests {
         );
         must(e_c6.iter().any(|m| m.contains("COMP-6")));
 
-        let _ = run_elem(
+        let _ignored = run_elem(
             Some("9(4)"),
             Some(&UsageKind::Binary),
             None,
@@ -2609,7 +2923,7 @@ mod tests {
             BlankWhenZeroMode::Normal,
             &gnu,
         );
-        let _ = run_elem(
+        let _ignored = run_elem(
             Some("9(4)"),
             Some(&UsageKind::Binary),
             None,
@@ -2621,16 +2935,19 @@ mod tests {
         let sp = dummy_span();
         for pic in ["99+", "99-"] {
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-            let _ = parse_picture_string(pic, sp, PictureContext::default(), &gnu, &mut sink);
+            let _ignored =
+                parse_picture_string(pic, sp, PictureContext::default(), &gnu, &mut sink);
             must(!sink.has_errors());
         }
         for bad_pic in ["X()", "X(65534)X(5)", "99DX", "9-9", "X9P", "NX", "S9Z"] {
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-            let _ = parse_picture_string(bad_pic, sp, PictureContext::default(), &gnu, &mut sink);
+            let _ignored =
+                parse_picture_string(bad_pic, sp, PictureContext::default(), &gnu, &mut sink);
             must(sink.has_errors());
         }
         let mut sink_ins = DiagnosticSink::new(WarningPolicy::new(), 50);
-        let _ = parse_picture_string("9B0/", sp, PictureContext::default(), &gnu, &mut sink_ins);
+        let _ignored =
+            parse_picture_string("9B0/", sp, PictureContext::default(), &gnu, &mut sink_ins);
         must(!sink_ins.has_errors());
     }
 
@@ -2659,7 +2976,7 @@ mod tests {
             UsageKind::BinaryDoubleUnsigned,
             UsageKind::Display,
         ] {
-            let _ = run_elem(
+            let _ignored = run_elem(
                 None,
                 Some(&u),
                 None,
@@ -2670,7 +2987,7 @@ mod tests {
         }
         for pl in [SignPlacement::Leading, SignPlacement::Trailing] {
             for sep in [SignSeparation::Embedded, SignSeparation::SeparateCharacter] {
-                let _ = run_elem(
+                let _ignored = run_elem(
                     Some("S99"),
                     None,
                     Some(SignClause {
@@ -2694,7 +3011,7 @@ mod tests {
                 "9(1)", "S9(1)", "9(3)", "9(5)", "9(7)", "S9(7)", "9(8)", "9(10)", "9(12)",
                 "S9(12)", "9(13)", "9(15)", "9(18)", "9(25)",
             ] {
-                let _ = run_elem(
+                let _ignored = run_elem(
                     Some(pic),
                     Some(&UsageKind::Binary),
                     None,
@@ -2784,15 +3101,15 @@ mod tests {
     /// * `ctx_eight` - Eight-currency [`PictureContext`] fixture.
     fn exercise_ibmcomp_and_picture_l_unit_cases(ctx_eight: PictureContext) {
         let mut cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
-        let _ = cob23.feature_rules.insert(
-            String::from("ibmcomp"),
+        let _ignored = cob23.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::Ibmcomp,
             coblang_diag::FeatureDisposition::Ok,
         );
         for u in [
             UsageKind::BinaryDoubleSigned,
             UsageKind::BinaryDoubleUnsigned,
         ] {
-            let _ = run_elem(
+            let _ignored = run_elem(
                 None,
                 Some(&u),
                 None,
@@ -2801,7 +3118,7 @@ mod tests {
                 &cob23,
             );
         }
-        let _ = run_elem(
+        let _ignored = run_elem(
             Some("9(4)"),
             Some(&UsageKind::Binary),
             None,
@@ -2812,18 +3129,20 @@ mod tests {
 
         for pic in ["$@99", "B@99", "@@9", "9+9", "9-9", "+-9"] {
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-            let _ = parse_picture_string(pic, dummy_span(), ctx_eight, &cob23, &mut sink);
+            let _ignored = parse_picture_string(pic, dummy_span(), ctx_eight, &cob23, &mut sink);
         }
 
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         for disp in [
             coblang_diag::FeatureDisposition::Ok,
             coblang_diag::FeatureDisposition::Warning,
             coblang_diag::FeatureDisposition::Error,
         ] {
             let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-            let _ = dcfg.feature_rules.insert(String::from("picture-l"), disp);
+            let _ignored = dcfg
+                .feature_rules
+                .insert(coblang_diag::FeatureRuleKey::PictureL, disp);
             for (pic, u_opt) in [
                 ("LX(4)", None),
                 ("LX(4)", Some(&UsageKind::Display)),
@@ -2842,7 +3161,7 @@ mod tests {
                     pic_ctx: PictureContext::default(),
                     entry_span: dummy_span(),
                 };
-                let _ = compile_elementary_type(&clauses, &dcfg, &mut sink);
+                let _ignored = compile_elementary_type(&clauses, &dcfg, &mut sink);
             }
         }
         let cur_l_ctx = PictureContext {
@@ -2854,5 +3173,153 @@ mod tests {
         let mut sink_l = DiagnosticSink::new(pol, 20);
         let parsed_l = parse_picture_string("L99", dummy_span(), cur_l_ctx, &cob23, &mut sink_l);
         must(parsed_l.display_len == 3);
+    }
+
+    /// Exercises `COBOL-60`/`61` pictureless synthesis with `DECIMAL-POINT IS COMMA` and every
+    /// `SIZE`/`CLASS`/`SIGNED`/`POINT LOCATION` cross-check branch in `picture.rs`.
+    #[test]
+    fn cobol60_comma_decimal_and_cobol61_cross_check_branches() {
+        let sp = dummy_span();
+        let d61 = DialectConfig::for_dialect(Dialect::Cobol61);
+        let comma_ctx = PictureContext {
+            decimal_point: DecimalPointKind::Comma,
+            ..PictureContext::default()
+        };
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let c60_comma = Cobol60ElementarySpec {
+            size: Some(coblang_syntax::ast::Cobol60SizeClause {
+                count: 4,
+                unit: Cobol60SizeUnit::Digits,
+                span: sp,
+            }),
+            class: None,
+            point: Some(coblang_syntax::ast::Cobol60PointClause {
+                direction: Cobol60PointDirection::Left,
+                count: 2,
+                unit: Cobol60PointUnit::Places,
+                span: sp,
+            }),
+            sign: Cobol60SignPresence::Unspecified,
+            sign_span: None,
+            edit: Some((Cobol60EditKind::ZeroSuppress, sp)),
+        };
+        let comma_clauses = ElementaryClauses {
+            raw_pic: None,
+            usage: None,
+            sign_clause: None,
+            justified: JustificationMode::StandardLeft,
+            blank_zero: BlankWhenZeroMode::Normal,
+            pic_ctx: comma_ctx,
+            entry_span: sp,
+        };
+        let _ignored =
+            compile_elementary_type_with_cobol60(&comma_clauses, Some(&c60_comma), &d61, &mut sink);
+        must(!sink.has_errors());
+        verify_cobol61_cross_check_table(sp, &d61);
+    }
+
+    /// Runs a matrix of `SIZE`/`CLASS`/`SIGNED`/`POINT LOCATION` combinations against `PICTURE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `d61` - `COBOL-61` [`DialectConfig`].
+    fn verify_cobol61_cross_check_table(sp: SourceSpan, d61: &DialectConfig) {
+        for (pic, sz_unit, sz_cnt, cls, sgn, sgn_sp, pt_opt) in [
+            (
+                "99",
+                Cobol60SizeUnit::Unspecified,
+                2,
+                Some(Cobol60ClassKind::Numeric),
+                Cobol60SignPresence::Signed,
+                Some(sp),
+                None,
+            ),
+            (
+                "XX",
+                Cobol60SizeUnit::Unspecified,
+                2,
+                Some(Cobol60ClassKind::Alphanumeric),
+                Cobol60SignPresence::Signed,
+                None,
+                None,
+            ),
+            (
+                "XBX",
+                Cobol60SizeUnit::Characters,
+                3,
+                Some(Cobol60ClassKind::Alphanumeric),
+                Cobol60SignPresence::Unspecified,
+                None,
+                None,
+            ),
+            (
+                "Z9",
+                Cobol60SizeUnit::Characters,
+                2,
+                Some(Cobol60ClassKind::Numeric),
+                Cobol60SignPresence::Signed,
+                Some(sp),
+                None,
+            ),
+            (
+                "9V99",
+                Cobol60SizeUnit::Digits,
+                3,
+                Some(Cobol60ClassKind::Alphabetic),
+                Cobol60SignPresence::Unspecified,
+                None,
+                Some((Cobol60PointDirection::Left, 2)),
+            ),
+            (
+                "99",
+                Cobol60SizeUnit::Digits,
+                2,
+                Some(Cobol60ClassKind::Numeric),
+                Cobol60SignPresence::Unspecified,
+                None,
+                Some((Cobol60PointDirection::Right, 1)),
+            ),
+            (
+                "99P",
+                Cobol60SizeUnit::Digits,
+                2,
+                None,
+                Cobol60SignPresence::Unspecified,
+                None,
+                Some((Cobol60PointDirection::Right, 1)),
+            ),
+        ] {
+            let spec = Cobol60ElementarySpec {
+                size: Some(coblang_syntax::ast::Cobol60SizeClause {
+                    count: sz_cnt,
+                    unit: sz_unit,
+                    span: sp,
+                }),
+                class: cls.map(|k| (k, sp)),
+                point: pt_opt.map(
+                    |(direction, count)| coblang_syntax::ast::Cobol60PointClause {
+                        direction,
+                        count,
+                        unit: Cobol60PointUnit::Places,
+                        span: sp,
+                    },
+                ),
+                sign: sgn,
+                sign_span: sgn_sp,
+                edit: None,
+            };
+            let cl = ElementaryClauses {
+                raw_pic: Some((pic, sp)),
+                usage: None,
+                sign_clause: None,
+                justified: JustificationMode::StandardLeft,
+                blank_zero: BlankWhenZeroMode::Normal,
+                pic_ctx: PictureContext::default(),
+                entry_span: sp,
+            };
+            let mut s = DiagnosticSink::new(WarningPolicy::new(), 50);
+            let _ignored = compile_elementary_type_with_cobol60(&cl, Some(&spec), d61, &mut s);
+        }
     }
 }

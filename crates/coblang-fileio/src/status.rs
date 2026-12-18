@@ -311,6 +311,22 @@ pub const fn write_status_bytes(status: FileStatusCode, target: &mut [u8; 2]) {
     *target = *status.as_bytes();
 }
 
+/// Maps a canonical COBOL-85+ [`FileStatusCode`] into its ANS X3.23-1974 (`COBOL-74`) 2-byte code.
+///
+/// # Arguments
+///
+/// * `status` - Canonical runtime [`FileStatusCode`].
+#[must_use]
+pub fn map_cobol74_file_status(status: FileStatusCode) -> FileStatusCode {
+    match *status.as_bytes() {
+        [b'0', b'4' | b'5' | b'7'] => FileStatusKind::Success00.code(),
+        [b'1', b'4'] => FileStatusKind::AtEnd10.code(),
+        [b'3', b'5'..=b'9'] => FileStatusKind::PermanentError30.code(),
+        [b'4', d2 @ b'1'..=b'9'] => make_status_code([b'9', d2]),
+        _ => status,
+    }
+}
+
 /// Context verb category used when mapping an OS [`std::io::Error`] to a [`FileStatusKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IoErrorContext {
@@ -487,6 +503,10 @@ pub fn resolve_post_io_action(
 /// * `file_name` - Logical COBOL file connector name.
 /// * `desc` - Descriptor of the non-`0x` status condition.
 /// * `handlers` - Statement handler configuration.
+///
+/// # Errors
+///
+/// Returns `CoblangError::RuntimeFileIo` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn fallback_unhandled_io(
     file_name: &str,
     desc: StatusDescriptor,
@@ -724,7 +744,10 @@ impl ConnectorStateMachine {
     ///
     /// * `disposition` - Requested [`CloseDisposition`].
     #[must_use]
-    pub fn transition_close(&mut self, disposition: CloseDisposition) -> CloseTransitionOutcome {
+    pub const fn transition_close(
+        &mut self,
+        disposition: CloseDisposition,
+    ) -> CloseTransitionOutcome {
         let ConnectorLifecycle::Open(active_mode) = self.lifecycle else {
             return CloseTransitionOutcome::NotOpen(
                 self.record_status(FileStatusKind::NotOpenOnClose42),
@@ -827,7 +850,7 @@ impl ConnectorStateMachine {
 
     /// Validates open-mode preconditions for `WRITE` (`"48"`).
     #[must_use]
-    pub fn precheck_write(&mut self) -> PrecheckOutcome {
+    pub const fn precheck_write(&mut self) -> PrecheckOutcome {
         self.prior_read = None;
         let ConnectorLifecycle::Open(mode) = self.lifecycle else {
             self.last_status = FileStatusKind::WriteWrongOpenMode48;

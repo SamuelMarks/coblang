@@ -4,23 +4,35 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+import tempfile
+import unittest
+import unittest.mock
+from collections.abc import Mapping, Sequence
 
-FN_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\((.*)"
-)
-ITEM_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|union|type|const|static|macro_rules!)\s+([A-Za-z0-9_]+)"
-)
-INLINE_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*\{")
-EXT_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;")
-REAL_TEST_ATTR_RE = re.compile(r"#\[\s*(?:[\w:]+::)?test\b")
+
+def _ensure_scripts_dir_on_path(path_entries: list[str], scripts_dir: str) -> None:
+    """Prepends `scripts_dir` to `path_entries` when not already present.
+
+    Args:
+        path_entries: Mutable `sys.path`-style directory list.
+        scripts_dir: Directory containing `doc_coverage_audit.py`.
+    """
+    if scripts_dir not in path_entries:
+        path_entries.insert(0, scripts_dir)
+
+
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+_ensure_scripts_dir_on_path(sys.path, _SCRIPTS_DIR)
+
+import doc_coverage_audit
 
 DOC_SHIELD_RE = re.compile(
     r"!\[%? ?doc coverage\]\(https://img\.shields\.io/badge/[^)]*doc(?:%20|_)coverage-[^)]+\)",
@@ -31,96 +43,36 @@ TEST_SHIELD_RE = re.compile(
     re.IGNORECASE,
 )
 
+DEFAULT_CAND_23: tuple[str, ...] = (
+    "C:/llvm-mlir-23",
+    "C:/llvm-mlir-23-x64",
+    "C:/llvm-mlir-23-arm64",
+    "C:/Program Files/LLVM",
+    "/opt/homebrew/opt/llvm@23",
+    "/opt/homebrew/opt/llvm",
+    "/usr/local/opt/llvm@23",
+    "/usr/local/opt/llvm",
+    "/usr/lib/llvm-23",
+)
 
-def parse_fn_param_names(params_part: str) -> list[str]:
-    """Extracts non-receiver parameter names from a Rust function parameter list.
+DEFAULT_CAND_20: tuple[str, ...] = (
+    "C:/llvm-mlir-20",
+    "C:/llvm-mlir-20-x64",
+    "C:/llvm-mlir-20-arm64",
+    "C:/Program Files/LLVM",
+    "/opt/homebrew/opt/llvm@20",
+    "/usr/local/opt/llvm@20",
+    "/usr/lib/llvm-20",
+)
 
-    Args:
-        params_part: Raw text inside `fn name(...)` parentheses.
-
-    Returns:
-        Ordered list of parameter identifiers excluding `self` and `_`.
-    """
-    if not params_part:
-        return []
-    raw_params: list[str] = []
-    depth = 0
-    cur: list[str] = []
-    for ch in params_part:
-        if ch in "([<":
-            depth += 1
-        elif ch in ")]>":
-            depth -= 1
-        if ch == "," and depth == 0:
-            tok = "".join(cur).strip()
-            if tok:
-                raw_params.append(tok)
-            cur = []
-        else:
-            cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        raw_params.append(tail)
-
-    arg_names: list[str] = []
-    for rp in raw_params:
-        if rp in ("self", "&self", "&mut self", "mut self"):
-            continue
-        if ":" in rp:
-            lhs = rp.split(":", 1)[0].strip().removeprefix("mut ").strip()
-            if lhs and lhs != "_":
-                arg_names.append(lhs)
-    return arg_names
+DEFAULT_BREW_LIBS: tuple[str, ...] = ("/opt/homebrew/lib", "/usr/local/lib")
 
 
-def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]:
-    """Collects contiguous `///` or `#[doc = ...]` lines preceding `lines[index]`.
-
-    Args:
-        lines: Source file lines.
-        index: Zero-based line index of the item declaration.
-
-    Returns:
-        Tuple of `(joined_doc_text, has_test_attribute)`.
-    """
-    k = index - 1
-    doc_lines: list[str] = []
-    has_test_attr = False
-    while k >= 0:
-        stripped = lines[k].strip()
-        if stripped.startswith(("///", "#[doc")):
-            doc_lines.append(stripped)
-        elif stripped.startswith("#["):
-            if REAL_TEST_ATTR_RE.search(stripped):
-                has_test_attr = True
-        elif stripped.endswith("]"):
-            m = k - 1
-            attr_chunks = [stripped]
-            found_open = False
-            while m >= 0:
-                prev = lines[m].strip()
-                attr_chunks.append(prev)
-                if prev.startswith("#["):
-                    found_open = True
-                    break
-                if prev.startswith("///") or prev.endswith((";", "}", "{")):
-                    break
-                m -= 1
-            if not found_open:
-                break
-            joined_attr = " ".join(reversed(attr_chunks))
-            if joined_attr.startswith("#[doc"):
-                doc_lines.append(joined_attr)
-            elif REAL_TEST_ATTR_RE.search(joined_attr):
-                has_test_attr = True
-            k = m
-        else:
-            break
-        k -= 1
-    return chr(10).join(reversed(doc_lines)), has_test_attr
-
-
-def configure_llvm_mlir_env(env: dict[str, str]) -> None:
+def configure_llvm_mlir_env(
+    env: dict[str, str],
+    cand_20: Sequence[str] = DEFAULT_CAND_20,
+    cand_23: Sequence[str] = DEFAULT_CAND_23,
+) -> None:
     """Populates `MLIR_SYS_*_PREFIX`, `LLVM_SYS_*_PREFIX`, and `TABLEGEN_*_PREFIX` in `env`.
 
     Probes both Windows MSVC (`C:/llvm-mlir-*`, `C:/Program Files/LLVM`) and Unix
@@ -128,30 +80,20 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
 
     Args:
         env: Mutable environment dictionary to update in place.
+        cand_20: Candidate LLVM/MLIR 20 installation prefixes.
+        cand_23: Candidate LLVM/MLIR 23 installation prefixes.
     """
     want_ver = env.get("COBLANG_LLVM_VERSION", "").strip().lower()
-    cand_23 = (
-        "C:/llvm-mlir-23",
-        "C:/llvm-mlir-23-x64",
-        "C:/llvm-mlir-23-arm64",
-        "C:/Program Files/LLVM",
-        "/opt/homebrew/opt/llvm@23",
-        "/opt/homebrew/opt/llvm",
-        "/usr/local/opt/llvm@23",
-        "/usr/local/opt/llvm",
-        "/usr/lib/llvm-23",
-    )
-    cand_20 = (
-        "C:/llvm-mlir-20",
-        "C:/llvm-mlir-20-x64",
-        "C:/llvm-mlir-20-arm64",
-        "C:/Program Files/LLVM",
-        "/opt/homebrew/opt/llvm@20",
-        "/usr/local/opt/llvm@20",
-        "/usr/lib/llvm-20",
-    )
 
     def _has_mlir_headers(candidate: str) -> bool:
+        """Checks whether `candidate` contains `include/mlir-c/IR.h`.
+
+        Args:
+            candidate: Filesystem directory path to inspect.
+
+        Returns:
+            `True` when `candidate` is a directory shipping `include/mlir-c/IR.h`.
+        """
         p = pathlib.Path(candidate)
         return p.is_dir() and (p / "include" / "mlir-c" / "IR.h").is_file()
 
@@ -188,15 +130,19 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
                 break
 
 
-def prioritize_windows_msvc_path(env: dict[str, str]) -> None:
+def prioritize_windows_msvc_path(
+    env: dict[str, str], sep: str = os.pathsep, is_windows: bool = os.name == "nt"
+) -> None:
     """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
 
     Args:
         env: Mutable subprocess environment dictionary updated in place.
+        sep: Path separator character (`';'` on Windows).
+        is_windows: Whether Windows `PATH` ordering is active.
     """
-    if os.name != "nt":
+    if not is_windows:
         return
-    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    parts = [p for p in env.get("PATH", "").split(sep) if p]
     msvc_bins: list[str] = []
     normal_bins: list[str] = []
     coreutils_bins: list[str] = []
@@ -210,31 +156,47 @@ def prioritize_windows_msvc_path(env: dict[str, str]) -> None:
             coreutils_bins.append(entry)
         else:
             normal_bins.append(entry)
-    env["PATH"] = os.pathsep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+    env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
 
 
-def build_cargo_env() -> dict[str, str]:
+def build_cargo_env(
+    base_env: Mapping[str, str] | None = None,
+    home_dir: pathlib.Path | None = None,
+    is_windows: bool = os.name == "nt",
+    brew_libs: Sequence[str] = DEFAULT_BREW_LIBS,
+    cand_20: Sequence[str] = DEFAULT_CAND_20,
+    cand_23: Sequence[str] = DEFAULT_CAND_23,
+) -> dict[str, str]:
     """Builds a subprocess environment with auto-detected LLVM 20/23, rustup, and library paths.
+
+    Args:
+        base_env: Optional ambient environment mapping (`os.environ` when `None`).
+        home_dir: Optional user home directory (`Path.home()` when `None`).
+        is_windows: Whether Windows environment conventions apply.
+        brew_libs: Candidate Unix library directories prepended to `LIBRARY_PATH`.
+        cand_20: Candidate LLVM/MLIR 20 prefixes.
+        cand_23: Candidate LLVM/MLIR 23 prefixes.
 
     Returns:
         Environment dictionary suitable for `cargo` and `cargo-llvm-cov` invocations.
     """
-    env = dict(os.environ)
-    cargo_bin = str(pathlib.Path.home() / ".cargo" / "bin")
+    env = dict(os.environ if base_env is None else base_env)
+    resolved_home = pathlib.Path.home() if home_dir is None else home_dir
+    cargo_bin = str(resolved_home / ".cargo" / "bin")
     path_entries = [p for p in env.get("PATH", "").split(os.pathsep) if p]
     if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_entries:
         path_entries.insert(0, cargo_bin)
         env["PATH"] = os.pathsep.join(path_entries)
-    prioritize_windows_msvc_path(env)
-    rustup_default = pathlib.Path.home() / ".rustup"
+    prioritize_windows_msvc_path(env, is_windows=is_windows)
+    rustup_default = resolved_home / ".rustup"
     if not env.get("RUSTUP_HOME") and rustup_default.exists():
         env["RUSTUP_HOME"] = str(rustup_default.resolve())
 
-    configure_llvm_mlir_env(env)
+    configure_llvm_mlir_env(env, cand_20=cand_20, cand_23=cand_23)
 
-    if os.name != "nt":
+    if not is_windows:
         lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(os.pathsep) if p]
-        for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
+        for brew_lib in brew_libs:
             if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
                 lib_parts.insert(0, brew_lib)
         if lib_parts:
@@ -274,11 +236,11 @@ def count_compiler_missing_doc_warnings(root: pathlib.Path) -> int:
         "rustdoc::missing_crate_level_docs",
     }
     for raw_line in proc.stdout.splitlines():
-        raw_line = raw_line.strip()
-        if not raw_line.startswith("{"):
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
             continue
         try:
-            msg = json.loads(raw_line)
+            msg = json.loads(stripped)
         except json.JSONDecodeError:
             continue
         if msg.get("reason") != "compiler-message":
@@ -299,7 +261,7 @@ def count_compiler_missing_doc_warnings(root: pathlib.Path) -> int:
 
 
 def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
-    """Computes workspace documentation coverage across headers, items, and parameters.
+    """Computes workspace Rust and C/C++ Doxygen documentation coverage.
 
     Args:
         root: Repository root directory.
@@ -307,125 +269,15 @@ def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
     Returns:
         Tuple of `(documented_units, total_units, strict_error_messages)`.
     """
-    rs_files = sorted(
-        list(root.glob("src/**/*.rs"))
-        + list(root.glob("crates/**/*.rs"))
-        + list(root.glob("tools/**/*.rs"))
-        + list(root.glob("tests/**/*.rs"))
+    documented_units, total_units, errors = doc_coverage_audit.audit_rust_doc_coverage(
+        root
     )
-    total_units = 0
-    documented_units = 0
-    errors: list[str] = []
-
-    for path in rs_files:
-        rel = path.relative_to(root)
-        lines = path.read_text(encoding="utf-8").splitlines()
-        total_units += 1
-        if lines and lines[0].startswith("//!"):
-            documented_units += 1
-        else:
-            errors.append(f"{rel}:1: missing `//!` file/module documentation header")
-
-        i = 0
-        while i < len(lines):
-            fn_match = FN_RE.match(lines[i])
-            if fn_match:
-                fn_name = fn_match.group(1)
-                sig_lines = [lines[i]]
-                j = i
-                after_fn = lines[i].split(f"fn {fn_name}", 1)[1]
-                while "(" not in after_fn and j + 1 < len(lines):
-                    j += 1
-                    sig_lines.append(lines[j])
-                    after_fn += " " + lines[j]
-                while after_fn.count("(") > after_fn.count(")") and j + 1 < len(lines):
-                    j += 1
-                    sig_lines.append(lines[j])
-                    after_fn += " " + lines[j]
-                params_part = ""
-                if "(" in after_fn:
-                    open_pos = after_fn.index("(")
-                    depth = 0
-                    for idx_ch in range(open_pos, len(after_fn)):
-                        ch = after_fn[idx_ch]
-                        if ch == "(":
-                            depth += 1
-                        elif ch == ")":
-                            depth -= 1
-                            if depth == 0:
-                                params_part = after_fn[open_pos + 1 : idx_ch].strip()
-                                break
-
-                doc_text, has_test_attr = collect_preceding_docs(lines, i)
-                total_units += 1
-                if doc_text:
-                    documented_units += 1
-                else:
-                    errors.append(
-                        f"{rel}:{i + 1}: function `{fn_name}` is missing `///` doc comment"
-                    )
-
-                if not has_test_attr:
-                    arg_names = parse_fn_param_names(params_part)
-                    if arg_names and "# Arguments" not in doc_text:
-                        errors.append(
-                            f"{rel}:{i + 1}: function `{fn_name}` takes parameters {arg_names} but lacks `# Arguments` section"
-                        )
-                    for arg in arg_names:
-                        total_units += 1
-                        if "# Arguments" in doc_text and f"`{arg}`" in doc_text:
-                            documented_units += 1
-                        elif f"`{arg}`" not in doc_text:
-                            errors.append(
-                                f"{rel}:{i + 1}: function `{fn_name}` does not document parameter `{arg}`"
-                            )
-                i = j + 1
-                continue
-
-            ext_mod_match = EXT_MOD_RE.match(lines[i])
-            if ext_mod_match:
-                mod_name = ext_mod_match.group(1)
-                doc_text, _ = collect_preceding_docs(lines, i)
-                total_units += 1
-                if doc_text:
-                    documented_units += 1
-                else:
-                    errors.append(
-                        f"{rel}:{i + 1}: module `{mod_name}` is missing `///` doc comment"
-                    )
-                i += 1
-                continue
-
-            mod_match = INLINE_MOD_RE.match(lines[i])
-            if mod_match:
-                mod_name = mod_match.group(1)
-                doc_text, _ = collect_preceding_docs(lines, i)
-                has_inner = i + 1 < len(lines) and lines[i + 1].strip().startswith(
-                    "//!"
-                )
-                total_units += 1
-                if doc_text or has_inner:
-                    documented_units += 1
-                else:
-                    errors.append(
-                        f"{rel}:{i + 1}: inline module `{mod_name}` is missing `///` or `//!` doc comment"
-                    )
-                i += 1
-                continue
-
-            item_match = ITEM_RE.match(lines[i])
-            if item_match:
-                item_name = item_match.group(1)
-                doc_text, _ = collect_preceding_docs(lines, i)
-                total_units += 1
-                if doc_text:
-                    documented_units += 1
-                else:
-                    errors.append(
-                        f"{rel}:{i + 1}: item `{item_name}` is missing `///` doc comment"
-                    )
-            i += 1
-
+    c_doc_units, c_tot_units, c_errors = doc_coverage_audit.audit_c_cpp_doc_coverage(
+        root
+    )
+    documented_units += c_doc_units
+    total_units += c_tot_units
+    errors.extend(c_errors)
     extra_compiler_missing = count_compiler_missing_doc_warnings(root)
     if extra_compiler_missing > 0:
         total_units += extra_compiler_missing
@@ -447,6 +299,10 @@ def compute_test_coverage(
 
     Returns:
         Tuple of `(covered_points, total_points)` summed across functions, lines, and branches.
+
+    Raises:
+        RuntimeError: If `llvm-cov` coverage command exits non-zero.
+        subprocess.CalledProcessError: If `cargo metadata` exits non-zero.
     """
     if summary_json is not None and summary_json.is_file():
         report = json.loads(summary_json.read_text(encoding="utf-8"))
@@ -475,6 +331,10 @@ def compute_test_coverage(
                 "llvm-cov",
                 "--workspace",
                 "--branch",
+                "--include-build-script",
+                "--include-ffi",
+                "--ignore-filename-regex",
+                r"(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)",
                 "--json",
                 "--summary-only",
             ],
@@ -494,7 +354,7 @@ def compute_test_coverage(
     totals = report["data"][0]["totals"]
     covered = 0
     total = 0
-    for metric in ("functions", "lines", "branches"):
+    for metric in ("functions", "lines", "branches", "regions"):
         info = totals[metric]
         covered += int(info["covered"])
         total += int(info["count"])
@@ -619,6 +479,341 @@ def update_or_check_readme(
     return True
 
 
+def run_self_test() -> int:
+    """Runs branch-complete unit tests covering all shield, env, and coverage helpers.
+
+    Returns:
+        Exit status `0` when all assertions pass.
+    """
+    tc = unittest.TestCase()
+    paths: list[str] = []
+    _ensure_scripts_dir_on_path(paths, "/tmp/s")
+    _ensure_scripts_dir_on_path(paths, "/tmp/s")
+    assert paths == ["/tmp/s"]
+
+    w_env = {
+        "PATH": (
+            r"C:\Program Files\Git\usr\bin;C:\Windows\System32;"
+            r"C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+        )
+    }
+    prioritize_windows_msvc_path(w_env, sep=";", is_windows=False)
+    prioritize_windows_msvc_path(w_env, sep=";", is_windows=True)
+    assert w_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC")
+
+    assert format_percentage_and_color(0, 0) == ("100", "brightgreen")
+    assert format_percentage_and_color(10, 10) == ("100", "brightgreen")
+    assert format_percentage_and_color(96, 100) == ("96.0", "green")
+    assert format_percentage_and_color(92, 100) == ("92.0", "yellowgreen")
+    assert format_percentage_and_color(85, 100) == ("85.0", "yellow")
+    assert format_percentage_and_color(75, 100) == ("75.0", "orange")
+    assert format_percentage_and_color(50, 100) == ("50.0", "red")
+
+    doc_badge = build_shield_markdown("doc", 100, 100)
+    test_badge = build_shield_markdown("test", 95, 100)
+    assert "brightgreen" in doc_badge and "green" in test_badge
+
+    empty_up = upsert_shield_in_text("", "doc", doc_badge)
+    assert doc_badge in empty_up
+    plain_up = upsert_shield_in_text("Intro paragraph.\n", "doc", doc_badge)
+    assert plain_up.startswith("# coblang\n\n")
+    hdr_no_lf = upsert_shield_in_text("# Title", "doc", doc_badge)
+    assert doc_badge in hdr_no_lf
+    hdr_lf = upsert_shield_in_text("# Title\n\nBody\n", "doc", doc_badge)
+    with_both = upsert_shield_in_text(hdr_lf, "test", test_badge)
+    assert doc_badge in with_both and test_badge in with_both
+    # Insert `doc` ahead of existing `test`-only text, and replace existing `doc` shield:
+    only_test = f"# Title\n\n{test_badge}\n"
+    prepended_doc = upsert_shield_in_text(only_test, "doc", doc_badge)
+    assert prepended_doc.index(doc_badge) < prepended_doc.index(test_badge)
+    replaced_doc = upsert_shield_in_text(
+        prepended_doc, "doc", build_shield_markdown("doc", 80, 100)
+    )
+    assert "yellow" in replaced_doc
+
+    with tempfile.TemporaryDirectory(prefix="shields_selftest_") as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        fake_20 = tmp / "llvm20"
+        (fake_20 / "include" / "mlir-c").mkdir(parents=True)
+        (fake_20 / "include" / "mlir-c" / "IR.h").write_text(
+            "/* ir */", encoding="utf-8"
+        )
+        fake_23 = tmp / "llvm23"
+        (fake_23 / "include" / "mlir-c").mkdir(parents=True)
+        (fake_23 / "include" / "mlir-c" / "IR.h").write_text(
+            "/* ir */", encoding="utf-8"
+        )
+
+        e23: dict[str, str] = {"COBLANG_LLVM_VERSION": "23"}
+        configure_llvm_mlir_env(
+            e23, cand_20=(), cand_23=(str(tmp / "no23"), str(fake_23))
+        )
+        assert e23["MLIR_SYS_230_PREFIX"] == str(fake_23)
+
+        e23_miss: dict[str, str] = {"COBLANG_LLVM_VERSION": "23"}
+        configure_llvm_mlir_env(e23_miss, cand_20=(), cand_23=(str(tmp / "no23"),))
+        assert "MLIR_SYS_230_PREFIX" not in e23_miss
+
+        e23_preset: dict[str, str] = {"MLIR_SYS_230_PREFIX": str(fake_23)}
+        configure_llvm_mlir_env(e23_preset, cand_20=(), cand_23=())
+        assert e23_preset["TABLEGEN_230_PREFIX"] == str(fake_23)
+
+        e20: dict[str, str] = {}
+        configure_llvm_mlir_env(
+            e20, cand_20=(str(tmp / "no20"), str(fake_20)), cand_23=()
+        )
+        assert e20["MLIR_SYS_200_PREFIX"] == str(fake_20)
+
+        efallback: dict[str, str] = {}
+        configure_llvm_mlir_env(
+            efallback,
+            cand_20=(str(tmp / "no20"),),
+            cand_23=(str(tmp / "no23"), str(fake_23)),
+        )
+        assert efallback["MLIR_SYS_230_PREFIX"] == str(fake_23)
+
+        emiss_all: dict[str, str] = {}
+        configure_llvm_mlir_env(emiss_all, cand_20=(), cand_23=())
+        assert not emiss_all
+
+        e20_explicit_miss: dict[str, str] = {"COBLANG_LLVM_VERSION": "20"}
+        configure_llvm_mlir_env(e20_explicit_miss, cand_20=(), cand_23=(str(fake_23),))
+        assert "MLIR_SYS_230_PREFIX" not in e20_explicit_miss
+
+        # `build_cargo_env` across home `.cargo/bin` + `.rustup`, Windows, and Unix `brew_libs`:
+        fake_home = tmp / "home"
+        (fake_home / ".cargo" / "bin").mkdir(parents=True)
+        (fake_home / ".rustup").mkdir(parents=True)
+        brew_dir = tmp / "brew_lib"
+        brew_dir.mkdir()
+        built_unix = build_cargo_env(
+            base_env={"PATH": "/usr/bin"},
+            home_dir=fake_home,
+            is_windows=False,
+            brew_libs=(str(brew_dir), str(brew_dir)),
+            cand_20=(str(fake_20),),
+            cand_23=(),
+        )
+        assert str(fake_home / ".cargo" / "bin") in built_unix["PATH"]
+        assert "RUSTUP_HOME" in built_unix
+        assert built_unix["LIBRARY_PATH"] == str(brew_dir)
+
+        built_win = build_cargo_env(
+            base_env={"PATH": str(fake_home / ".cargo" / "bin"), "RUSTUP_HOME": "/r"},
+            home_dir=tmp / "empty_home",
+            is_windows=True,
+            brew_libs=(),
+            cand_20=(),
+            cand_23=(),
+        )
+        assert "LIBRARY_PATH" not in built_win
+        built_unix_nolib = build_cargo_env(
+            base_env={"PATH": ""},
+            home_dir=tmp / "empty_home",
+            is_windows=False,
+            brew_libs=(str(tmp / "missing_lib"),),
+            cand_20=(),
+            cand_23=(),
+        )
+        assert "LIBRARY_PATH" not in built_unix_nolib
+
+        # `count_compiler_missing_doc_warnings` & `compute_doc_coverage`:
+        clippy_lines = "\n".join(
+            [
+                "non-json-banner",
+                "{malformed",
+                json.dumps({"reason": "build-finished"}),
+                json.dumps({"reason": "compiler-message", "message": {"code": None}}),
+                json.dumps(
+                    {
+                        "reason": "compiler-message",
+                        "message": {
+                            "code": {"code": "missing_docs"},
+                            "spans": [
+                                {
+                                    "is_primary": False,
+                                    "file_name": "a.rs",
+                                    "line_start": 1,
+                                    "column_start": 1,
+                                },
+                                {
+                                    "is_primary": True,
+                                    "file_name": "a.rs",
+                                    "line_start": 2,
+                                    "column_start": 1,
+                                },
+                            ],
+                        },
+                    }
+                ),
+            ]
+        )
+        with (
+            unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["cargo"], 0, clippy_lines, ""
+                ),
+            ),
+            unittest.mock.patch.object(
+                doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])
+            ),
+            unittest.mock.patch.object(
+                doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])
+            ),
+        ):
+            doc_c, doc_t, doc_errs = compute_doc_coverage(tmp)
+            assert doc_c == 15 and doc_t == 16 and len(doc_errs) == 1
+
+        with (
+            unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["cargo"], 0, "", ""),
+            ),
+            unittest.mock.patch.object(
+                doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])
+            ),
+            unittest.mock.patch.object(
+                doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])
+            ),
+        ):
+            assert compute_doc_coverage(tmp) == (15, 15, [])
+
+        # `compute_test_coverage` from summary_json, live subprocess ok, and live subprocess failure:
+        sample_cov = {
+            "data": [
+                {
+                    "totals": {
+                        "functions": {"covered": 10, "count": 10},
+                        "lines": {"covered": 20, "count": 20},
+                        "branches": {"covered": 30, "count": 30},
+                        "regions": {"covered": 40, "count": 40},
+                    }
+                }
+            ]
+        }
+        sum_file = tmp / "summary.json"
+        sum_file.write_text(json.dumps(sample_cov), encoding="utf-8")
+        assert compute_test_coverage(tmp, sum_file) == (100, 100)
+
+        meta_json = json.dumps({"target_directory": str(tmp / "tdir")})
+        with (
+            unittest.mock.patch.object(
+                sys.modules[__name__], "build_cargo_env", return_value={}
+            ),
+            unittest.mock.patch(
+                "subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess(["cargo"], 0, meta_json, ""),
+                    subprocess.CompletedProcess(
+                        ["cargo"], 0, json.dumps(sample_cov), ""
+                    ),
+                ],
+            ),
+        ):
+            assert compute_test_coverage(tmp, None) == (100, 100)
+
+        with (
+            unittest.mock.patch.object(
+                sys.modules[__name__],
+                "build_cargo_env",
+                return_value={"CARGO_LLVM_COV_TARGET_DIR": str(tmp / "cov")},
+            ),
+            unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["cargo"], 1, "", "cov boom\n"
+                ),
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+            tc.assertRaises(RuntimeError),
+        ):
+            compute_test_coverage(tmp, None)
+
+        # `update_or_check_readme` & `main()` CLI dispatch:
+        rm = tmp / "README.md"
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert not update_or_check_readme(rm, "doc", doc_badge, check_only=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert update_or_check_readme(rm, "doc", doc_badge, check_only=False)
+            assert update_or_check_readme(rm, "doc", doc_badge, check_only=True)
+
+        with contextlib.redirect_stderr(io.StringIO()), tc.assertRaises(SystemExit):
+            main([])
+
+        other_sum = tmp / "other_sum.json"
+        other_sum.write_text(
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "totals": {
+                                "functions": {"covered": 5, "count": 10},
+                                "lines": {"covered": 5, "count": 10},
+                                "branches": {"covered": 5, "count": 10},
+                                "regions": {"covered": 5, "count": 10},
+                            }
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        saved_cwd = pathlib.Path.cwd()
+        try:
+            with (
+                unittest.mock.patch.object(
+                    sys.modules[__name__],
+                    "compute_doc_coverage",
+                    return_value=(10, 10, []),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                assert main(["--metric", "doc", "--verify-strict-100"]) == 0
+                assert main(["--metric", "doc", "--readme", str(rm)]) == 0
+                assert (
+                    main(
+                        [
+                            "--metric",
+                            "all",
+                            "--readme",
+                            str(rm),
+                            "--summary-json",
+                            str(sum_file),
+                        ]
+                    )
+                    == 0
+                )
+                assert (
+                    main(
+                        [
+                            "--metric",
+                            "test",
+                            "--readme",
+                            str(rm),
+                            "--summary-json",
+                            str(tmp / "other_sum.json"),
+                            "--check",
+                        ]
+                    )
+                    == 1
+                )
+            with (
+                unittest.mock.patch.object(
+                    sys.modules[__name__],
+                    "compute_doc_coverage",
+                    return_value=(9, 10, ["missing item doc"]),
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert main(["--metric", "doc", "--verify-strict-100"]) == 1
+        finally:
+            os.chdir(saved_cwd)
+
+    print("update-readme-shields.py: self-test passed.")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for computing coverage metrics and updating `README.md` shields.
 
@@ -632,7 +827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--metric",
         choices=("doc", "test", "all"),
-        required=True,
+        default=None,
         help="Coverage shield metric to compute and update.",
     )
     parser.add_argument(
@@ -655,14 +850,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional path to precomputed cargo llvm-cov --json --summary-only output.",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run deterministic branch-complete unit self-tests and exit.",
+    )
     args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    if args.metric is None:
+        parser.error("the following arguments are required: --metric")
 
     root = pathlib.Path(__file__).resolve().parent.parent
     os.chdir(root)
     env_copy = dict(os.environ)
     configure_llvm_mlir_env(env_copy)
     os.environ.update(env_copy)
-    readme_path = root / args.readme
+    readme_arg = pathlib.Path(args.readme)
+    readme_path = readme_arg if readme_arg.is_absolute() else root / readme_arg
 
     if args.verify_strict_100:
         doc_cov, doc_tot, errors = compute_doc_coverage(root)

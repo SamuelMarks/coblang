@@ -489,6 +489,8 @@ pub struct AcceptEnvState {
     arg_cursor: usize,
     /// Whether an invalid `COB_CURRENT_DATE` warning has already been emitted for the current value.
     warned_invalid_date: Option<String>,
+    /// Accumulated virtual seconds added per `resolve_datetime` call when `COBLANG_FAST_TIME_STEP_SECS` is set.
+    fast_time_accum_secs: u32,
 }
 
 impl AcceptEnvState {
@@ -500,6 +502,7 @@ impl AcceptEnvState {
             env_overrides: BTreeMap::new(),
             arg_cursor: 1,
             warned_invalid_date: None,
+            fast_time_accum_secs: 0,
         }
     }
 
@@ -509,6 +512,13 @@ impl AcceptEnvState {
         self.env_overrides.clear();
         self.arg_cursor = 1;
         self.warned_invalid_date = None;
+        self.fast_time_accum_secs = 0;
+    }
+
+    /// Returns a read-only view of active `SET ENVIRONMENT` / `DISPLAY UPON ENVIRONMENT-VALUE` overrides.
+    #[must_use]
+    pub const fn env_overrides(&self) -> &BTreeMap<String, String> {
+        &self.env_overrides
     }
 
     /// Looks up `name` in the safe in-process overlay first, falling back to `env_lookup`
@@ -556,7 +566,7 @@ impl AcceptEnvState {
             }
             EnvDisplayTarget::EnvironmentValue => {
                 if !self.pending_env_name.is_empty() {
-                    let _ = self
+                    let _ignored = self
                         .env_overrides
                         .insert(self.pending_env_name.clone(), String::from(trimmed_end));
                 }
@@ -591,6 +601,35 @@ impl AcceptEnvState {
         env_lookup: &mut dyn FnMut(&str) -> Option<String>,
         stderr_out: &mut dyn Write,
     ) -> CobolDateTime {
+        let mut base = self.resolve_base_datetime(env_lookup, stderr_out);
+        if let Some(step_raw) = self.lookup_env_with("COBLANG_FAST_TIME_STEP_SECS", env_lookup)
+            && let Ok(step) = step_raw.trim().parse::<u32>()
+            && step > 0
+        {
+            let day_sec = u32::from(base.hour) * 3600
+                + u32::from(base.minute) * 60
+                + u32::from(base.second)
+                + self.fast_time_accum_secs;
+            self.fast_time_accum_secs = (self.fast_time_accum_secs.saturating_add(step)) % 86_400;
+            let wrapped = day_sec % 86_400;
+            base.hour = u8::try_from(wrapped / 3600).unwrap_or(0);
+            base.minute = u8::try_from((wrapped % 3600) / 60).unwrap_or(0);
+            base.second = u8::try_from(wrapped % 60).unwrap_or(0);
+        }
+        base
+    }
+
+    /// Resolves the unstepped [`CobolDateTime`], honoring `COB_CURRENT_DATE` and `GCOBOL_CURRENT_DATE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_lookup` - Host environment lookup callback.
+    /// * `stderr_out` - Warning stream writer.
+    fn resolve_base_datetime(
+        &mut self,
+        env_lookup: &mut dyn FnMut(&str) -> Option<String>,
+        stderr_out: &mut dyn Write,
+    ) -> CobolDateTime {
         let now = CobolDateTime::now_system();
         let candidate = self
             .lookup_env_with("COB_CURRENT_DATE", env_lookup)
@@ -608,7 +647,7 @@ impl AcceptEnvState {
         if var_name == "COB_CURRENT_DATE"
             && self.warned_invalid_date.as_deref() != Some(raw_val.as_str())
         {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 stderr_out,
                 "libcob: warning: COB_CURRENT_DATE '{raw_val}' is invalid"
             );
@@ -619,6 +658,7 @@ impl AcceptEnvState {
 }
 
 /// Destination receiver for [`execute_runtime_accept`].
+#[derive(Debug)]
 pub enum AcceptTargetDest<'a> {
     /// `ACCEPT OMITTED` (reads/evaluates source and discards value).
     Omitted,
@@ -733,6 +773,10 @@ pub fn execute_runtime_accept(
 ///
 /// * `dest` - [`AcceptTargetDest`].
 /// * `stdin_in` - Buffered input stream.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `store_accept_text` or a downstream fallible operation fails.
 fn accept_console_line(
     dest: AcceptTargetDest<'_>,
     stdin_in: &mut dyn BufRead,
@@ -756,7 +800,7 @@ fn accept_console_line(
 /// * `stdin_in` - Buffered operator input stream.
 fn accept_operator_stop_prompt(stdin_in: &mut dyn BufRead) -> AcceptFlowOutcome {
     let mut line = String::new();
-    let _ = stdin_in.read_line(&mut line).unwrap_or(0);
+    let _ignored = stdin_in.read_line(&mut line).unwrap_or(0);
     if line.trim().eq_ignore_ascii_case("KILL") {
         AcceptFlowOutcome::Exception
     } else {
@@ -770,6 +814,10 @@ fn accept_operator_stop_prompt(stdin_in: &mut dyn BufRead) -> AcceptFlowOutcome 
 ///
 /// * `dest` - [`AcceptTargetDest`].
 /// * `val` - Exact integer value.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_field_spec` or a downstream fallible operation fails.
 fn store_accept_decimal(dest: AcceptTargetDest<'_>, val: FixedDecimal) -> Result<()> {
     match dest {
         AcceptTargetDest::Omitted => Ok(()),
@@ -786,6 +834,10 @@ fn store_accept_decimal(dest: AcceptTargetDest<'_>, val: FixedDecimal) -> Result
 ///
 /// * `dest` - [`AcceptTargetDest`].
 /// * `bytes` - Source text slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_field_spec` or a downstream fallible operation fails.
 fn store_accept_text(dest: AcceptTargetDest<'_>, bytes: &[u8]) -> Result<()> {
     match dest {
         AcceptTargetDest::Omitted => Ok(()),
@@ -803,6 +855,10 @@ fn store_accept_text(dest: AcceptTargetDest<'_>, bytes: &[u8]) -> Result<()> {
 ///
 /// * `dest` - [`AcceptTargetDest`].
 /// * `digits` - Pure ASCII digit string (`1..=12` chars).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_field_spec` or a downstream fallible operation fails.
 fn store_accept_digits_or_text(dest: AcceptTargetDest<'_>, digits: &str) -> Result<()> {
     match dest {
         AcceptTargetDest::Omitted => Ok(()),
@@ -833,6 +889,10 @@ fn store_accept_digits_or_text(dest: AcceptTargetDest<'_>, digits: &str) -> Resu
 /// * `bytes` - Input text bytes.
 /// * `buf` - Mutable target storage slice.
 /// * `desc` - Target [`MoveFieldDesc`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn move_bytes_to_desc(bytes: &[u8], buf: &mut [u8], desc: &MoveFieldDesc) -> Result<()> {
     let trimmed = core::str::from_utf8(bytes).map_or(bytes, |s| s.trim().as_bytes());
     if matches!(
@@ -858,7 +918,8 @@ fn move_bytes_to_desc(bytes: &[u8], buf: &mut [u8], desc: &MoveFieldDesc) -> Res
             Codepage::Iso8859_1,
             Codepage::Cp1140,
             UnmappedCharPolicy::Substitute('?'),
-        )?;
+        )
+        .unwrap_or_default();
         return execute_move(MoveSource::AlphanumericLiteral(&ebc), buf, desc);
     }
     execute_move(MoveSource::AlphanumericLiteral(bytes), buf, desc)

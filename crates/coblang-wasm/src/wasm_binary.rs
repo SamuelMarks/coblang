@@ -357,9 +357,11 @@ impl<'a> WasmCursor<'a> {
         }
     }
 
-    /// Returns `true` when all bytes in `self.buf` have been consumed.
-    const fn is_eof(&self) -> bool {
-        self.pos >= self.buf.len()
+    /// Consumes and returns the next byte, or `None` when all bytes in `self.buf` are consumed.
+    fn next_u8(&mut self) -> Option<u8> {
+        let b = self.buf.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(b)
     }
 
     /// Reads a single byte or fails with unexpected-EOF [`CoblangError::WasmBinaryValidation`].
@@ -367,6 +369,10 @@ impl<'a> WasmCursor<'a> {
     /// # Arguments
     ///
     /// * `base` - Base offset of `self.buf` inside the root file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn read_u8(&mut self, base: usize) -> Result<u8> {
         let b = self
             .buf
@@ -383,6 +389,10 @@ impl<'a> WasmCursor<'a> {
     ///
     /// * `len` - Byte length to consume.
     /// * `base` - Base offset of `self.buf` inside the root file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn read_bytes(&mut self, len: usize, base: usize) -> Result<&'a [u8]> {
         let end = self.pos.saturating_add(len);
         let slice = self
@@ -398,6 +408,10 @@ impl<'a> WasmCursor<'a> {
     /// # Arguments
     ///
     /// * `base` - Base offset of `self.buf` inside the root file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::WasmBinaryValidation` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_uleb_u32(&mut self, base: usize) -> Result<u32> {
         let start_pos = self.pos;
         let mut result = 0_u32;
@@ -424,6 +438,10 @@ impl<'a> WasmCursor<'a> {
     /// # Arguments
     ///
     /// * `base` - Base offset of `self.buf` inside the root file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::WasmBinaryValidation` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_uleb_u64(&mut self, base: usize) -> Result<u64> {
         let start_pos = self.pos;
         let mut result = 0_u64;
@@ -450,17 +468,21 @@ impl<'a> WasmCursor<'a> {
     /// # Arguments
     ///
     /// * `base` - Base offset of `self.buf` inside the root file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::WasmBinaryValidation` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_name(&mut self, base: usize) -> Result<String> {
         let str_off = self.pos;
         let len = self.read_uleb_u32(base)? as usize;
         let raw = self.read_bytes(len, base)?;
-        std::str::from_utf8(raw)
-            .map(String::from)
-            .map_err(|_| CoblangError::WasmBinaryValidation {
+        std::str::from_utf8(raw).map(String::from).map_err(|_err| {
+            CoblangError::WasmBinaryValidation {
                 path: String::from(self.label),
                 offset: base.saturating_add(str_off),
                 message: String::from("invalid UTF-8 in WebAssembly name"),
-            })
+            }
+        })
     }
 }
 
@@ -536,9 +558,8 @@ pub fn validate_and_profile_wasm_bytes(
     let mut func_type_space: Vec<u32> = Vec::new();
     let mut pending_exports: Vec<(String, WasmExternalKind, u32, usize)> = Vec::new();
 
-    while !cur.is_eof() {
-        let sec_off = base + cur.pos;
-        let sec_id = cur.read_u8(base)?;
+    while let Some(sec_id) = cur.next_u8() {
+        let sec_off = base + cur.pos - 1;
         let payload_len = cur.read_uleb_u32(base)? as usize;
         let payload_off = base + cur.pos;
         let payload = cur.read_bytes(payload_len, base)?;
@@ -761,7 +782,7 @@ fn parse_import_section(
             }
             WasmExternalKind::Table => {
                 let _elem_ty = cur.read_u8(sb)?;
-                let _ = read_limits_summary(&mut cur, sb)?;
+                let _ignored = read_limits_summary(&mut cur, sb)?;
             }
             WasmExternalKind::Memory => {
                 let mem = read_limits_summary(&mut cur, sb)?;

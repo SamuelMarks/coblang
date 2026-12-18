@@ -21,6 +21,10 @@ static ABI_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 static ABI_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Verifies `#[repr(C)]` descriptors, lifecycle functions, `RETURN-CODE`, and subprogram call depth.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lifecycle_return_code_and_subprogram_depth() {
     let _guard = ABI_STATE_LOCK.lock();
@@ -70,6 +74,14 @@ fn lifecycle_return_code_and_subprogram_depth() {
 }
 
 /// Verifies `validate_and_write_display` valid stdout, stderr, and zero-count paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn display_abi_valid_writes() -> Result<()> {
     let msg = b"HI";
@@ -148,6 +160,10 @@ fn display_abi_valid_writes() -> Result<()> {
 }
 
 /// Verifies all five null-pointer guard branches of `validate_and_write_display` and `coblang_rt_display`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn display_abi_null_guards() {
     let msg = b"HI";
@@ -253,6 +269,10 @@ fn display_abi_null_guards() {
 }
 
 /// Verifies `coblang_rt_trim` valid, empty, and null-pointer guard branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn trim_abi_valid_and_null_guards() {
     #[expect(
@@ -312,6 +332,14 @@ fn trim_abi_valid_and_null_guards() {
 }
 
 /// Verifies `build_module_search_dirs` and `coblang_rt_call_dynamic` across valid shared modules and error guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dynamic_call_abi_and_search_dirs() -> Result<()> {
     let _guard = ABI_STATE_LOCK.lock();
@@ -383,14 +411,14 @@ fn dynamic_call_abi_and_search_dirs() -> Result<()> {
             0
         );
         assert_eq!(rc_out, 23);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ignored = catch_unwind(AssertUnwindSafe(|| {
             let _guard = loaded_modules_cache().lock();
             std::panic::resume_unwind(Box::new("simulated cache poison"));
         }));
         cob_tidy();
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -414,6 +442,14 @@ impl std::io::Write for AbiFailWriter {
 }
 
 /// Verifies `read_raw_slice`, `write_raw_slice`, and `coblang_rt_move_desc`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_move_abi_coverage() -> Result<()> {
     use coblang_decimal::PackedSignPolicy;
@@ -468,6 +504,14 @@ fn part5_move_abi_coverage() -> Result<()> {
 }
 
 /// Verifies `coblang_rt_disp_*` and `flush_staged_display_to`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_display_staging_abi_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -537,6 +581,14 @@ fn part5_display_staging_abi_coverage() -> Result<()> {
 }
 
 /// Verifies `coblang_rt_dec_*` stack, store, and `cmp` C-ABI entrypoints.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_decimal_stack_abi_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -623,6 +675,14 @@ fn part5_decimal_stack_abi_coverage() -> Result<()> {
 }
 
 /// Verifies `coblang_rt_dec_div_rem` across null guards, underflow, exact, overflow, and 0-len buffers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_div_rem_abi_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -709,6 +769,14 @@ fn part5_div_rem_abi_coverage() -> Result<()> {
 }
 
 /// Verifies `coblang_rt_cmp_alpha`, `coblang_rt_class_check`, and `coblang_rt_init_*` C-ABI entrypoints.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_cmp_class_and_init_abi_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -811,6 +879,10 @@ fn part5_cmp_class_and_init_abi_coverage() -> Result<()> {
 }
 
 /// Verifies M8 `coblang_rt_cmp_alpha_ex`, `coblang_rt_class_custom`, and `coblang_rt_{get,set}_switch`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part6_m8_cmp_alpha_ex_custom_class_and_switches_abi() {
     use coblang_rt::{
@@ -889,6 +961,10 @@ fn part6_m8_cmp_alpha_ex_custom_class_and_switches_abi() {
 }
 
 /// Verifies M9 `coblang_rt_check_odo`, `coblang_rt_check_sub`, `coblang_rt_check_refmod`, and `coblang_rt_sort_table` C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_bounds_and_sort_table_abi_coverage() {
     use coblang_decimal::PackedSignPolicy;
@@ -994,6 +1070,10 @@ fn m9_bounds_and_sort_table_abi_coverage() {
 }
 
 /// Verifies M10 `coblang_rt_accept`, `coblang_rt_disp_flush_env`, and `coblang_rt_str_*` C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_and_string_abi_coverage() {
     use coblang_decimal::PackedSignPolicy;
@@ -1069,6 +1149,10 @@ fn m10_accept_and_string_abi_coverage() {
 }
 
 /// Verifies M10 `coblang_rt_unstr_begin` and `coblang_rt_unstr_push_delim` C-ABI guards and staging.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_unstring_abi_begin_and_delim_coverage() {
     use coblang_rt::{
@@ -1104,6 +1188,10 @@ fn m10_unstring_abi_begin_and_delim_coverage() {
 }
 
 /// Verifies M10 `coblang_rt_unstr_step`, `coblang_rt_unstr_finish`, and `coblang_rt_unstr_tally_delta` C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_unstring_abi_step_and_finish_coverage() {
     use coblang_decimal::PackedSignPolicy;
@@ -1208,6 +1296,10 @@ fn m10_unstring_abi_step_and_finish_coverage() {
 }
 
 /// Verifies M10 `coblang_rt_insp_*` C-ABI entrypoints across valid, null-pointer, and malformed-spec paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_inspect_abi_coverage() {
     use coblang_rt::{
@@ -1272,6 +1364,10 @@ fn m10_inspect_abi_coverage() {
 }
 
 /// Verifies all M11 heap, pattern-fill, `BASED` check, `ENTRY` lookup, and `EXTERNAL` segment C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_heap_based_entry_and_external_abi_coverage() {
     use coblang_rt::{
@@ -1366,6 +1462,10 @@ fn m11_heap_based_entry_and_external_abi_coverage() {
 
 /// Verifies Windows `FILETIME` conversion, `st_mode` synthesis, `VirtualQuery` `MBI` readability predicates,
 /// zero-filled `coblang_rt_alloc` fast path, and `libcob.h` C17/C++20 `-Wall -Wextra -Werror` cleanliness.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
     use coblang_rt::{
@@ -1438,17 +1538,21 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
 /// # Arguments
 ///
 /// * `inc_dir` - Directory containing `libcob.h`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_libcob_header_syntax_cleanliness(inc_dir: &std::path::Path) {
     let tmp_dir = std::env::temp_dir().join(format!("coblang_hdr_chk_{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp_dir);
+    let _ignored = fs::create_dir_all(&tmp_dir);
     let c_src = tmp_dir.join("hdr_c17.c");
     let c_preinc_src = tmp_dir.join("hdr_c17_preinc.c");
     let cxx_src = tmp_dir.join("hdr_cxx20.cpp");
     let snippet = "#include <libcob.h>\nint check_hdr(void) { return COB_TYPE_ALPHANUMERIC; }\n";
     let preinc_snippet = "#include <stdio.h>\n#include <setjmp.h>\n#include <libcob.h>\nint check_hdr(void) { return cob_call_with_exception_check(\"X\", 0, (void **)0); }\n";
-    let _ = fs::write(&c_src, snippet);
-    let _ = fs::write(&c_preinc_src, preinc_snippet);
-    let _ = fs::write(&cxx_src, snippet);
+    let _ignored = fs::write(&c_src, snippet);
+    let _ignored = fs::write(&c_preinc_src, preinc_snippet);
+    let _ignored = fs::write(&cxx_src, snippet);
 
     #[cfg(not(target_env = "msvc"))]
     {
@@ -1486,5 +1590,5 @@ fn verify_libcob_header_syntax_cleanliness(inc_dir: &std::path::Path) {
             .status();
         assert!(st_cl_cxx.is_ok_and(|s| s.success()));
     }
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ignored = fs::remove_dir_all(&tmp_dir);
 }

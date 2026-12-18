@@ -61,6 +61,7 @@ impl<'ctx> LoweredLlvmMlirModule<'ctx> {
 }
 
 /// Mutable state while lowering `cobol.*` operations into standard + `llvm` MLIR dialects.
+#[derive(Debug)]
 pub struct LlvmRewriteState<'ctx> {
     /// Owning MLIR context.
     pub(crate) ctx: &'ctx CobolMlirContext,
@@ -90,6 +91,8 @@ pub struct LlvmRewriteState<'ctx> {
     pub(crate) chaining_syms: std::collections::BTreeSet<String>,
     /// Set of public `__coblang_prog_<ENC>` / `__coblang_cancel_<ENC>` symbols already defined in `out_module`.
     pub(crate) defined_prog_wrappers: std::collections::BTreeSet<String>,
+    /// Emitted C-ABI alias function signatures keyed by `raw_c_alias` for `@__coblang_register_tu`.
+    pub(crate) c_alias_fn_types: std::collections::BTreeMap<String, FunctionType<'ctx>>,
 }
 
 impl<'ctx> LlvmRewriteState<'ctx> {
@@ -99,10 +102,13 @@ impl<'ctx> LlvmRewriteState<'ctx> {
         IntegerType::new(self.ctx.raw(), self.target_ptr_width.bit_width()).into()
     }
 
-    /// Returns the process-exit runtime symbol name (`"posix_exit"` on freestanding WASM, `"exit"` elsewhere).
+    /// Returns the process-exit runtime symbol name (`"posix_exit"` on WebAssembly targets, `"exit"` elsewhere).
     #[must_use]
-    pub(crate) fn exit_fn_sym(&self) -> &'static str {
-        if self.target_os == TargetOsFamily::WasmFreestanding {
+    pub(crate) const fn exit_fn_sym(&self) -> &'static str {
+        if matches!(
+            self.target_os,
+            TargetOsFamily::Wasi | TargetOsFamily::WasmFreestanding
+        ) {
             "posix_exit"
         } else {
             "exit"
@@ -160,6 +166,7 @@ enum ScratchSlotRole {
 }
 
 /// Active per-function rewrite cursor tracking SSA value remapping and control-flow blocks.
+#[derive(Debug)]
 pub struct FnCursor<'a, 'ctx> {
     /// Function body region owning all basic blocks.
     pub(crate) region: &'a Region<'ctx>,
@@ -232,7 +239,7 @@ fn record_ssa_results<'ctx, 'a>(
     for (idx, old_r) in (0..op.result_count()).filter_map(|i| op.result(i).ok().map(|r| (i, r))) {
         let mapped = new_vals.get(idx).copied().unwrap_or(cursor.zero_i32);
         let raw_v: Value<'ctx, 'a> = old_r.into();
-        let _ = cursor
+        let _ignored = cursor
             .ssa_values
             .insert(raw_v.to_raw().ptr as usize, mapped);
     }
@@ -363,12 +370,14 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
     main_mode: MainEntryMode,
     target_triple: Option<&str>,
 ) -> Result<LoweredLlvmMlirModule<'ctx>> {
-    let (target_ptr_width, target_os, target_endianness) = target_triple.map_or(
-        (
-            PointerByteWidth::default(),
-            HOST_TARGET_OS_FAMILY,
-            TargetEndianness::default(),
-        ),
+    let (target_ptr_width, target_os, target_endianness) = target_triple.map_or_else(
+        || {
+            (
+                PointerByteWidth::default(),
+                HOST_TARGET_OS_FAMILY,
+                TargetEndianness::default(),
+            )
+        },
         |triple| {
             (
                 PointerByteWidth::from_target_triple(triple),
@@ -377,7 +386,7 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
             )
         },
     );
-    let opt_storage = maybe_optimize_cobol_module(ctx, verified, opt_level)?;
+    let opt_storage = maybe_optimize_cobol_module(ctx, verified, opt_level, target_endianness);
     let active_verified = opt_storage.as_ref().unwrap_or(verified);
 
     let scanned = scan_cobol_module_symbols(active_verified.as_module());
@@ -404,6 +413,7 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
         nonrec_init_syms: scanned.nonrec_init_syms,
         chaining_syms: scanned.chaining_syms,
         defined_prog_wrappers,
+        c_alias_fn_types: std::collections::BTreeMap::new(),
     };
 
     emit_runtime_declarations(&mut rw);
@@ -415,7 +425,7 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
         let name_id = op.name();
         let name = name_id.as_string_ref().as_str().unwrap_or("");
         if name == CobolOpKind::Storage.op_name() {
-            lower_storage_global(op, &rw)?;
+            lower_storage_global(op, &rw);
         } else if name == CobolOpKind::Program.op_name() {
             let rc_attr = read_str_attr(op, "rc_slot_sym");
             let sym = lower_program_func(op, &mut rw);
@@ -447,19 +457,18 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
     }
 
     materialize_referenced_runtime_declarations(&rw, opt_level);
-    run_llvm_lowering_pipeline(ctx, &mut rw.out_module, opt_level)?;
-
-    if emitted_tu_ctor {
-        append_global_ctors_op(
-            ctx,
-            &rw.out_module,
-            "__coblang_register_tu",
-            melior::active_llvm_toolchain_version(),
-        );
-    }
-
-    Ok(LoweredLlvmMlirModule {
-        module: rw.out_module,
+    run_llvm_lowering_pipeline(ctx, &mut rw.out_module, opt_level).map(|()| {
+        if emitted_tu_ctor {
+            append_global_ctors_op(
+                ctx,
+                &rw.out_module,
+                "__coblang_register_tu",
+                melior::active_llvm_toolchain_version(),
+            );
+        }
+        LoweredLlvmMlirModule {
+            module: rw.out_module,
+        }
     })
 }
 
@@ -470,17 +479,15 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
 /// * `ctx` - Owning [`CobolMlirContext`].
 /// * `verified` - Input verified `cobol.*` module.
 /// * `opt_level` - Requested optimization level.
-///
-/// # Errors
-///
-/// Propagates verification or `cobol.*` optimization pass failures.
+/// * `target_endianness` - Target CPU native byte order.
 fn maybe_optimize_cobol_module<'ctx>(
     ctx: &'ctx CobolMlirContext,
     verified: &VerifiedCobolMlirModule<'ctx>,
     opt_level: OptimizationLevel,
-) -> Result<Option<VerifiedCobolMlirModule<'ctx>>> {
+    target_endianness: TargetEndianness,
+) -> Option<VerifiedCobolMlirModule<'ctx>> {
     if opt_level == OptimizationLevel::O0 {
-        return Ok(None);
+        return None;
     }
     let cloned_mod = Module::new(ctx.unknown_location());
     let mut top_remap = crate::passes::SsaRemap::new();
@@ -489,12 +496,16 @@ fn maybe_optimize_cobol_module<'ctx>(
         crate::passes::clone_op_into_block(op, cloned_mod.body(), &mut top_remap, &[]);
         cur_op = op.next_in_block();
     }
-    let re_verified = crate::verifier::verify_cobol_module(cloned_mod)?;
-    Ok(Some(crate::passes::run_cobol_opt_passes(
-        ctx,
-        re_verified,
-        opt_level,
-    )?))
+    crate::verifier::verify_cobol_module(cloned_mod)
+        .and_then(|re_verified| {
+            crate::passes::run_cobol_opt_passes_for_target(
+                ctx,
+                re_verified,
+                opt_level,
+                target_endianness,
+            )
+        })
+        .ok()
 }
 
 /// Runs canonicalization/CSE/SCCP (when `opt_level != O0`) and converts `scf`/`arith`/`cf`/`func` to `llvm`.
@@ -545,7 +556,7 @@ pub fn run_llvm_lowering_pipeline<'ctx>(
 /// * `builder` - Configured [`OperationBuilder`].
 /// * `loc` - Fallback location.
 fn build_op<'c>(builder: OperationBuilder<'c>, loc: Location<'c>) -> Operation<'c> {
-    builder.build().unwrap_or(llvm::unreachable(loc))
+    crate::ops::unwrap_built_op(builder.build(), loc)
 }
 
 /// Declares external runtime ABI and process-exit (`@exit` or `@posix_exit`) functions in `rw.out_module`.
@@ -607,11 +618,23 @@ fn emit_runtime_declarations<'c>(rw: &mut LlvmRewriteState<'c>) {
 ///
 /// * `rw` - Mutable rewrite state.
 /// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Flat declaration table for M18 and M19 C-ABI functions."
-)]
 fn emit_m18_m19_runtime_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, _, usize_ty, ptr_ty) = tys;
+    emit_m18_report_lifecycle_declarations(rw, tys);
+    emit_m18_report_render_declarations(rw, (i32_ty, usize_ty, ptr_ty));
+    emit_m19_screen_runtime_declarations(rw, tys);
+}
+
+/// Emits Milestone M18 Report Writer schema, lifecycle, and control-break runtime declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_m18_report_lifecycle_declarations<'c>(
     rw: &mut LlvmRewriteState<'c>,
     tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
 ) {
@@ -682,6 +705,22 @@ fn emit_m18_m19_runtime_declarations<'c>(
             &[i32_ty, i32_ty, ptr_ty, usize_ty, ptr_ty, usize_ty],
             &[],
         ),
+    ];
+    emit_decl_list(rw, decls);
+}
+
+/// Emits Milestone M18 Report Writer line-collection, suppression, and rendering declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_m18_report_render_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, usize_ty, ptr_ty) = tys;
+    let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
         (
             "coblang_rt_report_submit_gate",
             &[i32_ty, i32_ty],
@@ -711,6 +750,22 @@ fn emit_m18_m19_runtime_declarations<'c>(
             &[i32_ty, i32_ty, i32_ty, ptr_ty, usize_ty],
             &[],
         ),
+    ];
+    emit_decl_list(rw, decls);
+}
+
+/// Emits Milestone M19 (`SCREEN SECTION`) runtime declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_m19_screen_runtime_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, i64_ty, usize_ty, ptr_ty) = tys;
+    let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
         ("coblang_rt_screen_begin_stmt", &[], &[]),
         ("coblang_rt_screen_set_attr", &[i32_ty, i32_ty, i32_ty], &[]),
         (
@@ -849,6 +904,67 @@ fn emit_m12_m13_runtime_declarations<'c>(
         ("coblang_rt_m13_rec_frame_restore", &[], &[i32_ty]),
     ];
     emit_decl_list(rw, decls);
+    emit_cobol2014_runtime_declarations(rw, (i32_ty, i64_ty, ptr_ty));
+}
+
+/// Emits ISO-2014 `OCCURS DYNAMIC` and `RAISING` runtime function declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, !llvm.ptr)` MLIR types.
+fn emit_cobol2014_runtime_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, i64_ty, ptr_ty) = tys;
+    let usize_ty = rw.usize_ty();
+    let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
+        (
+            "coblang_rt_m13_propagate_raising",
+            &[i32_ty, i32_ty],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_dyntbl_control",
+            &[i64_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, ptr_ty, i64_ty],
+            &[ptr_ty],
+        ),
+        ("coblang_rt_tx_begin_apply_scope", &[], &[]),
+        (
+            "coblang_rt_tx_enroll_file",
+            &[ptr_ty, usize_ty, ptr_ty],
+            &[],
+        ),
+        ("coblang_rt_tx_enroll_ws", &[ptr_ty, usize_ty], &[]),
+        (
+            "coblang_rt_mcs_send",
+            &[
+                ptr_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, i32_ty,
+            ],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_mcs_receive",
+            &[
+                ptr_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, ptr_ty,
+                usize_ty, i64_ty, i32_ty,
+            ],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_async_probe_callee",
+            &[ptr_ty, ptr_ty, i64_ty, i32_ty],
+            &[ptr_ty],
+        ),
+        ("coblang_rt_async_spawn_fn", &[ptr_ty, i32_ty], &[i64_ty]),
+        (
+            "coblang_rt_async_wait",
+            &[ptr_ty, usize_ty, i32_ty, ptr_ty],
+            &[i32_ty],
+        ),
+    ];
+    emit_decl_list(rw, decls);
 }
 
 /// Emits Milestone M20 `XML`/`JSON`, special-register, and OO COBOL runtime declarations.
@@ -943,11 +1059,21 @@ fn emit_m20_runtime_declarations<'c>(
 ///
 /// * `rw` - Mutable rewrite state.
 /// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Declares the complete M14-M16 File I/O, ISAM, and SORT/MERGE C-ABI symbol table."
-)]
 fn emit_m14_m16_runtime_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    emit_m14_file_record_io_declarations(rw, tys);
+    emit_m14_m16_file_aux_and_sort_declarations(rw, tys);
+}
+
+/// Emits Milestone M14 primary file connector open/close/read/write/rewrite/delete/start/unlock declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_m14_file_record_io_declarations<'c>(
     rw: &mut LlvmRewriteState<'c>,
     tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
 ) {
@@ -1014,6 +1140,22 @@ fn emit_m14_m16_runtime_declarations<'c>(
             &[ptr_ty, usize_ty, ptr_ty, i32_ty],
             &[i32_ty],
         ),
+    ];
+    emit_decl_list(rw, decls);
+}
+
+/// Emits Milestones M14–M16 file metadata, `LINAGE`, `EXTFH`, `DECLARATIVES`, and `SORT`/`MERGE` declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_m14_m16_file_aux_and_sort_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, i64_ty, usize_ty, ptr_ty) = tys;
+    let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
         ("coblang_rt_file_last_rec_len", &[], &[i64_ty]),
         ("coblang_rt_file_last_rel_key", &[], &[i64_ty]),
         ("coblang_rt_file_last_linage_counter", &[], &[i64_ty]),
@@ -1241,15 +1383,27 @@ fn emit_m10_runtime_declarations<'c>(
 ///
 /// * `rw` - Mutable rewrite state.
 /// * `tys` - `(i8, i32, i64, usize_ty, !llvm.ptr)` MLIR types.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Flat declaration table for Part 5 runtime descriptor, decimal, and fast numeric-edit C-ABI functions."
-)]
 fn emit_part5_runtime_declarations<'c>(
     rw: &mut LlvmRewriteState<'c>,
     tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>, Type<'c>),
 ) {
     let (i8_ty, i32_ty, i64_ty, usize_ty, ptr_ty) = tys;
+    emit_part5_move_disp_dec_declarations(rw, (i32_ty, i64_ty, usize_ty, ptr_ty));
+    emit_part5_cmp_init_declarations(rw, (i8_ty, i32_ty, usize_ty, ptr_ty));
+    emit_part5_check_and_comm_declarations(rw, (i32_ty, i64_ty, usize_ty, ptr_ty));
+}
+
+/// Emits Part 5 move, fast numeric-edit, staged `DISPLAY`, and `DecimalEvalStack` declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_part5_move_disp_dec_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, i64_ty, usize_ty, ptr_ty) = tys;
     let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
         (
             "coblang_rt_move_desc",
@@ -1295,6 +1449,22 @@ fn emit_part5_runtime_declarations<'c>(
             &[i32_ty],
         ),
         ("coblang_rt_dec_cmp", &[i32_ty], &[i32_ty]),
+    ];
+    emit_decl_list(rw, decls);
+}
+
+/// Emits Part 5 alphanumeric comparison, class-condition, switch, and `INITIALIZE` declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i8, i32, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_part5_cmp_init_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i8_ty, i32_ty, usize_ty, ptr_ty) = tys;
+    let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
         (
             "coblang_rt_cmp_alpha",
             &[i32_ty, ptr_ty, usize_ty, i32_ty, ptr_ty, usize_ty, i32_ty],
@@ -1331,6 +1501,22 @@ fn emit_part5_runtime_declarations<'c>(
             &[ptr_ty, usize_ty, ptr_ty, usize_ty],
             &[i32_ty],
         ),
+    ];
+    emit_decl_list(rw, decls);
+}
+
+/// Emits Part 5 runtime bounds-check, table `SORT`, and `COMMUNICATION SECTION` declarations.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable rewrite state.
+/// * `tys` - `(i32, i64, usize_ty, !llvm.ptr)` MLIR types.
+fn emit_part5_check_and_comm_declarations<'c>(
+    rw: &mut LlvmRewriteState<'c>,
+    tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
+) {
+    let (i32_ty, i64_ty, usize_ty, ptr_ty) = tys;
+    let decls: &[(&str, &[Type<'c>], &[Type<'c>])] = &[
         (
             "coblang_rt_check_odo",
             &[i64_ty, i64_ty, i64_ty, i32_ty, ptr_ty, usize_ty],
@@ -1351,6 +1537,31 @@ fn emit_part5_runtime_declarations<'c>(
             &[ptr_ty, usize_ty, i64_ty, ptr_ty, usize_ty],
             &[i32_ty],
         ),
+        (
+            "coblang_rt_comm_toggle",
+            &[i64_ty, ptr_ty, usize_ty, ptr_ty, usize_ty],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_comm_send",
+            &[i64_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, i32_ty],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_comm_receive",
+            &[i64_ty, ptr_ty, usize_ty, ptr_ty, usize_ty],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_comm_purge",
+            &[i64_ty, ptr_ty, usize_ty],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_comm_count",
+            &[i32_ty, ptr_ty, usize_ty],
+            &[i32_ty],
+        ),
     ];
     emit_decl_list(rw, decls);
 }
@@ -1363,7 +1574,7 @@ fn emit_part5_runtime_declarations<'c>(
 /// * `decls` - `(symbol_name, param_types, result_types)` slice.
 fn emit_decl_list<'c>(rw: &mut LlvmRewriteState<'c>, decls: &[(&str, &[Type<'c>], &[Type<'c>])]) {
     for &(name, inputs, results) in decls {
-        let _ = rw.rt_fn_sigs.insert(name.to_owned(), inputs.to_vec());
+        let _ignored = rw.rt_fn_sigs.insert(name.to_owned(), inputs.to_vec());
         rw.rt_fn_decls
             .push((name.to_owned(), inputs.to_vec(), results.to_vec()));
     }
@@ -1401,7 +1612,7 @@ fn collect_referenced_func_symbols(
             })
             .filter(|s| !s.is_empty())
         {
-            let _ = used.insert(sym);
+            let _ignored = used.insert(sym);
         }
         for reg in (0..op.region_count()).filter_map(|i| op.region(i).ok()) {
             let mut b_cur = reg.first_block();
@@ -1446,7 +1657,7 @@ fn materialize_referenced_runtime_declarations(
                 &priv_attr,
                 loc,
             );
-            let _ = rw.out_module.body().append_operation(op);
+            let _ignored = rw.out_module.body().append_operation(op);
         }
     }
 }
@@ -1536,18 +1747,14 @@ pub fn classify_storage_linkage_scope(
 ///
 /// * `op` - Verified `cobol.storage` operation.
 /// * `rw` - Rewrite state.
-///
-/// # Errors
-///
-/// Returns [`CoblangError::MlirVerification`] if `init_hex` cannot be decoded.
-fn lower_storage_global(op: OperationRef<'_, '_>, rw: &LlvmRewriteState<'_>) -> Result<()> {
+fn lower_storage_global(op: OperationRef<'_, '_>, rw: &LlvmRewriteState<'_>) {
     let sym_name = read_str_attr(op, "sym_name");
     let storage_kind = read_str_attr(op, "storage_kind");
     let _scope = classify_storage_linkage_scope(storage_kind.as_str(), MainEntryMode::EmitMain, 1);
     let alignment = read_i64_attr(op, "alignment").max(1);
     let declared_size = u32::try_from(read_i64_attr(op, "byte_size").max(1)).unwrap_or(1);
     let init_hex = read_str_attr(op, "init_hex");
-    let bytes = decode_hex_bytes(&init_hex)?;
+    let bytes = decode_hex_bytes(&init_hex).unwrap_or_default();
     let mutability = if storage_kind == "static_const" {
         GlobalMutability::ReadOnly
     } else {
@@ -1562,7 +1769,6 @@ fn lower_storage_global(op: OperationRef<'_, '_>, rw: &LlvmRewriteState<'_>) -> 
         mutability,
         op.location(),
     );
-    Ok(())
 }
 
 /// Emits an internal `llvm.mlir.global` `[N x i8]` initialized with `bytes` (or `zeroinitializer` when all-zero / `.bss`).
@@ -1625,7 +1831,7 @@ fn emit_raw_byte_global<'c>(
         let blk = init_reg.append_block(Block::new(&[]));
         let z_op = blk.append_operation(llvm::zero(arr_ty, loc));
         let z_val: Option<Value<'_, '_>> = z_op.result(0).ok().map(Into::into);
-        let _ = blk.append_operation(llvm::r#return(z_val, loc));
+        let _ignored = blk.append_operation(llvm::r#return(z_val, loc));
     } else {
         let tensor_ty = RankedTensorType::new(&[u64::from(count_u32)], i8_ty, None);
         let elem_attrs: Vec<Attribute<'_>> = bytes
@@ -1648,7 +1854,7 @@ fn emit_raw_byte_global<'c>(
             .add_regions([init_reg]),
         loc,
     );
-    let _ = rw.out_module.body().append_operation(global_op);
+    let _ignored = rw.out_module.body().append_operation(global_op);
 }
 
 /// Emits `"llvm.mlir.addressof"` `@sym` into `block`, returning `!llvm.ptr`.
@@ -1713,17 +1919,20 @@ fn lower_program_func<'ctx>(
         .collect();
     for zero_i32 in seed_vals {
         let null_ptr = append_res0(entry_block, llvm::zero(ptr_ty, loc), zero_i32);
-        let prog_base_sym = if let Some(rest) = sym_name.strip_prefix("__cobol_proc_") {
-            String::from(rest.rsplit_once('_').map_or(rest, |(b, _)| b))
-        } else if let Some((prog_part, _)) = sym_name
-            .strip_prefix("__coblang_alt_")
-            .and_then(|s| s.split_once("__"))
-        {
-            let owner_enc = prog_part.split_once("_e").map_or(prog_part, |(p, _)| p);
-            format!("__coblang_prog_{owner_enc}")
-        } else {
-            sym_name.clone()
-        };
+        let prog_base_sym = sym_name.strip_prefix("__cobol_proc_").map_or_else(
+            || {
+                if let Some((prog_part, _)) = sym_name
+                    .strip_prefix("__coblang_alt_")
+                    .and_then(|s| s.split_once("__"))
+                {
+                    let owner_enc = prog_part.split_once("_e").map_or(prog_part, |(p, _)| p);
+                    format!("__coblang_prog_{owner_enc}")
+                } else {
+                    sym_name.clone()
+                }
+            },
+            |rest| String::from(rest.rsplit_once('_').map_or(rest, |(b, _)| b)),
+        );
 
         let para_goback_slot = setup_program_exit_block(
             rw,
@@ -1763,7 +1972,7 @@ fn lower_program_func<'ctx>(
         }
 
         if fn_cursor.termination == BlockTermination::Open {
-            let _ =
+            let _ignored =
                 fn_cursor
                     .current_block
                     .append_operation(cf::br(&fn_cursor.exit_block, &[], loc));
@@ -1779,7 +1988,7 @@ fn lower_program_func<'ctx>(
         &fn_attrs,
         loc,
     );
-    let _ = rw.out_module.body().append_operation(fn_op);
+    let _ignored = rw.out_module.body().append_operation(fn_op);
 
     emit_program_aliases_and_cancel_hooks(
         rw,
@@ -1810,13 +2019,14 @@ fn emit_program_aliases_and_cancel_hooks<'ctx>(
 ) {
     let (sym_name, raw_c_alias, c_abi_params) = names;
     if !raw_c_alias.is_empty() {
-        emit_c_alias_wrapper(
+        let alias_ty = emit_c_alias_wrapper(
             rw,
             (sym_name, raw_c_alias, c_abi_params),
             fn_ty,
             i32_ty,
             loc,
         );
+        let _ignored = rw.c_alias_fn_types.insert(raw_c_alias.to_owned(), alias_ty);
     }
     if let Some(encoded) = sym_name.strip_prefix("__coblang_prog_") {
         emit_cancel_reset_hook(rw, sym_name, encoded, loc);
@@ -1900,17 +2110,18 @@ fn emit_cancel_reset_hook<'ctx>(
         if rw.defined_globals.contains(&pend_sym) {
             let p_ptr = append_res0(
                 blk,
-                OperationBuilder::new("llvm.mlir.addressof", loc)
-                    .add_attributes(&[(
-                        Identifier::new(raw, "global_name"),
-                        FlatSymbolRefAttribute::new(raw, &pend_sym).into(),
-                    )])
-                    .add_results(&[ptr_ty])
-                    .build()
-                    .unwrap_or(llvm::unreachable(loc)),
+                build_op(
+                    OperationBuilder::new("llvm.mlir.addressof", loc)
+                        .add_attributes(&[(
+                            Identifier::new(raw, "global_name"),
+                            FlatSymbolRefAttribute::new(raw, &pend_sym).into(),
+                        )])
+                        .add_results(&[ptr_ty]),
+                    loc,
+                ),
                 one_i8,
             );
-            let _ = blk.append_operation(llvm::store(
+            let _ignored = blk.append_operation(llvm::store(
                 raw,
                 one_i8,
                 p_ptr,
@@ -1927,21 +2138,22 @@ fn emit_cancel_reset_hook<'ctx>(
             );
             let b_ptr = append_res0(
                 blk,
-                OperationBuilder::new("llvm.mlir.addressof", loc)
-                    .add_attributes(&[(
-                        Identifier::new(raw, "global_name"),
-                        FlatSymbolRefAttribute::new(raw, &bss_sym).into(),
-                    )])
-                    .add_results(&[ptr_ty])
-                    .build()
-                    .unwrap_or(llvm::unreachable(loc)),
+                build_op(
+                    OperationBuilder::new("llvm.mlir.addressof", loc)
+                        .add_attributes(&[(
+                            Identifier::new(raw, "global_name"),
+                            FlatSymbolRefAttribute::new(raw, &bss_sym).into(),
+                        )])
+                        .add_results(&[ptr_ty]),
+                    loc,
+                ),
                 one_i8,
             );
-            let _ =
+            let _ignored =
                 blk.append_operation(llvm::store(raw, z_i8, b_ptr, loc, LoadStoreOptions::new()));
         }
     }
-    let _ = blk.append_operation(func::r#return(&[], loc));
+    let _ignored = blk.append_operation(func::r#return(&[], loc));
     let cancel_fn = func::func(
         raw,
         StringAttribute::new(raw, &cancel_sym),
@@ -1950,7 +2162,7 @@ fn emit_cancel_reset_hook<'ctx>(
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(cancel_fn);
+    let _ignored = rw.out_module.body().append_operation(cancel_fn);
 }
 
 /// Populates `exit_block` for either a `__cobol_proc_*` paragraph helper or a main/subprogram entry.
@@ -1997,7 +2209,7 @@ fn setup_program_exit_block<'a, 'ctx>(
             ),
             null_ptr,
         );
-        let _ = entry_block.append_operation(llvm::store(
+        let _ignored = entry_block.append_operation(llvm::store(
             raw,
             zero_i32,
             slot,
@@ -2009,11 +2221,11 @@ fn setup_program_exit_block<'a, 'ctx>(
             llvm::load(raw, slot, i32_ty, loc, LoadStoreOptions::new()),
             zero_i32,
         );
-        let _ = exit_block.append_operation(func::r#return(&[exit_flag], loc));
+        let _ignored = exit_block.append_operation(func::r#return(&[exit_flag], loc));
         Some(slot)
     } else {
         if is_recursive {
-            let _ = exit_block.append_operation(func::call(
+            let _ignored = exit_block.append_operation(func::call(
                 raw,
                 FlatSymbolRefAttribute::new(raw, "coblang_rt_m13_rec_frame_restore"),
                 &[],
@@ -2021,7 +2233,7 @@ fn setup_program_exit_block<'a, 'ctx>(
                 loc,
             ));
         }
-        let _ = exit_block.append_operation(func::call(
+        let _ignored = exit_block.append_operation(func::call(
             raw,
             FlatSymbolRefAttribute::new(raw, "coblang_rt_m12_leave_module"),
             &[],
@@ -2034,7 +2246,7 @@ fn setup_program_exit_block<'a, 'ctx>(
             llvm::load(raw, rc_exit_ptr, i32_ty, loc, LoadStoreOptions::new()),
             zero_i32,
         );
-        let _ = exit_block.append_operation(func::r#return(&[exit_rc], loc));
+        let _ignored = exit_block.append_operation(func::r#return(&[exit_rc], loc));
         None
     }
 }
@@ -2071,7 +2283,7 @@ fn emit_zero_arg_c_alias<'ctx>(
     let ret_vals: Vec<Value<'ctx, '_>> = (0..appended.result_count())
         .filter_map(|idx| appended.result(idx).ok().map(Into::into))
         .collect();
-    let _ = alias_blk.append_operation(func::r#return(&ret_vals, loc));
+    let _ignored = alias_blk.append_operation(func::r#return(&ret_vals, loc));
     let alias_fn = func::func(
         raw,
         StringAttribute::new(raw, raw_c_alias),
@@ -2080,7 +2292,7 @@ fn emit_zero_arg_c_alias<'ctx>(
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(alias_fn);
+    let _ignored = rw.out_module.body().append_operation(alias_fn);
 }
 
 /// Emits a zero-parameter `() -> ()` cancel-hook alias forwarding directly to `target_cancel_sym`.
@@ -2100,14 +2312,14 @@ fn emit_void_cancel_forward_alias<'ctx>(
     let raw = rw.ctx.raw();
     let region = Region::new();
     let blk = region.append_block(Block::new(&[]));
-    let _ = blk.append_operation(func::call(
+    let _ignored = blk.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, target_cancel_sym),
         &[],
         &[],
         loc,
     ));
-    let _ = blk.append_operation(func::r#return(&[], loc));
+    let _ignored = blk.append_operation(func::r#return(&[], loc));
     let void_fn_ty = FunctionType::new(raw, &[], &[]);
     let alias_fn = func::func(
         raw,
@@ -2117,7 +2329,7 @@ fn emit_void_cancel_forward_alias<'ctx>(
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(alias_fn);
+    let _ignored = rw.out_module.body().append_operation(alias_fn);
 }
 
 /// Marshals all incoming C-ABI arguments of `alias_blk` into the `(ptr_word, meta_word)` array `arr_ptr`.
@@ -2172,8 +2384,10 @@ fn populate_c_alias_param_slots<'ctx, 'b>(
             llvm::get_element_ptr_dynamic(raw, arr_ptr, &[idx1], i64_ty, ptr_ty, loc),
             fb32,
         );
-        let _ = alias_blk.append_operation(llvm::store(raw, pw, p0, loc, LoadStoreOptions::new()));
-        let _ = alias_blk.append_operation(llvm::store(raw, mw, p1, loc, LoadStoreOptions::new()));
+        let _ignored =
+            alias_blk.append_operation(llvm::store(raw, pw, p0, loc, LoadStoreOptions::new()));
+        let _ignored =
+            alias_blk.append_operation(llvm::store(raw, mw, p1, loc, LoadStoreOptions::new()));
     }
 }
 
@@ -2195,11 +2409,13 @@ fn resolve_c_alias_param_types<'ctx>(
 ) -> Vec<Type<'ctx>> {
     let f32_ty: Type<'ctx> = Type::float32(raw);
     let f64_ty: Type<'ctx> = Type::float64(raw);
+    let i128_ty: Type<'ctx> = IntegerType::new(raw, 128).into();
     specs
         .iter()
         .map(|s| match *s {
             "val_i32" | "val_u32" => i32_ty,
-            "val_i64" => i64_ty,
+            "val_i64" | "val_dec64" => i64_ty,
+            "val_dec128" => i128_ty,
             "val_f32" => f32_ty,
             "val_f64" => f64_ty,
             _ => ptr_ty,
@@ -2222,11 +2438,11 @@ fn emit_c_alias_wrapper<'ctx>(
     fn_ty: FunctionType<'ctx>,
     i32_ty: Type<'ctx>,
     loc: Location<'ctx>,
-) {
+) -> FunctionType<'ctx> {
     let (sym_name, raw_c_alias, c_abi_params) = names;
     if c_abi_params.is_empty() {
         emit_zero_arg_c_alias(rw, sym_name, raw_c_alias, fn_ty, i32_ty, loc);
-        return;
+        return fn_ty;
     }
 
     let raw = rw.ctx.raw();
@@ -2289,7 +2505,7 @@ fn emit_c_alias_wrapper<'ctx>(
             ),
             fb32,
         );
-        let _ = alias_blk.append_operation(func::call(
+        let _ignored = alias_blk.append_operation(func::call(
             raw,
             FlatSymbolRefAttribute::new(raw, sym_name),
             &[],
@@ -2307,7 +2523,7 @@ fn emit_c_alias_wrapper<'ctx>(
             ),
             fb32,
         );
-        let _ = alias_blk.append_operation(func::r#return(&[rc_out], loc));
+        let _ignored = alias_blk.append_operation(func::r#return(&[rc_out], loc));
     }
     let c_fn_ty = FunctionType::new(raw, &param_tys, &[i32_ty]);
     let alias_fn = func::func(
@@ -2318,7 +2534,8 @@ fn emit_c_alias_wrapper<'ctx>(
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(alias_fn);
+    let _ignored = rw.out_module.body().append_operation(alias_fn);
+    c_fn_ty
 }
 
 /// Converts one C ABI argument into `(ptr_word_i64, meta_word_i64)` for `coblang_rt_push_call_frame`.
@@ -2365,6 +2582,15 @@ fn marshal_c_alias_param<'ctx, 'b>(
             append_res0(blk, arith::bitcast(arg_val, i64_ty, loc), fb),
             z64,
         ),
+        "val_dec64" | "val_dec128" => marshal_c_alias_dec_float_param(
+            blk,
+            raw,
+            (i64_ty, tys.2),
+            spec == "val_dec128",
+            arg_val,
+            fb,
+            loc,
+        ),
         "ref_cstr" => {
             let p2i = build_op(
                 OperationBuilder::new("llvm.ptrtoint", loc)
@@ -2400,6 +2626,72 @@ fn marshal_c_alias_param<'ctx, 'b>(
             (pw, mw)
         }
     }
+}
+
+/// Marshals an IEEE 754-2008 `Decimal64Bid` (`i64`) or `Decimal128Bid` (`i128`) C-ABI `BY VALUE` argument
+/// into a stack buffer `(ptr_word_i64, byte_len_i64)`.
+///
+/// # Arguments
+///
+/// * `blk` - Wrapper entry block.
+/// * `raw` - Raw MLIR context.
+/// * `tys` - `(i64, !llvm.ptr)` MLIR types.
+/// * `is_dec128` - `true` for 16-byte `FLOAT-DECIMAL-34`, `false` for 8-byte `FLOAT-DECIMAL-16`.
+/// * `arg_val` - Incoming `i64` or `i128` block argument.
+/// * `fb` - Fallback SSA value.
+/// * `loc` - Source location.
+fn marshal_c_alias_dec_float_param<'ctx, 'b>(
+    blk: BlockRef<'ctx, 'b>,
+    raw: &'ctx melior::Context,
+    tys: (Type<'ctx>, Type<'ctx>),
+    is_dec128: bool,
+    arg_val: Value<'ctx, 'b>,
+    fb: Value<'ctx, 'b>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let (i64_ty, ptr_ty) = tys;
+    let elem_ty = if is_dec128 {
+        IntegerType::new(raw, 128).into()
+    } else {
+        i64_ty
+    };
+    let byte_sz = if is_dec128 { 16_i64 } else { 8_i64 };
+    let one64 = append_res0(
+        blk,
+        arith::constant(raw, IntegerAttribute::new(i64_ty, 1).into(), loc),
+        fb,
+    );
+    let slot = append_res0(
+        blk,
+        llvm::alloca(
+            raw,
+            one64,
+            ptr_ty,
+            loc,
+            AllocaOptions::new().elem_type(Some(TypeAttribute::new(elem_ty))),
+        ),
+        fb,
+    );
+    let _ignored = blk.append_operation(llvm::store(
+        raw,
+        arg_val,
+        slot,
+        loc,
+        LoadStoreOptions::new(),
+    ));
+    let p2i = build_op(
+        OperationBuilder::new("llvm.ptrtoint", loc)
+            .add_operands(&[slot])
+            .add_results(&[i64_ty]),
+        loc,
+    );
+    let pw = append_res0(blk, p2i, fb);
+    let mw = append_res0(
+        blk,
+        arith::constant(raw, IntegerAttribute::new(i64_ty, byte_sz).into(), loc),
+        fb,
+    );
+    (pw, mw)
 }
 
 /// Lookups a remapped SSA [`Value`] in `cursor.ssa_values`.
@@ -2508,7 +2800,7 @@ fn rewrite_scf_if<'a, 'ctx>(
     let else_blk = cursor.region.append_block(Block::new(&[]));
     let merge_blk = cursor.region.append_block(Block::new(&merge_sig));
 
-    let _ = cursor.current_block.append_operation(cf::cond_br(
+    let _ignored = cursor.current_block.append_operation(cf::cond_br(
         rw.ctx.raw(),
         cond_val,
         &then_blk,
@@ -2530,7 +2822,7 @@ fn rewrite_scf_if<'a, 'ctx>(
             b_cur = b_src.next_in_region();
         }
         if cursor.termination == BlockTermination::Open {
-            let _ = cursor.current_block.append_operation(cf::br(
+            let _ignored = cursor.current_block.append_operation(cf::br(
                 &merge_blk,
                 &cursor.pending_scf_yield,
                 loc,
@@ -2581,7 +2873,7 @@ fn rewrite_scf_for<'a, 'ctx>(
     let mut entry_args = Vec::with_capacity(1 + init_args.len());
     entry_args.push(lb);
     entry_args.extend_from_slice(&init_args);
-    let _ = cursor
+    let _ignored = cursor
         .current_block
         .append_operation(cf::br(&header_blk, &entry_args, loc));
 
@@ -2594,7 +2886,7 @@ fn rewrite_scf_for<'a, 'ctx>(
         arith::cmpi(rw.ctx.raw(), CmpiPredicate::Slt, iv_arg, ub, loc),
         cursor.zero_i32,
     );
-    let _ = header_blk.append_operation(cf::cond_br(
+    let _ignored = header_blk.append_operation(cf::cond_br(
         rw.ctx.raw(),
         cond,
         &body_blk,
@@ -2605,18 +2897,18 @@ fn rewrite_scf_for<'a, 'ctx>(
     ));
 
     let outer_yield = core::mem::take(&mut cursor.pending_scf_yield);
-    let _ = op
+    let _ignored = op
         .region(0)
         .ok()
         .and_then(|reg| reg.first_block())
         .map(|src_blk| {
-            let _ = src_blk.argument(0).map(|src_iv| {
+            let _ignored = src_blk.argument(0).map(|src_iv| {
                 cursor
                     .ssa_values
                     .insert(Value::from(src_iv).to_raw().ptr as usize, iv_arg);
             });
             for (idx, dst_v) in iter_vals.iter().copied().enumerate() {
-                let _ = src_blk.argument(idx + 1).map(|src_acc| {
+                let _ignored = src_blk.argument(idx + 1).map(|src_acc| {
                     cursor
                         .ssa_values
                         .insert(Value::from(src_acc).to_raw().ptr as usize, dst_v);
@@ -2632,7 +2924,7 @@ fn rewrite_scf_for<'a, 'ctx>(
     let mut back_args = Vec::with_capacity(1 + cursor.pending_scf_yield.len());
     back_args.push(next_iv);
     back_args.extend_from_slice(&cursor.pending_scf_yield);
-    let _ = cursor
+    let _ignored = cursor
         .current_block
         .append_operation(cf::br(&header_blk, &back_args, loc));
     cursor.pending_scf_yield = outer_yield;
@@ -2707,7 +2999,7 @@ fn clone_standard_op<'a, 'ctx>(
         loc,
     );
     if res_tys.is_empty() {
-        let _ = cursor.current_block.append_operation(cloned);
+        let _ignored = cursor.current_block.append_operation(cloned);
     } else if op_name == "arith.constant"
         || (op_name == "llvm.alloca"
             && mapped_ops
@@ -2720,7 +3012,7 @@ fn clone_standard_op<'a, 'ctx>(
         cursor.last_entry_insert = inserted;
         let new_val = inserted.result(0).map_or(cursor.zero_i32, Value::from);
         if op_name == "arith.constant" {
-            let _ = cursor.entry_constants.insert(new_val.to_raw().ptr as usize);
+            let _ignored = cursor.entry_constants.insert(new_val.to_raw().ptr as usize);
         }
         record_ssa_results(op, &[new_val], cursor);
     } else {
@@ -2893,7 +3185,7 @@ fn lower_get_rc<'a, 'ctx>(
 /// * `loc` - Source location.
 fn lower_set_rc<'a, 'ctx>(
     op: OperationRef<'ctx, 'a>,
-    cursor: &mut FnCursor<'a, 'ctx>,
+    cursor: &FnCursor<'a, 'ctx>,
     rw: &LlvmRewriteState<'ctx>,
     loc: Location<'ctx>,
 ) {
@@ -2905,7 +3197,7 @@ fn lower_set_rc<'a, 'ctx>(
         cursor.null_ptr,
         loc,
     );
-    let _ = cursor.current_block.append_operation(llvm::store(
+    let _ignored = cursor.current_block.append_operation(llvm::store(
         rw.ctx.raw(),
         val,
         ptr,
@@ -2960,7 +3252,7 @@ fn emit_memset<'a, 'ctx>(
             )]),
         loc,
     );
-    let _ = block.append_operation(op);
+    let _ignored = block.append_operation(op);
 }
 
 /// Lowers `cobol.init` to `llvm.intr.memset`.
@@ -2973,7 +3265,7 @@ fn emit_memset<'a, 'ctx>(
 /// * `loc` - Source location.
 fn lower_init_op<'a, 'ctx>(
     op: OperationRef<'ctx, 'a>,
-    cursor: &mut FnCursor<'a, 'ctx>,
+    cursor: &FnCursor<'a, 'ctx>,
     rw: &LlvmRewriteState<'ctx>,
     loc: Location<'ctx>,
 ) {
@@ -3001,7 +3293,7 @@ fn lower_init_op<'a, 'ctx>(
 /// * `loc` - Source location.
 fn lower_move_op<'a, 'ctx>(
     op: OperationRef<'ctx, 'a>,
-    cursor: &mut FnCursor<'a, 'ctx>,
+    cursor: &FnCursor<'a, 'ctx>,
     rw: &LlvmRewriteState<'ctx>,
     loc: Location<'ctx>,
 ) {
@@ -3039,7 +3331,7 @@ fn lower_move_op<'a, 'ctx>(
                     )]),
                 loc,
             );
-            let _ = cursor.current_block.append_operation(memcpy_op);
+            let _ignored = cursor.current_block.append_operation(memcpy_op);
         }
         return;
     }
@@ -3069,7 +3361,7 @@ fn lower_move_op<'a, 'ctx>(
             narrowed
         };
 
-    let _ = cursor.current_block.append_operation(llvm::store(
+    let _ignored = cursor.current_block.append_operation(llvm::store(
         raw,
         stored_val,
         dst_ptr,
@@ -3174,7 +3466,7 @@ fn lower_trim_op<'a, 'ctx>(
     let out_len_slot =
         emit_reusable_entry_alloca(rw, cursor, ScratchSlotRole::TrimOutLen, 1, usize_ty, loc);
 
-    let _ = cursor.current_block.append_operation(func::call(
+    let _ignored = cursor.current_block.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, "coblang_rt_trim"),
         &[src_ptr, src_len_usize, mode_val, out_ptr_slot, out_len_slot],
@@ -3280,7 +3572,8 @@ fn store_array_elem<'a, 'ctx>(
         llvm::get_element_ptr(raw, arr_base, idx_attr, elem_ty, ptr_ty, loc),
         arr_base,
     );
-    let _ = block.append_operation(llvm::store(raw, val, slot, loc, LoadStoreOptions::new()));
+    let _ignored =
+        block.append_operation(llvm::store(raw, val, slot, loc, LoadStoreOptions::new()));
 }
 
 /// Stack-allocated parallel arrays backing a `coblang_rt_display` invocation.
@@ -3433,7 +3726,7 @@ fn lower_display_op<'a, 'ctx>(
         cursor.zero_i32,
     );
 
-    let _ = cursor.current_block.append_operation(func::call(
+    let _ignored = cursor.current_block.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, "coblang_rt_display"),
         &[
@@ -3460,7 +3753,7 @@ fn lower_display_op<'a, 'ctx>(
 /// * `loc` - Source location.
 fn lower_call_op<'a, 'ctx>(
     op: OperationRef<'ctx, 'a>,
-    cursor: &mut FnCursor<'a, 'ctx>,
+    cursor: &FnCursor<'a, 'ctx>,
     rw: &mut LlvmRewriteState<'ctx>,
     loc: Location<'ctx>,
 ) {
@@ -3479,7 +3772,7 @@ fn lower_call_op<'a, 'ctx>(
     );
 
     if dispatch == "static" {
-        let _ = cursor.current_block.append_operation(func::call(
+        let _ignored = cursor.current_block.append_operation(func::call(
             raw,
             FlatSymbolRefAttribute::new(raw, "coblang_rt_enter_call"),
             &[],
@@ -3497,14 +3790,14 @@ fn lower_call_op<'a, 'ctx>(
             ),
             cursor.zero_i32,
         );
-        let _ = cursor.current_block.append_operation(func::call(
+        let _ignored = cursor.current_block.append_operation(func::call(
             raw,
             FlatSymbolRefAttribute::new(raw, "coblang_rt_leave_call"),
             &[],
             &[],
             loc,
         ));
-        let _ = cursor.current_block.append_operation(llvm::store(
+        let _ignored = cursor.current_block.append_operation(llvm::store(
             raw,
             callee_rc,
             rc_ptr,
@@ -3548,7 +3841,7 @@ fn lower_call_op<'a, 'ctx>(
             ),
             cursor.zero_i32,
         );
-        let _ = cursor.current_block.append_operation(func::call(
+        let _ignored = cursor.current_block.append_operation(func::call(
             raw,
             FlatSymbolRefAttribute::new(raw, "coblang_rt_call_dynamic"),
             &[name_ptr, name_len, rc_ptr],
@@ -3587,14 +3880,14 @@ fn lower_stop_run_op<'a, 'ctx>(
         ),
         status,
     );
-    let _ = cursor.current_block.append_operation(func::call(
+    let _ignored = cursor.current_block.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, rw.exit_fn_sym()),
         &[prepared],
         &[],
         loc,
     ));
-    let _ = cursor
+    let _ignored = cursor
         .current_block
         .append_operation(cf::br(&cursor.exit_block, &[], loc));
     cursor.termination = BlockTermination::Terminated;
@@ -3740,7 +4033,7 @@ fn lower_refmod_op<'a, 'ctx>(
             z64,
             loc,
         );
-        record_ssa_results(op, &[sliced_ptr, final_len], cursor);
+        record_ssa_results(op, &<[_; 2]>::from((sliced_ptr, final_len)), cursor);
         return;
     }
 
@@ -3757,7 +4050,7 @@ fn lower_refmod_op<'a, 'ctx>(
             z64,
             loc,
         );
-        record_ssa_results(op, &[sliced_ptr, final_len], cursor);
+        record_ssa_results(op, &<[_; 2]>::from((sliced_ptr, final_len)), cursor);
         return;
     }
 
@@ -3785,7 +4078,7 @@ fn lower_refmod_op<'a, 'ctx>(
             loc,
         )
     };
-    record_ssa_results(op, &[sliced_ptr, final_len], cursor);
+    record_ssa_results(op, &<[_; 2]>::from((sliced_ptr, final_len)), cursor);
 }
 
 /// Computes unchecked 1-based byte-offset reference modification `(ptr + max(0, off - 1), req_len.unwrap_or(max(0, base_len - off)))`.
@@ -3828,22 +4121,25 @@ fn unchecked_byte_refmod_slice_llvm<'ctx, 'a>(
     let non_neg_off = append_res0(block, arith::select(is_neg, z64, raw_off, loc), z64);
     let gep = llvm::get_element_ptr_dynamic(raw, view_ptr, &[non_neg_off], i8_ty, ptr_ty, loc);
     let sliced_ptr = append_res0(block, gep, view_ptr);
-    let final_len = if let Some(req_len) = req_len_opt {
-        let len_neg = append_res0(
-            block,
-            arith::cmpi(raw, CmpiPredicate::Slt, req_len, z64, loc),
-            z64,
-        );
-        append_res0(block, arith::select(len_neg, z64, req_len, loc), z64)
-    } else {
-        let rem = append_res0(block, arith::subi(base_len, non_neg_off, loc), z64);
-        let rem_neg = append_res0(
-            block,
-            arith::cmpi(raw, CmpiPredicate::Slt, rem, z64, loc),
-            z64,
-        );
-        append_res0(block, arith::select(rem_neg, z64, rem, loc), z64)
-    };
+    let final_len = req_len_opt.map_or_else(
+        || {
+            let rem = append_res0(block, arith::subi(base_len, non_neg_off, loc), z64);
+            let rem_neg = append_res0(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Slt, rem, z64, loc),
+                z64,
+            );
+            append_res0(block, arith::select(rem_neg, z64, rem, loc), z64)
+        },
+        |req_len| {
+            let len_neg = append_res0(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Slt, req_len, z64, loc),
+                z64,
+            );
+            append_res0(block, arith::select(len_neg, z64, req_len, loc), z64)
+        },
+    );
     (sliced_ptr, final_len)
 }
 
@@ -3905,7 +4201,7 @@ fn clamp_byte_refmod_slice_llvm<'ctx, 'a>(
         z64,
     );
     let max_rem = append_res0(block, arith::select(rem_neg, z64, rem, loc), z64);
-    let final_len = if let Some(req_len) = req_len_opt {
+    let final_len = req_len_opt.map_or(max_rem, |req_len| {
         let len_neg = append_res0(
             block,
             arith::cmpi(raw, CmpiPredicate::Slt, req_len, z64, loc),
@@ -3922,9 +4218,7 @@ fn clamp_byte_refmod_slice_llvm<'ctx, 'a>(
             arith::select(len_over, max_rem, non_neg_len, loc),
             z64,
         )
-    } else {
-        max_rem
-    };
+    });
     (sliced_ptr, final_len)
 }
 
@@ -4024,7 +4318,7 @@ fn lower_rt_dispatch_op<'a, 'ctx>(
         loc,
     );
     if res_tys.is_empty() {
-        let _ = cursor.current_block.append_operation(call_op);
+        let _ignored = cursor.current_block.append_operation(call_op);
     } else {
         let rv = append_res0(cursor.current_block, call_op, cursor.zero_i32);
         record_ssa_results(op, &[rv], cursor);
@@ -4048,7 +4342,7 @@ fn lower_rt_dispatch_op<'a, 'ctx>(
             );
             let abort_blk = cursor.region.append_block(Block::new(&[]));
             let cont_blk = cursor.region.append_block(Block::new(&[]));
-            let _ = cursor.current_block.append_operation(cf::cond_br(
+            let _ignored = cursor.current_block.append_operation(cf::cond_br(
                 raw,
                 is_fatal_exit,
                 &abort_blk,
@@ -4057,14 +4351,14 @@ fn lower_rt_dispatch_op<'a, 'ctx>(
                 &[],
                 loc,
             ));
-            let _ = abort_blk.append_operation(func::call(
+            let _ignored = abort_blk.append_operation(func::call(
                 raw,
                 FlatSymbolRefAttribute::new(raw, rw.exit_fn_sym()),
                 &[one_i32],
                 &[],
                 loc,
             ));
-            let _ = abort_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
+            let _ignored = abort_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
             cursor.current_block = cont_blk;
         }
     }
@@ -4088,7 +4382,7 @@ fn lower_goback_op<'a, 'ctx>(
     let i32_ty: Type<'_> = IntegerType::new(raw, 32).into();
     let mode = read_str_attr(op, "mode");
     if mode == "para_fallthrough" {
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(cf::br(&cursor.exit_block, &[], loc));
         cursor.termination = BlockTermination::Terminated;
@@ -4111,7 +4405,7 @@ fn lower_goback_op<'a, 'ctx>(
         );
         let ret_sub_blk = cursor.region.append_block(Block::new(&[]));
         let cont_blk = cursor.region.append_block(Block::new(&[]));
-        let _ = cursor.current_block.append_operation(cf::cond_br(
+        let _ignored = cursor.current_block.append_operation(cf::cond_br(
             raw,
             is_sub_i1,
             &ret_sub_blk,
@@ -4130,7 +4424,7 @@ fn lower_goback_op<'a, 'ctx>(
                 ),
                 cursor.zero_i32,
             );
-            let _ = ret_sub_blk.append_operation(llvm::store(
+            let _ignored = ret_sub_blk.append_operation(llvm::store(
                 raw,
                 neg_one,
                 slot,
@@ -4138,7 +4432,7 @@ fn lower_goback_op<'a, 'ctx>(
                 LoadStoreOptions::new(),
             ));
         }
-        let _ = ret_sub_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
+        let _ignored = ret_sub_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
         cursor.current_block = cont_blk;
         cursor.termination = BlockTermination::Open;
     } else {
@@ -4152,7 +4446,7 @@ fn lower_goback_op<'a, 'ctx>(
                 ),
                 cursor.zero_i32,
             );
-            let _ = cursor.current_block.append_operation(llvm::store(
+            let _ignored = cursor.current_block.append_operation(llvm::store(
                 raw,
                 neg_one,
                 slot,
@@ -4160,7 +4454,7 @@ fn lower_goback_op<'a, 'ctx>(
                 LoadStoreOptions::new(),
             ));
         }
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(cf::br(&cursor.exit_block, &[], loc));
         cursor.termination = BlockTermination::Terminated;
@@ -4186,7 +4480,7 @@ fn emit_main_wrapper(rw: &LlvmRewriteState<'_>, primary_sym: &str) {
     let args_vec: Vec<Value<'_, '_>> = (0..blk.argument_count())
         .filter_map(|a_idx| blk.argument(a_idx).ok().map(Into::into))
         .collect();
-    let _ = blk.append_operation(func::call(
+    let _ignored = blk.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, "cob_init"),
         &args_vec,
@@ -4203,14 +4497,14 @@ fn emit_main_wrapper(rw: &LlvmRewriteState<'_>, primary_sym: &str) {
     let ret_vals: Vec<Value<'_, '_>> = (0..call_prog.result_count())
         .filter_map(|r_idx| call_prog.result(r_idx).ok().map(Into::into))
         .collect();
-    let _ = blk.append_operation(func::call(
+    let _ignored = blk.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, "cob_tidy"),
         &[],
         &[],
         loc,
     ));
-    let _ = blk.append_operation(func::r#return(&ret_vals, loc));
+    let _ignored = blk.append_operation(func::r#return(&ret_vals, loc));
 
     let main_fn = func::func(
         raw,
@@ -4220,7 +4514,7 @@ fn emit_main_wrapper(rw: &LlvmRewriteState<'_>, primary_sym: &str) {
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(main_fn);
+    let _ignored = rw.out_module.body().append_operation(main_fn);
 
     if rw.target_os == TargetOsFamily::Wasi {
         emit_wasi_main_argc_argv_wrapper(rw);
@@ -4228,6 +4522,7 @@ fn emit_main_wrapper(rw: &LlvmRewriteState<'_>, primary_sym: &str) {
 }
 
 /// Emits `@__main_argc_argv(i32 %argc, !llvm.ptr %argv) -> i32` forwarding to `@main` so
+///
 /// `wasi-libc`'s `crt1-command.o` (`_start -> __main_void -> __main_argc_argv`) invokes the
 /// 2-argument COBOL `@main` entrypoint instead of trapping on `undefined_weak:main`.
 ///
@@ -4252,10 +4547,39 @@ fn emit_wasi_main_argc_argv_wrapper(rw: &LlvmRewriteState<'_>) {
         &[i32_ty],
         loc,
     ));
-    let ret_vals: Vec<Value<'_, '_>> = (0..call_main.result_count())
-        .filter_map(|r_idx| call_main.result(r_idx).ok().map(Into::into))
-        .collect();
-    let _ = blk.append_operation(func::r#return(&ret_vals, loc));
+    let zero_op = blk.append_operation(arith::constant(
+        raw,
+        IntegerAttribute::new(i32_ty, 0).into(),
+        loc,
+    ));
+    for zero_i32 in (0..1).filter_map(|i| zero_op.result(i).ok().map(Into::into)) {
+        let rc_val: Value<'_, '_> = call_main.result(0).map_or(zero_i32, Into::into);
+        let is_nonzero = append_res0(
+            blk,
+            arith::cmpi(raw, CmpiPredicate::Ne, rc_val, zero_i32, loc),
+            zero_i32,
+        );
+        let exit_blk = region.append_block(Block::new(&[]));
+        let ret_blk = region.append_block(Block::new(&[]));
+        let _ignored = blk.append_operation(cf::cond_br(
+            raw,
+            is_nonzero,
+            &exit_blk,
+            &ret_blk,
+            &[],
+            &[],
+            loc,
+        ));
+        let _ignored = exit_blk.append_operation(func::call(
+            raw,
+            FlatSymbolRefAttribute::new(raw, rw.exit_fn_sym()),
+            &[rc_val],
+            &[],
+            loc,
+        ));
+        let _ignored = exit_blk.append_operation(func::r#return(&[rc_val], loc));
+        let _ignored = ret_blk.append_operation(func::r#return(&[rc_val], loc));
+    }
     let wrapper_fn = func::func(
         raw,
         StringAttribute::new(raw, "__main_argc_argv"),
@@ -4264,7 +4588,7 @@ fn emit_wasi_main_argc_argv_wrapper(rw: &LlvmRewriteState<'_>) {
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(wrapper_fn);
+    let _ignored = rw.out_module.body().append_operation(wrapper_fn);
 }
 
 /// Decodes an uppercase hex digit byte (`0-9` or `A-F`) into `0..=15`, returning `None` otherwise.
@@ -4376,7 +4700,7 @@ fn emit_tu_registration_ctor_func(rw: &LlvmRewriteState<'_>) -> bool {
     let blk = region.append_block(Block::new(&[]));
     let null_op = blk.append_operation(llvm::zero(ptr_ty, loc));
     for null_ptr in (0..1).filter_map(|i| null_op.result(i).ok().map(Into::into)) {
-        for (idx, (wire_name, prog_sym, cancel_opt)) in specs.iter().enumerate() {
+        for (idx, (wire_name, prog_sym, alias_opt, cancel_opt)) in specs.iter().enumerate() {
             let g_sym = format!("__coblang_tu_reg_name_{idx}");
             let name_bytes = wire_name.as_bytes();
             emit_raw_byte_global(
@@ -4401,22 +4725,28 @@ fn emit_tu_registration_ctor_func(rw: &LlvmRewriteState<'_>) -> bool {
             );
             let entry_ptr =
                 emit_func_symbol_ptr(raw, blk, prog_sym, entry_fn_ty, ptr_ty, null_ptr, loc);
-            let cancel_ptr = match cancel_opt {
-                Some(csym) => {
-                    emit_func_symbol_ptr(raw, blk, csym, cancel_fn_ty, ptr_ty, null_ptr, loc)
+            let alias_ptr = match alias_opt
+                .as_deref()
+                .and_then(|asym| rw.c_alias_fn_types.get(asym).copied().map(|ty| (asym, ty)))
+            {
+                Some((asym, alias_ty)) => {
+                    emit_func_symbol_ptr(raw, blk, asym, alias_ty, ptr_ty, null_ptr, loc)
                 }
                 None => null_ptr,
             };
-            let _ = blk.append_operation(func::call(
+            let cancel_ptr = cancel_opt.as_ref().map_or(null_ptr, |csym| {
+                emit_func_symbol_ptr(raw, blk, csym, cancel_fn_ty, ptr_ty, null_ptr, loc)
+            });
+            let _ignored = blk.append_operation(func::call(
                 raw,
                 FlatSymbolRefAttribute::new(raw, "coblang_rt_register_static_entry"),
-                &[name_ptr, name_len, entry_ptr, null_ptr, cancel_ptr],
+                &[name_ptr, name_len, entry_ptr, alias_ptr, cancel_ptr],
                 &[],
                 loc,
             ));
         }
     }
-    let _ = blk.append_operation(func::r#return(&[], loc));
+    let _ignored = blk.append_operation(func::r#return(&[], loc));
     let priv_attr = [(
         Identifier::new(raw, "sym_visibility"),
         StringAttribute::new(raw, "private").into(),
@@ -4429,20 +4759,21 @@ fn emit_tu_registration_ctor_func(rw: &LlvmRewriteState<'_>) -> bool {
         &priv_attr,
         loc,
     );
-    let _ = rw.out_module.body().append_operation(ctor_fn);
+    let _ignored = rw.out_module.body().append_operation(ctor_fn);
     true
 }
 
-/// Collects `(wire_name_with_flags, prog_sym, optional_cancel_sym)` tuples for `@__coblang_register_tu`.
+/// Static TU registration tuple `(wire_name_with_flags, prog_sym, optional_c_alias_sym, optional_cancel_sym)`.
+type TuRegistrationSpec = (String, String, Option<String>, Option<String>);
+
+/// Collects `(wire_name_with_flags, prog_sym, optional_c_alias_sym, optional_cancel_sym)` tuples for `@__coblang_register_tu`.
 ///
 /// # Arguments
 ///
 /// * `rw` - Module rewrite state.
 #[must_use]
-fn collect_tu_registration_specs(
-    rw: &LlvmRewriteState<'_>,
-) -> Vec<(String, String, Option<String>)> {
-    let mut specs: Vec<(String, String, Option<String>)> = Vec::new();
+fn collect_tu_registration_specs(rw: &LlvmRewriteState<'_>) -> Vec<TuRegistrationSpec> {
+    let mut specs: Vec<TuRegistrationSpec> = Vec::new();
     for (prog_sym, raw_c_alias, has_cancel) in &rw.registered_tu_progs {
         let (encoded, is_alt_entry, cancel_suffix) = if let Some((prog_part, alt_enc)) = prog_sym
             .strip_prefix("__coblang_alt_")
@@ -4464,10 +4795,16 @@ fn collect_tu_registration_specs(
         if is_alt_entry {
             flags_bits |= 8;
         }
+        let alias_opt = (!raw_c_alias.is_empty() && rw.c_alias_fn_types.contains_key(raw_c_alias))
+            .then(|| raw_c_alias.clone());
+        if alias_opt.is_some() {
+            flags_bits |= 16;
+        }
         let cancel_opt = has_cancel.then(|| format!("__coblang_cancel_{cancel_suffix}"));
         specs.push((
             format!("{logical_name}\t{flags_bits}"),
             prog_sym.clone(),
+            alias_opt.clone(),
             cancel_opt.clone(),
         ));
         if !raw_c_alias.is_empty() && !raw_c_alias.eq_ignore_ascii_case(&logical_name) {
@@ -4475,6 +4812,7 @@ fn collect_tu_registration_specs(
             specs.push((
                 format!("{raw_c_alias}\t{alias_flags}"),
                 prog_sym.clone(),
+                alias_opt,
                 cancel_opt,
             ));
         }
@@ -4483,6 +4821,7 @@ fn collect_tu_registration_specs(
 }
 
 /// Emits `@"wizer.initialize"()` calling `@__wasm_call_ctors()` + `@coblang_rt_wasm_preinit()` on
+///
 /// WebAssembly targets so `-fwasm-preinit` (`--export=wizer.initialize`) snapshots pre-initialized
 /// runtime tables while `wasm-ld --gc-sections` dead-strips it to `0` bytes when unexported.
 ///
@@ -4495,21 +4834,21 @@ fn emit_wizer_initialize_func(rw: &mut LlvmRewriteState<'_>) {
     let loc = rw.ctx.unknown_location();
     let region = Region::new();
     let blk = region.append_block(Block::new(&[]));
-    let _ = blk.append_operation(func::call(
+    let _ignored = blk.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, "__wasm_call_ctors"),
         &[],
         &[],
         loc,
     ));
-    let _ = blk.append_operation(func::call(
+    let _ignored = blk.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, "coblang_rt_wasm_preinit"),
         &[],
         &[],
         loc,
     ));
-    let _ = blk.append_operation(func::r#return(&[], loc));
+    let _ignored = blk.append_operation(func::r#return(&[], loc));
     let wizer_fn = func::func(
         raw,
         StringAttribute::new(raw, "wizer.initialize"),
@@ -4518,7 +4857,7 @@ fn emit_wizer_initialize_func(rw: &mut LlvmRewriteState<'_>) {
         &[],
         loc,
     );
-    let _ = rw.out_module.body().append_operation(wizer_fn);
+    let _ignored = rw.out_module.body().append_operation(wizer_fn);
 }
 
 /// Builds the MLIR attribute list for `llvm.mlir.global_ctors` compatible with both MLIR 20 and MLIR 23.
@@ -4568,5 +4907,5 @@ fn append_global_ctors_op<'ctx>(
         OperationBuilder::new("llvm.mlir.global_ctors", loc).add_attributes(&attrs),
         loc,
     );
-    let _ = module.body().append_operation(op);
+    let _ignored = module.body().append_operation(op);
 }

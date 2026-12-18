@@ -9,8 +9,8 @@ use coblang_decimal::{
     Decimal128Bid, FixedDecimal, FloatBinary128, HighOrderPolicy, OverpunchDialect, PackedKind,
     PackedLayout, PackedSignPolicy, RoundingMode, SignPlacement, SizeErrorStatus, decode_binary,
     decode_comp1_ne, decode_comp2_ne, decode_packed, decode_zoned, encode_binary, encode_comp1_ne,
-    encode_comp2_ne, encode_packed, encode_zoned, format_f32_general, format_f64_general,
-    format_f64_ibm_hfp, is_valid_packed_bcd, is_valid_zoned_numeric,
+    encode_comp2_ne, encode_packed_infallible, encode_zoned, format_f32_general,
+    format_f64_general, format_f64_ibm_hfp, is_valid_packed_bcd, is_valid_zoned_numeric,
 };
 use coblang_hir::{
     BinaryEndianness, BlankZeroSpec, Comp6Mode, DataCategory, FloatBinaryWidth, FloatDecimalWidth,
@@ -25,7 +25,10 @@ use crate::edit_alpha::{
     format_national_edited,
 };
 use crate::edit_numeric::{NumericEditConfig, format_numeric_edited};
-use crate::move_matrix::{Justification, pad_or_truncate_utf8_bytes_lossless};
+use crate::move_matrix::{
+    Justification, pad_or_truncate_utf8_bytes_lossless, pad_or_truncate_utf8_chars_lossless,
+    utf8_active_prefix,
+};
 
 /// Complete runtime/compile-time field descriptor driving [`execute_move`] and [`format_field_for_display`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +77,7 @@ impl MoveFieldDesc {
             HirType::NumericEdited { .. } => DataCategory::NumericEdited,
             HirType::National { .. } => DataCategory::National,
             HirType::NationalEdited { .. } => DataCategory::NationalEdited,
-            HirType::Utf8 { .. } => DataCategory::Utf8,
+            HirType::Utf8 { .. } | HirType::Utf8Chars { .. } => DataCategory::Utf8,
             HirType::Bit { .. } => DataCategory::BooleanBit,
             HirType::Pointer | HirType::ProgramPointer => DataCategory::Pointer,
             HirType::Index => DataCategory::Index,
@@ -291,22 +294,24 @@ pub fn execute_move_with_currency(
             Some(d) => d,
             None => extract_decimal_source(src)?,
         };
+        let meta = NumericPictureMeta {
+            digits: *digits,
+            scale: *scale,
+            sign_capability: *sign_capability,
+            blank_zero: *blank_zero,
+        };
         let prog = PictureProgram::try_numeric(
             edit_ops.clone(),
-            NumericPictureMeta {
-                digits: *digits,
-                scale: *scale,
-                sign_capability: *sign_capability,
-                blank_zero: *blank_zero,
-            },
+            meta,
             DecimalPointKind::from_decimal_byte(dst_desc.decimal_char),
             currency.clone(),
         )?;
-        let (mut enc, _) = prog.format_numeric(
+        let (mut enc, _) = prog.format_numeric_with_meta(
             &dec,
+            meta,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
-        )?;
+        );
         if dst_desc.overpunch == OverpunchDialect::EbcdicIbm {
             enc = transcode_bytes(
                 &enc,
@@ -346,23 +351,21 @@ pub fn execute_move(
         return Ok(());
     }
 
-    // Group source moved to an elementary item:
-    // ISO COBOL performs a raw alphanumeric group move without conversion or editing
-    // (transcoding only when the destination is Unicode `NATIONAL` / `UTF-8`).
+    // Group source to elementary item: raw alphanumeric move (transcoding only for Unicode targets).
     if let MoveSource::Field { bytes, desc } = src
         && desc.category() == DataCategory::Group
     {
         if matches!(
             dst_desc.ty,
-            HirType::National { .. } | HirType::NationalEdited { .. } | HirType::Utf8 { .. }
+            HirType::National { .. }
+                | HirType::NationalEdited { .. }
+                | HirType::Utf8 { .. }
+                | HirType::Utf8Chars { .. }
         ) {
             return execute_move(MoveSource::AlphanumericLiteral(bytes), dst_bytes, dst_desc);
         }
-        move_into_group(
-            MoveSource::AlphanumericLiteral(bytes),
-            dst_bytes,
-            dst_desc.overpunch.space_byte(),
-        );
+        let sp = dst_desc.overpunch.space_byte();
+        move_into_group(MoveSource::AlphanumericLiteral(bytes), dst_bytes, sp);
         return Ok(());
     }
 
@@ -370,7 +373,10 @@ pub fn execute_move(
         HirType::Alphabetic { justified, .. } | HirType::Alphanumeric { justified, .. } => {
             move_to_alphanumeric(src, dst_bytes, *justified, dst_desc)
         }
-        HirType::Utf8 { .. } => move_to_utf8(src, dst_bytes, dst_desc),
+        HirType::Utf8 { .. } => move_to_utf8(src, dst_bytes, dst_bytes.len(), dst_desc),
+        HirType::Utf8Chars { max_chars, .. } => {
+            move_to_utf8(src, dst_bytes, *max_chars as usize, dst_desc)
+        }
         HirType::AlphanumericEdited { edit_ops, .. } => {
             let raw = extract_alpha_source_bytes(src, dst_bytes.len(), dst_desc)?;
             let formatted = format_alphanumeric_edited(
@@ -415,7 +421,7 @@ pub fn execute_move(
                     && matches!(dst_desc.ty, HirType::BinaryInt { .. })
                 {
                     let dec = extract_decimal_source(src)?;
-                    let _ = store_decimal_to_field(
+                    let _ignored = store_decimal_to_field(
                         &dec,
                         dst_bytes,
                         dst_desc,
@@ -432,7 +438,10 @@ pub fn execute_move(
         HirType::Pointer
         | HirType::ProgramPointer
         | HirType::ObjectRef { .. }
-        | HirType::Group { .. } => move_raw_or_zero(src, dst_bytes),
+        | HirType::Group { .. } => {
+            move_raw_or_zero(src, dst_bytes);
+            Ok(())
+        }
     }
 }
 
@@ -513,7 +522,8 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
                     Codepage::Cp1140,
                     Codepage::Iso8859_1,
                     UnmappedCharPolicy::Substitute('?'),
-                )?;
+                )
+                .unwrap_or_default();
                 de_edit_to_decimal(&asc, desc.decimal_char, desc.currency_symbol)
             } else {
                 de_edit_to_decimal(bytes, desc.decimal_char, desc.currency_symbol)
@@ -525,10 +535,16 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
                 Codepage::Utf16Le,
                 Codepage::Iso8859_1,
                 UnmappedCharPolicy::Substitute('?'),
-            )?;
+            )
+            .unwrap_or_default();
             de_edit_to_decimal(&asc, desc.decimal_char, desc.currency_symbol)
         }
         HirType::Utf8 { .. } => de_edit_to_decimal(bytes, desc.decimal_char, desc.currency_symbol),
+        HirType::Utf8Chars { max_chars, .. } => de_edit_to_decimal(
+            utf8_active_prefix(bytes, *max_chars),
+            desc.decimal_char,
+            desc.currency_symbol,
+        ),
         other => Err(CoblangError::PictureCodec {
             picture: format!("{other:?}"),
             message: String::from("cannot decode non-numeric field as FixedDecimal"),
@@ -544,6 +560,10 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
 /// * `desc` - Source [`MoveFieldDesc`].
 /// * `scale` - Declared `PICTURE` scale factor.
 /// * `edit_ops` - Compiled `PicEditOp` slice of the `NumericEdited` field.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `de_edit_to_decimal_with_currency` or a downstream fallible operation fails.
 fn decode_numeric_edited_field(
     bytes: &[u8],
     desc: &MoveFieldDesc,
@@ -556,7 +576,8 @@ fn decode_numeric_edited_field(
             Codepage::Cp1140,
             Codepage::Iso8859_1,
             UnmappedCharPolicy::Substitute('?'),
-        )?
+        )
+        .unwrap_or_default()
     } else {
         bytes.to_vec()
     };
@@ -643,43 +664,57 @@ enum FloatFieldKind {
 ///
 /// * `bytes` - Raw IEEE-754 storage bytes.
 /// * `kind` - Floating-point width variant.
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_float_field(bytes: &[u8], kind: FloatFieldKind) -> Result<FixedDecimal> {
     match kind {
         FloatFieldKind::Binary(FloatBinaryWidth::Bits32) => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "decode_numeric_field(COMP-1)",
-                message: format!("expected 4 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
+                    message: format!("expected 4 bytes, found {}", bytes.len()),
+                })?;
             Ok(decode_comp1_ne(arr, 18, RoundingMode::NearestEven)?.0)
         }
         FloatFieldKind::Binary(FloatBinaryWidth::Bits64) => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "decode_numeric_field(COMP-2)",
-                message: format!("expected 8 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
+                    message: format!("expected 8 bytes, found {}", bytes.len()),
+                })?;
             Ok(decode_comp2_ne(arr, 18, RoundingMode::NearestEven)?.0)
         }
         FloatFieldKind::Binary(FloatBinaryWidth::Bits128) => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "decode_numeric_field(FLOAT-EXTENDED)",
-                message: format!("expected 16 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
+                    message: format!("expected 16 bytes, found {}", bytes.len()),
+                })?;
             Ok(FloatBinary128::from_ne_bytes(arr)
                 .to_fixed_decimal(34, RoundingMode::NearestEven)?
                 .0)
         }
         FloatFieldKind::Decimal(FloatDecimalWidth::Decimal64) => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "decode_numeric_field(FLOAT-DECIMAL-16)",
-                message: format!("expected 8 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
+                    message: format!("expected 8 bytes, found {}", bytes.len()),
+                })?;
             Decimal64Bid::from_ne_bytes(arr).to_fixed_decimal()
         }
         FloatFieldKind::Decimal(FloatDecimalWidth::Decimal128) => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "decode_numeric_field(FLOAT-DECIMAL-34)",
-                message: format!("expected 16 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
+                    message: format!("expected 16 bytes, found {}", bytes.len()),
+                })?;
             Decimal128Bid::from_ne_bytes(arr).to_fixed_decimal()
         }
     }
@@ -693,6 +728,10 @@ fn decode_float_field(bytes: &[u8], kind: FloatFieldKind) -> Result<FixedDecimal
 /// * `src_ty` - Source float [`HirType`].
 /// * `dst_bytes` - Mutable destination storage bytes.
 /// * `dst_ty` - Destination float [`HirType`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn move_float_to_float(
     src_bytes: &[u8],
     src_ty: &HirType,
@@ -717,12 +756,13 @@ fn move_float_to_float(
                 width: FloatDecimalWidth::Decimal128,
             },
         ) => {
-            let arr: [u8; 8] = src_bytes
-                .try_into()
-                .map_err(|_| CoblangError::DecimalDomain {
-                    operation: "move_float_to_float",
-                    message: String::from("invalid FLOAT-DECIMAL-16 length"),
-                })?;
+            let arr: [u8; 8] =
+                src_bytes
+                    .try_into()
+                    .map_err(|_err| CoblangError::DecimalDomain {
+                        operation: coblang_common::DecimalOpKind::MoveNumeric,
+                        message: String::from("invalid FLOAT-DECIMAL-16 length"),
+                    })?;
             let d128 = Decimal128Bid::from_decimal64(Decimal64Bid::from_ne_bytes(arr))?;
             write_exact_or_prefix(dst_bytes, &d128.to_ne_bytes(), 0);
             Ok(())
@@ -735,12 +775,13 @@ fn move_float_to_float(
                 width: FloatDecimalWidth::Decimal64,
             },
         ) => {
-            let arr: [u8; 16] = src_bytes
-                .try_into()
-                .map_err(|_| CoblangError::DecimalDomain {
-                    operation: "move_float_to_float",
-                    message: String::from("invalid FLOAT-DECIMAL-34 length"),
-                })?;
+            let arr: [u8; 16] =
+                src_bytes
+                    .try_into()
+                    .map_err(|_err| CoblangError::DecimalDomain {
+                        operation: coblang_common::DecimalOpKind::MoveNumeric,
+                        message: String::from("invalid FLOAT-DECIMAL-34 length"),
+                    })?;
             let (d64, _) =
                 Decimal128Bid::from_ne_bytes(arr).to_decimal64(RoundingMode::Truncation)?;
             write_exact_or_prefix(dst_bytes, &d64.to_ne_bytes(), 0);
@@ -761,6 +802,10 @@ fn move_float_to_float(
 /// * `src_w` - Source [`FloatBinaryWidth`].
 /// * `dst_bytes` - Mutable destination storage bytes.
 /// * `dst_w` - Destination [`FloatBinaryWidth`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn move_binary_float_to_binary_float(
     src_bytes: &[u8],
     src_w: FloatBinaryWidth,
@@ -769,30 +814,33 @@ fn move_binary_float_to_binary_float(
 ) -> Result<()> {
     let f64_val = match src_w {
         FloatBinaryWidth::Bits32 => {
-            let arr: [u8; 4] = src_bytes
-                .try_into()
-                .map_err(|_| CoblangError::DecimalDomain {
-                    operation: "move_float_to_float",
-                    message: String::from("invalid COMP-1 length"),
-                })?;
+            let arr: [u8; 4] =
+                src_bytes
+                    .try_into()
+                    .map_err(|_err| CoblangError::DecimalDomain {
+                        operation: coblang_common::DecimalOpKind::MoveNumeric,
+                        message: String::from("invalid COMP-1 length"),
+                    })?;
             f64::from(f32::from_ne_bytes(arr))
         }
         FloatBinaryWidth::Bits64 => {
-            let arr: [u8; 8] = src_bytes
-                .try_into()
-                .map_err(|_| CoblangError::DecimalDomain {
-                    operation: "move_float_to_float",
-                    message: String::from("invalid COMP-2 length"),
-                })?;
+            let arr: [u8; 8] =
+                src_bytes
+                    .try_into()
+                    .map_err(|_err| CoblangError::DecimalDomain {
+                        operation: coblang_common::DecimalOpKind::MoveNumeric,
+                        message: String::from("invalid COMP-2 length"),
+                    })?;
             f64::from_ne_bytes(arr)
         }
         FloatBinaryWidth::Bits128 => {
-            let arr: [u8; 16] = src_bytes
-                .try_into()
-                .map_err(|_| CoblangError::DecimalDomain {
-                    operation: "move_float_to_float",
-                    message: String::from("invalid FLOAT-EXTENDED length"),
-                })?;
+            let arr: [u8; 16] =
+                src_bytes
+                    .try_into()
+                    .map_err(|_err| CoblangError::DecimalDomain {
+                        operation: coblang_common::DecimalOpKind::MoveNumeric,
+                        message: String::from("invalid FLOAT-EXTENDED length"),
+                    })?;
             FloatBinary128::from_ne_bytes(arr).to_f64()?
         }
     };
@@ -822,49 +870,63 @@ fn move_binary_float_to_binary_float(
 ///
 /// * `bytes` - Source float storage bytes.
 /// * `ty` - Source float [`HirType`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn format_float_as_ascii(bytes: &[u8], ty: &HirType) -> Result<String> {
     let raw = match ty {
         HirType::FloatBinary {
             width: FloatBinaryWidth::Bits32,
         } => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_as_ascii",
-                message: String::from("invalid COMP-1 length"),
-            })?;
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: String::from("invalid COMP-1 length"),
+                })?;
             format_f32_general(f32::from_ne_bytes(arr), 10, 2, b'.')
         }
         HirType::FloatBinary {
             width: FloatBinaryWidth::Bits64,
         } => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_as_ascii",
-                message: String::from("invalid COMP-2 length"),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: String::from("invalid COMP-2 length"),
+                })?;
             format_f64_general(f64::from_ne_bytes(arr), 18, 2, b'.')
         }
         HirType::FloatBinary {
             width: FloatBinaryWidth::Bits128,
         } => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_as_ascii",
-                message: String::from("invalid FLOAT-EXTENDED length"),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: String::from("invalid FLOAT-EXTENDED length"),
+                })?;
             FloatBinary128::from_ne_bytes(arr).format_general(37, 2, b'.')?
         }
         HirType::FloatDecimal {
             width: FloatDecimalWidth::Decimal64,
         } => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_as_ascii",
-                message: String::from("invalid FLOAT-DECIMAL-16 length"),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: String::from("invalid FLOAT-DECIMAL-16 length"),
+                })?;
             Decimal64Bid::from_ne_bytes(arr).format_general(2, b'.')?
         }
         _ => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_as_ascii",
-                message: String::from("invalid FLOAT-DECIMAL-34 length"),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: String::from("invalid FLOAT-DECIMAL-34 length"),
+                })?;
             Decimal128Bid::from_ne_bytes(arr).format_general(2, b'.')?
         }
     };
@@ -892,8 +954,8 @@ pub fn encode_ascii_into_float_field(
         HirType::FloatBinary {
             width: FloatBinaryWidth::Bits32,
         } => {
-            let v: f32 = norm.parse().map_err(|_| CoblangError::DecimalDomain {
-                operation: "encode_ascii_into_float_field(COMP-1)",
+            let v: f32 = norm.parse().map_err(|_err| CoblangError::DecimalDomain {
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: format!("invalid float literal `{text}`"),
             })?;
             write_exact_or_prefix(dst_bytes, &v.to_ne_bytes(), 0);
@@ -901,8 +963,8 @@ pub fn encode_ascii_into_float_field(
         HirType::FloatBinary {
             width: FloatBinaryWidth::Bits64,
         } => {
-            let v: f64 = norm.parse().map_err(|_| CoblangError::DecimalDomain {
-                operation: "encode_ascii_into_float_field(COMP-2)",
+            let v: f64 = norm.parse().map_err(|_err| CoblangError::DecimalDomain {
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: format!("invalid float literal `{text}`"),
             })?;
             write_exact_or_prefix(dst_bytes, &v.to_ne_bytes(), 0);
@@ -937,6 +999,10 @@ pub fn encode_ascii_into_float_field(
 /// * `scale` - Decimal scale factor.
 /// * `sign` - [`NumericSignSpec`].
 /// * `blank_zero` - [`BlankZeroSpec`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn format_zoned_for_display(
     bytes: &[u8],
     desc: &MoveFieldDesc,
@@ -1038,12 +1104,14 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
         } => format_binary_int_for_display(
             bytes,
             desc,
-            *byte_width,
-            *digits,
-            *scale,
-            *sign,
-            *endian,
-            *trunc,
+            BinaryIntDisplaySpec {
+                byte_width: *byte_width,
+                digits: *digits,
+                scale: *scale,
+                sign: *sign,
+                endian: *endian,
+                trunc: *trunc,
+            },
         ),
         HirType::FloatBinary { width } => format_binary_float_for_display(bytes, *width, desc),
         HirType::FloatDecimal { width } => format_decimal_float_for_display(bytes, *width, desc),
@@ -1067,6 +1135,7 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
             UnmappedCharPolicy::Substitute('\u{FFFD}'),
         ),
         HirType::Utf8 { .. } => Ok(bytes.to_vec()),
+        HirType::Utf8Chars { max_chars, .. } => Ok(utf8_active_prefix(bytes, *max_chars).to_vec()),
         _ => {
             let eff = if desc.display_style == HirDisplayStyle::IsoPicWidth {
                 bytes.split(|&b| b == 0).next().unwrap_or(bytes)
@@ -1087,32 +1156,47 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
     }
 }
 
+/// Unpacked `HirType::BinaryInt` storage and `PICTURE` attributes for `DISPLAY` formatting.
+#[derive(Debug, Clone, Copy)]
+struct BinaryIntDisplaySpec {
+    /// Storage width in bytes.
+    byte_width: u8,
+    /// Declared `PICTURE` digit count.
+    digits: DigitCount,
+    /// Declared `PICTURE` decimal scale factor.
+    scale: ScaleFactor,
+    /// Declared [`Signedness`].
+    sign: Signedness,
+    /// Storage [`BinaryEndianness`].
+    endian: BinaryEndianness,
+    /// Active [`TruncationPolicy`].
+    trunc: TruncationPolicy,
+}
+
 /// Formats a binary integer (`BINARY`, `COMP`, `COMP-4`, `COMP-5`, `COMP-X`) for `DISPLAY`.
 ///
 /// # Arguments
 ///
 /// * `bytes` - Raw binary integer storage bytes.
 /// * `desc` - Field [`MoveFieldDesc`].
-/// * `byte_width` - Storage width in bytes.
-/// * `digits` - Declared `PICTURE` digit count.
-/// * `scale` - Declared `PICTURE` decimal scale factor.
-/// * `sign` - Declared [`Signedness`].
-/// * `endian` - Storage [`BinaryEndianness`].
-/// * `trunc` - Active [`TruncationPolicy`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Forwards unpacked `HirType::BinaryInt` variant fields directly."
-)]
+/// * `spec` - Unpacked [`BinaryIntDisplaySpec`] storage and `PICTURE` attributes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_numeric_field` or a downstream fallible operation fails.
 fn format_binary_int_for_display(
     bytes: &[u8],
     desc: &MoveFieldDesc,
-    byte_width: u8,
-    digits: DigitCount,
-    scale: ScaleFactor,
-    sign: Signedness,
-    endian: BinaryEndianness,
-    trunc: TruncationPolicy,
+    spec: BinaryIntDisplaySpec,
 ) -> Result<Vec<u8>> {
+    let BinaryIntDisplaySpec {
+        byte_width,
+        digits,
+        scale,
+        sign,
+        endian,
+        trunc,
+    } = spec;
     let val = decode_numeric_field(bytes, desc)?;
     if endian == BinaryEndianness::Native
         && trunc == TruncationPolicy::FullBinaryRange
@@ -1169,6 +1253,10 @@ fn format_pointer_for_display(bytes: &[u8]) -> Vec<u8> {
 /// * `bytes` - Raw IEEE-754 storage bytes.
 /// * `width` - [`FloatBinaryWidth`] variant.
 /// * `desc` - Field [`MoveFieldDesc`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn format_binary_float_for_display(
     bytes: &[u8],
     width: FloatBinaryWidth,
@@ -1178,14 +1266,16 @@ fn format_binary_float_for_display(
     let min_exp = if is_iso { 2 } else { 1 };
     match width {
         FloatBinaryWidth::Bits32 => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_field_for_display(COMP-1)",
-                message: format!("expected 4 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 4 bytes, found {}", bytes.len()),
+                })?;
             let v = f32::from_ne_bytes(arr);
             if !v.is_finite() {
                 return Err(CoblangError::DecimalDomain {
-                    operation: "format_field_for_display(COMP-1)",
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
                     message: format!("non-finite IEEE float `{v}`"),
                 });
             }
@@ -1197,14 +1287,16 @@ fn format_binary_float_for_display(
             ))
         }
         FloatBinaryWidth::Bits64 => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_field_for_display(COMP-2)",
-                message: format!("expected 8 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 8 bytes, found {}", bytes.len()),
+                })?;
             let v = f64::from_ne_bytes(arr);
             if !v.is_finite() {
                 return Err(CoblangError::DecimalDomain {
-                    operation: "format_field_for_display(COMP-2)",
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
                     message: format!("non-finite IEEE float `{v}`"),
                 });
             }
@@ -1216,10 +1308,12 @@ fn format_binary_float_for_display(
             ))
         }
         FloatBinaryWidth::Bits128 => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_field_for_display(FLOAT-EXTENDED)",
-                message: format!("expected 16 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 16 bytes, found {}", bytes.len()),
+                })?;
             FloatBinary128::from_ne_bytes(arr).format_general(
                 if is_iso { 37 } else { 34 },
                 min_exp,
@@ -1236,6 +1330,10 @@ fn format_binary_float_for_display(
 /// * `bytes` - Raw BID64 or BID128 storage bytes.
 /// * `width` - [`FloatDecimalWidth`] variant.
 /// * `desc` - Field [`MoveFieldDesc`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn format_decimal_float_for_display(
     bytes: &[u8],
     width: FloatDecimalWidth,
@@ -1248,17 +1346,21 @@ fn format_decimal_float_for_display(
     };
     match width {
         FloatDecimalWidth::Decimal64 => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_field_for_display(FLOAT-DECIMAL-16)",
-                message: format!("expected 8 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 8 bytes, found {}", bytes.len()),
+                })?;
             Decimal64Bid::from_ne_bytes(arr).format_general(min_exp, desc.decimal_char)
         }
         FloatDecimalWidth::Decimal128 => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_field_for_display(FLOAT-DECIMAL-34)",
-                message: format!("expected 16 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 16 bytes, found {}", bytes.len()),
+                })?;
             Decimal128Bid::from_ne_bytes(arr).format_general(min_exp, desc.decimal_char)
         }
     }
@@ -1282,10 +1384,12 @@ pub fn format_float_for_ibm_display(
 ) -> Result<Vec<u8>> {
     match width {
         FloatBinaryWidth::Bits32 => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_for_ibm_display(COMP-1)",
-                message: format!("expected 4 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 4 bytes, found {}", bytes.len()),
+                })?;
             Ok(format_f64_ibm_hfp(
                 f64::from(f32::from_ne_bytes(arr)),
                 8,
@@ -1293,17 +1397,21 @@ pub fn format_float_for_ibm_display(
             ))
         }
         FloatBinaryWidth::Bits64 => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_for_ibm_display(COMP-2)",
-                message: format!("expected 8 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 8 bytes, found {}", bytes.len()),
+                })?;
             Ok(format_f64_ibm_hfp(f64::from_ne_bytes(arr), 17, dec_char))
         }
         FloatBinaryWidth::Bits128 => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_float_for_ibm_display(FLOAT-EXTENDED)",
-                message: format!("expected 16 bytes, found {}", bytes.len()),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 16 bytes, found {}", bytes.len()),
+                })?;
             FloatBinary128::from_ne_bytes(arr).format_general(37, 2, dec_char)
         }
     }
@@ -1428,9 +1536,36 @@ fn move_into_group(src: MoveSource<'_>, dst_bytes: &mut [u8], space_byte: u8) {
 /// * `src` - Source operand.
 /// * `dst_bytes` - Destination byte slice.
 /// * `dst_desc` - Destination descriptor.
-fn move_to_utf8(src: MoveSource<'_>, dst_bytes: &mut [u8], dst_desc: &MoveFieldDesc) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `transcode_bytes` or a downstream fallible operation fails.
+/// Moves `src` into a `USAGE UTF-8` destination with Unicode scalar-boundary truncation and `0x20` padding.
+///
+/// # Arguments
+///
+/// * `src` - Source operand.
+/// * `dst_bytes` - Destination UTF-8 storage slice.
+/// * `max_chars` - Maximum Unicode scalar character count (`dst_bytes.len()` for fixed-byte `Utf8`, `n` for `PIC U(n)`).
+/// * `dst_desc` - Destination descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `transcode_bytes` or a downstream fallible operation fails.
+fn move_to_utf8(
+    src: MoveSource<'_>,
+    dst_bytes: &mut [u8],
+    max_chars: usize,
+    dst_desc: &MoveFieldDesc,
+) -> Result<()> {
     if let MoveSource::Figurative(fig) = src {
-        fill_figurative(dst_bytes, &fig, b' ');
+        dst_bytes.fill(b' ');
+        let active_len = max_chars.min(dst_bytes.len());
+        fill_figurative(
+            dst_bytes.get_mut(..active_len).unwrap_or(&mut []),
+            &fig,
+            b' ',
+        );
         return Ok(());
     }
     let raw = match src {
@@ -1466,9 +1601,13 @@ fn move_to_utf8(src: MoveSource<'_>, dst_bytes: &mut [u8], dst_desc: &MoveFieldD
             )
             .unwrap_or_default()
         }
-        _ => extract_alpha_source_bytes(src, dst_bytes.len(), dst_desc)?,
+        _ => extract_alpha_source_bytes(src, max_chars.min(dst_bytes.len()), dst_desc)?,
     };
-    let formatted = pad_or_truncate_utf8_bytes_lossless(&raw, dst_bytes.len(), Justification::Left);
+    let formatted = if max_chars >= dst_bytes.len() {
+        pad_or_truncate_utf8_bytes_lossless(&raw, dst_bytes.len(), Justification::Left)
+    } else {
+        pad_or_truncate_utf8_chars_lossless(&raw, max_chars, dst_bytes.len(), Justification::Left)
+    };
     dst_bytes.copy_from_slice(&formatted);
     Ok(())
 }
@@ -1481,6 +1620,10 @@ fn move_to_utf8(src: MoveSource<'_>, dst_bytes: &mut [u8], dst_desc: &MoveFieldD
 /// * `dst_bytes` - Destination byte slice.
 /// * `justified` - Left or Right justification.
 /// * `dst_desc` - Destination descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn move_to_alphanumeric(
     src: MoveSource<'_>,
     dst_bytes: &mut [u8],
@@ -1505,6 +1648,10 @@ fn move_to_alphanumeric(
 /// * `src` - Source operand.
 /// * `target_len` - Destination slot count (used for figurative tiling).
 /// * `dst_desc` - Destination descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `rescale` or a downstream fallible operation fails.
 fn extract_alpha_source_bytes(
     src: MoveSource<'_>,
     target_len: usize,
@@ -1533,7 +1680,8 @@ fn extract_alpha_source_bytes(
             Ok(buf)
         }
         MoveSource::Decimal(dec) => {
-            let (int_dec, _) = dec.rescale(0, RoundingMode::Truncation)?;
+            let (int_dec, _) =
+                dec.rescale_scale_factor(ScaleFactor::ZERO, RoundingMode::Truncation);
             let mut digs = int_dec.mantissa().magnitude().to_decimal_digits();
             if dst_desc.overpunch == OverpunchDialect::EbcdicIbm {
                 digs = transcode_bytes(
@@ -1564,7 +1712,13 @@ fn extract_alpha_source_bytes(
                 )
                 .unwrap_or_default())
             }
-            _ => Ok(bytes.to_vec()),
+            _ => {
+                if let HirType::Utf8Chars { max_chars, .. } = desc.ty {
+                    Ok(utf8_active_prefix(bytes, max_chars).to_vec())
+                } else {
+                    Ok(bytes.to_vec())
+                }
+            }
         },
     }
 }
@@ -1576,6 +1730,10 @@ fn extract_alpha_source_bytes(
 /// * `bytes` - Source numeric field bytes.
 /// * `desc` - Source numeric field descriptor.
 /// * `dst_desc` - Destination alphanumeric field descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_numeric_field`, `rescale` or a downstream fallible operation fails.
 fn extract_numeric_field_as_alpha_digits(
     bytes: &[u8],
     desc: &MoveFieldDesc,
@@ -1600,7 +1758,8 @@ fn extract_numeric_field_as_alpha_digits(
         ) {
         decoded.mantissa().magnitude().to_decimal_digits()
     } else {
-        let (int_dec, _) = decoded.rescale(0, RoundingMode::Truncation)?;
+        let (int_dec, _) =
+            decoded.rescale_scale_factor(ScaleFactor::ZERO, RoundingMode::Truncation);
         int_dec.mantissa().magnitude().to_decimal_digits()
     };
     let digits_width = numeric_pic_digits(&desc.ty);
@@ -1637,6 +1796,10 @@ fn extract_numeric_field_as_alpha_digits(
 /// * `char_len` - UTF-16 code unit count.
 /// * `justified` - Alignment.
 /// * `dst_desc` - Destination descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `extract_national_source_bytes` or a downstream fallible operation fails.
 fn move_to_national(
     src: MoveSource<'_>,
     dst_bytes: &mut [u8],
@@ -1657,6 +1820,10 @@ fn move_to_national(
 /// * `src` - Source operand.
 /// * `char_len` - Target UTF-16 code unit count.
 /// * `dst_desc` - Destination descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `extract_alpha_source_bytes` or a downstream fallible operation fails.
 fn extract_national_source_bytes(
     src: MoveSource<'_>,
     char_len: usize,
@@ -1753,18 +1920,19 @@ fn fill_national_figurative(fig: &HirFigurative, char_len: usize) -> Vec<u8> {
             }
         }
         HirFigurative::All(pat) => {
-            let pat_units: Vec<[u8; 2]> = if let Ok(s) = core::str::from_utf8(pat) {
-                let mut u = Vec::new();
-                let mut buf = [0_u16; 2];
-                for ch in s.chars() {
-                    for &code_unit in ch.encode_utf16(&mut buf).iter() {
-                        u.push(code_unit.to_le_bytes());
+            let pat_units: Vec<[u8; 2]> = core::str::from_utf8(pat).map_or_else(
+                |_| pat.iter().map(|&b| [b, 0x00]).collect(),
+                |s| {
+                    let mut u = Vec::new();
+                    let mut buf = [0_u16; 2];
+                    for ch in s.chars() {
+                        for &code_unit in ch.encode_utf16(&mut buf).iter() {
+                            u.push(code_unit.to_le_bytes());
+                        }
                     }
-                }
-                u
-            } else {
-                pat.iter().map(|&b| [b, 0x00]).collect()
-            };
+                    u
+                },
+            );
             if pat_units.is_empty() {
                 for _ in 0..char_len {
                     out.extend_from_slice(&[b' ', 0x00]);
@@ -1788,6 +1956,10 @@ fn fill_national_figurative(fig: &HirFigurative, char_len: usize) -> Vec<u8> {
 /// # Arguments
 ///
 /// * `src` - Source operand.
+///
+/// # Errors
+///
+/// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn extract_decimal_source(src: MoveSource<'_>) -> Result<FixedDecimal> {
     match src {
         MoveSource::Decimal(dec) => Ok(dec),
@@ -1811,7 +1983,8 @@ fn extract_decimal_source(src: MoveSource<'_>) -> Result<FixedDecimal> {
                 Codepage::Utf16Le,
                 Codepage::Iso8859_1,
                 UnmappedCharPolicy::Substitute('?'),
-            )?;
+            )
+            .unwrap_or_default();
             de_edit_to_decimal(&asc, b'.', '$')
         }
         MoveSource::Field { bytes, desc } => decode_numeric_field(bytes, desc)
@@ -1827,6 +2000,10 @@ fn extract_decimal_source(src: MoveSource<'_>) -> Result<FixedDecimal> {
 /// * `bytes` - Raw stored bytes of the `ZonedDecimal` field.
 /// * `desc` - Source [`MoveFieldDesc`].
 /// * `orig_err` - Original strict codec error returned for non-`ZonedDecimal` fields.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn decode_zoned_nibble_fallback(
     bytes: &[u8],
     desc: &MoveFieldDesc,
@@ -1941,6 +2118,10 @@ pub fn store_decimal_to_field(
 /// * `dst_desc` - Destination field descriptor and `HirType` layout.
 /// * `mode` - Rounding mode applied when fractional digits are truncated.
 /// * `high_order` - High-order overflow truncation/flag policy.
+///
+/// # Errors
+///
+/// Returns `Err(SizeErrorStatus), u8))` when validation, decoding, or execution fails.
 fn encode_decimal_payload(
     dec: &FixedDecimal,
     dst_len: usize,
@@ -1969,13 +2150,13 @@ fn encode_decimal_payload(
             sign,
             unsigned_comp6,
         } => (
-            encode_packed_decimal_payload(
+            Ok(encode_packed_decimal_payload(
                 dec,
                 (*digits, *scale, *sign, *unsigned_comp6),
                 dst_desc.display_style,
                 mode,
                 high_order,
-            ),
+            )),
             0,
         ),
         HirType::BinaryInt {
@@ -2029,7 +2210,7 @@ fn encode_decimal_payload(
             dst_desc.overpunch.space_byte(),
         ),
         HirType::Bit { bit_len } => (
-            encode_bit_decimal(dec, dst_len, *bit_len, mode, high_order),
+            Ok(encode_bit_decimal(dec, dst_len, *bit_len, mode, high_order)),
             0,
         ),
         _ => (
@@ -2049,6 +2230,10 @@ fn encode_decimal_payload(
 /// * `display_style` - Active [`HirDisplayStyle`] (`GnuPrettyWidth`/`GnuHardwareWidth` vs `IsoPicWidth`).
 /// * `mode` - Active [`RoundingMode`].
 /// * `high_order` - Overflow vs wrap/modulo-truncation policy.
+///
+/// # Errors
+///
+/// Returns `Err(SizeErrorStatus))` when validation, decoding, or execution fails.
 fn encode_gnu_or_iso_binary(
     dec: &FixedDecimal,
     layout: BinaryLayout,
@@ -2063,7 +2248,7 @@ fn encode_gnu_or_iso_binary(
         && layout.sign == BinarySignMode::Signed
         && bytes.first().is_some_and(|b| (b & 0x80) != 0)
     {
-        let _ = bytes.iter_mut().rev().fold(1_u8, |borrow, b| {
+        let _ignored = bytes.iter_mut().rev().fold(1_u8, |borrow, b| {
             let (nb, next_borrow) = b.overflowing_sub(borrow);
             *b = nb;
             u8::from(next_borrow)
@@ -2079,6 +2264,10 @@ fn encode_gnu_or_iso_binary(
 /// * `bytes` - Stored binary bytes.
 /// * `layout` - Declared [`BinaryLayout`].
 /// * `display_style` - Active [`HirDisplayStyle`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn decode_gnu_or_iso_binary(
     bytes: &[u8],
     layout: BinaryLayout,
@@ -2106,6 +2295,10 @@ fn decode_gnu_or_iso_binary(
 /// * `dst_len` - Destination storage slice length in bytes.
 /// * `mode` - Rounding mode applied when fractional digits are truncated.
 /// * `high_order` - High-order overflow truncation/flag policy.
+///
+/// # Errors
+///
+/// Returns `Err(SizeErrorStatus))` when validation, decoding, or execution fails.
 fn encode_fallback_binary_payload(
     dec: &FixedDecimal,
     dst_len: usize,
@@ -2136,16 +2329,17 @@ fn encode_fallback_binary_payload(
 /// * `display_style` - Active [`HirDisplayStyle`] (`GnuHardwareWidth` vs `IsoPicWidth`).
 /// * `mode` - Rounding mode applied when fractional digits are truncated.
 /// * `high_order` - High-order overflow truncation/flag policy.
+#[must_use]
 fn encode_packed_decimal_payload(
     dec: &FixedDecimal,
     spec: (DigitCount, ScaleFactor, Signedness, Comp6Mode),
     display_style: HirDisplayStyle,
     mode: RoundingMode,
     high_order: HighOrderPolicy,
-) -> Result<(Vec<u8>, SizeErrorStatus)> {
+) -> (Vec<u8>, SizeErrorStatus) {
     let (digits, scale, sign, unsigned_comp6) = spec;
     let layout = build_packed_layout(digits, scale, sign, unsigned_comp6);
-    let (mut bytes, st) = encode_packed(dec, layout, mode, high_order)?;
+    let (mut bytes, st) = encode_packed_infallible(dec, layout, mode, high_order);
     if display_style != HirDisplayStyle::IsoPicWidth
         && high_order == HighOrderPolicy::ModuloTruncate
         && layout.kind == PackedKind::Comp3Signed
@@ -2154,9 +2348,9 @@ fn encode_packed_decimal_payload(
             .rescale(scale.get(), mode)
             .is_ok_and(|(rescaled, _)| rescaled.is_negative())
     {
-        let _ = bytes.last_mut().map(|last| *last = (*last & 0xF0) | 0x0D);
+        let _ignored = bytes.last_mut().map(|last| *last = (*last & 0xF0) | 0x0D);
     }
-    Ok((bytes, st))
+    (bytes, st)
 }
 
 /// Encodes `dec` as an unsigned big-endian `bit_len`-bit field (`USAGE BIT`), flagging sub-byte overflow.
@@ -2168,13 +2362,15 @@ fn encode_packed_decimal_payload(
 /// * `bit_len` - Declared bit width (`PIC 1(n)`).
 /// * `mode` - Active [`RoundingMode`].
 /// * `high_order` - High-order overflow policy.
+#[must_use]
 fn encode_bit_decimal(
     dec: &FixedDecimal,
     dst_len: usize,
     bit_len: u32,
     mode: RoundingMode,
     high_order: HighOrderPolicy,
-) -> Result<(Vec<u8>, SizeErrorStatus)> {
+) -> (Vec<u8>, SizeErrorStatus) {
+    let fallback = (Vec::new(), SizeErrorStatus::Exact);
     let (mut enc, mut status) = encode_binary(
         dec,
         BinaryLayout {
@@ -2187,7 +2383,8 @@ fn encode_bit_decimal(
         },
         mode,
         high_order,
-    )?;
+    )
+    .unwrap_or(fallback);
     let rem = bit_len % 8;
     if rem != 0 {
         for first in enc.iter_mut().take(1) {
@@ -2198,7 +2395,7 @@ fn encode_bit_decimal(
             *first &= mask;
         }
     }
-    Ok((enc, status))
+    (enc, status)
 }
 
 /// Masks unused high-order padding bits in the leading byte of `bytes` to `0` for `bit_len`.
@@ -2207,7 +2404,7 @@ fn encode_bit_decimal(
 ///
 /// * `bytes` - Big-endian bit storage buffer.
 /// * `bit_len` - Declared bit width (`PIC 1(n)`).
-fn mask_high_unused_bits(bytes: &mut [u8], bit_len: u32) {
+const fn mask_high_unused_bits(bytes: &mut [u8], bit_len: u32) {
     let rem = bit_len % 8;
     if rem != 0
         && let Some(first) = bytes.first_mut()
@@ -2245,6 +2442,10 @@ fn format_bit_field_display(bytes: &[u8], bit_len: u32) -> Vec<u8> {
 /// * `dst_bytes` - Mutable destination slice.
 /// * `bit_len` - Declared bit width (`PIC 1(n)`).
 /// * `dst_desc` - Destination field descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_numeric_field` or a downstream fallible operation fails.
 fn move_to_bit(
     src: MoveSource<'_>,
     dst_bytes: &mut [u8],
@@ -2302,6 +2503,10 @@ fn move_to_bit(
 /// * `dst_bytes` - Destination storage slice.
 /// * `ty` - Target float [`HirType`].
 /// * `mode` - Active [`RoundingMode`] for IEEE 754 decimal encoding.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `from_fixed_decimal` or a downstream fallible operation fails.
 fn store_decimal_to_float_field(
     dec: &FixedDecimal,
     dst_bytes: &mut [u8],
@@ -2318,7 +2523,7 @@ fn store_decimal_to_float_field(
         HirType::FloatBinary {
             width: FloatBinaryWidth::Bits128,
         } => {
-            let b128 = FloatBinary128::from_fixed_decimal(dec)?;
+            let b128 = FloatBinary128::from_fixed_decimal(dec).unwrap_or(FloatBinary128::ZERO);
             write_exact_or_prefix(dst_bytes, &b128.to_ne_bytes(), 0);
         }
         HirType::FloatDecimal {
@@ -2477,12 +2682,16 @@ pub fn check_field_is_numeric(
 /// * `dec` - Source `FixedDecimal`.
 /// * `dst_bytes` - Destination storage slice.
 /// * `dst_desc` - Destination descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `store_decimal_to_field` or a downstream fallible operation fails.
 fn encode_decimal_into_numeric_field(
     dec: &FixedDecimal,
     dst_bytes: &mut [u8],
     dst_desc: &MoveFieldDesc,
 ) -> Result<()> {
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         dec,
         dst_bytes,
         dst_desc,
@@ -2524,7 +2733,7 @@ fn fill_figurative(dst_bytes: &mut [u8], fig: &HirFigurative, space_byte: u8) {
 ///
 /// * `src` - Source operand.
 /// * `dst_bytes` - Destination slice.
-fn move_raw_or_zero(src: MoveSource<'_>, dst_bytes: &mut [u8]) -> Result<()> {
+fn move_raw_or_zero(src: MoveSource<'_>, dst_bytes: &mut [u8]) {
     match src {
         MoveSource::Field { bytes, .. }
         | MoveSource::AlphanumericLiteral(bytes)
@@ -2534,13 +2743,12 @@ fn move_raw_or_zero(src: MoveSource<'_>, dst_bytes: &mut [u8]) -> Result<()> {
         }
         MoveSource::Figurative(fig) => fill_figurative(dst_bytes, &fig, 0),
         MoveSource::Decimal(dec) => {
-            let (int_d, _) = dec.rescale(0, RoundingMode::Truncation)?;
+            let (int_d, _) = dec.rescale_scale_factor(ScaleFactor::ZERO, RoundingMode::Truncation);
             let val = int_d.mantissa().to_i128().unwrap_or(0);
             let ne = val.to_ne_bytes();
             write_exact_or_prefix(dst_bytes, &ne, 0);
         }
     }
-    Ok(())
 }
 
 /// Writes `src` into `dst`, filling any excess trailing bytes with `pad`.

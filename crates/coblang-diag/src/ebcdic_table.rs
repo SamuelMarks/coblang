@@ -374,10 +374,9 @@ fn parse_gentable_spec(spec: &str) -> coblang_common::Result<(&str, &str, bool)>
             message: format!("error: invalid table generation argument '{spec}'"),
         });
     };
-    let (raw_to, make_reversible) = match raw_to_plus.strip_suffix('+') {
-        Some(stripped) => (stripped, true),
-        None => (raw_to_plus, false),
-    };
+    let (raw_to, make_reversible) = raw_to_plus
+        .strip_suffix('+')
+        .map_or((raw_to_plus, false), |stripped| (stripped, true));
     let from_name = raw_from.trim();
     let to_name = raw_to.trim();
     if from_name.is_empty() || to_name.is_empty() {
@@ -493,17 +492,17 @@ fn format_gentable_output(
     is_symmetrical: bool,
 ) -> String {
     let mut out = String::new();
-    let _ = write!(
+    let _ignored = write!(
         out,
         "# GnuCOBOL {from_name} <-> {to_name} translation tables{LF}{LF}# {from_name} to {to_name} translation table{LF}{LF}"
     );
     append_hex_grid(&mut out, forward);
-    let _ = write!(
+    let _ignored = write!(
         out,
         "{LF}# {to_name} to {from_name} translation table{LF}{LF}"
     );
     if is_symmetrical {
-        let _ = write!(
+        let _ignored = write!(
             out,
             "# As this translation is symmetrical, the table is built from the previous one.{LF}{LF}"
         );
@@ -607,93 +606,8 @@ fn append_hex_grid(out: &mut String, tbl: &[u8; 256]) {
             if col_idx > 0 {
                 out.push(' ');
             }
-            let _ = write!(out, "{b:02X}");
+            let _ignored = write!(out, "{b:02X}");
         }
         out.push(LF);
-    }
-}
-
-#[cfg(test)]
-/// Unit tests exercising `--gentable` / `--generate-ebcdic-table` codepage generation branches.
-mod tests {
-    use super::*;
-
-    /// Verifies symmetrical bijections (`IBM037`, `IBM500`, `IBM1047`, `ISO8859-1`) and round-trip parsing.
-    #[test]
-    fn generate_symmetrical_tables_for_all_ebcdic_pages() -> coblang_common::Result<()> {
-        let out_037 = generate_translation_table("IBM037,ISO8859-1")?;
-        assert!(out_037.stderr_note.is_none());
-        assert!(
-            out_037
-                .table_text
-                .contains("As this translation is symmetrical")
-        );
-        assert_eq!(
-            EbcdicTranslationTables::parse_ttbl_text(&out_037.table_text, "037.ttbl")
-                .map(|t| t.ebcdic_to_ascii),
-            Ok(DEFAULT_EBCDIC_TO_ASCII)
-        );
-
-        let out_500 = generate_translation_table("IBM500,IBM1047")?;
-        assert!(out_500.stderr_note.is_none());
-        assert!(
-            EbcdicTranslationTables::parse_ttbl_text(&out_500.table_text, "500_1047.ttbl").is_ok()
-        );
-        Ok(())
-    }
-
-    /// Verifies non-reversible and `+` forced-reversible table generation (`ASCII` <-> `IBM037`/`IBM500`).
-    #[test]
-    fn generate_non_reversible_and_forced_reversible_tables() -> coblang_common::Result<()> {
-        let non_rev = generate_translation_table("IBM500,ASCII")?;
-        assert!(
-            non_rev
-                .stderr_note
-                .as_deref()
-                .is_some_and(|n| n.contains("non-reversible conversions have been performed"))
-        );
-        assert!(
-            !non_rev
-                .table_text
-                .contains("As this translation is symmetrical")
-        );
-
-        let forced = generate_translation_table("ASCII,IBM037+")?;
-        assert!(
-            forced
-                .stderr_note
-                .as_deref()
-                .is_some_and(|n| n.contains("arbitrarily made reversible"))
-        );
-        assert!(
-            forced
-                .table_text
-                .contains("As this translation is symmetrical")
-        );
-        assert!(
-            EbcdicTranslationTables::parse_ttbl_text(&forced.table_text, "forced.ttbl").is_ok()
-        );
-        Ok(())
-    }
-
-    /// Verifies malformed specs, unsupported codepages, and `UTF-8` multi-byte overflow diagnostics.
-    #[test]
-    fn generate_table_rejects_invalid_specs_and_utf8_overflow() {
-        for bad in [
-            "nocomma",
-            ",ASCII",
-            "ASCII,",
-            "ASCII,+",
-            "NOPE,ASCII",
-            "ASCII,NOPE",
-            "ISO8859-1,UTF-8",
-            "ASCII,UTF-8",
-            "UTF-8,ISO8859-1",
-        ] {
-            assert!(
-                generate_translation_table(bad).is_err(),
-                "expected error for {bad}"
-            );
-        }
     }
 }

@@ -109,10 +109,18 @@ fn run_crun(args: &[&str], env_vars: &[(String, String)], cwd: &Path) -> (u8, St
 
 /// Exercises all `cobc` informational queries (`--version`, `--dumpversion`, `--help`, `--info`,
 /// `--list-*`, `--gentable=*`) and CLI option validation error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobc_informational_queries_and_cli_validation_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-queries-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     for query_flag in [
@@ -168,10 +176,18 @@ fn cobc_informational_queries_and_cli_validation_branches() -> Result<()> {
 
 /// Exercises invalid filenames, missing files, duplicate `-` stdin, `TMPDIR`/`TMP`/`TEMP` warnings,
 /// and stdin (`-`) compilation into `a.out`, `a.so`, `a.o`, and `<stdin>` `-E`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobc_stdin_invalid_filenames_and_temp_env_warnings() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-stdin-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let src = format!(
@@ -248,10 +264,18 @@ fn cobc_stdin_invalid_filenames_and_temp_env_warnings() -> Result<()> {
 
 /// Exercises `-M`, `-MM`, `-MD`, `-MF`, `-MT`, `-MQ`, `-MP`, `-MG` Makefile dependency rules,
 /// `-o` extension stage inference (`.i`, `.c`, `.s`, `.o`), `-save-temps`, and `-j` job execution.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobc_dependencies_output_routing_save_temps_and_job_run() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-deps-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("inc"))?;
 
     std::fs::write(
@@ -360,10 +384,18 @@ fn cobc_dependencies_output_routing_save_temps_and_job_run() -> Result<()> {
 }
 
 /// Exercises `-A` / `-Q` / `--include <hdr.h>` C prototype checking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobc_c_headers_prototype_validation() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-chdr-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     std::fs::write(
@@ -432,10 +464,18 @@ fn cobc_c_headers_prototype_validation() -> Result<()> {
 }
 
 /// Exercises caret/line-number diagnostics, `-fdiagnostics-absolute-paths`, and multi-unit duplicate `PROGRAM-ID` linking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobc_caret_diagnostics_and_multi_unit_dedup() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-caret-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     std::fs::write(tmp.join("empty.cob"), format!("{LF}{LF}"))?;
@@ -488,10 +528,18 @@ fn cobc_caret_diagnostics_and_multi_unit_dedup() -> Result<()> {
 
 /// Exercises `cobc` `.conf` prevalidation (`missing`, `recursive include`, incomplete dialect)
 /// and `cobcrun` `--help`, `--info`, `--dumpversion`, `--runtime-conf`, and `.cfg` validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobc_and_cobcrun_configuration_validation_and_reports() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cfg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     std::fs::write(
@@ -566,7 +614,7 @@ fn cobc_and_cobcrun_configuration_validation_and_reports() -> Result<()> {
     assert_eq!(rc_bad, 1);
     assert!(err_bad.contains("unknown configuration tag 'novar'"));
 
-    let _ = parse_driver_args(
+    let _ignored = parse_driver_args(
         DriverFlavor::Cobc,
         &svec(&[
             "-b", "-O", "-Os", "-Iinc", "-Llib", "-lm", "-oout.so", "p.cob",

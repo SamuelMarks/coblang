@@ -79,7 +79,7 @@ fn run_src_with_copybooks(
 ///
 /// * `sym` - Interned word symbol.
 /// * `sp` - Token source span.
-fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
+const fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
     Token {
         kind: TokenKind::Word {
             sym,
@@ -95,6 +95,10 @@ fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verify_bitwise_examine_validate_sizeof_and_open_with_lock_grammar() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -217,7 +221,7 @@ PROCEDURE DIVISION.
     ACCEPT X FROM ENVIRONMENT ON ESCAPE CONTINUE END-ACCEPT.
     ACCEPT X FROM ENVIRONMENT NOT ON ESCAPE CONTINUE END-ACCEPT.
 ";
-    let _ = run_src(src, SourceFormat::Free, &gnu)?;
+    let _ignored = run_src(src, SourceFormat::Free, &gnu)?;
     Ok(())
 }
 
@@ -242,24 +246,28 @@ PROCEDURE DIVISION.
     GO TO ENTRY 'e1'.
     GO TO ENTRY + .
 ";
-    let _ = run_src(goto_prog, SourceFormat::Free, &gnu)?;
+    let _ignored = run_src(goto_prog, SourceFormat::Free, &gnu)?;
 
     let mut wno = gnu.clone();
-    wno.feature_rules
-        .insert(String::from("__wno_dialect"), FeatureDisposition::Ok);
-    let _ = run_src(goto_prog, SourceFormat::Free, &wno)?;
+    wno.driver_flags.set(
+        coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+        true,
+    );
+    let _ignored = run_src(goto_prog, SourceFormat::Free, &wno)?;
 
     let mut efg_ok = gnu.clone();
-    efg_ok
-        .feature_rules
-        .insert(String::from("entry-for-goto"), FeatureDisposition::Ok);
-    let _ = run_src(goto_prog, SourceFormat::Free, &efg_ok)?;
+    efg_ok.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::EntryForGoto,
+        FeatureDisposition::Ok,
+    );
+    let _ignored = run_src(goto_prog, SourceFormat::Free, &efg_ok)?;
 
     let mut ge_err = gnu.clone();
-    ge_err
-        .feature_rules
-        .insert(String::from("goto-entry"), FeatureDisposition::Error);
-    let _ = run_src(goto_prog, SourceFormat::Free, &ge_err)?;
+    ge_err.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::GotoEntry,
+        FeatureDisposition::Error,
+    );
+    let _ignored = run_src(goto_prog, SourceFormat::Free, &ge_err)?;
 
     let c85 = DialectConfig::for_dialect(Dialect::Cobol85);
     let iso_goto = concat!(
@@ -271,11 +279,11 @@ PROCEDURE DIVISION.
     ENTRY FOR GO TO 'e1'.
 "
     );
-    let _ = run_src(iso_goto, SourceFormat::Free, &c85)?;
+    let _ignored = run_src(iso_goto, SourceFormat::Free, &c85)?;
 
     let mut c85_rel = c85.clone();
     c85_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-    let _ = run_src(iso_goto, SourceFormat::Free, &c85_rel)?;
+    let _ignored = run_src(iso_goto, SourceFormat::Free, &c85_rel)?;
 
     cover_stmt_remaining_verbs_and_paragraphs(&gnu, &c85)
 }
@@ -332,14 +340,14 @@ fn cover_stmt_remaining_verbs_and_paragraphs(
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&goto_eof, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&goto_eof, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let mut gnu_noref = gnu.clone();
     gnu_noref.reserved_words.remove("REFERENCES");
     gnu_noref
         .explicit_not_reserved_words
         .insert(String::from("REFERENCES"));
-    let _ = run_src(
+    let _ignored = run_src(
         "PROGRAM-ID. NR1.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -354,7 +362,7 @@ END DECLARATIVES.
         &gnu_noref,
     )?;
 
-    let _ = run_src(
+    let _ignored = run_src(
         "IDENTIFICATION DIVISION.
 PROGRAM-ID. TR1.
 PROCEDURE DIVISION.
@@ -364,7 +372,7 @@ PROCEDURE DIVISION.
         c85,
     )?;
 
-    let _ = run_src(
+    let _ignored = run_src(
         "       IDENTIFICATION DIVISION.
        PROGRAM-ID. PC1.
        PROCEDURE DIVISION.
@@ -417,8 +425,8 @@ PROCEDURE DIVISION.
     S1 SECTION.
     STOP RUN.
 ";
-    let _ = run_src(free_verbs, SourceFormat::Free, gnu)?;
-    let _ = run_src(
+    let _ignored = run_src(free_verbs, SourceFormat::Free, gnu)?;
+    let _ignored = run_src(
         "PROGRAM-ID. SE1.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -432,14 +440,14 @@ END PROGRAM SE1.
         gnu,
     )?;
 
-    let _ = run_src(
+    let _ignored = run_src(
         "0300.
     STOP RUN.
 ",
         SourceFormat::Free,
         gnu,
     )?;
-    let _ = run_src(
+    let _ignored = run_src(
         ", 0300.
     STOP RUN.
 ",
@@ -447,7 +455,7 @@ END PROGRAM SE1.
         gnu,
     )?;
 
-    let _ = run_src(
+    let _ignored = run_src(
         "       IDENTIFICATION DIVISION.
        PROGRAM-ID. NP1.
        PROCEDURE DIVISION.
@@ -472,7 +480,7 @@ END PROGRAM SE1.
            CONTINUE.
 ",
     );
-    let _ = run_src_with_copybooks(
+    let _ignored = run_src_with_copybooks(
         "       IDENTIFICATION DIVISION.
        PROGRAM-ID. NP2.
        PROCEDURE DIVISION.
@@ -533,6 +541,10 @@ fn run_src_with_sink(
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cover_pre_cobol85_era_syntax_features_and_gates() -> Result<()> {
     let c60 = DialectConfig::for_dialect(Dialect::Cobol60);
@@ -546,14 +558,14 @@ FILE-CONTROL.
     SELECT F1 ASSIGN TO 'f1.dat'.
 DATA DIVISION.
 FILE SECTION.
-FD F1.
-01 R1 PIC X(4).
+FD F1 LABEL RECORDS ARE STANDARD.
+01 R1 SIZE IS 4 CHARACTERS CLASS IS ALPHANUMERIC.
 WORKING-STORAGE SECTION.
-01 A PIC 99 VALUE 10.
-01 B PIC 99 VALUE 5.
-01 S PIC X(4) VALUE 'ABCD'.
+01 A SIZE IS 2 DIGITS CLASS IS NUMERIC VALUE 10.
+01 B SIZE IS 2 DIGITS CLASS IS NUMERIC VALUE 5.
+01 S SIZE IS 4 CHARACTERS CLASS IS ALPHANUMERIC VALUE 'ABCD'.
 CONSTANT SECTION.
-01 K1 PIC 99 VALUE 1.
+01 K1 SIZE IS 2 DIGITS CLASS IS NUMERIC VALUE 1.
 PROCEDURE DIVISION.
 DECLARATIVES.
 D-OK SECTION 49.
@@ -596,6 +608,10 @@ P-MAIN.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn cover_pre_cobol85_era_restrictions_and_dispositions(c60: &DialectConfig) -> Result<()> {
     let era_restricted = "
 IDENTIFICATION DIVISION.
@@ -664,15 +680,16 @@ P1.
         let mut custom = DialectConfig::for_dialect(Dialect::Gnu);
         custom
             .feature_rules
-            .insert(String::from("initialize-statement"), disp);
-        custom
-            .feature_rules
-            .insert(String::from("note-statement"), FeatureDisposition::Ignore);
+            .insert(coblang_diag::FeatureRuleKey::InitializeStatement, disp);
         custom.feature_rules.insert(
-            String::from("symbolic-constant"),
+            coblang_diag::FeatureRuleKey::NoteStatement,
+            FeatureDisposition::Ignore,
+        );
+        custom.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::SymbolicConstant,
             FeatureDisposition::Unconformable,
         );
-        let _ = run_src_with_sink(
+        let _ignored = run_src_with_sink(
             "IDENTIFICATION DIVISION.\nPROGRAM-ID. C1.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSPECIAL-NAMES.\n    SYMBOLIC CONSTANT SC1 IS 1.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 X PIC X.\nPROCEDURE DIVISION.\nP1.\n    NOTE.\n    IF X = 'A' NOTE NOPE END-IF.\n    INITIALIZE X.\n",
             SourceFormat::Free,
             &custom,
@@ -680,7 +697,7 @@ P1.
     }
 
     let c2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
-    let _ = run_src_with_sink(
+    let _ignored = run_src_with_sink(
         "PROGRAM-ID. NOHDR.\nCONSTANT SECTION.\n01 K PIC 9 VALUE 1.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
         SourceFormat::Free,
         c60,
@@ -691,5 +708,166 @@ P1.
         &c2023,
     )?;
     assert!(snp.has_errors());
+    cover_cobol60_data_clauses_define_macro_enter_seek_and_note_lexer()
+}
+
+/// Covers `COBOL-60`..=`COBOL-68` elementary clauses (`SIZE`, `CLASS`, `POINT LOCATION`, `SIGNED`, editing),
+/// `DEFINE` macro-verbs, `ENTER`, `SEEK`, `COMPUTE ... EQUALS/FROM`, and `LexerMode::Note*` transitions.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test helper fails.
+fn cover_cobol60_data_clauses_define_macro_enter_seek_and_note_lexer() -> Result<()> {
+    let c60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    let src60 = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. C60FULL.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO 'f1.dat' FILE-LIMIT IS 1 THRU 10.
+DATA DIVISION.
+FILE SECTION.
+FD F1 LABEL RECORDS ARE STANDARD.
+01 R1 SIZE IS 4 CHARACTERS CLASS IS ALPHANUMERIC.
+WORKING-STORAGE SECTION.
+01 G1.
+   05 SIZE IS 2 CHARACTER.
+   05 ZERO SUPPRESS SIZE 2.
+   05 CHECK PROTECT SIZE 2.
+   05 FLOAT DOLLAR SIZE 2.
+   05 N1 SIZE IS 4 DIGITS CLASS IS NUMERIC POINT LOCATION IS LEFT 2 PLACES SIGNED.
+   05 N2 SIZE 3 DIGIT CLASS N POINT RIGHT 1 BITS.
+   05 A1 SIZE 2 CLASS ALPHABETIC.
+   05 A2 SIZE 2 CLASS AN.
+   05 A3 SIZE 2 CLASS A.
+   05 E1 SIZE 4 ZERO SUPPRESS.
+   05 E2 SIZE 4 CHECK PROTECT.
+   05 E3 SIZE 4 FLOAT DOLLAR SIGN.
+   05 E4 SIZE 4 DOLLAR SIGN.
+   05 E5 SIZE 4 FLOAT DOLLAR.
+   05 E6 SIZE 4 DOLLAR.
+   05 T1 SIZE 2 DIGITS OCCURS 2.
+CONSTANT SECTION.
+01 K1 SIZE 2 DIGITS VALUE 10.
+01 K-BASED SIZE 2 BASED.
+PROCEDURE DIVISION.
+DECLARATIVES.
+D1 SECTION.
+    USE AFTER ERROR PROCEDURE ON F1.
+DP1.
+    NOTE IN DECLARATIVES DON'T PARSE \"UNCLOSED
+END DECLARATIVES.
+P-MACROS.
+    DEFINE M-ONE (X, Y) AS MOVE X TO Y.
+    DEFINE M-MULTI WITH FORMAT IS X TO Y GIVING Z AS ADD X Y GIVING Z. MOVE Z TO N1.
+    DEFINE M-EMPTY = .
+    DEFINE M-RP = ).
+    DEFINE M-NOBODY X Y.
+    DEFINE M-INT 123 = STOP RUN.
+    DEFINE M-PROC FORMAT IS *X ON *Y PROCEDURE IS P-WORK.
+P-WORK.
+    COMPUTE N1 EQUALS K1 + 1.
+    COMPUTE N2 FROM K1.
+    COMPUTE N1 EQUAL TO K1.
+P-CALLS.
+    M-ONE (+1, T1 OF G1(1)).
+    M-MULTI K1 TO N2 GIVING N1.
+    M-MULTI K1 N2 N1.
+    M-MULTI K1 1 N1.
+    M-EMPTY.
+    M-RP.
+    M-PROC N1 ON N2.
+    ENTER COBOL.
+    ENTER LINKAGE 'SUB1'.
+    SEEK F1 RECORD.
+    SEEK F1.
+P-NOTE-EOF.
+    NOTE TRAILING PARAGRAPH WITH (PARENS) AND 'APOSTROPHE
+";
+    let (_g60, s60) = run_src_with_sink(src60, SourceFormat::Free, &c60)?;
+    assert!(
+        !s60.has_errors(),
+        "unexpected COBOL-60 syntax errors: {:?}",
+        s60.diagnostics()
+    );
+
+    cover_cobol60_through_2002_syntax_rejections(&c60)
+}
+
+/// Covers negative syntax and era-rejection branches across `COBOL-60` through `COBOL-2002`.
+///
+/// # Arguments
+///
+/// * `c60` - `COBOL-60` [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion fails.
+fn cover_cobol60_through_2002_syntax_rejections(c60: &DialectConfig) -> Result<()> {
+    let (_g_bad60, s_bad60) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. B60.\nENVIRONMENT DIVISION.\nINPUT-OUTPUT SECTION.\nFILE-CONTROL.\n    SELECT F1 ASSIGN 'a' FILE STATUS IS FS.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 FS PIC XX.\n01 BAD CLASS IS BOGUS SIZE 2.\nPROCEDURE DIVISION.\n    DEFINE M-ONE (X, Y) AS MOVE X TO Y.\n    M-ONE ().\n    DEFINE.\n    ENTER.\n    SEEK.\n    OPEN EXTEND F1.\n",
+        SourceFormat::Free,
+        c60,
+    )?;
+    assert!(s_bad60.error_count() >= 6);
+
+    let c68 = DialectConfig::for_dialect(Dialect::Cobol68);
+    let (_g68, s68) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. B68.\nENVIRONMENT DIVISION.\nINPUT-OUTPUT SECTION.\nFILE-CONTROL.\n    SELECT F1 ASSIGN 'a' ACTUAL KEY IS AK.\n    SELECT F2 ASSIGN 'b' ACTUAL KEY.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 AK PIC 99.\nPROCEDURE DIVISION.\n    DEFINE V AS STOP RUN.\n    OPEN INPUT F1 EXTEND F2.\n",
+        SourceFormat::Free,
+        &c68,
+    )?;
+    assert!(s68.error_count() >= 2);
+
+    let c74 = DialectConfig::for_dialect(Dialect::Cobol74);
+    let (_g74, s74) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. B74.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 X PIC 99.\nPROCEDURE DIVISION.\n    COMPUTE X FROM 1.\n",
+        SourceFormat::Free,
+        &c74,
+    )?;
+    assert!(s74.has_errors());
+
+    let c85 = DialectConfig::for_dialect(Dialect::Cobol85);
+    let (_g85, s85) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. W85.\nPROCEDURE DIVISION.\n    ENTER COBOL.\n",
+        SourceFormat::Free,
+        &c85,
+    )?;
+    assert!(!s85.has_errors());
+    assert!(s85.warning_count() >= 1);
+
+    let c02 = DialectConfig::for_dialect(Dialect::Cobol2002);
+    let (_g02, s02) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. E02.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 DEFINE PIC 9.\n01 ENTER PIC 9.\nPROCEDURE DIVISION.\n    MOVE 1 TO DEFINE ENTER.\n    ENTER COBOL.\n",
+        SourceFormat::Free,
+        &c02,
+    )?;
+    assert!(s02.has_errors());
+
+    let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    let (_gg, _sg) = run_src_with_sink(
+        "PROGRAM-ID. EG.\nPROCEDURE DIVISION.\n    ENTER COBOL.\n",
+        SourceFormat::Free,
+        &gnu,
+    )?;
+    let (_gu, _su) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. U60.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 G.\n   05 T SIZE 2 OCCURS 2.\nPROCEDURE DIVISION.\n    DEFINE M-U (X) AS DISPLAY X.\n    M-U (T OF\n",
+        SourceFormat::Free,
+        c60,
+    )?;
+    let (_gu2, _su2) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. U60B.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 T SIZE 2 OCCURS 2.\nPROCEDURE DIVISION.\n    DEFINE M-U (X) AS DISPLAY X.\n    M-U (T(1\n",
+        SourceFormat::Free,
+        c60,
+    )?;
     Ok(())
 }

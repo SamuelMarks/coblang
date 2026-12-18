@@ -95,7 +95,7 @@ impl WasmComponentToolPort for ProcessWasmComponentToolRunner {
         let out = Command::new(bin).args(args).output().map_err(|err| {
             CoblangError::WasmComponentPackaging {
                 target: bin.display().to_string(),
-                stage: "tool-spawn",
+                stage: coblang_common::WasmComponentStage::ToolSpawn,
                 message: format!("failed to execute `{}`: {err}", bin.display()),
             }
         })?;
@@ -107,7 +107,30 @@ impl WasmComponentToolPort for ProcessWasmComponentToolRunner {
     }
 }
 
-/// Locates the `wasm-tools` binary from `explicit`, `COBLANG_WASM_TOOLS`, `.wasm-cache/bin`, or `PATH`.
+/// Collects `.wasm-cache/bin`, `target/wasm-cache/bin`, and `.wasm-cache/wasm-tools/*` search
+/// directories across all ancestor directories of `roots`.
+///
+/// # Arguments
+///
+/// * `roots` - Starting directories (such as `current_dir` and the crate manifest directory) whose
+///   ancestor chains are probed for `.wasm-cache`.
+#[must_use]
+pub fn collect_wasm_tools_cache_dirs(roots: &[&Path]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for anc in roots.iter().copied().flat_map(Path::ancestors) {
+        let cache_root = anc.join(".wasm-cache");
+        dirs.push(cache_root.join("bin"));
+        dirs.push(anc.join("target").join("wasm-cache").join("bin"));
+        if let Ok(entries) = fs::read_dir(cache_root.join("wasm-tools")) {
+            dirs.extend(entries.flatten().map(|e| e.path()));
+        }
+    }
+    dirs.push(PathBuf::from(".wasm-cache").join("bin"));
+    dirs.push(PathBuf::from("target").join("wasm-cache").join("bin"));
+    dirs
+}
+
+/// Locates the `wasm-tools` binary from `explicit`, `COBLANG_WASM_TOOLS`, `.wasm-cache`, or `PATH`.
 ///
 /// # Arguments
 ///
@@ -118,10 +141,10 @@ impl WasmComponentToolPort for ProcessWasmComponentToolRunner {
 /// Returns [`CoblangError::WasmComponentPackaging`] if no `wasm-tools` executable is found.
 pub fn discover_wasm_tools(explicit: Option<&Path>) -> Result<PathBuf> {
     let env_override = env::var_os("COBLANG_WASM_TOOLS").map(PathBuf::from);
-    let mut dirs = vec![
-        PathBuf::from(".wasm-cache").join("bin"),
-        PathBuf::from("target").join("wasm-cache").join("bin"),
-    ];
+    let cwd = env::current_dir().ok();
+    let mut roots: Vec<&Path> = cwd.as_deref().into_iter().collect();
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let mut dirs = collect_wasm_tools_cache_dirs(&roots);
     dirs.extend(env::var_os("PATH").iter().flat_map(|p| env::split_paths(p)));
     discover_wasm_tools_with_candidates(explicit, env_override.as_deref(), &dirs)
 }
@@ -148,7 +171,7 @@ pub fn discover_wasm_tools_with_candidates(
         }
         return Err(CoblangError::WasmComponentPackaging {
             target: exp.display().to_string(),
-            stage: "tool-locate",
+            stage: coblang_common::WasmComponentStage::ToolLocate,
             message: format!(
                 "explicit wasm-tools binary `{}` does not exist",
                 exp.display()
@@ -170,7 +193,7 @@ pub fn discover_wasm_tools_with_candidates(
     }
     Err(CoblangError::WasmComponentPackaging {
         target: String::from("wasm32-wasip2"),
-        stage: "tool-locate",
+        stage: coblang_common::WasmComponentStage::ToolLocate,
         message: String::from(
             "`wasm-tools` executable not found in COBLANG_WASM_TOOLS, .wasm-cache/bin, or PATH",
         ),
@@ -199,7 +222,7 @@ pub fn discover_wasi_p2_adapter(
         }
         return Err(CoblangError::WasmComponentPackaging {
             target: String::from("wasm32-wasip2"),
-            stage: "adapter-locate",
+            stage: coblang_common::WasmComponentStage::AdapterLocate,
             message: format!(
                 "explicit WASI P2 adapter `{}` does not exist",
                 exp.display()
@@ -252,7 +275,7 @@ pub fn discover_wasi_p2_adapter(
     let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     Err(CoblangError::WasmComponentPackaging {
         target: String::from("wasm32-wasip2"),
-        stage: "adapter-locate",
+        stage: coblang_common::WasmComponentStage::AdapterLocate,
         message: format!(
             "WASI Preview 2 adapter `{filename}` not found (searched: {})",
             searched.join(", ")
@@ -290,9 +313,19 @@ pub fn package_wasip2_component(
         .imports
         .iter()
         .any(|imp| imp.module == "wasi_snapshot_preview1");
+    let has_native_wasi_p2_run = summary
+        .exports
+        .iter()
+        .any(|exp| exp.name.starts_with("wasi:cli/run"));
+    let effective_adapter_flavor = if has_native_wasi_p2_run && spec.explicit_adapter_path.is_none()
+    {
+        ComponentAdapterFlavor::Reactor
+    } else {
+        spec.adapter_flavor
+    };
     let maybe_adapter = if uses_wasi_p1 || spec.explicit_adapter_path.is_some() {
         Some(discover_wasi_p2_adapter(
-            spec.adapter_flavor,
+            effective_adapter_flavor,
             spec.explicit_adapter_path.as_deref(),
             spec.wasm_sysroot_dir.as_deref(),
         )?)
@@ -325,7 +358,7 @@ pub fn package_wasip2_component(
         runner,
     );
     if let Some(tmp) = temp_embedded {
-        let _ = fs::remove_file(tmp);
+        let _ignored = fs::remove_file(tmp);
     }
     new_res?;
     Ok(spec.output_component_path.clone())
@@ -368,10 +401,10 @@ fn run_wit_embed_stage(
 
     let exit = runner.run_wasm_tools(wasm_tools, &args)?;
     if exit.status_code != Some(0) {
-        let _ = fs::remove_file(embedded_out);
+        let _ignored = fs::remove_file(embedded_out);
         return Err(CoblangError::WasmComponentPackaging {
             target: core_wasm.display().to_string(),
-            stage: "wit-embed",
+            stage: coblang_common::WasmComponentStage::WitEmbed,
             message: format!(
                 "wasm-tools component embed failed (exit {:?}): {}",
                 exit.status_code,
@@ -420,7 +453,7 @@ fn run_component_new_stage(
     if exit.status_code != Some(0) {
         return Err(CoblangError::WasmComponentPackaging {
             target: output_component.display().to_string(),
-            stage: "component-new",
+            stage: coblang_common::WasmComponentStage::ComponentNew,
             message: format!(
                 "wasm-tools component new failed (exit {:?}): {}",
                 exit.status_code,

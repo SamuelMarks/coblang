@@ -72,16 +72,24 @@ fn run_drv(
 
 /// Closes all remaining branches in `runtime_conf.rs` (complete custom `.conf`, `COB_CONFIG_DIR`
 /// builtin probing, `split_include_directive` edges, absolute path loading, and `.cfg` env edges).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_conf_remaining_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-rc3-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let cfg_dir = tmp.join("cfgdir");
     std::fs::create_dir_all(&cfg_dir)?;
 
     let mut full_conf = format!("include_not_kw: 1{LF}include {DQ}{DQ}{LF}");
     for k in REQUIRED_COMPILER_CONF_KEYS {
-        let _ = writeln!(full_conf, "{k}: yes");
+        let _ignored = writeln!(full_conf, "{k}: yes");
     }
     let abs_conf = tmp.join("complete_custom.conf");
     std::fs::write(&abs_conf, full_conf.as_bytes())?;
@@ -177,10 +185,18 @@ fn mk_tok(text: &str, kind: PpTokenKind) -> PpToken {
 
 /// Closes remaining branches in `cli_features.rs` (unclosed brace header, arity mismatch, `Z"..."`
 /// quotes, and trailing `CALL`/`CALL STATIC`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_remaining_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf4-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let spec_md = DependencyOutputSpec {
@@ -214,7 +230,7 @@ fn cli_features_remaining_branches() -> Result<()> {
         mk_tok(".", PpTokenKind::Period),
         mk_tok("CALL", PpTokenKind::Word),
     ];
-    let _ = strip_call_convention_modifiers(&mut toks1);
+    let _ignored = strip_call_convention_modifiers(&mut toks1);
     let mut toks2 = vec![
         mk_tok("CALL", PpTokenKind::Word),
         mk_tok("STATIC", PpTokenKind::Word),
@@ -281,10 +297,18 @@ fn cli_features_remaining_branches() -> Result<()> {
 }
 
 /// Closes expansion backtrace and copybook message edge branches in `cli_features.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_expansion_and_copybook_msg_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf5a-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let mut sm = SourceMap::new();
@@ -359,10 +383,18 @@ fn cli_features_expansion_and_copybook_msg_branches() -> Result<()> {
 }
 
 /// Closes empty `SourceMap` and out-of-bounds `FileId`/`ByteOffset` error propagation in `cli_features.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_span_lookup_error_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf5b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let mut sm = SourceMap::new();
@@ -388,7 +420,8 @@ fn cli_features_span_lookup_error_branches() -> Result<()> {
         None,
         String::from("PROGRAM-ID header missing"),
     ));
-    let _ = render_diagnostics_with_caret(&p_cobc, &sm_zero, &sink_eof, &tmp, Some(("z.cob", 1)))?;
+    let _ignored =
+        render_diagnostics_with_caret(&p_cobc, &sm_zero, &sink_eof, &tmp, Some(("z.cob", 1)))?;
 
     let mut sink_bad1 = DiagnosticSink::new(WarningPolicy::new(), 4);
     sink_bad1.emit(Diagnostic::error(
@@ -436,10 +469,18 @@ fn cli_features_span_lookup_error_branches() -> Result<()> {
 }
 
 /// Closes pipeline IO-blocker error propagation across `-M`, `-MD`, `-C`, `-S`, `--emit-mlir*`, and `--emit-llvm`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_io_blocker_and_conf_error_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe2a-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let src = format!(
@@ -541,10 +582,18 @@ fn pipeline_io_blocker_and_conf_error_branches() -> Result<()> {
 }
 
 /// Closes `COB_CONFIG_DIR` `.conf` loading, multi-section `-fgen-c-labels`, UDF, and scratch-object cleanup.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_cfgdir_labels_udf_and_cleanup_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe2b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let cfg_dir = tmp.join("cfgdir");
     std::fs::create_dir_all(&cfg_dir)?;
 
@@ -611,8 +660,8 @@ fn pipeline_cfgdir_labels_udf_and_cleanup_branches() -> Result<()> {
         0
     );
 
-    let _ = run_drv(DriverFlavor::Cobc, &["-c", "empty.cob"], &[], &tmp);
-    let _ = run_drv(
+    let _ignored = run_drv(DriverFlavor::Cobc, &["-c", "empty.cob"], &[], &tmp);
+    let _ignored = run_drv(
         DriverFlavor::Cobc,
         &["-c", "-t", "bc.lst", "bad_copy.cob"],
         &[],
@@ -622,7 +671,7 @@ fn pipeline_cfgdir_labels_udf_and_cleanup_branches() -> Result<()> {
         tmp.join("helper.c"),
         format!("int h10b(void) {{ return 0; }}{LF}"),
     )?;
-    let _ = run_drv(
+    let _ignored = run_drv(
         DriverFlavor::Cobc,
         &["-x", "helper.c", "bad_copy.cob", "p2.cob"],
         &[],
@@ -632,7 +681,7 @@ fn pipeline_cfgdir_labels_udf_and_cleanup_branches() -> Result<()> {
     std::fs::write(tmp.join("run.cfg"), format!("physical_cancel false{LF}"))?;
     let mut co = Vec::new();
     let mut ce = Vec::new();
-    let _ = execute_cobcrun_driver(
+    let _ignored = execute_cobcrun_driver(
         &svec(&["run.cfg", "MISSING_MOD"]),
         &[],
         &tmp,
@@ -645,10 +694,18 @@ fn pipeline_cfgdir_labels_udf_and_cleanup_branches() -> Result<()> {
 }
 
 /// Closes `runtime_conf.rs` quoted empty `setenv` key and all remaining `cli_features.rs` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_conf_and_cli_features_final_micro_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf6-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let cwd_sub = tmp.join("cwd_sub");
     let empty_inc = cwd_sub.join("empty_inc");
     let real_inc = cwd_sub.join("real_inc");
@@ -668,11 +725,11 @@ fn runtime_conf_and_cli_features_final_micro_branches() -> Result<()> {
     std::fs::write(&ext_real, format!("01 X.{LF}"))?;
     let mut sm_cb = SourceMap::new();
     let r_id = sm_cb.add_file(String::from("main.cob"), format!("ID.{LF}"))?;
-    let _ = sm_cb.add_file(
+    let _ignored = sm_cb.add_file(
         ext_real.to_string_lossy().into_owned(),
         format!("01 X.{LF}"),
     )?;
-    let _ = sm_cb.add_file(String::new(), format!("01 Y.{LF}"))?;
+    let _ignored = sm_cb.add_file(String::new(), format!("01 Y.{LF}"))?;
     let cb_list = collect_ordered_copybooks(&sm_cb, r_id.as_u32(), &cwd_sub);
     assert_eq!(cb_list.len(), 1);
 
@@ -752,10 +809,18 @@ fn runtime_conf_and_cli_features_final_micro_branches() -> Result<()> {
 }
 
 /// Closes `cli_features.rs` `adjust_empty_eof_header` and past-EOF warning caret branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_eof_header_and_warning_caret_micro_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf7-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let mut sm = SourceMap::new();
@@ -814,10 +879,18 @@ fn cli_features_eof_header_and_warning_caret_micro_branches() -> Result<()> {
 }
 
 /// Closes remaining `pipeline.rs` dialect flags, `--copy`, `.words` lists, and invalid `-f` error arms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_final_dialect_flags_and_words_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe3-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let (rc_noin, _, err_noin) = run_drv(DriverFlavor::Cobc, &[], &[], &tmp);
@@ -887,10 +960,18 @@ fn pipeline_final_dialect_flags_and_words_branches() -> Result<()> {
 }
 
 /// Closes remaining `-save-temps`, `.i` `#line`, and companion `.s`/`.asm`/`.c` compilation branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe4a-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let src = format!(
@@ -995,6 +1076,10 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
 ///
 /// * `abs_c` - Absolute path to the companion `.c` test file.
 /// * `tmp` - Temporary working directory for object output.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_c_companion_std_override_flags(abs_c: &Path, tmp: &Path) {
     let abs_s = abs_c.to_string_lossy();
     for (std_flag, out_name) in [
@@ -1025,10 +1110,18 @@ fn verify_c_companion_std_override_flags(abs_c: &Path, tmp: &Path) {
 }
 
 /// Closes `-m -j` module execution, `$COB_*_EXT` link suffixes, absolute `.o` inputs, and `cobcrun -c` precedence.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_final_module_job_and_linker_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe4b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let src = format!(
@@ -1096,7 +1189,7 @@ fn pipeline_final_module_job_and_linker_branches() -> Result<()> {
     std::fs::write(tmp.join("r.cfg"), format!("physical_cancel false{LF}"))?;
     let mut co = Vec::new();
     let mut ce = Vec::new();
-    let _ = execute_cobcrun_driver(
+    let _ignored = execute_cobcrun_driver(
         &svec(&["-c", "r.cfg", "r.cfg", "NO_MOD"]),
         &[],
         &tmp,
@@ -1110,6 +1203,14 @@ fn pipeline_final_module_job_and_linker_branches() -> Result<()> {
 
 /// Closes `-D` operand/guard branches and `-std=*-strict`/`gcos` variants in `lib.rs`, plus
 /// `-fdiagnostics-show-option` / `-fno-diagnostics-show-option` rendering in `cli_features.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lib_d_std_and_cli_features_show_option_branches() -> Result<()> {
     assert!(parse_driver_args(DriverFlavor::Cobc, &svec(&["-D"])).is_err());
@@ -1129,7 +1230,7 @@ fn lib_d_std_and_cli_features_show_option_branches() -> Result<()> {
     }
 
     let tmp = std::env::temp_dir().join(format!("coblang-10b-showopt-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let mut sm = SourceMap::new();
     let fid = sm.add_file(String::from("p.cob"), format!("       DISPLAY 'A'.{LF}"))?;
@@ -1178,10 +1279,18 @@ fn lib_d_std_and_cli_features_show_option_branches() -> Result<()> {
 
 /// Closes warning/dialect/ec/generic `-f` switches, `>>DISPLAY`, lexical-only empty units, and
 /// `PROCEDURE DIVISION RETURNING OMITTED` on `-x` in `pipeline.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_switches_cdf_display_and_returning_omitted_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe5a-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let disp_src = format!(
@@ -1251,7 +1360,7 @@ fn pipeline_switches_cdf_display_and_returning_omitted_branches() -> Result<()> 
         "       IDENTIFICATION DIVISION.{LF}       PROGRAM-ID. RETOMIT.{LF}       PROCEDURE DIVISION RETURNING OMITTED.{LF}           STOP RUN.{LF}"
     );
     std::fs::write(tmp.join("ret_omit.cob"), ret_omit.as_bytes())?;
-    let _ = run_drv(DriverFlavor::Cobc, &["-x", "ret_omit.cob"], &[], &tmp);
+    let _ignored = run_drv(DriverFlavor::Cobc, &["-x", "ret_omit.cob"], &[], &tmp);
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
@@ -1259,10 +1368,18 @@ fn pipeline_switches_cdf_display_and_returning_omitted_branches() -> Result<()> 
 
 /// Closes `c_source_defines_main`, `any_c_companion_defines_main`, `!has_c_main`, and
 /// `stage_runtime_ctor_shim_if_needed` (`-fcallfh=` / `-fimplicit-init`) in `pipeline.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_c_main_scanner_and_ctor_shim_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe5b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let sub_cob = format!(

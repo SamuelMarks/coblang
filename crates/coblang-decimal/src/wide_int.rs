@@ -307,7 +307,7 @@ impl Uint256 {
     pub fn checked_div_rem(self, divisor: Self) -> Result<(Self, Self)> {
         if divisor.is_zero() {
             return Err(CoblangError::DecimalDomain {
-                operation: "div_rem",
+                operation: coblang_common::DecimalOpKind::Divide,
                 message: String::from("division by zero"),
             });
         }
@@ -343,11 +343,8 @@ impl Uint256 {
     /// * `other` - Divisor magnitude to compare `2 * self` against.
     #[must_use]
     pub fn cmp_double_to(self, other: Self) -> Ordering {
-        if let Some(doubled) = self.checked_add(self) {
-            doubled.cmp(&other)
-        } else {
-            Ordering::Greater
-        }
+        self.checked_add(self)
+            .map_or(Ordering::Greater, |doubled| doubled.cmp(&other))
     }
 
     /// Computes exact `10^exp` for `0 <= exp <= 76`.
@@ -362,7 +359,7 @@ impl Uint256 {
     pub fn pow10(exp: u8) -> Result<Self> {
         if exp > Self::MAX_DECIMAL_DIGITS {
             return Err(CoblangError::DecimalDomain {
-                operation: "pow10",
+                operation: coblang_common::DecimalOpKind::Power,
                 message: format!("power-of-10 exponent {exp} exceeds 76-digit limit"),
             });
         }
@@ -389,7 +386,7 @@ impl Uint256 {
     pub fn from_decimal_digits(digits: &[u8]) -> Result<Self> {
         if digits.is_empty() {
             return Err(CoblangError::DecimalDomain {
-                operation: "from_decimal_digits",
+                operation: coblang_common::DecimalOpKind::WideIntParse,
                 message: String::from("empty decimal digit string"),
             });
         }
@@ -400,7 +397,7 @@ impl Uint256 {
         for &byte in digits {
             if !byte.is_ascii_digit() {
                 return Err(CoblangError::DecimalDomain {
-                    operation: "from_decimal_digits",
+                    operation: coblang_common::DecimalOpKind::WideIntParse,
                     message: format!("invalid decimal digit byte 0x{byte:02X}"),
                 });
             }
@@ -409,7 +406,7 @@ impl Uint256 {
                 sig_len += 1;
                 if sig_len > usize::from(Self::MAX_DECIMAL_DIGITS) {
                     return Err(CoblangError::DecimalDomain {
-                        operation: "from_decimal_digits",
+                        operation: coblang_common::DecimalOpKind::WideIntParse,
                         message: format!(
                             "significant digit count exceeds {}",
                             Self::MAX_DECIMAL_DIGITS
@@ -463,9 +460,9 @@ impl Uint256 {
         let mut out = String::with_capacity(rev_chunks.len() * 19);
         for (idx, &chunk) in rev_chunks.iter().rev().enumerate() {
             if idx == 0 {
-                let _ = write!(out, "{chunk}");
+                let _ignored = write!(out, "{chunk}");
             } else {
-                let _ = write!(out, "{chunk:019}");
+                let _ignored = write!(out, "{chunk:019}");
             }
         }
         out.into_bytes()

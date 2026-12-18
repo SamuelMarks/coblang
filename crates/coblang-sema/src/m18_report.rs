@@ -95,40 +95,56 @@ impl UnitReportCatalog {
 /// * `report_section` - Parsed `RD` entries.
 /// * `scope` - Unit lexical [`ScopeId`].
 /// * `pic_ctx` - Active [`PictureContext`].
-/// * `dialect` - Active [`DialectConfig`].
 /// * `out` - Mutable [`SolvedDataLayout`].
-/// * `symtab` - Mutable [`SymbolTable`].
-/// * `interner` - Shared [`SymbolInterner`].
-/// * `sink` - Diagnostic sink.
+/// * `env` - Shared [`crate::layout::DataLayoutEnv`] holding dialect configuration, symbol tables, and diagnostic sink.
 ///
 /// # Errors
 ///
-/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Direct layout-phase extension sharing SolvedDataLayout and compiler tables."
-)]
+/// This entry point is infallible and always returns `Ok(())`.
 pub fn solve_report_section_storage(
     report_section: &[RdEntry],
     scope: ScopeId,
     pic_ctx: PictureContext,
-    dialect: &DialectConfig,
     out: &mut SolvedDataLayout,
-    symtab: &mut SymbolTable,
-    interner: &mut SymbolInterner,
-    sink: &mut DiagnosticSink,
+    env: crate::layout::DataLayoutEnv<'_>,
 ) -> Result<()> {
+    solve_report_section_storage_infallible(report_section, scope, pic_ctx, out, env);
+    Ok(())
+}
+
+/// Infallible internal implementation of [`solve_report_section_storage`].
+///
+/// # Arguments
+///
+/// * `report_section` - Slice of parsed `RD` entries.
+/// * `scope` - Owning unit [`ScopeId`].
+/// * `pic_ctx` - Active [`PictureContext`].
+/// * `out` - Mutable [`SolvedDataLayout`] accumulator.
+/// * `env` - Shared layout environment (`dialect`, `symtab`, `interner`, `sink`).
+pub(crate) fn solve_report_section_storage_infallible(
+    report_section: &[RdEntry],
+    scope: ScopeId,
+    pic_ctx: PictureContext,
+    out: &mut SolvedDataLayout,
+    env: crate::layout::DataLayoutEnv<'_>,
+) {
+    let crate::layout::DataLayoutEnv {
+        dialect,
+        symtab,
+        interner,
+        sink,
+    } = env;
     if report_section.is_empty() {
-        return Ok(());
+        return;
     }
 
     let page_counter_sym = interner.intern("PAGE-COUNTER").unwrap_or(SymbolId::new(0));
     let line_counter_sym = interner.intern("LINE-COUNTER").unwrap_or(SymbolId::new(0));
     let print_switch_sym = interner.intern("PRINT-SWITCH").unwrap_or(SymbolId::new(0));
-    let _ = symtab.scope_mut(scope).map(|sc| {
-        let _ = sc.by_name.remove(&page_counter_sym);
-        let _ = sc.by_name.remove(&line_counter_sym);
-        let _ = sc.by_name.remove(&print_switch_sym);
+    let _ignored = symtab.scope_mut(scope).map(|sc| {
+        let _ignored = sc.by_name.remove(&page_counter_sym);
+        let _ignored = sc.by_name.remove(&line_counter_sym);
+        let _ignored = sc.by_name.remove(&print_switch_sym);
     });
 
     let s9_9 = HirType::BinaryInt {
@@ -141,36 +157,12 @@ pub fn solve_report_section_storage(
     };
 
     for (rd_idx, rd) in report_section.iter().enumerate() {
-        let page_counter_id = alloc_rd_special_reg(
-            scope,
-            page_counter_sym,
-            rd.report_name,
-            rd.global,
-            s9_9.clone(),
-            rd.span,
-            out,
-            symtab,
-        );
-        let line_counter_id = alloc_rd_special_reg(
-            scope,
-            line_counter_sym,
-            rd.report_name,
-            rd.global,
-            s9_9.clone(),
-            rd.span,
-            out,
-            symtab,
-        );
-        let print_switch_id = alloc_rd_special_reg(
-            scope,
-            print_switch_sym,
-            rd.report_name,
-            rd.global,
-            s9_9.clone(),
-            rd.span,
-            out,
-            symtab,
-        );
+        let page_counter_id =
+            alloc_rd_special_reg(scope, page_counter_sym, rd, s9_9.clone(), out, symtab);
+        let line_counter_id =
+            alloc_rd_special_reg(scope, line_counter_sym, rd, s9_9.clone(), out, symtab);
+        let print_switch_id =
+            alloc_rd_special_reg(scope, print_switch_sym, rd, s9_9.clone(), out, symtab);
         out.rd_special_regs
             .push((page_counter_id, line_counter_id, print_switch_id));
         alloc_rd_varying_vars(rd, scope, &s9_9, out, symtab);
@@ -190,12 +182,10 @@ pub fn solve_report_section_storage(
         };
         let ids = solve_entry_slice_with_ids(&synth_entries, out, &mut ctx);
         for (g_idx, opt_id) in ids.into_iter().enumerate() {
-            let _ = opt_id.map(|id| out.report_entry_items.insert((rd_idx, g_idx), id));
+            let _ignored = opt_id.map(|id| out.report_entry_items.insert((rd_idx, g_idx), id));
         }
-        let _ = &sink;
+        _ = &sink;
     }
-
-    Ok(())
 }
 
 /// Extracts the effective `(varying_sym, from_val, by_val, span)` tuple for a report `OCCURS` clause,
@@ -251,6 +241,7 @@ fn alloc_rd_varying_vars(
                 total_byte_size: 4,
                 dimensions: Vec::new(),
                 redefines: None,
+                strong_typedef: None,
                 initial_value: None,
                 span: v_sp,
             });
@@ -267,29 +258,21 @@ fn alloc_rd_varying_vars(
     }
 }
 
-/// Allocates a single 4-byte binary special-register item qualified by `rd_sym`.
+/// Allocates a single 4-byte binary special-register item qualified by `rd.report_name`.
 ///
 /// # Arguments
 ///
 /// * `scope` - Unit lexical [`ScopeId`].
 /// * `reg_sym` - Special-register [`SymbolId`] (`PAGE-COUNTER`, `LINE-COUNTER`, or `PRINT-SWITCH`).
-/// * `rd_sym` - Qualifying `RD` report name [`SymbolId`].
-/// * `vis` - Global visibility (`IS GLOBAL` or local) inherited from the `RD`.
+/// * `rd` - Enclosing [`RdEntry`] supplying report name, visibility, and span.
 /// * `ty` - Synthesized 4-byte binary [`HirType`].
-/// * `span` - Source span of the enclosing `RD`.
 /// * `out` - Mutable [`SolvedDataLayout`] receiving the allocated item.
 /// * `symtab` - Mutable [`SymbolTable`] receiving the `RD`-qualified symbol binding.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal special-register constructor."
-)]
 fn alloc_rd_special_reg(
     scope: ScopeId,
     reg_sym: SymbolId,
-    rd_sym: SymbolId,
-    vis: GlobalVisibility,
+    rd: &RdEntry,
     ty: HirType,
-    span: SourceSpan,
     out: &mut SolvedDataLayout,
     symtab: &mut SymbolTable,
 ) -> DataItemId {
@@ -307,16 +290,17 @@ fn alloc_rd_special_reg(
         total_byte_size: 4,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
-        span,
+        span: rd.span,
     });
     symtab.insert_symbol(
         scope,
         reg_sym,
         SymbolCandidate {
             target: ResolvedSymbol::DataItem(id),
-            qualifiers: vec![rd_sym],
-            visibility: vis,
+            qualifiers: vec![rd.report_name],
+            visibility: rd.global,
         },
     );
     id
@@ -342,38 +326,46 @@ fn synthesize_rd_data_entries(
         let has_child = groups
             .get(idx + 1)
             .is_some_and(|nxt| nxt.level.as_u8() > lvl_num);
-        let _ = (pic_ctx, dialect);
-        let picture = if let Some(pic) = g.picture {
-            Some(pic)
-        } else if !has_child && g.sums.is_empty() {
-            let fallback_len = estimate_value_len(&g.values, interner).max(1);
-            let pic_sym = interner
-                .intern(&format!("X({fallback_len})"))
-                .unwrap_or(SymbolId::new(0));
-            Some((pic_sym, g.span))
-        } else {
-            None
-        };
-        let occurs = if let Some(occ_ext) = &g.occurs {
-            let mut base = occ_ext.base.clone();
-            if effective_rd_varying(occ_ext).is_some() {
-                base.indexed_by.clear();
-            }
-            Some(base)
-        } else if g.columns.len() > 1 {
-            let cnt = u32::try_from(g.columns.len()).unwrap_or(1);
-            Some(OccursClause {
-                min: cnt,
-                max: OccursUpperBound::Bounded(cnt),
-                depending_on: None,
-                keys: Vec::new(),
-                indexed_by: Vec::new(),
-                meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
-                span: g.span,
-            })
-        } else {
-            None
-        };
+        _ = (pic_ctx, dialect);
+        let picture = g.picture.map_or_else(
+            || {
+                if !has_child && g.sums.is_empty() {
+                    let fallback_len = estimate_value_len(&g.values, interner).max(1);
+                    let pic_sym = interner
+                        .intern(&format!("X({fallback_len})"))
+                        .unwrap_or(SymbolId::new(0));
+                    Some((pic_sym, g.span))
+                } else {
+                    None
+                }
+            },
+            Some,
+        );
+        let occurs = g.occurs.as_ref().map_or_else(
+            || {
+                if g.columns.len() > 1 {
+                    let cnt = u32::try_from(g.columns.len()).unwrap_or(1);
+                    Some(OccursClause {
+                        min: cnt,
+                        max: OccursUpperBound::Bounded(cnt),
+                        depending_on: None,
+                        keys: Vec::new(),
+                        indexed_by: Vec::new(),
+                        meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
+                        span: g.span,
+                    })
+                } else {
+                    None
+                }
+            },
+            |occ_ext| {
+                let mut base = occ_ext.base.clone();
+                if effective_rd_varying(occ_ext).is_some() {
+                    base.indexed_by.clear();
+                }
+                Some(base)
+            },
+        );
         out.push(DataEntry {
             level: g.level,
             name: g.name,
@@ -540,7 +532,7 @@ fn validate_fd_report_refs_and_hooks(
         for &(rep_sym, rep_span) in &fd.report_spans {
             if !rd_set.contains(&rep_sym) {
                 let lbl = interner.resolve_original(rep_sym).unwrap_or("report");
-                let _ = cat.seen_undef_reports.borrow_mut().insert(rep_sym);
+                let _ignored = cat.seen_undef_reports.borrow_mut().insert(rep_sym);
                 if data.report_section.is_empty() {
                     sink.emit(Diagnostic::error(
                         DiagnosticCode::E0004UndefinedSymbol,
@@ -1125,7 +1117,7 @@ fn lower_rd_groups(
             }
             if !found_typed_sub {
                 // Validate untyped `01` standalone items (`RW301M` / `syn_reportwriter/0006`).
-                let _ = lower_typed_group_subtree(
+                let _ignored = lower_typed_group_subtree(
                     rd,
                     top,
                     (i, end),
@@ -1504,7 +1496,7 @@ fn align_nested_occurs_varying(
 fn reverse_present_when_subscripts_in_cond(cond: &mut HirCondition) {
     match cond {
         HirCondition::Not(inner) => reverse_present_when_subscripts_in_cond(inner),
-        HirCondition::And(lhs, rhs) | HirCondition::Or(lhs, rhs) => {
+        HirCondition::And(lhs, rhs) | HirCondition::Xor(lhs, rhs) | HirCondition::Or(lhs, rhs) => {
             reverse_present_when_subscripts_in_cond(lhs);
             reverse_present_when_subscripts_in_cond(rhs);
         }
@@ -1667,8 +1659,8 @@ fn lower_non_sum_elem_sources(
             )));
         }
     } else {
-        let _ = has_columns;
-        let _ = item_id_opt
+        _ = has_columns;
+        let _ignored = item_id_opt
             .and_then(|own_id| ctx.layout.items.get(own_id.as_u32() as usize))
             .map(|own_it| {
                 // COBOL 2002 / GnuCOBOL writable report item (`MOVE 100 TO NUMS(1)`): reads own backing slot
@@ -2236,17 +2228,15 @@ fn resolve_group_role(
         ReportGroupType::PageFooting => HirReportGroupRole::PageFooting,
         ReportGroupType::ReportFooting => HirReportGroupRole::ReportFooting,
         ReportGroupType::ControlHeading => {
-            let ci = match &entry.type_control {
-                Some(ctrl) => resolve_control_index(ctrl, controls, ctrl_lookup, ctx).unwrap_or(0),
-                None => 0,
-            };
+            let ci = entry.type_control.as_ref().map_or(0, |ctrl| {
+                resolve_control_index(ctrl, controls, ctrl_lookup, ctx).unwrap_or(0)
+            });
             HirReportGroupRole::ControlHeading(ci)
         }
         ReportGroupType::ControlFooting => {
-            let ci = match &entry.type_control {
-                Some(ctrl) => resolve_control_index(ctrl, controls, ctrl_lookup, ctx).unwrap_or(0),
-                None => 0,
-            };
+            let ci = entry.type_control.as_ref().map_or(0, |ctrl| {
+                resolve_control_index(ctrl, controls, ctrl_lookup, ctx).unwrap_or(0)
+            });
             HirReportGroupRole::ControlFooting(ci)
         }
     }
@@ -2329,26 +2319,27 @@ fn build_elem_formatter(
         InternalCharsetMode::Ebcdic => 0x40,
     };
     if let Some((pic_sym, pic_sp)) = entry.picture {
-        let mut eff_ty = if let Some(ty) = item_ty.filter(|_| entry.sums.is_empty()) {
-            ty.clone()
-        } else {
-            let raw = interner.resolve_original(pic_sym).unwrap_or("9");
-            let disp = UsageKind::Display;
-            let mut sink_tmp = DiagnosticSink::new(WarningPolicy::default(), 0);
-            compile_elementary_type(
-                &ElementaryClauses {
-                    raw_pic: Some((raw, pic_sp)),
-                    entry_span: pic_sp,
-                    pic_ctx,
-                    usage: Some(&disp),
-                    sign_clause: entry.sign,
-                    justified: entry.justified,
-                    blank_zero: entry.blank_when_zero,
-                },
-                dialect,
-                &mut sink_tmp,
-            )
-        };
+        let mut eff_ty = item_ty.filter(|_| entry.sums.is_empty()).map_or_else(
+            || {
+                let raw = interner.resolve_original(pic_sym).unwrap_or("9");
+                let disp = UsageKind::Display;
+                let mut sink_tmp = DiagnosticSink::new(WarningPolicy::default(), 0);
+                compile_elementary_type(
+                    &ElementaryClauses {
+                        raw_pic: Some((raw, pic_sp)),
+                        entry_span: pic_sp,
+                        pic_ctx,
+                        usage: Some(&disp),
+                        sign_clause: entry.sign,
+                        justified: entry.justified,
+                        blank_zero: entry.blank_when_zero,
+                    },
+                    dialect,
+                    &mut sink_tmp,
+                )
+            },
+            Clone::clone,
+        );
         if entry.blank_when_zero == BlankWhenZeroMode::BlankWhenZero
             && let HirType::ZonedDecimal { blank_zero, .. } = &mut eff_ty
         {
@@ -2618,7 +2609,7 @@ fn find_subtree_end(entries: &[ReportGroupEntry], idx: usize, parent_lvl: u8) ->
 /// # Arguments
 ///
 /// * `entry` - Report group entry to inspect.
-fn is_printable_leaf(entry: &ReportGroupEntry) -> bool {
+const fn is_printable_leaf(entry: &ReportGroupEntry) -> bool {
     !entry.columns.is_empty()
         || entry.picture.is_some()
         || !entry.values.is_empty()
@@ -2753,7 +2744,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Report Writer fixture with nested `OCCURS ... VARYING` and multi-dimensional `PRESENT WHEN`.
@@ -2854,7 +2845,7 @@ PROCEDURE DIVISION.
                 must(hir_opt.is_some());
 
                 let mut sink2 = DiagnosticSink::new(WarningPolicy::new(), 100);
-                let _ = preprocess_source_file(
+                let _ignored = preprocess_source_file(
                     "rptv2.cob",
                     Path::new("rptv2.cob"),
                     bad_after_new,
@@ -2865,7 +2856,8 @@ PROCEDURE DIVISION.
                 .ok()
                 .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink2).ok())
                 .map(|grp| {
-                    let _ = crate::lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink2);
+                    let _ignored =
+                        crate::lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink2);
                 });
                 must(!sink2.diagnostics().is_empty());
             }
@@ -2874,9 +2866,30 @@ PROCEDURE DIVISION.
         let mut bc = HirCondition::BoolConst(HirTruthValue::True);
         reverse_present_when_subscripts_in_cond(&mut bc);
 
-        let cat = UnitReportCatalog::default().clone();
+        let cat = UnitReportCatalog::default();
         must(!format!("{cat:?}").is_empty());
         must(cat.lookup_rd(SymbolId::new(999)).is_none());
         must(cat.lookup_group(SymbolId::new(999)).is_none());
+        let mut st = SymbolTable::default();
+        let sc = st.create_scope(None);
+        let mut out_lay = SolvedDataLayout::default();
+        let mut int = SymbolInterner::new();
+        let mut d_sink = DiagnosticSink::new(WarningPolicy::new(), 10);
+        let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+        must(
+            solve_report_section_storage(
+                &[],
+                sc,
+                PictureContext::default(),
+                &mut out_lay,
+                crate::layout::DataLayoutEnv {
+                    dialect: &dcfg,
+                    symtab: &mut st,
+                    interner: &mut int,
+                    sink: &mut d_sink,
+                },
+            )
+            .is_ok(),
+        );
     }
 }

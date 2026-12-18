@@ -26,6 +26,14 @@ use coblang_pic::{
 };
 
 /// Verifies `de_edit_to_decimal_with_currency`, `DecimalPointKind`, `CurrencySignSpec`, and `PictureProgram` constructors/accessors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn picture_program_constructors_and_multibyte_currency() -> Result<()> {
     assert!(de_edit_to_decimal_with_currency(b"12", b'.', b"").is_err());
@@ -106,6 +114,14 @@ fn picture_program_constructors_and_multibyte_currency() -> Result<()> {
 ///
 /// * `eur` - Multi-byte `"EUR"` [`CurrencySignSpec`].
 /// * `meta` - 5-digit, scale-2 signed [`NumericPictureMeta`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_str`, `de_edit` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn picture_program_numeric_vm_and_editions(
     eur: &CurrencySignSpec,
     meta: NumericPictureMeta,
@@ -223,6 +239,14 @@ fn picture_program_numeric_vm_and_editions(
 /// # Arguments
 ///
 /// * `eur` - Multi-byte `"EUR"` [`CurrencySignSpec`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `format_numeric` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn picture_program_all_suppression_and_signs(eur: &CurrencySignSpec) -> Result<()> {
     let d3 = DigitCount::try_new(3)?;
     let sc1 = ScaleFactor::try_new(1)?;
@@ -287,6 +311,14 @@ fn picture_program_all_suppression_and_signs(eur: &CurrencySignSpec) -> Result<(
 }
 
 /// Exercises floating `+`/`-`, end-of-program float flush, and all fixed sign/insertion ops in `edit.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn picture_program_floating_and_fixed_signs() -> Result<()> {
     let m2 = NumericPictureMeta {
         digits: DigitCount::try_new(2)?,
@@ -380,6 +412,14 @@ fn picture_program_floating_and_fixed_signs() -> Result<()> {
 }
 
 /// Verifies `NationalEdited` (`UTF-16LE` & `UTF-16BE`) and `Utf8Edited` in `PictureProgram`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_national`, `format_national_utf16le` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn picture_program_national_and_utf8() -> Result<()> {
     let nat_prog = PictureProgram::try_national(vec![
         PicEditOp::NationalSlot,
@@ -437,6 +477,14 @@ fn picture_program_national_and_utf8() -> Result<()> {
 }
 
 /// Verifies `(SourceCategory, DestCategory)` `classify_move`, `Justification`, and padding helpers in `move_matrix.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_matrix_exhaustive_categories_and_padding() -> Result<()> {
     assert_eq!(
@@ -512,6 +560,14 @@ fn move_matrix_exhaustive_categories_and_padding() -> Result<()> {
 }
 
 /// Verifies UTF-16 and UTF-8 padding helpers in `move_matrix.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `pad_or_truncate_national_utf16be`, `pad_or_truncate_national_utf16le` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn move_matrix_national_utf8_and_transcoding() -> Result<()> {
     assert_eq!(
         pad_or_truncate_national_utf16be(&[0, b'A'], 2, Justification::Left)?,
@@ -552,6 +608,14 @@ fn move_matrix_national_utf8_and_transcoding() -> Result<()> {
 }
 
 /// Verifies `transcode_*` `Ok` and `Err` paths in `move_matrix.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `transcode_to_national_utf16le`, `transcode_national_utf16le_to_sbcs` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn move_matrix_transcoding() -> Result<()> {
     assert_eq!(
         transcode_to_national_utf16le(
@@ -631,6 +695,14 @@ fn move_matrix_transcoding() -> Result<()> {
 }
 
 /// Verifies `WithFiller`, `ValueMode`, `ReplacingRule`, `InitializePlan`, Format 3 `INSPECT`, `TRANSFORM`, and M17 `execute_move`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn initialize_plan_inspect_format3_and_m17_moves() -> Result<()> {
     assert_eq!(
@@ -666,7 +738,7 @@ fn initialize_plan_inspect_format3_and_m17_moves() -> Result<()> {
         InitTargetField {
             offset: 2,
             byte_len: 2,
-            desc: alpha2.clone(),
+            desc: alpha2,
             is_filler: true,
             is_redefined: false,
             value_bytes: None,
@@ -736,6 +808,14 @@ fn initialize_plan_inspect_format3_and_m17_moves() -> Result<()> {
 }
 
 /// Exercises M17 `Utf8` and `National -> SBCS` `execute_move` branches in `move_engine.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `execute_move` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn m17_move_engine_paths() -> Result<()> {
     let utf8_4 = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 });
     let nat2 = MoveFieldDesc::standard_gnu(HirType::National {
@@ -849,6 +929,14 @@ fn m17_move_engine_paths() -> Result<()> {
 /// * `nat2` - Test `&MoveFieldDesc` nat2 argument.
 /// * `ebc_alpha` - Test `&MoveFieldDesc` ebc alpha argument.
 /// * `ebc_zoned` - Test `&MoveFieldDesc` ebc zoned argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `execute_move` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn m17_move_to_national_paths(
     utf8_4: &MoveFieldDesc,
     nat2: &MoveFieldDesc,

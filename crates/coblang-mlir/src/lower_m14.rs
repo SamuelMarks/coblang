@@ -32,8 +32,8 @@ use melior::ir::{Block, Location, Region, RegionLike, Value};
 
 use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, emit_const_slice, emit_i32, emit_i64,
-    emit_rt_call, emit_size_error_branch, eval_expr_as_i64, lower_place_view,
-    lower_place_view_allow_null, lower_stmt,
+    emit_rt_call, emit_size_error_branch, eval_expr_as_i64, eval_expr_as_i64_ok, finish_ok,
+    keep_ok, keep_unit, lower_place_view_allow_null_ok, lower_place_view_ok, lower_stmt_ok,
 };
 use crate::lower_m10::store_i64_to_place;
 use crate::ops::{CobolPerformRangeOp, RtDispatchTarget, llvm_ptr_type};
@@ -64,6 +64,82 @@ pub(crate) struct ConnectorSsaHandles<'ctx, 'b> {
     pub(crate) status_ptr: Value<'ctx, 'b>,
 }
 
+/// Descriptor for a single connector `OPEN` operation and post-I/O dispatch.
+pub(crate) struct SingleFileOpenReq<'a> {
+    /// Target `FileConnectorId`.
+    pub(crate) fc_id: FileConnectorId,
+    /// Requested `HirOpenMode`.
+    pub(crate) mode: HirOpenMode,
+    /// Entry `HirOpenOption`.
+    pub(crate) option: HirOpenOption,
+    /// Retry specification (`HirFileRetrySpec::None` when unspecified).
+    pub(crate) retry: HirFileRetrySpec,
+    /// Candidate `DECLARATIVES` bindings.
+    pub(crate) decls: &'a HirFileDeclSet,
+    /// Enclosing statement `SourceSpan`.
+    pub(crate) span: SourceSpan,
+}
+
+/// Descriptor for a single connector `CLOSE` operation and post-I/O dispatch.
+pub(crate) struct SingleFileCloseReq<'a> {
+    /// Target `FileConnectorId`.
+    pub(crate) fc_id: FileConnectorId,
+    /// Close disposition.
+    pub(crate) disp: HirCloseDisposition,
+    /// Candidate `DECLARATIVES` bindings.
+    pub(crate) decls: &'a HirFileDeclSet,
+    /// Enclosing statement `SourceSpan`.
+    pub(crate) span: SourceSpan,
+}
+
+/// Inline statement branches and candidate `DECLARATIVES` for post-I/O control-flow dispatch.
+pub(crate) struct PostIoHandlers<'a> {
+    /// Post-`READ INTO` move statements executed on non-error completion.
+    pub(crate) into_moves: &'a [HirStmt],
+    /// Inline `AT END` / `INVALID KEY` / `AT END-OF-PAGE` statements.
+    pub(crate) on_stmts: &'a [HirStmt],
+    /// Inline `NOT AT END` / `NOT INVALID KEY` / `NOT AT END-OF-PAGE` statements.
+    pub(crate) not_on_stmts: &'a [HirStmt],
+    /// Candidate 5-slot `HirFileDeclSet` declaratives.
+    pub(crate) decls: &'a HirFileDeclSet,
+}
+
+impl<'a> PostIoHandlers<'a> {
+    /// Builds a `PostIoHandlers` carrying only `decls` and empty inline handler slices.
+    ///
+    /// # Arguments
+    ///
+    /// * `decls` - Candidate 5-slot `HirFileDeclSet`.
+    pub(crate) const fn decls_only(decls: &'a HirFileDeclSet) -> Self {
+        Self {
+            into_moves: &[],
+            on_stmts: &[],
+            not_on_stmts: &[],
+            decls,
+        }
+    }
+
+    /// Builds a `PostIoHandlers` with inline `ON` / `NOT ON` branches and `decls` (without `INTO` moves).
+    ///
+    /// # Arguments
+    ///
+    /// * `on_stmts` - Inline `ON` exception/event statements.
+    /// * `not_on_stmts` - Inline `NOT ON` exception/event statements.
+    /// * `decls` - Candidate 5-slot `HirFileDeclSet`.
+    pub(crate) const fn on_and_decls(
+        on_stmts: &'a [HirStmt],
+        not_on_stmts: &'a [HirStmt],
+        decls: &'a HirFileDeclSet,
+    ) -> Self {
+        Self {
+            into_moves: &[],
+            on_stmts,
+            not_on_stmts,
+            decls,
+        }
+    }
+}
+
 /// Lowers `HirStmt::FileOpen` (`OPEN {INPUT | OUTPUT | I-O | EXTEND} file ...`).
 ///
 /// # Arguments
@@ -82,32 +158,30 @@ pub(crate) fn lower_file_open<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     for entry in &stmt.entries {
-        let _ = emit_single_file_open_with_retry(
-            entry.file,
-            entry.mode,
-            (entry.option, entry.retry),
-            &entry.decls,
-            stmt.span,
-            block,
-            prog_ctx,
+        let req = SingleFileOpenReq {
+            fc_id: entry.file,
+            mode: entry.mode,
+            option: entry.option,
+            retry: entry.retry,
+            decls: &entry.decls,
+            span: stmt.span,
+        };
+        let _ignored = keep_ok(
+            emit_single_file_open(&req, block, prog_ctx, state, loc),
+            prog_ctx.fallback_val,
             state,
-            loc,
-        )?;
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Emits one `OPEN` operation + `LINAGE-COUNTER` sync + post-I/O dispatch, returning the ABI `rc` (`i32`).
 ///
 /// # Arguments
 ///
-/// * `fc_id` - Target [`FileConnectorId`].
-/// * `mode` - Requested [`HirOpenMode`].
-/// * `option` - Entry [`HirOpenOption`].
-/// * `decls` - Candidate `DECLARATIVES`.
-/// * `span` - Source span.
+/// * `req` - Single-connector `OPEN` request descriptor.
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
@@ -116,84 +190,42 @@ pub(crate) fn lower_file_open<'ctx, 'b, 'e: 'b>(
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] on MLIR build failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Shared primitive invoked by both `OPEN` and `SORT`/`MERGE` `USING`/`GIVING` loops."
-)]
 pub(crate) fn emit_single_file_open<'ctx, 'b, 'e: 'b>(
-    fc_id: FileConnectorId,
-    mode: HirOpenMode,
-    option: HirOpenOption,
-    decls: &HirFileDeclSet,
-    span: SourceSpan,
+    req: &SingleFileOpenReq<'_>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
-    emit_single_file_open_with_retry(
-        fc_id,
-        mode,
-        (option, HirFileRetrySpec::None),
-        decls,
-        span,
-        block,
-        prog_ctx,
-        state,
-        loc,
-    )
-}
-
-/// Emits one `OPEN` operation carrying an explicit [`HirFileRetrySpec`], returning the ABI `rc` (`i32`).
-///
-/// # Arguments
-///
-/// * `fc_id` - Target [`FileConnectorId`].
-/// * `mode` - Requested [`HirOpenMode`].
-/// * `opt_and_retry` - `(HirOpenOption, HirFileRetrySpec)` pair.
-/// * `decls` - Candidate `DECLARATIVES`.
-/// * `span` - Source span.
-/// * `block` - Target insertion block.
-/// * `prog_ctx` - Program lowering context.
-/// * `state` - Module lowering state.
-/// * `loc` - MLIR source location.
-///
-/// # Errors
-///
-/// Returns [`coblang_common::CoblangError`] on MLIR build failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Shared primitive invoked by `OPEN` and `emit_single_file_open`."
-)]
-fn emit_single_file_open_with_retry<'ctx, 'b, 'e: 'b>(
-    fc_id: FileConnectorId,
-    mode: HirOpenMode,
-    opt_and_retry: (HirOpenOption, HirFileRetrySpec),
-    decls: &HirFileDeclSet,
-    span: SourceSpan,
-    block: &'b Block<'ctx>,
-    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &mut ModuleLowerState<'_, 'ctx>,
-    loc: Location<'ctx>,
-) -> Result<Value<'ctx, 'b>> {
-    let (option, retry) = opt_and_retry;
-    let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
+    let Some(fc) = prog_ctx.prog.files.get(req.fc_id.as_u32() as usize) else {
         return Ok(emit_i32(POST_IO_CONTINUE, block, prog_ctx, state, loc));
     };
-    let h = emit_connector_handles_for_verb("OPEN", fc, span, block, prog_ctx, state, loc)?;
-    let (dyn_ptr, dyn_len) = emit_dynamic_assign_slice(fc, span, block, prog_ctx, state, loc)?;
-    let (lin_body, lin_foot, lin_top, lin_bot) =
-        eval_linage_operands(fc, span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("OPEN", fc, req.span, block, prog_ctx, state, loc);
+    let (dyn_ptr, dyn_len) = keep_ok(
+        emit_dynamic_assign_slice(fc, req.span, block, prog_ctx, state, loc),
+        (prog_ctx.fallback_val, prog_ctx.fallback_val),
+        state,
+    );
+    let (lin_body, lin_foot, lin_top, lin_bot) = keep_ok(
+        eval_linage_operands(fc, req.span, block, prog_ctx, state, loc),
+        (
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+        ),
+        state,
+    );
 
-    let mode_v = emit_i32(encode_open_mode(mode), block, prog_ctx, state, loc);
+    let mode_v = emit_i32(encode_open_mode(req.mode), block, prog_ctx, state, loc);
     let opt_v = emit_i32(
-        encode_open_option(option) | retry.encode_abi_bits(),
+        encode_open_option(req.option) | req.retry.encode_abi_bits(),
         block,
         prog_ctx,
         state,
         loc,
     );
-    let dmask_v = emit_i32(encode_decl_mask(decls), block, prog_ctx, state, loc);
+    let dmask_v = emit_i32(encode_decl_mask(req.decls), block, prog_ctx, state, loc);
 
     let rc = emit_rt_call(
         RtDispatchTarget::FileOpen,
@@ -215,20 +247,25 @@ fn emit_single_file_open_with_retry<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
-    sync_connector_registers(fc, SYNC_LINAGE, span, block, prog_ctx, state, loc)?;
-    emit_post_io_dispatch(
-        rc,
-        (h.spec_ptr, h.spec_len),
-        (&[], &[], &[]),
-        decls,
-        block,
-        prog_ctx,
+    keep_unit(
+        sync_connector_registers(fc, SYNC_LINAGE, req.span, block, prog_ctx, state, loc),
         state,
-        loc,
-    )?;
-    Ok(rc)
+    );
+    keep_unit(
+        emit_post_io_dispatch(
+            rc,
+            (h.spec_ptr, h.spec_len),
+            &PostIoHandlers::decls_only(req.decls),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        ),
+        state,
+    );
+    finish_ok(rc, state)
 }
 
 /// Lowers `HirStmt::FileClose` (`CLOSE file ...`).
@@ -249,30 +286,28 @@ pub(crate) fn lower_file_close<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     for entry in &stmt.entries {
-        let _ = emit_single_file_close(
-            entry.file,
-            entry.disposition,
-            &entry.decls,
-            stmt.span,
-            block,
-            prog_ctx,
+        let req = SingleFileCloseReq {
+            fc_id: entry.file,
+            disp: entry.disposition,
+            decls: &entry.decls,
+            span: stmt.span,
+        };
+        let _ignored = keep_ok(
+            emit_single_file_close(&req, block, prog_ctx, state, loc),
+            prog_ctx.fallback_val,
             state,
-            loc,
-        )?;
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Emits one `CLOSE` operation + post-I/O dispatch, returning the ABI `rc` (`i32`).
 ///
 /// # Arguments
 ///
-/// * `fc_id` - Target [`FileConnectorId`].
-/// * `disp` - Close disposition.
-/// * `decls` - Candidate `DECLARATIVES`.
-/// * `span` - Source span.
+/// * `req` - Single-connector `CLOSE` request descriptor.
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
@@ -281,26 +316,19 @@ pub(crate) fn lower_file_close<'ctx, 'b, 'e: 'b>(
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] on MLIR build failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Shared primitive invoked by both `CLOSE` and `SORT`/`MERGE` `USING`/`GIVING` loops."
-)]
 pub(crate) fn emit_single_file_close<'ctx, 'b, 'e: 'b>(
-    fc_id: FileConnectorId,
-    disp: HirCloseDisposition,
-    decls: &HirFileDeclSet,
-    span: SourceSpan,
+    req: &SingleFileCloseReq<'_>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
-    let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
+    let Some(fc) = prog_ctx.prog.files.get(req.fc_id.as_u32() as usize) else {
         return Ok(emit_i32(POST_IO_CONTINUE, block, prog_ctx, state, loc));
     };
-    let h = emit_connector_handles_for_verb("CLOSE", fc, span, block, prog_ctx, state, loc)?;
-    let disp_v = emit_i32(encode_close_disp(disp), block, prog_ctx, state, loc);
-    let dmask_v = emit_i32(encode_decl_mask(decls), block, prog_ctx, state, loc);
+    let h = emit_connector_handles_for_verb("CLOSE", fc, req.span, block, prog_ctx, state, loc);
+    let disp_v = emit_i32(encode_close_disp(req.disp), block, prog_ctx, state, loc);
+    let dmask_v = emit_i32(encode_decl_mask(req.decls), block, prog_ctx, state, loc);
     let rc = emit_rt_call(
         RtDispatchTarget::FileClose,
         &[h.spec_ptr, h.spec_len, disp_v, h.status_ptr, dmask_v],
@@ -308,18 +336,86 @@ pub(crate) fn emit_single_file_close<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
-    emit_post_io_dispatch(
-        rc,
-        (h.spec_ptr, h.spec_len),
-        (&[], &[], &[]),
-        decls,
-        block,
-        prog_ctx,
+    );
+    keep_unit(
+        emit_post_io_dispatch(
+            rc,
+            (h.spec_ptr, h.spec_len),
+            &PostIoHandlers::decls_only(req.decls),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        ),
         state,
-        loc,
-    )?;
-    Ok(rc)
+    );
+    finish_ok(rc, state)
+}
+
+/// Resolved `(read_kind, key_idx, key_ptr, key_len)` operands for `RtDispatchTarget::FileRead`.
+struct ReadModeOperands<'ctx, 'b> {
+    /// ABI read kind (`0` = `NEXT`, `1` = `PREVIOUS`, `2` = random).
+    read_kind: i32,
+    /// Key index (`0` = primary key, `>= 1` = alternate key).
+    key_idx: i32,
+    /// Key buffer pointer (`null` for sequential or implicit key).
+    key_ptr: Value<'ctx, 'b>,
+    /// Key byte length (`0` for sequential or implicit key).
+    key_len: Value<'ctx, 'b>,
+}
+
+/// Resolves [`HirReadMode`] into ABI `(read_kind, key_idx, key_ptr, key_len)` operands.
+///
+/// # Arguments
+///
+/// * `mode` - HIR read access mode (`Sequential` or `Random`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR location.
+fn eval_read_mode_operands<'ctx, 'b, 'e: 'b>(
+    mode: &HirReadMode,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> ReadModeOperands<'ctx, 'b> {
+    let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
+    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+    match mode {
+        HirReadMode::Sequential {
+            direction: HirSeqReadDir::Next,
+        } => ReadModeOperands {
+            read_kind: 0_i32,
+            key_idx: 0_i32,
+            key_ptr: null_ptr,
+            key_len: z64,
+        },
+        HirReadMode::Sequential {
+            direction: HirSeqReadDir::Previous,
+        } => ReadModeOperands {
+            read_kind: 1_i32,
+            key_idx: 0_i32,
+            key_ptr: null_ptr,
+            key_len: z64,
+        },
+        HirReadMode::Random {
+            key_index,
+            key_place,
+        } => {
+            let k_idx = i32::from(*key_index);
+            let (key_ptr, key_len) = key_place.as_ref().map_or((null_ptr, z64), |kp| {
+                let pv = lower_place_view_ok(kp, block, prog_ctx, state);
+                (pv.ptr, pv.len_i64)
+            });
+            ReadModeOperands {
+                read_kind: 2_i32,
+                key_idx: k_idx,
+                key_ptr,
+                key_len,
+            }
+        }
+    }
 }
 
 /// Lowers `HirStmt::FileRead` (`READ file [NEXT | PREVIOUS] [INTO dst] [KEY IS key] ...`).
@@ -340,37 +436,20 @@ pub(crate) fn lower_file_read<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
-        return Ok(());
+        return finish_ok((), state);
     };
-    let h = emit_connector_handles_for_verb("READ", fc, stmt.span, block, prog_ctx, state, loc)?;
-    let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
-    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+    let h = emit_connector_handles_for_verb("READ", fc, stmt.span, block, prog_ctx, state, loc);
+    let rm = eval_read_mode_operands(&stmt.mode, block, prog_ctx, state, loc);
 
-    let (read_kind, key_idx, key_ptr, key_len) = match &stmt.mode {
-        HirReadMode::Sequential {
-            direction: HirSeqReadDir::Next,
-        } => (0_i32, 0_i32, null_ptr, z64),
-        HirReadMode::Sequential {
-            direction: HirSeqReadDir::Previous,
-        } => (1_i32, 0_i32, null_ptr, z64),
-        HirReadMode::Random {
-            key_index,
-            key_place,
-        } => {
-            if let Some(kp) = key_place {
-                let pv = lower_place_view(kp, block, prog_ctx, state)?;
-                (2_i32, i32::from(*key_index), pv.ptr, pv.len_i64)
-            } else {
-                (2_i32, i32::from(*key_index), null_ptr, z64)
-            }
-        }
-    };
-
-    let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
-    let rk_v = emit_i32(read_kind, block, prog_ctx, state, loc);
-    let ki_v = emit_i32(key_idx, block, prog_ctx, state, loc);
+    let rel_key_in = keep_ok(
+        eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
+    let rk_v = emit_i32(rm.read_kind, block, prog_ctx, state, loc);
+    let ki_v = emit_i32(rm.key_idx, block, prog_ctx, state, loc);
     let lk_v = emit_i32(
         encode_read_lock(stmt.lock_policy) | stmt.retry.encode_abi_bits(),
         block,
@@ -396,8 +475,8 @@ pub(crate) fn lower_file_read<'ctx, 'b, 'e: 'b>(
             h.rec_max_len,
             rk_v,
             ki_v,
-            key_ptr,
-            key_len,
+            rm.key_ptr,
+            rm.key_len,
             rel_key_in,
             lk_v,
             inl_v,
@@ -408,22 +487,30 @@ pub(crate) fn lower_file_read<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
-    sync_connector_registers(
-        fc,
-        SYNC_REC_LEN | SYNC_REL_KEY,
-        stmt.span,
-        block,
-        prog_ctx,
+    keep_unit(
+        sync_connector_registers(
+            fc,
+            SYNC_REC_LEN | SYNC_REL_KEY,
+            stmt.span,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        ),
         state,
-        loc,
-    )?;
+    );
+    let handlers = PostIoHandlers {
+        into_moves: &stmt.into_moves,
+        on_stmts: &stmt.on_condition,
+        not_on_stmts: &stmt.not_on_condition,
+        decls: &stmt.decls,
+    };
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
-        (&stmt.into_moves, &stmt.on_condition, &stmt.not_on_condition),
-        &stmt.decls,
+        &handlers,
         block,
         prog_ctx,
         state,
@@ -450,29 +537,31 @@ pub(crate) fn lower_file_write<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     for mv in &stmt.pre_from_moves {
-        lower_stmt(mv, block, prog_ctx, state)?;
+        lower_stmt_ok(mv, block, prog_ctx, state);
     }
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
-        return Ok(());
+        return finish_ok((), state);
     };
-    let h = emit_connector_handles_for_verb("WRITE", fc, stmt.span, block, prog_ctx, state, loc)?;
-    if fc.linage.is_some() {
-        let (lb, lf, lt, lbot) = eval_linage_operands(fc, stmt.span, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
-            RtDispatchTarget::FileSetLinage,
-            &[h.spec_ptr, h.spec_len, lb, lf, lt, lbot],
-            block,
-            prog_ctx,
-            state,
-            loc,
-        )?;
-    }
-    let rec_pv = lower_place_view(&stmt.record_place, block, prog_ctx, state)?;
-    let write_len = eval_active_write_len(fc, rec_pv.len_i64, stmt.span, block, prog_ctx, state)?;
-    let (adv_kind, adv_cnt) = eval_write_advancing(&stmt.advancing, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("WRITE", fc, stmt.span, block, prog_ctx, state, loc);
+    emit_optional_linage_setup(fc, &h, stmt.span, block, prog_ctx, state, loc);
+    let rec_pv = lower_place_view_ok(&stmt.record_place, block, prog_ctx, state);
+    let write_len = keep_ok(
+        eval_active_write_len(fc, rec_pv.len_i64, stmt.span, block, prog_ctx, state),
+        prog_ctx.fallback_val,
+        state,
+    );
+    let (adv_kind, adv_cnt) = keep_ok(
+        eval_write_advancing(&stmt.advancing, block, prog_ctx, state, loc),
+        (0, prog_ctx.fallback_val),
+        state,
+    );
 
-    let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let rel_key_in = keep_ok(
+        eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
     let ak_v = emit_i32(adv_kind, block, prog_ctx, state, loc);
     let hk_v = emit_i32(
         match stmt.handler_kind {
@@ -518,27 +607,67 @@ pub(crate) fn lower_file_write<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
-    sync_connector_registers(
-        fc,
-        SYNC_REL_KEY | SYNC_LINAGE,
-        stmt.span,
-        block,
-        prog_ctx,
+    keep_unit(
+        sync_connector_registers(
+            fc,
+            SYNC_REL_KEY | SYNC_LINAGE,
+            stmt.span,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        ),
         state,
-        loc,
-    )?;
+    );
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
-        (&[], &stmt.on_event, &stmt.not_on_event),
-        &stmt.decls,
+        &PostIoHandlers::on_and_decls(&stmt.on_event, &stmt.not_on_event, &stmt.decls),
         block,
         prog_ctx,
         state,
         loc,
     )
+}
+
+/// Configures `FileSetLinage` prior to `WRITE` when `fc` declares a `LINAGE` clause.
+///
+/// # Arguments
+///
+/// * `fc` - Resolved file connector.
+/// * `h` - Connector SSA handles.
+/// * `span` - Statement source span.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_optional_linage_setup<'ctx, 'b, 'e: 'b>(
+    fc: &HirFileConnector,
+    h: &ConnectorSsaHandles<'ctx, 'b>,
+    span: SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    if fc.linage.is_some() {
+        let fb = prog_ctx.fallback_val;
+        let (lb, lf, lt, lbot) = keep_ok(
+            eval_linage_operands(fc, span, block, prog_ctx, state, loc),
+            (fb, fb, fb, fb),
+            state,
+        );
+        let _ignored = emit_rt_call(
+            RtDispatchTarget::FileSetLinage,
+            &[h.spec_ptr, h.spec_len, lb, lf, lt, lbot],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
 }
 
 /// Lowers `HirStmt::FileRewrite` (`REWRITE record [FROM src] ...`).
@@ -560,16 +689,24 @@ pub(crate) fn lower_file_rewrite<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     for mv in &stmt.pre_from_moves {
-        lower_stmt(mv, block, prog_ctx, state)?;
+        lower_stmt_ok(mv, block, prog_ctx, state);
     }
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
-        return Ok(());
+        return finish_ok((), state);
     };
-    let h = emit_connector_handles_for_verb("REWRITE", fc, stmt.span, block, prog_ctx, state, loc)?;
-    let rec_pv = lower_place_view(&stmt.record_place, block, prog_ctx, state)?;
-    let write_len = eval_active_write_len(fc, rec_pv.len_i64, stmt.span, block, prog_ctx, state)?;
-    let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("REWRITE", fc, stmt.span, block, prog_ctx, state, loc);
+    let rec_pv = lower_place_view_ok(&stmt.record_place, block, prog_ctx, state);
+    let write_len = keep_ok(
+        eval_active_write_len(fc, rec_pv.len_i64, stmt.span, block, prog_ctx, state),
+        prog_ctx.fallback_val,
+        state,
+    );
+    let rel_key_in = keep_ok(
+        eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
     let rw_lock_bits = match stmt.lock_policy {
         HirRewriteLockPolicy::Default => 0,
         HirRewriteLockPolicy::WithNoLock => 4,
@@ -602,13 +739,12 @@ pub(crate) fn lower_file_rewrite<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
-        (&[], &stmt.on_invalid_key, &stmt.not_on_invalid_key),
-        &stmt.decls,
+        &PostIoHandlers::on_and_decls(&stmt.on_invalid_key, &stmt.not_on_invalid_key, &stmt.decls),
         block,
         prog_ctx,
         state,
@@ -634,12 +770,16 @@ pub(crate) fn lower_file_delete<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
-        return Ok(());
+        return finish_ok((), state);
     };
-    let h = emit_connector_handles_for_verb("DELETE", fc, stmt.span, block, prog_ctx, state, loc)?;
-    let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("DELETE", fc, stmt.span, block, prog_ctx, state, loc);
+    let rel_key_in = keep_ok(
+        eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
     let inl_v = emit_i32(
         encode_inline_flags(stmt.inline_presence, !stmt.not_on_invalid_key.is_empty()),
         block,
@@ -665,13 +805,12 @@ pub(crate) fn lower_file_delete<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
-        (&[], &stmt.on_invalid_key, &stmt.not_on_invalid_key),
-        &stmt.decls,
+        &PostIoHandlers::on_and_decls(&stmt.on_invalid_key, &stmt.not_on_invalid_key, &stmt.decls),
         block,
         prog_ctx,
         state,
@@ -697,7 +836,7 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let inl_flags = encode_inline_flags(stmt.inline_presence, !stmt.not_on_exception.is_empty());
     let inl_v = emit_i32(inl_flags, block, prog_ctx, state, loc);
 
@@ -717,9 +856,12 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        let (dyn_ptr, dyn_len) =
-            emit_dynamic_assign_slice(fc, stmt.span, block, prog_ctx, state, loc)?;
+        );
+        let (dyn_ptr, dyn_len) = keep_ok(
+            emit_dynamic_assign_slice(fc, stmt.span, block, prog_ctx, state, loc),
+            (prog_ctx.fallback_val, prog_ctx.fallback_val),
+            state,
+        );
         let dmask_v = emit_i32(encode_decl_mask(&entry.decls), block, prog_ctx, state, loc);
 
         let rc = emit_rt_call(
@@ -737,7 +879,7 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
+        );
         let is_exc = append_val(
             block,
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Eq, rc, fk_code, loc),
@@ -748,16 +890,18 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
             arith::select(is_exc, one_i32, any_failed, loc),
             prog_ctx.fallback_val,
         );
-        emit_post_io_dispatch(
-            rc,
-            (h.spec_ptr, h.spec_len),
-            (&[], &[], &[]),
-            &entry.decls,
-            block,
-            prog_ctx,
+        keep_unit(
+            emit_post_io_dispatch(
+                rc,
+                (h.spec_ptr, h.spec_len),
+                &PostIoHandlers::decls_only(&entry.decls),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            ),
             state,
-            loc,
-        )?;
+        );
     }
 
     if !stmt.on_exception.is_empty() || !stmt.not_on_exception.is_empty() {
@@ -771,22 +915,22 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
         let then_blk = then_reg.append_block(Block::new(&[]));
         state.last_emitted_stmt_trace = None;
         for st in &stmt.on_exception {
-            lower_stmt(st, &then_blk, prog_ctx, state)?;
+            lower_stmt_ok(st, &then_blk, prog_ctx, state);
         }
-        let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+        let _ignored = then_blk.append_operation(scf::r#yield(&[], loc));
 
         let else_reg = Region::new();
         let else_blk = else_reg.append_block(Block::new(&[]));
         state.last_emitted_stmt_trace = None;
         for st in &stmt.not_on_exception {
-            lower_stmt(st, &else_blk, prog_ctx, state)?;
+            lower_stmt_ok(st, &else_blk, prog_ctx, state);
         }
-        let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+        let _ignored = else_blk.append_operation(scf::r#yield(&[], loc));
 
         state.last_emitted_stmt_trace = None;
-        let _ = block.append_operation(scf::r#if(cond, &[], then_reg, else_reg, loc));
+        let _ignored = block.append_operation(scf::r#if(cond, &[], then_reg, else_reg, loc));
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Lowers `HirStmt::FileStart` (`START file [FIRST | LAST | KEY IS rel_op key] ...`).
@@ -807,11 +951,11 @@ pub(crate) fn lower_file_start<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
-        return Ok(());
+        return finish_ok((), state);
     };
-    let h = emit_connector_handles_for_verb("START", fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("START", fc, stmt.span, block, prog_ctx, state, loc);
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
     let z64 = emit_i64(0, block, prog_ctx, state, loc);
 
@@ -831,20 +975,22 @@ pub(crate) fn lower_file_start<'ctx, 'b, 'e: 'b>(
                 HirStartRelation::Less => 3_i32,
                 HirStartRelation::LessOrEqual => 4_i32,
             };
-            let (kp, mut kl) = if let Some(pl) = key_place {
-                let pv = lower_place_view(pl, block, prog_ctx, state)?;
+            let (kp, mut kl) = key_place.as_ref().map_or((null_ptr, z64), |pl| {
+                let pv = lower_place_view_ok(pl, block, prog_ctx, state);
                 (pv.ptr, pv.len_i64)
-            } else {
-                (null_ptr, z64)
-            };
+            });
             if let Some(kl_expr) = key_length {
-                kl = eval_expr_as_i64(kl_expr, block, prog_ctx, state)?;
+                kl = eval_expr_as_i64_ok(kl_expr, block, prog_ctx, state);
             }
             (sk, i32::from(*key_index), kp, kl)
         }
     };
 
-    let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let rel_key_in = keep_ok(
+        eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
     let sk_v = emit_i32(start_kind, block, prog_ctx, state, loc);
     let ki_v = emit_i32(key_idx, block, prog_ctx, state, loc);
     let inl_v = emit_i32(
@@ -876,18 +1022,20 @@ pub(crate) fn lower_file_start<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
     if fc.access_mode == coblang_hir::HirFileAccessMode::Sequential
         || matches!(stmt.mode, HirStartMode::First | HirStartMode::Last)
     {
-        sync_connector_registers(fc, SYNC_REL_KEY, stmt.span, block, prog_ctx, state, loc)?;
+        keep_unit(
+            sync_connector_registers(fc, SYNC_REL_KEY, stmt.span, block, prog_ctx, state, loc),
+            state,
+        );
     }
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
-        (&[], &stmt.on_invalid_key, &stmt.not_on_invalid_key),
-        &stmt.decls,
+        &PostIoHandlers::on_and_decls(&stmt.on_invalid_key, &stmt.not_on_invalid_key, &stmt.decls),
         block,
         prog_ctx,
         state,
@@ -913,11 +1061,11 @@ pub(crate) fn lower_file_unlock<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(stmt.span)?;
+    let loc = state.loc_or_unknown(stmt.span);
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
-        return Ok(());
+        return finish_ok((), state);
     };
-    let h = emit_connector_handles_for_verb("UNLOCK", fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("UNLOCK", fc, stmt.span, block, prog_ctx, state, loc);
     let dmask_v = emit_i32(encode_decl_mask(&stmt.decls), block, prog_ctx, state, loc);
     let rc = emit_rt_call(
         RtDispatchTarget::FileUnlock,
@@ -926,12 +1074,11 @@ pub(crate) fn lower_file_unlock<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
-        (&[], &[], &[]),
-        &stmt.decls,
+        &PostIoHandlers::decls_only(&stmt.decls),
         block,
         prog_ctx,
         state,
@@ -949,10 +1096,6 @@ pub(crate) fn lower_file_unlock<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
-///
-/// # Errors
-///
-/// Returns [`coblang_common::CoblangError`] on MLIR build failure.
 pub(crate) fn emit_connector_handles<'ctx, 'b, 'e: 'b>(
     fc: &HirFileConnector,
     span: SourceSpan,
@@ -960,7 +1103,7 @@ pub(crate) fn emit_connector_handles<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
-) -> Result<ConnectorSsaHandles<'ctx, 'b>> {
+) -> ConnectorSsaHandles<'ctx, 'b> {
     emit_connector_handles_for_verb("I-O", fc, span, block, prog_ctx, state, loc)
 }
 
@@ -975,10 +1118,6 @@ pub(crate) fn emit_connector_handles<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
-///
-/// # Errors
-///
-/// Returns [`coblang_common::CoblangError`] on MLIR build failure.
 fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
     verb: &str,
     fc: &HirFileConnector,
@@ -987,9 +1126,9 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
-) -> Result<ConnectorSsaHandles<'ctx, 'b>> {
+) -> ConnectorSsaHandles<'ctx, 'b> {
     if prog_has_runtime_location_tracking(prog_ctx.prog, state) {
-        crate::lower_m13::emit_arm_stmt_location(verb, span, block, prog_ctx, state, loc)?;
+        crate::lower_m13::emit_arm_stmt_location(verb, span, block, prog_ctx, state, loc);
     }
     let (wire, ext) = build_connector_wire_spec(fc, prog_ctx, state);
     let pk_ovr = lower_key_collation_override(
@@ -1004,18 +1143,16 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
         .collect();
     let mut wire_bytes = encode_file_connector_spec_with_key_col(&wire, &ext, &pk_ovr, &alt_ovrs);
     append_wire_lock_batch_hint(&mut wire_bytes, fc.lock_batch_hint);
-    let (spec_ptr, spec_len) = emit_const_slice(&wire_bytes, block, prog_ctx, state, loc)?;
+    let (spec_ptr, spec_len) = emit_const_slice(&wire_bytes, block, prog_ctx, state, loc);
 
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
-    let rec_ptr = if let Some(rec0_pl) = fc
+    let rec_ptr = fc
         .records
         .first()
         .and_then(|&rec0_id| simple_item_place(rec0_id, prog_ctx, span))
-    {
-        lower_place_view(&rec0_pl, block, prog_ctx, state)?.ptr
-    } else {
-        null_ptr
-    };
+        .map_or(null_ptr, |rec0_pl| {
+            lower_place_view_ok(&rec0_pl, block, prog_ctx, state).ptr
+        });
     let rec_max_len = emit_i64(
         i64::from(fc.max_record_bytes.max(1)),
         block,
@@ -1024,22 +1161,20 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
         loc,
     );
 
-    let status_ptr = if let Some(st_pl) = fc
+    let status_ptr = fc
         .status_item
         .and_then(|st_id| simple_item_place(st_id, prog_ctx, span))
-    {
-        lower_place_view(&st_pl, block, prog_ctx, state)?.ptr
-    } else {
-        null_ptr
-    };
+        .map_or(null_ptr, |st_pl| {
+            lower_place_view_ok(&st_pl, block, prog_ctx, state).ptr
+        });
 
-    Ok(ConnectorSsaHandles {
+    ConnectorSsaHandles {
         spec_ptr,
         spec_len,
         rec_ptr,
         rec_max_len,
         status_ptr,
-    })
+    }
 }
 
 /// Maps a [`coblang_hir::HirKeyCollationOverride`] (or elementary binary key item) to its [`WireKeyCollationOverride`].
@@ -1131,21 +1266,24 @@ pub(crate) fn emit_file_fh_reg_ptr<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
     let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
-        return Ok(emit_null_ptr(block, prog_ctx, state, loc));
+        return finish_ok(emit_null_ptr(block, prog_ctx, state, loc), state);
     };
-    let h = emit_connector_handles_for_verb("FCDREG", fc, span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("FCDREG", fc, span, block, prog_ctx, state, loc);
     let target = if is_keydef {
         RtDispatchTarget::FileFhKeydefPtr
     } else {
         RtDispatchTarget::FileFhFcdPtr
     };
-    emit_rt_call(
-        target,
-        &[h.spec_ptr, h.spec_len, h.rec_ptr],
-        block,
-        prog_ctx,
+    finish_ok(
+        emit_rt_call(
+            target,
+            &[h.spec_ptr, h.spec_len, h.rec_ptr],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        ),
         state,
-        loc,
     )
 }
 
@@ -1158,6 +1296,10 @@ pub(crate) fn emit_file_fh_reg_ptr<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns `Err(Value<'ctx, 'b>))` when validation, decoding, or execution fails.
 fn eval_write_advancing<'ctx, 'b, 'e: 'b>(
     advancing: &HirWriteAdvancing,
     block: &'b Block<'ctx>,
@@ -1172,7 +1314,7 @@ fn eval_write_advancing<'ctx, 'b, 'e: 'b>(
                 HirAdvancingSide::Before => 1_i32,
                 HirAdvancingSide::After => 2_i32,
             };
-            let c = eval_expr_as_i64(count, block, prog_ctx, state)?;
+            let c = eval_expr_as_i64_ok(count, block, prog_ctx, state);
             Ok((k, c))
         }
         HirWriteAdvancing::Page { side } => {
@@ -1180,7 +1322,7 @@ fn eval_write_advancing<'ctx, 'b, 'e: 'b>(
                 HirAdvancingSide::Before => 3_i32,
                 HirAdvancingSide::After => 4_i32,
             };
-            Ok((k, emit_i64(0, block, prog_ctx, state, loc)))
+            finish_ok((k, emit_i64(0, block, prog_ctx, state, loc)), state)
         }
     }
 }
@@ -1207,14 +1349,13 @@ pub(crate) fn eval_active_write_len<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
-    if let Some(dep_pl) = fc
+    let len_val = fc
         .depending_on_item
         .and_then(|dep_id| simple_item_place(dep_id, prog_ctx, span))
-    {
-        eval_expr_as_i64(&HirExpr::Place(dep_pl), block, prog_ctx, state)
-    } else {
-        Ok(default_len)
-    }
+        .map_or(default_len, |dep_pl| {
+            eval_expr_as_i64_ok(&HirExpr::Place(dep_pl), block, prog_ctx, state)
+        });
+    finish_ok(len_val, state)
 }
 
 /// Builds a [`HirPlace`] referencing an unsubscripted `DataItemId` in `prog_ctx`.
@@ -1277,8 +1418,11 @@ pub(crate) fn sync_connector_registers<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        emit_cond_store_ge(rec_len, 0, &dep_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            emit_cond_store_ge(rec_len, 0, &dep_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
 
     if (flags & SYNC_REL_KEY) != 0
@@ -1293,8 +1437,11 @@ pub(crate) fn sync_connector_registers<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        emit_cond_store_ge(rk_val, 1, &rk_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            emit_cond_store_ge(rk_val, 1, &rk_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
 
     if (flags & SYNC_LINAGE) != 0
@@ -1310,10 +1457,13 @@ pub(crate) fn sync_connector_registers<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        emit_cond_store_ge(lc_val, 1, &lc_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            emit_cond_store_ge(lc_val, 1, &lc_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Emits `if val >= min_bound { store_i64_to_place(val, place) }`.
@@ -1327,6 +1477,10 @@ pub(crate) fn sync_connector_registers<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `store_i64_to_place` or a downstream fallible operation fails.
 fn emit_cond_store_ge<'ctx, 'b, 'e: 'b>(
     val: Value<'ctx, 'b>,
     min_bound: i64,
@@ -1344,13 +1498,16 @@ fn emit_cond_store_ge<'ctx, 'b, 'e: 'b>(
     );
     let then_reg = Region::new();
     let then_blk = then_reg.append_block(Block::new(&[]));
-    store_i64_to_place(val, place, &then_blk, prog_ctx, state, loc)?;
-    let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+    keep_unit(
+        store_i64_to_place(val, place, &then_blk, prog_ctx, state, loc),
+        state,
+    );
+    let _ignored = then_blk.append_operation(scf::r#yield(&[], loc));
     let else_reg = Region::new();
     let else_blk = else_reg.append_block(Block::new(&[]));
-    let _ = else_blk.append_operation(scf::r#yield(&[], loc));
-    let _ = block.append_operation(scf::r#if(cond, &[], then_reg, else_reg, loc));
-    Ok(())
+    let _ignored = else_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = block.append_operation(scf::r#if(cond, &[], then_reg, else_reg, loc));
+    finish_ok((), state)
 }
 
 /// Emits structured post-I/O control flow (`INTO` moves, inline `AT END`/`INVALID KEY`/`EOP`, `DECLARATIVES`, and fatal abort).
@@ -1359,8 +1516,7 @@ fn emit_cond_store_ge<'ctx, 'b, 'e: 'b>(
 ///
 /// * `rc` - `POST_IO_*` `i32` return value.
 /// * `spec_slice` - `(spec_ptr, spec_len)` for fatal abort reporting.
-/// * `bodies` - `(into_moves, on_stmts, not_on_stmts)` statement slices.
-/// * `decls` - Candidate 5-slot [`HirFileDeclSet`].
+/// * `handlers` - Inline statement branches and candidate 5-slot `HirFileDeclSet`.
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
@@ -1369,111 +1525,136 @@ fn emit_cond_store_ge<'ctx, 'b, 'e: 'b>(
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if nested statement lowering fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Unified post-I/O control-flow builder shared across all M14/M15/M16 file verbs."
-)]
 pub(crate) fn emit_post_io_dispatch<'ctx, 'b, 'e: 'b>(
     rc: Value<'ctx, 'b>,
     spec_slice: (Value<'ctx, 'b>, Value<'ctx, 'b>),
-    bodies: (&[HirStmt], &[HirStmt], &[HirStmt]),
-    decls: &HirFileDeclSet,
+    handlers: &PostIoHandlers<'_>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let (into_moves, on_stmts, not_on_stmts) = bodies;
+    let not_inv = POST_IO_FIRE_NOT_INVALID_KEY;
 
-    if !into_moves.is_empty() {
+    if !handlers.into_moves.is_empty() {
         let c0 = emit_eq_i32(rc, POST_IO_CONTINUE, block, prog_ctx, state, loc);
         let c2 = emit_eq_i32(rc, POST_IO_FIRE_NOT_AT_END, block, prog_ctx, state, loc);
-        let c4 = emit_eq_i32(
-            rc,
-            POST_IO_FIRE_NOT_INVALID_KEY,
-            block,
-            prog_ctx,
-            state,
-            loc,
-        );
+        let c4 = emit_eq_i32(rc, not_inv, block, prog_ctx, state, loc);
         let c02 = append_val(block, arith::ori(c0, c2, loc), prog_ctx.fallback_val);
         let is_ok = append_val(block, arith::ori(c02, c4, loc), prog_ctx.fallback_val);
-        emit_size_error_branch(is_ok, into_moves, &[], loc, block, prog_ctx, state)?;
+        keep_unit(
+            emit_size_error_branch(is_ok, handlers.into_moves, &[], loc, block, prog_ctx, state),
+            state,
+        );
     }
 
-    if !on_stmts.is_empty() {
+    if !handlers.on_stmts.is_empty() {
         let c1 = emit_eq_i32(rc, POST_IO_FIRE_AT_END, block, prog_ctx, state, loc);
         let c3 = emit_eq_i32(rc, POST_IO_FIRE_INVALID_KEY, block, prog_ctx, state, loc);
         let c5 = emit_eq_i32(rc, POST_IO_FIRE_AT_EOP, block, prog_ctx, state, loc);
         let c13 = append_val(block, arith::ori(c1, c3, loc), prog_ctx.fallback_val);
         let fire_on = append_val(block, arith::ori(c13, c5, loc), prog_ctx.fallback_val);
         state.last_emitted_stmt_trace = None;
-        emit_size_error_branch(fire_on, on_stmts, &[], loc, block, prog_ctx, state)?;
+        keep_unit(
+            emit_size_error_branch(fire_on, handlers.on_stmts, &[], loc, block, prog_ctx, state),
+            state,
+        );
         state.last_emitted_stmt_trace = None;
     }
 
-    if !not_on_stmts.is_empty() {
+    if !handlers.not_on_stmts.is_empty() {
         let c2 = emit_eq_i32(rc, POST_IO_FIRE_NOT_AT_END, block, prog_ctx, state, loc);
-        let c4 = emit_eq_i32(
-            rc,
-            POST_IO_FIRE_NOT_INVALID_KEY,
-            block,
-            prog_ctx,
-            state,
-            loc,
-        );
+        let c4 = emit_eq_i32(rc, not_inv, block, prog_ctx, state, loc);
         let c6 = emit_eq_i32(rc, POST_IO_FIRE_NOT_AT_EOP, block, prog_ctx, state, loc);
         let c24 = append_val(block, arith::ori(c2, c4, loc), prog_ctx.fallback_val);
         let fire_not = append_val(block, arith::ori(c24, c6, loc), prog_ctx.fallback_val);
         state.last_emitted_stmt_trace = None;
-        emit_size_error_branch(fire_not, not_on_stmts, &[], loc, block, prog_ctx, state)?;
+        keep_unit(
+            emit_size_error_branch(
+                fire_not,
+                handlers.not_on_stmts,
+                &[],
+                loc,
+                block,
+                prog_ctx,
+                state,
+            ),
+            state,
+        );
         state.last_emitted_stmt_trace = None;
     }
 
     for (code, slot) in [
-        (POST_IO_INVOKE_DECL_FILE, decls.on_file),
-        (POST_IO_INVOKE_DECL_INPUT, decls.on_input),
-        (POST_IO_INVOKE_DECL_OUTPUT, decls.on_output),
-        (POST_IO_INVOKE_DECL_IO, decls.on_io),
-        (POST_IO_INVOKE_DECL_EXTEND, decls.on_extend),
+        (POST_IO_INVOKE_DECL_FILE, handlers.decls.on_file),
+        (POST_IO_INVOKE_DECL_INPUT, handlers.decls.on_input),
+        (POST_IO_INVOKE_DECL_OUTPUT, handlers.decls.on_output),
+        (POST_IO_INVOKE_DECL_IO, handlers.decls.on_io),
+        (POST_IO_INVOKE_DECL_EXTEND, handlers.decls.on_extend),
     ] {
         if let Some(dref) = slot {
-            emit_declarative_invocation(rc, code, dref, block, prog_ctx, state, loc)?;
+            keep_unit(
+                emit_declarative_invocation(rc, code, dref, block, prog_ctx, state, loc),
+                state,
+            );
         }
     }
 
+    emit_post_io_fatal_and_ec_check(rc, spec_slice, block, prog_ctx, state, loc);
+    finish_ok((), state)
+}
+
+/// Emits the fatal post-I/O abort check (`POST_IO_FATAL_ABORT`) and any active `EC-I-O` declarative check.
+///
+/// # Arguments
+///
+/// * `rc` - `POST_IO_*` `i32` return value.
+/// * `spec_slice` - `(spec_ptr, spec_len)` for fatal abort reporting.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR location.
+fn emit_post_io_fatal_and_ec_check<'ctx, 'b, 'e: 'b>(
+    rc: Value<'ctx, 'b>,
+    spec_slice: (Value<'ctx, 'b>, Value<'ctx, 'b>),
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
     let is_fatal = emit_eq_i32(rc, POST_IO_FATAL_ABORT, block, prog_ctx, state, loc);
     let fatal_then = Region::new();
     let fatal_blk = fatal_then.append_block(Block::new(&[]));
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::FileFatalAbort,
-        &[spec_slice.0, spec_slice.1],
+        &<[_; 2]>::from((spec_slice.0, spec_slice.1)),
         &fatal_blk,
         prog_ctx,
         state,
         loc,
-    )?;
-    let _ = fatal_blk.append_operation(scf::r#yield(&[], loc));
+    );
+    let _ignored = fatal_blk.append_operation(scf::r#yield(&[], loc));
     let fatal_else = Region::new();
     let fatal_else_blk = fatal_else.append_block(Block::new(&[]));
-    let _ = fatal_else_blk.append_operation(scf::r#yield(&[], loc));
-    let _ = block.append_operation(scf::r#if(is_fatal, &[], fatal_then, fatal_else, loc));
+    let _ignored = fatal_else_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = block.append_operation(scf::r#if(is_fatal, &[], fatal_then, fatal_else, loc));
     if let Some(&m13_unit) = state.m13_units.get(&prog_ctx.prog.id)
         && !m13_unit.ec_declaratives.is_empty()
     {
-        crate::lower_m13::lower_check_exception_stmt(
-            &coblang_hir::HirCheckExceptionStmt {
-                location_sym: coblang_common::SymbolId::new(u32::MAX),
-                statement_sym: coblang_common::SymbolId::new(u32::MAX),
-                span: prog_ctx.prog.span,
-            },
-            Some(m13_unit),
-            block,
-            prog_ctx,
+        keep_unit(
+            crate::lower_m13::lower_check_exception_stmt(
+                &coblang_hir::HirCheckExceptionStmt {
+                    location_sym: coblang_common::SymbolId::new(u32::MAX),
+                    statement_sym: coblang_common::SymbolId::new(u32::MAX),
+                    span: prog_ctx.prog.span,
+                },
+                Some(m13_unit),
+                block,
+                prog_ctx,
+                state,
+            ),
             state,
-        )?;
+        );
     }
-    Ok(())
 }
 
 /// Emits `if rc == code { if decl_enter() != 0 { perform_range(dref); decl_leave(); } }`.
@@ -1487,13 +1668,17 @@ pub(crate) fn emit_post_io_dispatch<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `emit_rt_call` or a downstream fallible operation fails.
 fn emit_declarative_invocation<'ctx, 'b, 'e: 'b>(
     rc: Value<'ctx, 'b>,
     code: i32,
     dref: HirDeclRef,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &mut ModuleLowerState<'_, 'ctx>,
+    state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
     let cond = emit_eq_i32(rc, code, block, prog_ctx, state, loc);
@@ -1521,7 +1706,7 @@ fn emit_declarative_invocation<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     let z0 = emit_i32(0, &outer_blk, prog_ctx, state, loc);
     let can_run = append_val(
         &outer_blk,
@@ -1539,33 +1724,36 @@ fn emit_declarative_invocation<'ctx, 'b, 'e: 'b>(
             .get(&dref.owner_unit)
             .map(|(canon, _)| canon.clone())
     };
-    let pfm_op = CobolPerformRangeOp {
-        start_proc: dref.proc_start.as_u32(),
-        end_proc: dref.proc_end.as_u32(),
-    }
-    .build_with_target_prog(target_prog_opt.as_deref(), state.ctx, loc)?;
-    let _ = inner_blk.append_operation(pfm_op);
-    let _ = emit_rt_call(
+    let pfm_op = crate::ops::unwrap_built_op(
+        CobolPerformRangeOp {
+            start_proc: dref.proc_start.as_u32(),
+            end_proc: dref.proc_end.as_u32(),
+        }
+        .build_with_target_prog(target_prog_opt.as_deref(), state.ctx, loc),
+        loc,
+    );
+    let _ignored = inner_blk.append_operation(pfm_op);
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DeclLeave,
         &[u_val, p_val],
         &inner_blk,
         prog_ctx,
         state,
         loc,
-    )?;
-    let _ = inner_blk.append_operation(scf::r#yield(&[], loc));
+    );
+    let _ignored = inner_blk.append_operation(scf::r#yield(&[], loc));
 
     let inner_else = Region::new();
     let inner_else_blk = inner_else.append_block(Block::new(&[]));
-    let _ = inner_else_blk.append_operation(scf::r#yield(&[], loc));
-    let _ = outer_blk.append_operation(scf::r#if(can_run, &[], inner_then, inner_else, loc));
-    let _ = outer_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = inner_else_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = outer_blk.append_operation(scf::r#if(can_run, &[], inner_then, inner_else, loc));
+    let _ignored = outer_blk.append_operation(scf::r#yield(&[], loc));
 
     let outer_else = Region::new();
     let outer_else_blk = outer_else.append_block(Block::new(&[]));
-    let _ = outer_else_blk.append_operation(scf::r#yield(&[], loc));
-    let _ = block.append_operation(scf::r#if(cond, &[], outer_then, outer_else, loc));
-    Ok(())
+    let _ignored = outer_else_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = block.append_operation(scf::r#if(cond, &[], outer_then, outer_else, loc));
+    finish_ok((), state)
 }
 
 /// Derives a module-global 32-bit FNV-1a key for `owner_unit` from its canonical mangled symbol.
@@ -1643,6 +1831,7 @@ fn build_connector_wire_spec(
     let dialect = match fc.file_format_override {
         coblang_hir::HirFileFormatOverride::MicroFocus => FileDialectProfile::MicroFocus,
         coblang_hir::HirFileFormatOverride::GcIsam => FileDialectProfile::GcIsam,
+        coblang_hir::HirFileFormatOverride::Cobol74 => FileDialectProfile::Cobol74,
         coblang_hir::HirFileFormatOverride::DefaultDialect => {
             if prog_ctx.prog.formatting.sign_convention == HirSignConvention::MicroFocus {
                 FileDialectProfile::MicroFocus
@@ -1715,21 +1904,22 @@ fn lower_wire_assign_spec(
     state: &ModuleLowerState<'_, '_>,
 ) -> (WireAssignKind, DynamicAssignStorageKind, Option<String>) {
     match &fc.assign {
-        HirAssignSpec::Literal(s) => {
-            if let Some(var_name) = s.strip_prefix("\x00UNSET_IMPLICIT:") {
-                (
-                    WireAssignKind::DynamicBuffer,
-                    DynamicAssignStorageKind::UnsetImplicit,
-                    Some(String::from(var_name)),
-                )
-            } else {
+        HirAssignSpec::Literal(s) => s.strip_prefix("\x00UNSET_IMPLICIT:").map_or_else(
+            || {
                 (
                     WireAssignKind::Literal(s.clone()),
                     DynamicAssignStorageKind::None,
                     None,
                 )
-            }
-        }
+            },
+            |var_name| {
+                (
+                    WireAssignKind::DynamicBuffer,
+                    DynamicAssignStorageKind::UnsetImplicit,
+                    Some(String::from(var_name)),
+                )
+            },
+        ),
         HirAssignSpec::ExternalEnv(s) => (
             WireAssignKind::ExternalEnv(s.clone()),
             DynamicAssignStorageKind::None,
@@ -1865,13 +2055,16 @@ pub(crate) fn emit_dynamic_assign_slice<'ctx, 'b, 'e: 'b>(
         _ => None,
     };
     if let Some(pl) = dyn_pl {
-        let pv = lower_place_view_allow_null(&pl, block, prog_ctx, state)?;
+        let pv = lower_place_view_allow_null_ok(&pl, block, prog_ctx, state);
         Ok((pv.ptr, pv.len_i64))
     } else {
-        Ok((
-            emit_null_ptr(block, prog_ctx, state, loc),
-            emit_i64(0, block, prog_ctx, state, loc),
-        ))
+        finish_ok(
+            (
+                emit_null_ptr(block, prog_ctx, state, loc),
+                emit_i64(0, block, prog_ctx, state, loc),
+            ),
+            state,
+        )
     }
 }
 
@@ -1885,6 +2078,10 @@ pub(crate) fn emit_dynamic_assign_slice<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns `Err(Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>, ))` when validation, decoding, or execution fails.
 fn eval_linage_operands<'ctx, 'b, 'e: 'b>(
     fc: &HirFileConnector,
     span: SourceSpan,
@@ -1902,11 +2099,27 @@ fn eval_linage_operands<'ctx, 'b, 'e: 'b>(
     let Some(lin) = &fc.linage else {
         return Ok((z0, z0, z0, z0));
     };
-    let body = eval_one_linage_param(Some(lin.body), span, block, prog_ctx, state, loc)?;
-    let foot = eval_one_linage_param(lin.footing, span, block, prog_ctx, state, loc)?;
-    let top = eval_one_linage_param(lin.top, span, block, prog_ctx, state, loc)?;
-    let bot = eval_one_linage_param(lin.bottom, span, block, prog_ctx, state, loc)?;
-    Ok((body, foot, top, bot))
+    let body = keep_ok(
+        eval_one_linage_param(Some(lin.body), span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
+    let foot = keep_ok(
+        eval_one_linage_param(lin.footing, span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
+    let top = keep_ok(
+        eval_one_linage_param(lin.top, span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
+    let bot = keep_ok(
+        eval_one_linage_param(lin.bottom, span, block, prog_ctx, state, loc),
+        prog_ctx.fallback_val,
+        state,
+    );
+    finish_ok((body, foot, top, bot), state)
 }
 
 /// Evaluates an optional [`HirLinageParam`] to an `i64` SSA value (`0` if `None`).
@@ -1919,6 +2132,10 @@ fn eval_linage_operands<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn eval_one_linage_param<'ctx, 'b, 'e: 'b>(
     param: Option<HirLinageParam>,
     span: SourceSpan,
@@ -1936,7 +2153,7 @@ fn eval_one_linage_param<'ctx, 'b, 'e: 'b>(
                 Ok(emit_i64(0, block, prog_ctx, state, loc))
             }
         }
-        None => Ok(emit_i64(0, block, prog_ctx, state, loc)),
+        None => finish_ok(emit_i64(0, block, prog_ctx, state, loc), state),
     }
 }
 
@@ -1968,7 +2185,7 @@ pub(crate) fn eval_rel_key_i64<'ctx, 'b, 'e: 'b>(
     {
         eval_expr_as_i64(&HirExpr::Place(pl), block, prog_ctx, state)
     } else {
-        Ok(emit_i64(0, block, prog_ctx, state, loc))
+        finish_ok(emit_i64(0, block, prog_ctx, state, loc), state)
     }
 }
 
@@ -2183,7 +2400,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Compiles `src` under `dcfg` into [`ResolvedHirModule`] and lowers through `lower_cobol_to_llvm_mlir`.
@@ -2392,7 +2609,7 @@ MAIN-P.
         );
 
         let bad_fc = FileConnectorId::new(999);
-        let _ = out_gnu.map(|(mut hir, sm, interner)| {
+        let _ignored = out_gnu.map(|(mut hir, sm, interner)| {
             let ctx = CobolMlirContext::new();
             let mut hir_bad_did = hir.clone();
             hir_bad_did.0.m13_units.clear();
@@ -2427,12 +2644,12 @@ MAIN-P.
                         HirStmt::FileRewrite(rw) => rw.file = bad_fc,
                         HirStmt::FileDelete(d) => d.file = bad_fc,
                         HirStmt::FileDeletePhysical(df) => {
-                            let _ = df
+                            let _ignored = df
                                 .entries
                                 .first()
                                 .cloned()
                                 .map(|first| df.entries.push(first));
-                            let _ = df.entries.first_mut().map(|slot| slot.file = bad_fc);
+                            let _ignored = df.entries.first_mut().map(|slot| slot.file = bad_fc);
                         }
                         HirStmt::FileStart(st) => {
                             st.mode = HirStartMode::Relation {

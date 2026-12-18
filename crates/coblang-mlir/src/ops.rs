@@ -685,7 +685,7 @@ impl GobackMode {
 pub fn encode_hex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
-        let _ = write!(out, "{b:02X}");
+        let _ignored = write!(out, "{b:02X}");
     }
     out
 }
@@ -702,7 +702,7 @@ pub fn encode_hex_bytes(bytes: &[u8]) -> String {
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
         return Err(CoblangError::MlirVerification {
-            stage: "cobol.storage",
+            stage: coblang_common::MlirVerifyStage::StorageHexInit,
             ir_snippet: String::from(hex),
             message: String::from("odd-length `init_hex` attribute on `cobol.storage`"),
         });
@@ -710,8 +710,8 @@ pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(hex.len() / 2);
     for pair in hex.as_bytes().as_chunks::<2>().0 {
         let s = core::str::from_utf8(pair).unwrap_or("ZZ");
-        let byte = u8::from_str_radix(s, 16).map_err(|_| CoblangError::MlirVerification {
-            stage: "cobol.storage",
+        let byte = u8::from_str_radix(s, 16).map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::StorageHexInit,
             ir_snippet: String::from(hex),
             message: format!("invalid hex byte `{s}` in `init_hex`"),
         })?;
@@ -737,11 +737,22 @@ pub fn finish_op_build<'c>(
     match builder.build() {
         Ok(op) => Ok(op),
         Err(err) => Err(CoblangError::MlirVerification {
-            stage: op_label,
+            stage: coblang_common::MlirVerifyStage::OperationBuild,
             ir_snippet: String::from(op_label),
             message: err.to_string(),
         }),
     }
+}
+
+/// Unwraps a constructed [`Operation`] or falls back to `llvm.unreachable` at `loc` without panicking.
+///
+/// # Arguments
+///
+/// * `res` - Operation construction result.
+/// * `loc` - Fallback [`Location`].
+#[must_use]
+pub fn unwrap_built_op<'c>(res: Result<Operation<'c>>, loc: Location<'c>) -> Operation<'c> {
+    res.unwrap_or_else(|_| melior::dialect::llvm::unreachable(loc))
 }
 
 /// Helper creating an `(Identifier, StringAttribute)` pair.
@@ -788,6 +799,7 @@ pub fn llvm_ptr_type(ctx: &CobolMlirContext) -> Type<'_> {
 }
 
 /// Builder for `cobol.program`.
+#[derive(Debug)]
 pub struct CobolProgramOp<'c> {
     /// Canonical mangled program symbol name.
     pub sym_name: String,
@@ -857,6 +869,7 @@ impl<'c> CobolProgramOp<'c> {
 }
 
 /// Builder for `cobol.storage`.
+#[derive(Debug)]
 pub struct CobolStorageOp<'a> {
     /// Global storage symbol name.
     pub sym_name: &'a str,
@@ -900,6 +913,7 @@ impl CobolStorageOp<'_> {
 }
 
 /// Builder for `cobol.field_view` (`-> !llvm.ptr`).
+#[derive(Debug)]
 pub struct CobolFieldViewOp<'a> {
     /// Referenced `cobol.storage` symbol name.
     pub storage_sym: &'a str,
@@ -944,6 +958,7 @@ impl CobolFieldViewOp<'_> {
 }
 
 /// Builder for `cobol.subscript` (`-> !llvm.ptr`).
+#[derive(Debug)]
 pub struct CobolSubscriptOp<'c, 'a> {
     /// Base field view pointer (`!llvm.ptr`).
     pub base_ptr: Value<'c, 'a>,
@@ -989,6 +1004,7 @@ impl<'c> CobolSubscriptOp<'c, '_> {
 }
 
 /// Builder for `cobol.refmod` (`-> (!llvm.ptr, i64)`).
+#[derive(Debug)]
 pub struct CobolRefModOp<'c, 'a> {
     /// Base field view pointer (`!llvm.ptr`).
     pub view_ptr: Value<'c, 'a>,
@@ -1034,6 +1050,7 @@ impl<'c> CobolRefModOp<'c, '_> {
 }
 
 /// Builder for `cobol.move`.
+#[derive(Debug)]
 pub struct CobolMoveOp<'c, 'a> {
     /// Source SSA value (`i32` for integer moves, `!llvm.ptr` for byte moves).
     pub src: Value<'c, 'a>,
@@ -1072,6 +1089,7 @@ impl<'c> CobolMoveOp<'c, '_> {
 }
 
 /// Builder for `cobol.init`.
+#[derive(Debug)]
 pub struct CobolInitOp<'c, 'a> {
     /// Destination field pointer (`!llvm.ptr`).
     pub dst_view: Value<'c, 'a>,
@@ -1108,6 +1126,7 @@ impl<'c> CobolInitOp<'c, '_> {
 }
 
 /// Builder for `cobol.arith` (`-> i32`).
+#[derive(Debug)]
 pub struct CobolArithOp<'c, 'a> {
     /// Arithmetic operation kind.
     pub kind: ArithKind,
@@ -1148,6 +1167,7 @@ impl<'c> CobolArithOp<'c, '_> {
 }
 
 /// Builder for `cobol.div_rem`.
+#[derive(Debug)]
 pub struct CobolDivRemOp<'c, 'a> {
     /// Dividend field/value.
     pub dividend: Value<'c, 'a>,
@@ -1192,6 +1212,7 @@ impl<'c> CobolDivRemOp<'c, '_> {
 }
 
 /// Builder for `cobol.cmp` (`-> i1`).
+#[derive(Debug)]
 pub struct CobolCmpOp<'c, 'a> {
     /// Relational predicate.
     pub rel_op: RelOp,
@@ -1229,6 +1250,7 @@ impl<'c> CobolCmpOp<'c, '_> {
 }
 
 /// Builder for `cobol.class_check` (`-> i1`).
+#[derive(Debug)]
 pub struct CobolClassCheckOp<'c, 'a> {
     /// Class condition kind.
     pub class_kind: ClassConditionKind,
@@ -1264,6 +1286,7 @@ impl<'c> CobolClassCheckOp<'c, '_> {
 }
 
 /// Builder for `cobol.sign_check` (`-> i1`).
+#[derive(Debug)]
 pub struct CobolSignCheckOp<'c, 'a> {
     /// Sign condition kind.
     pub sign_kind: SignConditionKind,
@@ -1294,6 +1317,7 @@ impl<'c> CobolSignCheckOp<'c, '_> {
 }
 
 /// Builder for `cobol.perform_range`.
+#[derive(Debug)]
 pub struct CobolPerformRangeOp {
     /// Entry `ProcedureId` raw index.
     pub start_proc: u32,
@@ -1351,6 +1375,7 @@ impl CobolPerformRangeOp {
 }
 
 /// Builder for `cobol.alter`.
+#[derive(Debug)]
 pub struct CobolAlterOp {
     /// Altered paragraph `ProcedureId` raw index.
     pub altered_para: u32,
@@ -1384,6 +1409,7 @@ impl CobolAlterOp {
 }
 
 /// Builder for `cobol.call`.
+#[derive(Debug)]
 pub struct CobolCallOp<'c, 'a> {
     /// Static vs dynamic dispatch mode.
     pub dispatch: CallDispatchKind,
@@ -1420,6 +1446,7 @@ impl<'c> CobolCallOp<'c, '_> {
 }
 
 /// Builder for `cobol.cancel`.
+#[derive(Debug)]
 pub struct CobolCancelOp<'c, 'a> {
     /// Target module name pointer (`!llvm.ptr`).
     pub target: Value<'c, 'a>,
@@ -1437,7 +1464,7 @@ impl<'c> CobolCancelOp<'c, '_> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::Cancel;
         let builder = OperationBuilder::new(kind.op_name(), location).add_operands(&[self.target]);
         finish_op_build(builder, kind.op_name())
@@ -1445,6 +1472,7 @@ impl<'c> CobolCancelOp<'c, '_> {
 }
 
 /// Builder for `cobol.display`.
+#[derive(Debug)]
 pub struct CobolDisplayOp<'c, 'a> {
     /// Flat alternating `[ptr_0, len_0, ptr_1, len_1, ...]` operands (`!llvm.ptr`, `i64`).
     pub ptr_len_pairs: &'a [Value<'c, 'a>],
@@ -1489,6 +1517,7 @@ impl<'c> CobolDisplayOp<'c, '_> {
 }
 
 /// Builder for `cobol.accept`.
+#[derive(Debug)]
 pub struct CobolAcceptOp<'c, 'a> {
     /// Destination field pointer (`!llvm.ptr`).
     pub dst: Value<'c, 'a>,
@@ -1522,6 +1551,7 @@ impl<'c> CobolAcceptOp<'c, '_> {
 }
 
 /// Builder for `cobol.string`.
+#[derive(Debug)]
 pub struct CobolStringOp<'c, 'a> {
     /// Destination buffer view (`!llvm.ptr`) and source/pointer operands.
     pub operands: &'a [Value<'c, 'a>],
@@ -1539,7 +1569,7 @@ impl<'c> CobolStringOp<'c, '_> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::StringVerb;
         let builder = OperationBuilder::new(kind.op_name(), location).add_operands(self.operands);
         finish_op_build(builder, kind.op_name())
@@ -1547,6 +1577,7 @@ impl<'c> CobolStringOp<'c, '_> {
 }
 
 /// Builder for `cobol.unstring`.
+#[derive(Debug)]
 pub struct CobolUnstringOp<'c, 'a> {
     /// Source buffer view (`!llvm.ptr`) and destination/delimiter operands.
     pub operands: &'a [Value<'c, 'a>],
@@ -1564,7 +1595,7 @@ impl<'c> CobolUnstringOp<'c, '_> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::UnstringVerb;
         let builder = OperationBuilder::new(kind.op_name(), location).add_operands(self.operands);
         finish_op_build(builder, kind.op_name())
@@ -1572,6 +1603,7 @@ impl<'c> CobolUnstringOp<'c, '_> {
 }
 
 /// Builder for `cobol.inspect`.
+#[derive(Debug)]
 pub struct CobolInspectOp<'c, 'a> {
     /// Target buffer view (`!llvm.ptr`) and tally/replace operands.
     pub operands: &'a [Value<'c, 'a>],
@@ -1589,7 +1621,7 @@ impl<'c> CobolInspectOp<'c, '_> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::Inspect;
         let builder = OperationBuilder::new(kind.op_name(), location).add_operands(self.operands);
         finish_op_build(builder, kind.op_name())
@@ -1597,6 +1629,7 @@ impl<'c> CobolInspectOp<'c, '_> {
 }
 
 /// Builder for `cobol.file_op`.
+#[derive(Debug)]
 pub struct CobolFileOp<'c, 'a> {
     /// File I/O verb selector.
     pub verb: FileVerbKind,
@@ -1630,6 +1663,7 @@ impl<'c> CobolFileOp<'c, '_> {
 }
 
 /// Builder for `cobol.sort_merge`.
+#[derive(Debug)]
 pub struct CobolSortMergeOp<'c, 'a> {
     /// Sort/merge file connector raw index.
     pub connector_id: u32,
@@ -1658,6 +1692,7 @@ impl<'c> CobolSortMergeOp<'c, '_> {
 }
 
 /// Builder for `cobol.report`.
+#[derive(Debug)]
 pub struct CobolReportOp {
     /// `ReportId` raw index.
     pub report_id: u32,
@@ -1691,6 +1726,7 @@ impl CobolReportOp {
 }
 
 /// Builder for `cobol.screen`.
+#[derive(Debug)]
 pub struct CobolScreenOp<'c, 'a> {
     /// Action tag (`"display"` vs `"accept"`).
     pub action: &'static str,
@@ -1719,6 +1755,7 @@ impl<'c> CobolScreenOp<'c, '_> {
 }
 
 /// Builder for `cobol.xml_json`.
+#[derive(Debug)]
 pub struct CobolXmlJsonOp<'c, 'a> {
     /// Format/action tag (`"xml_parse"`, `"xml_generate"`, `"json_parse"`, `"json_generate"`).
     pub action: &'static str,
@@ -1747,6 +1784,7 @@ impl<'c> CobolXmlJsonOp<'c, '_> {
 }
 
 /// Builder for `cobol.set_return_code`.
+#[derive(Debug)]
 pub struct CobolSetReturnCodeOp<'c, 'a> {
     /// Signed 32-bit `RETURN-CODE` value (`i32`).
     pub code: Value<'c, 'a>,
@@ -1764,7 +1802,7 @@ impl<'c> CobolSetReturnCodeOp<'c, '_> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::SetReturnCode;
         let builder = OperationBuilder::new(kind.op_name(), location).add_operands(&[self.code]);
         finish_op_build(builder, kind.op_name())
@@ -1772,6 +1810,7 @@ impl<'c> CobolSetReturnCodeOp<'c, '_> {
 }
 
 /// Builder for `cobol.get_return_code` (`-> i32`).
+#[derive(Debug)]
 pub struct CobolGetReturnCodeOp;
 
 impl CobolGetReturnCodeOp {
@@ -1798,6 +1837,7 @@ impl CobolGetReturnCodeOp {
 }
 
 /// Builder for `cobol.stop_run`.
+#[derive(Debug)]
 pub struct CobolStopRunOp<'c, 'a> {
     /// Process exit status (`i32`).
     pub status: Value<'c, 'a>,
@@ -1815,7 +1855,7 @@ impl<'c> CobolStopRunOp<'c, '_> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::StopRun;
         let builder = OperationBuilder::new(kind.op_name(), location).add_operands(&[self.status]);
         finish_op_build(builder, kind.op_name())
@@ -1823,6 +1863,7 @@ impl<'c> CobolStopRunOp<'c, '_> {
 }
 
 /// Builder for `cobol.goback`.
+#[derive(Debug)]
 pub struct CobolGobackOp {
     /// `Goback` vs `ExitProgram` mode.
     pub mode: GobackMode,
@@ -1855,6 +1896,7 @@ impl CobolGobackOp {
 }
 
 /// Builder for `cobol.trim` (`-> (!llvm.ptr, i64)`).
+#[derive(Debug)]
 pub struct CobolTrimOp<'c, 'a> {
     /// Source byte pointer (`!llvm.ptr`).
     pub src_ptr: Value<'c, 'a>,
@@ -1949,6 +1991,16 @@ pub enum RtDispatchTarget {
     CheckRefMod,
     /// `coblang_rt_sort_table`.
     SortTable,
+    /// `coblang_rt_comm_toggle`.
+    CommToggle,
+    /// `coblang_rt_comm_send`.
+    CommSend,
+    /// `coblang_rt_comm_receive`.
+    CommReceive,
+    /// `coblang_rt_comm_purge`.
+    CommPurge,
+    /// `coblang_rt_comm_count`.
+    CommCount,
     /// `coblang_rt_disp_flush_env`.
     DispFlushEnv,
     /// `coblang_rt_accept`.
@@ -2167,6 +2219,26 @@ pub enum RtDispatchTarget {
     M13TakePendingEc,
     /// `coblang_rt_m13_check_fatal_unhandled`.
     M13CheckFatalUnhandled,
+    /// `coblang_rt_m13_propagate_raising`.
+    M13PropagateRaising,
+    /// `coblang_rt_dyntbl_control`.
+    DynTblControl,
+    /// `coblang_rt_tx_begin_apply_scope`.
+    TxBeginApplyScope,
+    /// `coblang_rt_tx_enroll_file`.
+    TxEnrollFile,
+    /// `coblang_rt_tx_enroll_ws`.
+    TxEnrollWs,
+    /// `coblang_rt_mcs_send`.
+    McsSend,
+    /// `coblang_rt_mcs_receive`.
+    McsReceive,
+    /// `coblang_rt_async_probe_callee`.
+    AsyncProbeCallee,
+    /// `coblang_rt_async_spawn_fn`.
+    AsyncSpawnFn,
+    /// `coblang_rt_async_wait`.
+    AsyncWait,
     /// `coblang_rt_m13_enter_decl`.
     M13EnterDecl,
     /// `coblang_rt_m13_set_resume`.
@@ -2364,9 +2436,14 @@ impl RtDispatchTarget {
         }
     }
 
-    /// Returns the C-ABI symbol name for M12, M13, M18, M19, and M20 targets.
+    /// Returns the C-ABI symbol name for Communications, M12, M13, M18, M19, and M20 targets.
     const fn milestone_symbol_name(self) -> &'static str {
         match self {
+            Self::CommToggle => "coblang_rt_comm_toggle",
+            Self::CommSend => "coblang_rt_comm_send",
+            Self::CommReceive => "coblang_rt_comm_receive",
+            Self::CommPurge => "coblang_rt_comm_purge",
+            Self::CommCount => "coblang_rt_comm_count",
             Self::M20RegPtr => "coblang_rt_m20_reg_ptr",
             Self::M20RegLen => "coblang_rt_m20_reg_len",
             Self::M20SetNs => "coblang_rt_m20_set_ns",
@@ -2410,6 +2487,16 @@ impl RtDispatchTarget {
             Self::M13Raise => "coblang_rt_m13_raise",
             Self::M13TakePendingEc => "coblang_rt_m13_take_pending_ec",
             Self::M13CheckFatalUnhandled => "coblang_rt_m13_check_fatal_unhandled",
+            Self::M13PropagateRaising => "coblang_rt_m13_propagate_raising",
+            Self::DynTblControl => "coblang_rt_dyntbl_control",
+            Self::TxBeginApplyScope => "coblang_rt_tx_begin_apply_scope",
+            Self::TxEnrollFile => "coblang_rt_tx_enroll_file",
+            Self::TxEnrollWs => "coblang_rt_tx_enroll_ws",
+            Self::McsSend => "coblang_rt_mcs_send",
+            Self::McsReceive => "coblang_rt_mcs_receive",
+            Self::AsyncProbeCallee => "coblang_rt_async_probe_callee",
+            Self::AsyncSpawnFn => "coblang_rt_async_spawn_fn",
+            Self::AsyncWait => "coblang_rt_async_wait",
             Self::M13EnterDecl => "coblang_rt_m13_enter_decl",
             Self::M13SetResume => "coblang_rt_m13_set_resume",
             Self::M13FinishDecl => "coblang_rt_m13_finish_decl",
@@ -2489,7 +2576,10 @@ impl RtDispatchTarget {
             | Self::ScreenBeginStmt
             | Self::ScreenSetAttr
             | Self::ScreenStageDisplayItem
-            | Self::ScreenStageEditItem => RtReturnKind::Void,
+            | Self::ScreenStageEditItem
+            | Self::TxBeginApplyScope
+            | Self::TxEnrollFile
+            | Self::TxEnrollWs => RtReturnKind::Void,
             Self::StrLastPtr
             | Self::UnstrStep
             | Self::UnstrTallyDelta
@@ -2503,7 +2593,8 @@ impl RtDispatchTarget {
             | Self::SortReturn
             | Self::M20RegLen
             | Self::M20OoSelfHandle
-            | Self::M13FinishDecl => RtReturnKind::I64,
+            | Self::M13FinishDecl
+            | Self::AsyncSpawnFn => RtReturnKind::I64,
             Self::Alloc
             | Self::AllocFillPattern
             | Self::ResolveEntry
@@ -2512,13 +2603,16 @@ impl RtDispatchTarget {
             | Self::FileFhFcdPtr
             | Self::FileFhKeydefPtr
             | Self::M20RegPtr
-            | Self::M20OoSelfDataPtr => RtReturnKind::Ptr,
+            | Self::M20OoSelfDataPtr
+            | Self::DynTblControl
+            | Self::AsyncProbeCallee => RtReturnKind::Ptr,
             _ => RtReturnKind::I32,
         }
     }
 }
 
 /// Builder for `cobol.rt_dispatch`.
+#[derive(Debug)]
 pub struct CobolRtDispatchOp<'c, 'a> {
     /// Strongly-typed C-ABI runtime target.
     pub target: RtDispatchTarget,
@@ -2557,6 +2651,7 @@ impl<'c> CobolRtDispatchOp<'c, '_> {
 }
 
 /// Builder for `cobol.loop` (`PERFORM` loop owning `cond`, `body`, and `step` regions).
+#[derive(Debug)]
 pub struct CobolLoopOp<'c> {
     /// `"user_perform"` vs `"after_tier"`.
     pub loop_kind: &'static str,
@@ -2594,6 +2689,7 @@ impl<'c> CobolLoopOp<'c> {
 }
 
 /// Builder for `cobol.sentence` anchoring `NEXT SENTENCE` branch targets.
+#[derive(Debug)]
 pub struct CobolSentenceOp<'c> {
     /// Single-block sentence body region ending in `scf.yield`.
     pub body_region: Region<'c>,
@@ -2611,7 +2707,7 @@ impl<'c> CobolSentenceOp<'c> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
-        let _ = ctx;
+        _ = ctx;
         let kind = CobolOpKind::Sentence;
         let builder =
             OperationBuilder::new(kind.op_name(), location).add_regions([self.body_region]);
@@ -2620,6 +2716,7 @@ impl<'c> CobolSentenceOp<'c> {
 }
 
 /// Builder for `cobol.flow_exit` (`EXIT PARAGRAPH/SECTION/PERFORM [CYCLE]` or `NEXT SENTENCE`).
+#[derive(Debug)]
 pub struct CobolFlowExitOp {
     /// `"paragraph"`, `"section"`, `"perform_break"`, `"perform_cycle"`, or `"next_sentence"`.
     pub exit_kind: &'static str,
@@ -2653,6 +2750,7 @@ impl CobolFlowExitOp {
 }
 
 /// Builder for `cobol.goto` (static `GO TO`, `GO TO ... DEPENDING ON`, or `ALTER`able `GO TO`).
+#[derive(Debug)]
 pub struct CobolGotoOp<'c, 'a> {
     /// Static target `ProcedureId` array (cast to `i32`).
     pub targets: &'a [i32],

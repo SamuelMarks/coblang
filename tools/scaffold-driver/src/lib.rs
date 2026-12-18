@@ -14,13 +14,19 @@ use coblang_common::{
 };
 pub use coblang_common::{CobolExitCode, DriverFlavor};
 
-/// CLI informational queries, Makefile dependency generation, C header validation, and caret formatting.
+/// Pure-safe target linker directive planner for `tools/scaffold-driver/build.rs`.
+pub mod build_directives;
+/// CLI informational queries, Makefile dependency generation, C header validation,
+///
+/// and caret formatting.
 pub mod cli_features;
 /// Real MLIR/LLVM 20 & 23 compiler pipeline runner (`-E`, `-fsyntax-only`, `-S`, `-c`, `-m`, `-x`, `-g`, `-O0`..`-Os`).
 pub mod pipeline;
 /// `cobcrun` runtime `.cfg` and `cobc` `.conf` configuration validation and `--runtime-conf` reporter.
 pub mod runtime_conf;
-/// WebAssembly WIT/ESM sidecar emission, WASI P2 component wrapping, and `wasmtime` runner support.
+/// WebAssembly WIT/ESM sidecar emission, WASI P2 component wrapping,
+///
+/// and `wasmtime` runner support.
 pub mod wasm_runtime;
 
 pub use coblang_codegen::active_llvm_toolchain_version;
@@ -137,6 +143,24 @@ pub enum StageSelectionOrigin {
     ExplicitFlag,
 }
 
+/// Whether `-C` intermediate C translation output was requested on the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CIntermediateMode {
+    /// Standard MLIR/LLVM compilation without `-C` C translation output.
+    #[default]
+    Disabled,
+    /// `-C` intermediate C translation output requested.
+    EmitCTranslation,
+}
+
+impl CIntermediateMode {
+    /// Returns `true` when `-C` intermediate C translation output was requested.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::EmitCTranslation)
+    }
+}
+
 /// Strongly-typed representation of a parsed compiler CLI invocation (`coblang`, `cobc`, `gcobol`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDriverInvocation {
@@ -151,7 +175,7 @@ pub struct ParsedDriverInvocation {
     /// Whether `-x` was requested (preserved even when `-c` or `-C` follows `-x`).
     pub executable_requested: bool,
     /// Whether `-C` intermediate C translation output was requested.
-    pub emit_c_intermediate: bool,
+    pub emit_c_intermediate: CIntermediateMode,
     /// Source reference format override.
     pub format: SourceFormat,
     /// Target COBOL dialect.
@@ -263,7 +287,7 @@ impl ParsedDriverInvocation {
     pub fn resolve_sanitizers(&self) -> Result<coblang_common::SanitizerSet> {
         let mut set = coblang_common::SanitizerSet::NONE;
         for flag in &self.extra_flags {
-            let _ = set.apply_cli_flag(flag)?;
+            let _ignored = set.apply_cli_flag(flag)?;
         }
         Ok(set)
     }
@@ -330,7 +354,7 @@ impl ParsedDriverInvocation {
                 let parsed_prof = WasmFeatureProfile::parse_cli_value(raw_prof)?;
                 features = WasmFeatureSet::from_profile(parsed_prof);
             } else {
-                let _ = features.apply_cli_toggle(flag);
+                let _ignored = features.apply_cli_toggle(flag);
             }
         }
         Ok(features)
@@ -389,7 +413,7 @@ impl ParsedDriverInvocation {
         let bytes = raw
             .trim()
             .parse::<u64>()
-            .map_err(|_| CoblangError::InvalidCli {
+            .map_err(|_err| CoblangError::InvalidCli {
                 message: format!("invalid `--wasm-stack-size` integer `{raw}`"),
             })?;
         StackReserveBytes::try_new(bytes)
@@ -495,7 +519,7 @@ fn parse_wasm_memory_bytes_to_pages(raw: &str, flag_name: &str) -> Result<u32> {
     let bytes = raw
         .trim()
         .parse::<u64>()
-        .map_err(|_| CoblangError::InvalidCli {
+        .map_err(|_err| CoblangError::InvalidCli {
             message: format!("invalid `{flag_name}` integer `{raw}`"),
         })?;
     if !bytes.is_multiple_of(WasmMemoryPages::PAGE_SIZE_BYTES) {
@@ -505,8 +529,10 @@ fn parse_wasm_memory_bytes_to_pages(raw: &str, flag_name: &str) -> Result<u32> {
             ),
         });
     }
-    u32::try_from(bytes / WasmMemoryPages::PAGE_SIZE_BYTES).map_err(|_| CoblangError::InvalidCli {
-        message: format!("`{flag_name}={bytes}` exceeds u32 WebAssembly page count"),
+    u32::try_from(bytes / WasmMemoryPages::PAGE_SIZE_BYTES).map_err(|_err| {
+        CoblangError::InvalidCli {
+            message: format!("`{flag_name}={bytes}` exceeds u32 WebAssembly page count"),
+        }
     })
 }
 
@@ -554,7 +580,7 @@ pub fn parse_driver_args(flavor: DriverFlavor, args: &[String]) -> Result<Parsed
         mode: default_mode,
         stage_origin: StageSelectionOrigin::FlavorDefault,
         executable_requested: default_mode == CompilationMode::BuildExecutable,
-        emit_c_intermediate: false,
+        emit_c_intermediate: CIntermediateMode::Disabled,
         format: SourceFormat::Auto,
         dialect: Dialect::Default,
         optimization: OptimizationLevel::O0,
@@ -580,7 +606,7 @@ pub fn parse_driver_args(flavor: DriverFlavor, args: &[String]) -> Result<Parsed
     while let Some(arg) = args.get(idx).map(String::as_str) {
         if let Some((q, new_idx)) = try_parse_query_flag(arg, args, idx)? {
             inv.query = Some(q);
-            let _ = new_idx;
+            _ = new_idx;
             return Ok(inv);
         }
         idx = apply_driver_token(&mut inv, arg, args, idx)?;
@@ -605,7 +631,7 @@ pub fn parse_driver_args(flavor: DriverFlavor, args: &[String]) -> Result<Parsed
 ///
 /// * `inv` - Mutable [`ParsedDriverInvocation`] updated in place.
 fn infer_stage_from_output_extension(inv: &mut ParsedDriverInvocation) {
-    let stage_locked = inv.emit_c_intermediate
+    let stage_locked = inv.emit_c_intermediate.is_enabled()
         || matches!(
             inv.mode,
             CompilationMode::PreprocessOnly
@@ -637,7 +663,7 @@ fn infer_stage_from_output_extension(inv: &mut ParsedDriverInvocation) {
     if ext.eq_ignore_ascii_case("i") {
         inv.mode = CompilationMode::PreprocessOnly;
     } else if ext.eq_ignore_ascii_case("c") && inv.flavor == DriverFlavor::Cobc {
-        inv.emit_c_intermediate = true;
+        inv.emit_c_intermediate = CIntermediateMode::EmitCTranslation;
     } else if ext.eq_ignore_ascii_case("s") || ext.eq_ignore_ascii_case("asm") {
         inv.mode = CompilationMode::EmitAssembly;
     } else if ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj") {
@@ -751,7 +777,7 @@ fn apply_driver_token(
             inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
         }
         "-C" => {
-            inv.emit_c_intermediate = true;
+            inv.emit_c_intermediate = CIntermediateMode::EmitCTranslation;
             inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
         }
         "-c" => {
@@ -1036,10 +1062,11 @@ fn parse_attached_or_positional(inv: &mut ParsedDriverInvocation, arg: &str) -> 
         return Ok(());
     } else if arg.starts_with("-O") {
         let norm_opt = if arg == "-O" { "-O2" } else { arg };
-        inv.optimization =
-            OptimizationLevel::parse_flag(norm_opt, 0).map_err(|_| CoblangError::InvalidCli {
+        inv.optimization = OptimizationLevel::parse_flag(norm_opt, 0).map_err(|_err| {
+            CoblangError::InvalidCli {
                 message: format!("unrecognized option '{arg}'"),
-            })?;
+            }
+        })?;
     } else if matches!(arg, "--emit-mlir" | "--emit-mlir-llvm") {
         inv.mode = CompilationMode::EmitLlvmIr;
         inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
@@ -1338,19 +1365,19 @@ pub fn execute_driver<W1: Write, W2: Write>(
     let parsed = match parse_driver_args(flavor, args) {
         Ok(inv) => inv,
         Err(err) => {
-            let _ = write!(stderr, "{label}: error: {err}{LF}");
+            let _ignored = write!(stderr, "{label}: error: {err}{LF}");
             return EXIT_CLI_USAGE;
         }
     };
 
     if let Some(query) = &parsed.query {
         if matches!(query, DriverQuery::Help) {
-            let _ = write!(
+            let _ignored = write!(
                 stdout,
                 "Usage: {label} [-E|-fsyntax-only|-S|-emit-llvm|-c|-m|-x] [-std=<dialect>] [-free|-fixed] [-O0..-Os] [-I <dir>] [-o <out>] <inputs...>{LF}"
             );
         } else {
-            let _ = write!(
+            let _ignored = write!(
                 stdout,
                 "{label} (coblang scaffold driver) 0.0.2 [zero-compiler mode]{LF}"
             );
@@ -1361,12 +1388,12 @@ pub fn execute_driver<W1: Write, W2: Write>(
     for input in &parsed.inputs {
         let candidate = cwd.join(input);
         if !candidate.exists() {
-            let _ = write!(stderr, "{label}: error: input file not found: {input}{LF}");
+            let _ignored = write!(stderr, "{label}: error: input file not found: {input}{LF}");
             return EXIT_INPUT_ERROR;
         }
     }
 
-    let _ = write!(
+    let _ignored = write!(
         stderr,
         "coblang-scaffold [{label}]: UNIMPLEMENTED: mode={} dialect={} format={} opt={} encoding={} inputs={}{LF}",
         parsed.mode.as_str(),
@@ -1400,16 +1427,16 @@ pub fn execute_cobcrun<W1: Write, W2: Write>(
     let parsed = match parse_cobcrun_args(args, cob_library_path) {
         Ok(inv) => inv,
         Err(err) => {
-            let _ = write!(stderr, "cobcrun: error: {err}{LF}");
+            let _ignored = write!(stderr, "cobcrun: error: {err}{LF}");
             return EXIT_CLI_USAGE;
         }
     };
 
     if let Some(query) = &parsed.query {
         if matches!(query, DriverQuery::Help) {
-            let _ = write!(stdout, "Usage: cobcrun [-M <dir>] <PROGRAM> [args...]{LF}");
+            let _ignored = write!(stdout, "Usage: cobcrun [-M <dir>] <PROGRAM> [args...]{LF}");
         } else {
-            let _ = write!(
+            let _ignored = write!(
                 stdout,
                 "cobcrun (coblang scaffold runtime) 0.0.2 [zero-compiler mode]{LF}"
             );
@@ -1417,7 +1444,7 @@ pub fn execute_cobcrun<W1: Write, W2: Write>(
         return 0;
     }
 
-    let _ = write!(
+    let _ignored = write!(
         stderr,
         "coblang-scaffold [cobcrun]: UNIMPLEMENTED: module={} dirs={} argc={}{LF}",
         parsed.module_name,
@@ -1470,7 +1497,7 @@ pub fn main_entry(flavor: DriverFlavor) -> ExitCode {
             &mut stderr,
         )
     };
-    let _ = stdout.flush();
-    let _ = stderr.flush();
+    let _ignored = stdout.flush();
+    let _ignored = stderr.flush();
     ExitCode::from(code)
 }

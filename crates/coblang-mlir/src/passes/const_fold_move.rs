@@ -12,9 +12,10 @@
 //! a deduplicated read-only `cobol.storage` global `@__cobol_const_move_<k>` and replaces the runtime
 //! `MOVE` dispatch with a direct `cobol.move` (`bytes_copy_pad` -> `llvm.intr.memcpy`).
 
-use coblang_common::Result;
+use coblang_common::{Result, TargetEndianness};
+use coblang_rt_core::desc_codec::decode_field_spec;
 use coblang_rt_core::field_ops::{RuntimeMoveSourceKind, runtime_execute_move};
-use melior::dialect::{arith, llvm};
+use melior::dialect::arith;
 use melior::ir::attribute::IntegerAttribute;
 use melior::ir::block::BlockLike;
 use melior::ir::operation::{OperationBuilder, OperationLike};
@@ -24,6 +25,7 @@ use melior::ir::{Block, BlockRef, Module, OperationRef, Region, RegionLike, Type
 use crate::context::CobolMlirContext;
 use crate::ops::{
     CobolFieldViewOp, CobolMoveOp, CobolOpKind, FieldAttrDesc, MoveEncodingKind, RtDispatchTarget,
+    unwrap_built_op,
 };
 use crate::passes::{
     ReadOnlyConstPool, SsaOriginMap, SsaRemap, bind_cloned_results, build_safe_op,
@@ -49,7 +51,27 @@ pub fn run_const_fold_move_pass<'ctx>(
     ctx: &'ctx CobolMlirContext,
     verified: VerifiedCobolMlirModule<'ctx>,
 ) -> Result<VerifiedCobolMlirModule<'ctx>> {
-    let mut pool = ReadOnlyConstPool::from_module(verified.as_module());
+    run_const_fold_move_pass_for_target(ctx, verified, TargetEndianness::default())
+}
+
+/// Executes compile-time constant `MOVE` & `PICTURE` formatting folding parameterized by `target_endianness`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `verified` - Input [`VerifiedCobolMlirModule`].
+/// * `target_endianness` - Target CPU native byte order for native scalar destinations.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::MlirVerification`] if post-pass verification fails.
+pub fn run_const_fold_move_pass_for_target<'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    verified: VerifiedCobolMlirModule<'ctx>,
+    target_endianness: TargetEndianness,
+) -> Result<VerifiedCobolMlirModule<'ctx>> {
+    let mut pool =
+        ReadOnlyConstPool::from_module_for_target(verified.as_module(), target_endianness);
     let mut rewritten_programs = Vec::new();
     let mut folded_any = false;
 
@@ -85,7 +107,7 @@ pub fn run_const_fold_move_pass<'ctx>(
     pool.emit_pending_into(ctx, &out_module);
 
     for prog_op in rewritten_programs {
-        let _ = out_module.body().append_operation(prog_op);
+        let _ignored = out_module.body().append_operation(prog_op);
     }
 
     finish_pass_module(out_module)
@@ -209,31 +231,52 @@ fn try_eval_const_move_desc<'ctx, 'a>(
         return None;
     }
 
-    let kind_val = op.operand(0).ok()?;
-    let src_ptr = op.operand(1).ok()?;
-    let src_len = op.operand(2).ok()?;
-    let dst_ptr = op.operand(5).ok()?;
-    let dst_len_val = op.operand(6).ok()?;
-    let dst_spec_ptr = op.operand(7).ok()?;
-    let dst_spec_len = op.operand(8).ok()?;
-
-    let kind_code = i32::try_from(resolve_const_int(kind_val, origins)?).ok()?;
-    if !(1..=11).contains(&kind_code) {
-        return None;
-    }
-    let src_kind = RuntimeMoveSourceKind::from_abi_code(kind_code);
-
-    let dst_len = usize::try_from(resolve_const_int(dst_len_val, origins)?).ok()?;
-    if !(1..=MAX_FOLDABLE_MOVE_BYTES).contains(&dst_len) {
-        return None;
-    }
-
-    let src_bytes = pool.resolve_const_bytes(src_ptr, src_len, origins)?;
-    let dst_spec_bytes = pool.resolve_const_bytes(dst_spec_ptr, dst_spec_len, origins)?;
-
-    let mut folded = vec![0_u8; dst_len];
-    runtime_execute_move(src_kind, &src_bytes, &[], &mut folded, &dst_spec_bytes).ok()?;
-    Some((folded, dst_ptr))
+    let raw_ops: Vec<Value<'ctx, 'a>> = (0..9).filter_map(|i| op.operand(i).ok()).collect();
+    <[Value<'ctx, 'a>; 9]>::try_from(raw_ops)
+        .ok()
+        .and_then(|ops| {
+            let [
+                kind_val,
+                src_ptr,
+                src_len,
+                _,
+                _,
+                dst_ptr,
+                dst_len_val,
+                dst_spec_ptr,
+                dst_spec_len,
+            ] = ops;
+            let kind_code =
+                resolve_const_int(kind_val, origins).and_then(|v| i32::try_from(v).ok());
+            let dst_len =
+                resolve_const_int(dst_len_val, origins).and_then(|v| usize::try_from(v).ok());
+            kind_code
+                .filter(|c| (1..=11).contains(c))
+                .zip(dst_len.filter(|d| (1..=MAX_FOLDABLE_MOVE_BYTES).contains(d)))
+                .zip(pool.resolve_const_bytes(src_ptr, src_len, origins))
+                .zip(
+                    pool.resolve_const_bytes(dst_spec_ptr, dst_spec_len, origins)
+                        .and_then(|raw_spec| {
+                            decode_field_spec(&raw_spec)
+                                .ok()
+                                .map(|parsed| (raw_spec, parsed))
+                        }),
+                )
+                .and_then(|(((kc, dl), src_bytes), (dst_spec_bytes, dst_spec))| {
+                    let src_kind = RuntimeMoveSourceKind::from_abi_code(kc);
+                    let mut folded = vec![0_u8; dl];
+                    runtime_execute_move(src_kind, &src_bytes, &[], &mut folded, &dst_spec_bytes)
+                        .ok()
+                        .map(|()| {
+                            crate::storage_init::adjust_host_encoded_native_scalar(
+                                &mut folded,
+                                &dst_spec.desc.ty,
+                                pool.target_endianness,
+                            );
+                            (folded, dst_ptr)
+                        })
+                })
+        })
 }
 
 /// Emits `cobol.field_view` + `cobol.move` (`bytes_copy_pad`) + `arith.constant 0 : i32` into `dst_blk`.
@@ -260,31 +303,35 @@ fn emit_folded_raw_move<'a, 'ctx>(
     let const_sym = pool.intern_bytes(folded_bytes);
     let byte_len = u32::try_from(folded_bytes.len()).unwrap_or(1);
 
-    let fv_op = CobolFieldViewOp {
-        storage_sym: &const_sym,
-        byte_offset: 0,
-        byte_len,
-        attr: FieldAttrDesc {
-            kind_tag: 0,
-            digits: 0,
-            scale: 0,
-        },
-    }
-    .build(ctx, loc)
-    .unwrap_or(llvm::unreachable(loc));
+    let fv_op = unwrap_built_op(
+        CobolFieldViewOp {
+            storage_sym: &const_sym,
+            byte_offset: 0,
+            byte_len,
+            attr: FieldAttrDesc {
+                kind_tag: 0,
+                digits: 0,
+                scale: 0,
+            },
+        }
+        .build(ctx, loc),
+        loc,
+    );
     let fv_appended = dst_blk.append_operation(fv_op);
     for fv_res in (0..fv_appended.result_count()).filter_map(|i| fv_appended.result(i).ok()) {
         let src_ptr: Value<'ctx, 'a> = fv_res.into();
-        let move_op = CobolMoveOp {
-            src: src_ptr,
-            dst_view: dst_ptr,
-            encoding: MoveEncodingKind::RawBytesCopyPad,
-            src_byte_len: byte_len,
-            dst_byte_len: byte_len,
-        }
-        .build(ctx, loc)
-        .unwrap_or(llvm::unreachable(loc));
-        let _ = dst_blk.append_operation(move_op);
+        let move_op = unwrap_built_op(
+            CobolMoveOp {
+                src: src_ptr,
+                dst_view: dst_ptr,
+                encoding: MoveEncodingKind::RawBytesCopyPad,
+                src_byte_len: byte_len,
+                dst_byte_len: byte_len,
+            }
+            .build(ctx, loc),
+            loc,
+        );
+        let _ignored = dst_blk.append_operation(move_op);
     }
 
     let i32_ty: Type<'ctx> = IntegerType::new(ctx.raw(), 32).into();

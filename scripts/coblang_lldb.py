@@ -17,11 +17,22 @@ import pathlib
 import sys
 from collections.abc import Sequence
 
-_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
 
-import coblang_gdb  # noqa: E402
+def _ensure_scripts_dir_on_path(path_entries: list[str], scripts_dir: str) -> None:
+    """Prepends `scripts_dir` to `path_entries` when not already present.
+
+    Args:
+        path_entries: Mutable `sys.path`-style directory list.
+        scripts_dir: Directory containing `coblang_gdb.py`.
+    """
+    if scripts_dir not in path_entries:
+        path_entries.insert(0, scripts_dir)
+
+
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+_ensure_scripts_dir_on_path(sys.path, _SCRIPTS_DIR)
+
+import coblang_gdb
 
 
 def coblang_lldb_summary_provider(
@@ -151,15 +162,27 @@ def run_self_test() -> int:
             self._data = data
 
         def GetTypeName(self) -> str:
-            """Returns `self._type_name`."""
+            """Returns the simulated DWARF typedef name.
+
+            Returns:
+                Stored `self._type_name` string.
+            """
             return self._type_name
 
         def GetByteSize(self) -> int:
-            """Returns `self._size`."""
+            """Returns the simulated byte size of the value.
+
+            Returns:
+                Stored `self._size` byte length.
+            """
             return self._size
 
         def GetData(self) -> object:
-            """Returns `self._data`."""
+            """Returns the simulated `SBData` payload handle.
+
+            Returns:
+                Stored `self._data` object.
+            """
             return self._data
 
     class _FakeDebugger:
@@ -220,6 +243,13 @@ def run_self_test() -> int:
     __lldb_init_module(dbg, {})
     assert len(dbg.commands) == 2
     assert "coblang_lldb_summary_provider" in dbg.commands[0]
+    sample_paths: list[str] = []
+    _ensure_scripts_dir_on_path(sample_paths, "/tmp/coblang-scripts")
+    assert sample_paths == ["/tmp/coblang-scripts"]
+    _ensure_scripts_dir_on_path(sample_paths, "/tmp/coblang-scripts")
+    assert sample_paths == ["/tmp/coblang-scripts"]
+    __lldb_init_module(object(), {})
+    assert main([]) == 0
     print("coblang_lldb.py: self-test passed.")
     return 0
 

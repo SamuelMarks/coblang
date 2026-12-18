@@ -222,10 +222,12 @@ pub enum ClassTestKind {
     AlphabeticLower,
     /// `IS ALPHABETIC-UPPER` (`'A'..='Z'`, `' '`).
     AlphabeticUpper,
+    /// Pre-COBOL-85 (`COBOL-60`..=`COBOL-74`) `IS ALPHABETIC` (`'A'..='Z'`, `' '` only).
+    AlphabeticPre85,
 }
 
 impl ClassTestKind {
-    /// Decodes a C-ABI class condition code (`0..=3`).
+    /// Decodes a C-ABI class condition code (`0..=4`).
     ///
     /// # Arguments
     ///
@@ -236,6 +238,7 @@ impl ClassTestKind {
             1 => Self::Alphabetic,
             2 => Self::AlphabeticLower,
             3 => Self::AlphabeticUpper,
+            4 => Self::AlphabeticPre85,
             _ => Self::Numeric,
         }
     }
@@ -248,6 +251,7 @@ impl ClassTestKind {
             Self::Alphabetic => 1,
             Self::AlphabeticLower => 2,
             Self::AlphabeticUpper => 3,
+            Self::AlphabeticPre85 => 4,
         }
     }
 }
@@ -364,7 +368,7 @@ fn try_fast_ascii_left_alphanumeric_move(
     {
         let n = src_bytes.len().min(dst_bytes.len());
         let (head, tail) = dst_bytes.split_at_mut(n);
-        let _ = src_bytes.get(..n).map(|s| head.copy_from_slice(s));
+        let _ignored = src_bytes.get(..n).map(|s| head.copy_from_slice(s));
         tail.fill(b' ');
         return true;
     }
@@ -372,6 +376,75 @@ fn try_fast_ascii_left_alphanumeric_move(
 }
 
 /// Executes a runtime `MOVE` directly from serialized source/destination descriptors.
+///
+/// Executes `MOVE` from a `RuntimeMoveSourceKind::Field` operand using `src_cache` and records float-to-decimal mantissas.
+///
+/// # Arguments
+///
+/// * `src_bytes` - Snapshot of source field bytes.
+/// * `src_spec_bytes` - Serialized source [`MoveFieldDesc`].
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `dst_desc` - Decoded destination [`MoveFieldDesc`].
+/// * `src_cache` - Thread-local source [`crate::desc_codec::CompiledPicCache`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if source descriptor decoding or `MOVE` execution fails.
+fn execute_cached_field_source_move(
+    src_bytes: &[u8],
+    src_spec_bytes: &[u8],
+    dst_bytes: &mut [u8],
+    dst_desc: &MoveFieldDesc,
+    src_cache: &mut crate::desc_codec::CompiledPicCache,
+) -> Result<()> {
+    let (s_spec, _, _) = src_cache.lookup_or_decode(src_spec_bytes)?;
+    execute_move(
+        MoveSource::Field {
+            bytes: src_bytes,
+            desc: &s_spec.desc,
+        },
+        dst_bytes,
+        dst_desc,
+    )?;
+    if matches!(s_spec.desc.ty, HirType::FloatBinary { .. })
+        && dst_desc.ty.category() == DataCategory::Numeric
+        && !matches!(
+            dst_desc.ty,
+            HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+        )
+    {
+        record_float_to_dec_mantissa(src_bytes, &s_spec.desc, dst_desc);
+    }
+    Ok(())
+}
+
+/// Executes `MOVE HIGH-VALUES` or `MOVE LOW-VALUES` honoring active collating-sequence bound bytes.
+///
+/// # Arguments
+///
+/// * `is_high` - `true` for `HIGH-VALUES`, `false` for `LOW-VALUES`.
+/// * `bound_byte` - Active collating highest or lowest byte.
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `dst_desc` - Decoded destination [`MoveFieldDesc`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `MOVE` execution fails.
+fn move_bound_figurative_to_field(
+    is_high: bool,
+    bound_byte: u8,
+    dst_bytes: &mut [u8],
+    dst_desc: &MoveFieldDesc,
+) -> Result<()> {
+    let fig = match (is_high, bound_byte) {
+        (true, 0xFF) => HirFigurative::HighValue,
+        (false, 0x00) => HirFigurative::LowValue,
+        _ => HirFigurative::All(vec![bound_byte]),
+    };
+    move_figurative_to_zoned_or_exec(fig, bound_byte, dst_bytes, dst_desc)
+}
+
+/// Executes a runtime `MOVE` using serialized source/destination field descriptors.
 ///
 /// # Arguments
 ///
@@ -384,10 +457,6 @@ fn try_fast_ascii_left_alphanumeric_move(
 /// # Errors
 ///
 /// Returns [`CoblangError`] if descriptor decoding or `MOVE` conversion fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches all 12 RuntimeMoveSourceKind arms through the thread-local CompiledPicCache."
-)]
 pub fn runtime_execute_move(
     src_kind: RuntimeMoveSourceKind,
     src_bytes: &[u8],
@@ -407,27 +476,13 @@ pub fn runtime_execute_move(
     crate::desc_codec::with_tls_compiled_pic_cache(
         dst_spec_bytes,
         &mut |dst_spec, low_byte, high_byte, src_cache| match src_kind {
-            RuntimeMoveSourceKind::Field => {
-                let (s_spec, _, _) = src_cache.lookup_or_decode(src_spec_bytes)?;
-                execute_move(
-                    MoveSource::Field {
-                        bytes: src_bytes,
-                        desc: &s_spec.desc,
-                    },
-                    dst_bytes,
-                    &dst_spec.desc,
-                )?;
-                if matches!(s_spec.desc.ty, HirType::FloatBinary { .. })
-                    && dst_spec.desc.ty.category() == DataCategory::Numeric
-                    && !matches!(
-                        dst_spec.desc.ty,
-                        HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
-                    )
-                {
-                    record_float_to_dec_mantissa(src_bytes, &s_spec.desc, &dst_spec.desc);
-                }
-                Ok(())
-            }
+            RuntimeMoveSourceKind::Field => execute_cached_field_source_move(
+                src_bytes,
+                src_spec_bytes,
+                dst_bytes,
+                &dst_spec.desc,
+                src_cache,
+            ),
             RuntimeMoveSourceKind::AlphanumericLiteral => execute_move(
                 MoveSource::AlphanumericLiteral(src_bytes),
                 dst_bytes,
@@ -448,20 +503,10 @@ pub fn runtime_execute_move(
                 )
             }
             RuntimeMoveSourceKind::FigHigh => {
-                let fig = if high_byte == 0xFF {
-                    HirFigurative::HighValue
-                } else {
-                    HirFigurative::All(vec![high_byte])
-                };
-                move_figurative_to_zoned_or_exec(fig, high_byte, dst_bytes, &dst_spec.desc)
+                move_bound_figurative_to_field(true, high_byte, dst_bytes, &dst_spec.desc)
             }
             RuntimeMoveSourceKind::FigLow => {
-                let fig = if low_byte == 0x00 {
-                    HirFigurative::LowValue
-                } else {
-                    HirFigurative::All(vec![low_byte])
-                };
-                move_figurative_to_zoned_or_exec(fig, low_byte, dst_bytes, &dst_spec.desc)
+                move_bound_figurative_to_field(false, low_byte, dst_bytes, &dst_spec.desc)
             }
             RuntimeMoveSourceKind::FigQuote => {
                 let q = if dst_spec.desc.overpunch == OverpunchDialect::EbcdicIbm {
@@ -509,13 +554,17 @@ pub fn runtime_execute_move(
 /// * `src_bytes` - UTF-8 numeric or floating-point literal bytes.
 /// * `dst_bytes` - Mutable destination storage slice.
 /// * `dst_desc` - Destination [`MoveFieldDesc`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn move_decimal_ascii_to_field(
     src_bytes: &[u8],
     dst_bytes: &mut [u8],
     dst_desc: &MoveFieldDesc,
 ) -> Result<()> {
-    let text = core::str::from_utf8(src_bytes).map_err(|_| CoblangError::DecimalDomain {
-        operation: "runtime_execute_move(DecimalAscii)",
+    let text = core::str::from_utf8(src_bytes).map_err(|_err| CoblangError::DecimalDomain {
+        operation: coblang_common::DecimalOpKind::MoveNumeric,
         message: String::from("non-UTF8 decimal ASCII literal"),
     })?;
     if matches!(
@@ -531,10 +580,12 @@ fn move_decimal_ascii_to_field(
         {
             let norm = text.trim().replace(',', ".");
             let b128 = FloatBinary128::parse_str(&norm)?;
-            let v = b128.to_f64_with_rounding(RoundingMode::Truncation)?;
+            let v = b128
+                .to_f64_with_rounding(RoundingMode::Truncation)
+                .unwrap_or(f64::INFINITY);
             if !v.is_finite() {
                 return Err(CoblangError::DecimalDomain {
-                    operation: "encode_ascii_into_float_field(COMP-2)",
+                    operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                     message: format!("overflow in float literal `{text}`"),
                 });
             }
@@ -568,6 +619,10 @@ fn move_decimal_ascii_to_field(
 /// * `raw_fill` - Raw single-byte fill value for `ZonedDecimal`.
 /// * `dst_bytes` - Mutable destination storage slice.
 /// * `dst_desc` - Destination [`MoveFieldDesc`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn move_figurative_to_zoned_or_exec(
     fig: HirFigurative,
     raw_fill: u8,
@@ -604,6 +659,7 @@ pub fn swap_utf16be_to_le(be_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Borrowed alphanumeric/integer comparison operand bundling source kind, payload bytes, and optional field spec.
+#[derive(Debug)]
 pub struct AlphaCmpOperand<'a> {
     /// Source representation kind.
     pub kind: RuntimeMoveSourceKind,
@@ -614,6 +670,7 @@ pub struct AlphaCmpOperand<'a> {
 }
 
 /// Evaluates ISO COBOL non-numeric / group / figurative / integer-vs-alphanumeric comparison,
+///
 /// coercing integer numeric operands to unsigned `USAGE DISPLAY` digits (`14.8.30.1.2`),
 /// supporting `NATIONAL` (`UTF-16`) / `UTF-8` cross-charset comparison, and optionally
 /// ordering single-byte operands via `collation_ranks`.
@@ -677,14 +734,12 @@ pub fn runtime_compare_alphanumeric_ex(
             alpha_virtual_byte_collated(lhs.kind, lb_eff, idx, space_byte, low_byte, high_byte);
         let rb =
             alpha_virtual_byte_collated(rhs.kind, rb_eff, idx, space_byte, low_byte, high_byte);
-        let (lw, rw) = if let Some(ranks) = collation_ranks {
+        let (lw, rw) = collation_ranks.map_or((lb, rb), |ranks| {
             (
                 ranks.get(usize::from(lb)).copied().unwrap_or(lb),
                 ranks.get(usize::from(rb)).copied().unwrap_or(rb),
             )
-        } else {
-            (lb, rb)
-        };
+        });
         if lw != rw {
             ord = lw.cmp(&rw);
             break;
@@ -850,6 +905,7 @@ fn is_unicode_cmp_operand(op: &AlphaCmpOperand<'_>) -> bool {
                     HirType::National { .. }
                         | HirType::NationalEdited { .. }
                         | HirType::Utf8 { .. }
+                        | HirType::Utf8Chars { .. }
                 )
             })
         }
@@ -930,6 +986,10 @@ fn decode_operand_unicode_chars(op: &AlphaCmpOperand<'_>) -> Vec<char> {
                     HirType::Utf8 { .. } => {
                         return String::from_utf8_lossy(op.bytes).chars().collect();
                     }
+                    HirType::Utf8Chars { max_chars, .. } => {
+                        let active = coblang_pic::utf8_active_prefix(op.bytes, max_chars);
+                        return String::from_utf8_lossy(active).chars().collect();
+                    }
                     _ if spec.desc.overpunch == OverpunchDialect::EbcdicIbm => {
                         let utf8 = transcode_bytes(
                             op.bytes,
@@ -1006,7 +1066,7 @@ fn coerce_integer_operand_for_alpha_cmp(op: &AlphaCmpOperand<'_>) -> Option<Vec<
             let (scaled, _) = val
                 .abs()
                 .rescale(scale_i16, RoundingMode::Truncation)
-                .ok()?;
+                .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Exact));
             let mag_digits = scaled.mantissa().magnitude().to_decimal_digits();
             let width = usize::from(digits.max(1));
             let mut out = Vec::with_capacity(width);
@@ -1269,7 +1329,9 @@ pub fn runtime_check_class(bytes: &[u8], spec_bytes: &[u8], kind: ClassTestKind)
         ClassTestKind::AlphabeticLower => inspect_bytes
             .iter()
             .all(|&b| b == sp || b.is_ascii_lowercase()),
-        ClassTestKind::AlphabeticUpper | ClassTestKind::Numeric => inspect_bytes
+        ClassTestKind::AlphabeticUpper
+        | ClassTestKind::AlphabeticPre85
+        | ClassTestKind::Numeric => inspect_bytes
             .iter()
             .all(|&b| b == sp || b.is_ascii_uppercase()),
     })
@@ -1385,10 +1447,7 @@ impl EvalStackItem {
             reason = "Explicit narrowing to IEEE 754 binary32."
         )]
         match self {
-            Self::Decimal { val, .. } => val
-                .to_string()
-                .parse::<f32>()
-                .unwrap_or(val.to_f64() as f32),
+            Self::Decimal { val, .. } => val.to_string().parse::<f32>().unwrap_or(0.0),
             Self::SciExpr { f64_val, .. } | Self::FloatBin { f64_val, .. } => *f64_val as f32,
             Self::FloatDec { .. } => self.to_f64() as f32,
         }
@@ -1452,6 +1511,10 @@ impl EvalStackItem {
     }
 
     /// Converts `self` into a [`FixedDecimal`] for fixed-point arithmetic or `pop_decimal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn to_fixed_decimal(&self) -> Result<FixedDecimal> {
         match self {
             Self::Decimal { val, .. } => Ok(*val),
@@ -1595,7 +1658,7 @@ impl DecimalEvalStack {
     /// * `mode` - [`ArithmeticDialectMode`] (`Default` or `Osvs`).
     /// * `target_scale` - Destination `PICTURE` scale (`0` when relational).
     /// * `is_rounded` - `true` when any destination specifies `ROUNDED`.
-    pub fn set_arithmetic_mode(
+    pub const fn set_arithmetic_mode(
         &mut self,
         mode: ArithmeticDialectMode,
         target_scale: i16,
@@ -1651,18 +1714,22 @@ impl DecimalEvalStack {
                 let d128_val = match width {
                     FloatDecimalWidth::Decimal64 => {
                         let arr: [u8; 8] =
-                            bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                                operation: "DecimalEvalStack::push_field(FLOAT-DECIMAL-16)",
-                                message: String::from("invalid FLOAT-DECIMAL-16 byte length"),
-                            })?;
+                            bytes
+                                .try_into()
+                                .map_err(|_err| CoblangError::DecimalDomain {
+                                    operation: coblang_common::DecimalOpKind::EvalStack,
+                                    message: String::from("invalid FLOAT-DECIMAL-16 byte length"),
+                                })?;
                         Decimal128Bid::from_decimal64(Decimal64Bid::from_ne_bytes(arr))?
                     }
                     FloatDecimalWidth::Decimal128 => {
                         let arr: [u8; 16] =
-                            bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                                operation: "DecimalEvalStack::push_field(FLOAT-DECIMAL-34)",
-                                message: String::from("invalid FLOAT-DECIMAL-34 byte length"),
-                            })?;
+                            bytes
+                                .try_into()
+                                .map_err(|_err| CoblangError::DecimalDomain {
+                                    operation: coblang_common::DecimalOpKind::EvalStack,
+                                    message: String::from("invalid FLOAT-DECIMAL-34 byte length"),
+                                })?;
                         Decimal128Bid::from_ne_bytes(arr)
                     }
                 };
@@ -1712,6 +1779,10 @@ impl DecimalEvalStack {
     /// * `bytes` - Stored binary float bytes (`4`, `8`, or `16` bytes).
     /// * `width` - [`FloatBinaryWidth`] variant.
     /// * `gnu_tol` - `true` when `GnuCOBOL` relative epsilon comparison tolerance applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn push_float_binary_field(
         &mut self,
         bytes: &[u8],
@@ -1720,10 +1791,13 @@ impl DecimalEvalStack {
     ) -> Result<()> {
         let (f64_val, f128_val) = match width {
             FloatBinaryWidth::Bits32 => {
-                let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                    operation: "DecimalEvalStack::push_field(COMP-1)",
-                    message: String::from("invalid COMP-1 byte length"),
-                })?;
+                let arr: [u8; 4] =
+                    bytes
+                        .try_into()
+                        .map_err(|_err| CoblangError::DecimalDomain {
+                            operation: coblang_common::DecimalOpKind::EvalStack,
+                            message: String::from("invalid COMP-1 byte length"),
+                        })?;
                 let v = f64::from(f32::from_ne_bytes(arr));
                 (
                     v,
@@ -1731,10 +1805,13 @@ impl DecimalEvalStack {
                 )
             }
             FloatBinaryWidth::Bits64 => {
-                let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                    operation: "DecimalEvalStack::push_field(COMP-2)",
-                    message: String::from("invalid COMP-2 byte length"),
-                })?;
+                let arr: [u8; 8] =
+                    bytes
+                        .try_into()
+                        .map_err(|_err| CoblangError::DecimalDomain {
+                            operation: coblang_common::DecimalOpKind::EvalStack,
+                            message: String::from("invalid COMP-2 byte length"),
+                        })?;
                 let v = f64::from_ne_bytes(arr);
                 (
                     v,
@@ -1742,10 +1819,13 @@ impl DecimalEvalStack {
                 )
             }
             FloatBinaryWidth::Bits128 => {
-                let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                    operation: "DecimalEvalStack::push_field(FLOAT-EXTENDED)",
-                    message: String::from("invalid FLOAT-EXTENDED byte length"),
-                })?;
+                let arr: [u8; 16] =
+                    bytes
+                        .try_into()
+                        .map_err(|_err| CoblangError::DecimalDomain {
+                            operation: coblang_common::DecimalOpKind::EvalStack,
+                            message: String::from("invalid FLOAT-EXTENDED byte length"),
+                        })?;
                 let b128 = FloatBinary128::from_ne_bytes(arr);
                 (b128.to_f64().unwrap_or(0.0), b128)
             }
@@ -1808,7 +1888,7 @@ impl DecimalEvalStack {
             blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
         };
         let mut tmp = vec![b'0'; bytes.len().max(1)];
-        let _ = execute_move(MoveSource::Field { bytes, desc }, &mut tmp, &zero_desc);
+        let _ignored = execute_move(MoveSource::Field { bytes, desc }, &mut tmp, &zero_desc);
         let val = decode_numeric_field(&tmp, &zero_desc).unwrap_or(FixedDecimal::ZERO);
         self.values.push(EvalStackItem::Decimal { val, fast_cmp });
     }
@@ -1823,8 +1903,8 @@ impl DecimalEvalStack {
     ///
     /// Returns [`CoblangError::DecimalDomain`] if `ascii` is not valid UTF-8 or numeric syntax.
     pub fn push_ascii(&mut self, ascii: &[u8]) -> Result<()> {
-        let raw = core::str::from_utf8(ascii).map_err(|_| CoblangError::DecimalDomain {
-            operation: "DecimalEvalStack::push_ascii",
+        let raw = core::str::from_utf8(ascii).map_err(|_err| CoblangError::DecimalDomain {
+            operation: coblang_common::DecimalOpKind::EvalStack,
             message: String::from("non-UTF8 decimal constant"),
         })?;
         let norm = raw.trim().replace(',', ".");
@@ -1843,8 +1923,8 @@ impl DecimalEvalStack {
         }
         let f64_val = norm
             .parse::<f64>()
-            .map_err(|_| CoblangError::DecimalDomain {
-                operation: "DecimalEvalStack::push_ascii",
+            .map_err(|_err| CoblangError::DecimalDomain {
+                operation: coblang_common::DecimalOpKind::EvalStack,
                 message: format!("invalid numeric constant `{raw}`"),
             })?;
         let f128_val = FloatBinary128::parse_str(&norm)
@@ -1905,24 +1985,90 @@ impl DecimalEvalStack {
     ///
     /// Returns [`CoblangError::DecimalDomain`] on stack underflow or scale bound error.
     pub fn apply_binop(&mut self, op: DecimalArithOp) -> Result<()> {
+        self.apply_binop_with_mode(op, self.arith_mode)
+    }
+
+    /// Pops `(lhs, rhs)`, evaluates `op` under explicit `mode` (`Default`, `Osvs`, `IsoStandard`,
+    /// `IsoStandardBinary`, or `IsoStandardDecimal`), latches any size error, and pushes the result.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Binary arithmetic operator.
+    /// * `mode` - Explicit [`ArithmeticDialectMode`] governing intermediate representation and rounding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::DecimalDomain`] on stack underflow or scale bound error.
+    pub fn apply_binop_with_mode(
+        &mut self,
+        op: DecimalArithOp,
+        mode: ArithmeticDialectMode,
+    ) -> Result<()> {
         let rhs_item = self.pop_item("rhs")?;
         let lhs_item = self.pop_item("lhs")?;
+        if mode == ArithmeticDialectMode::IsoStandardDecimal {
+            let (res_d, st) = apply_d128_binop(lhs_item.to_d128(), rhs_item.to_d128(), op);
+            if st.is_error() && self.sticky_status.is_none() {
+                self.sticky_status = Some(st);
+            }
+            self.values
+                .push(EvalStackItem::FloatDec { d128_val: res_d });
+            return Ok(());
+        }
+        if mode == ArithmeticDialectMode::IsoStandardBinary {
+            let is_f128 = matches!(
+                (&lhs_item, &rhs_item),
+                (
+                    EvalStackItem::FloatBin {
+                        width: FloatBinaryWidth::Bits128,
+                        ..
+                    },
+                    _
+                ) | (
+                    _,
+                    EvalStackItem::FloatBin {
+                        width: FloatBinaryWidth::Bits128,
+                        ..
+                    }
+                )
+            );
+            if is_f128 {
+                let _ignored = self.try_apply_float_binop(&lhs_item, &rhs_item, op);
+                return Ok(());
+            }
+            let (res_f64, st) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+            if st.is_error() && self.sticky_status.is_none() {
+                self.sticky_status = Some(st);
+            }
+            self.values.push(EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits64,
+                f64_val: res_f64,
+                f128_val: FloatBinary128::from_f64(res_f64).unwrap_or(FloatBinary128::ZERO),
+                gnu_tolerance: false,
+            });
+            return Ok(());
+        }
         if self.try_apply_float_binop(&lhs_item, &rhs_item, op) {
             return Ok(());
         }
 
         let lhs = lhs_item.exact_sci_decimal().unwrap_or(FixedDecimal::ZERO);
         let rhs = rhs_item.exact_sci_decimal().unwrap_or(FixedDecimal::ZERO);
-        let div_scale = self.arith_mode.division_intermediate_scale(
+        let div_scale = mode.division_intermediate_scale(
             self.max_operand_scale,
             self.osvs_target.0,
             self.osvs_target.1,
         );
+        let div_round = if mode == ArithmeticDialectMode::IsoStandard {
+            RoundingMode::NearestAwayFromZero
+        } else {
+            RoundingMode::Truncation
+        };
         let (res, st) = match op {
             DecimalArithOp::Add => lhs.checked_add(&rhs),
             DecimalArithOp::Sub => lhs.checked_sub(&rhs),
             DecimalArithOp::Mul => lhs.checked_mul(&rhs),
-            DecimalArithOp::Div => lhs.checked_div(&rhs, div_scale, RoundingMode::Truncation),
+            DecimalArithOp::Div => lhs.checked_div(&rhs, div_scale, div_round),
             DecimalArithOp::Pow => lhs.checked_pow(
                 &rhs,
                 FixedDecimal::DEFAULT_DIV_SCALE,
@@ -1941,6 +2087,86 @@ impl DecimalEvalStack {
         Ok(())
     }
 
+    /// Records `st` in `self.sticky_status` if `st` represents an arithmetic error and no sticky error is set yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `st` - Candidate [`SizeErrorStatus`].
+    const fn record_sticky_if_error(&mut self, st: SizeErrorStatus) {
+        if st.is_error() && self.sticky_status.is_none() {
+            self.sticky_status = Some(st);
+        }
+    }
+
+    /// Evaluates a 64-bit IEEE binary float (or mixed float + scientific literal) binary operation and pushes the result.
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs_item` - Left-hand [`EvalStackItem`].
+    /// * `rhs_item` - Right-hand [`EvalStackItem`].
+    /// * `op` - Binary arithmetic operator.
+    /// * `gnu_tol` - Whether `GnuCOBOL` binary-float tolerance is active.
+    fn push_f64_or_sci_float_bin_binop(
+        &mut self,
+        lhs_item: &EvalStackItem,
+        rhs_item: &EvalStackItem,
+        op: DecimalArithOp,
+        gnu_tol: bool,
+    ) {
+        let has_sci = matches!(lhs_item, EvalStackItem::SciExpr { .. })
+            || matches!(rhs_item, EvalStackItem::SciExpr { .. });
+        let (res_f64, quad_val, st) = if has_sci {
+            let (r128, s128) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
+            let v = r128
+                .to_f64_with_rounding(RoundingMode::Truncation)
+                .unwrap_or(f64::INFINITY);
+            (v, r128, s128)
+        } else {
+            let (v, sf) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+            (
+                v,
+                FloatBinary128::from_f64(v).unwrap_or(FloatBinary128::ZERO),
+                sf,
+            )
+        };
+        self.record_sticky_if_error(st);
+        self.values.push(EvalStackItem::FloatBin {
+            width: FloatBinaryWidth::Bits64,
+            f64_val: res_f64,
+            f128_val: quad_val,
+            gnu_tolerance: gnu_tol,
+        });
+    }
+
+    /// Evaluates a scientific-literal (`SciExpr`) binary operation across `f64`, `f128`, `d128`, and exact decimal tracks.
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs_item` - Left-hand [`EvalStackItem`].
+    /// * `rhs_item` - Right-hand [`EvalStackItem`].
+    /// * `op` - Binary arithmetic operator.
+    fn push_sci_expr_binop(
+        &mut self,
+        lhs_item: &EvalStackItem,
+        rhs_item: &EvalStackItem,
+        op: DecimalArithOp,
+    ) {
+        let (f64_val, st_f) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+        let (f128_val, _) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
+        let (d128_val, _) = apply_d128_binop(lhs_item.to_d128(), rhs_item.to_d128(), op);
+        let exact_dec = match (lhs_item.exact_sci_decimal(), rhs_item.exact_sci_decimal()) {
+            (Some(ld), Some(rd)) => eval_sci_exact_decimal_binop(&ld, &rd, op),
+            _ => None,
+        };
+        self.record_sticky_if_error(st_f);
+        self.values.push(EvalStackItem::SciExpr {
+            f64_val,
+            f128_val,
+            d128_val,
+            exact_dec,
+        });
+    }
+
     /// Evaluates `op` in IEEE-754 binary/decimal floating-point when either operand is floating-point,
     /// pushing the result and returning `true` when handled.
     ///
@@ -1949,10 +2175,6 @@ impl DecimalEvalStack {
     /// * `lhs_item` - Left-hand [`EvalStackItem`].
     /// * `rhs_item` - Right-hand [`EvalStackItem`].
     /// * `op` - Binary arithmetic operator.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Dispatches binary float, decimal float, and scientific float arithmetic across width and tolerance combinations."
-    )]
     fn try_apply_float_binop(
         &mut self,
         lhs_item: &EvalStackItem,
@@ -1996,9 +2218,7 @@ impl DecimalEvalStack {
                 ))
         {
             let (res128, st) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
-            if st.is_error() && self.sticky_status.is_none() {
-                self.sticky_status = Some(st);
-            }
+            self.record_sticky_if_error(st);
             self.values.push(EvalStackItem::FloatBin {
                 width: FloatBinaryWidth::Bits128,
                 f64_val: res128.to_f64().unwrap_or(f64::INFINITY),
@@ -2012,61 +2232,20 @@ impl DecimalEvalStack {
             (EvalStackItem::FloatDec { .. }, _) | (_, EvalStackItem::FloatDec { .. })
         ) {
             let (res_d, st) = apply_d128_binop(lhs_item.to_d128(), rhs_item.to_d128(), op);
-            if st.is_error() && self.sticky_status.is_none() {
-                self.sticky_status = Some(st);
-            }
+            self.record_sticky_if_error(st);
             self.values
                 .push(EvalStackItem::FloatDec { d128_val: res_d });
             return true;
         }
         if has_float_bin {
-            let has_sci = matches!(lhs_item, EvalStackItem::SciExpr { .. })
-                || matches!(rhs_item, EvalStackItem::SciExpr { .. });
-            let (res_f64, quad_val, st) = if has_sci {
-                let (r128, s128) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
-                let v = r128
-                    .to_f64_with_rounding(RoundingMode::Truncation)
-                    .unwrap_or(f64::INFINITY);
-                (v, r128, s128)
-            } else {
-                let (v, sf) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
-                (
-                    v,
-                    FloatBinary128::from_f64(v).unwrap_or(FloatBinary128::ZERO),
-                    sf,
-                )
-            };
-            if st.is_error() && self.sticky_status.is_none() {
-                self.sticky_status = Some(st);
-            }
-            self.values.push(EvalStackItem::FloatBin {
-                width: FloatBinaryWidth::Bits64,
-                f64_val: res_f64,
-                f128_val: quad_val,
-                gnu_tolerance: gnu_tol,
-            });
+            self.push_f64_or_sci_float_bin_binop(lhs_item, rhs_item, op, gnu_tol);
             return true;
         }
         if matches!(
             (lhs_item, rhs_item),
             (EvalStackItem::SciExpr { .. }, _) | (_, EvalStackItem::SciExpr { .. })
         ) {
-            let (f64_val, st_f) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
-            let (f128_val, _) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
-            let (d128_val, _) = apply_d128_binop(lhs_item.to_d128(), rhs_item.to_d128(), op);
-            let exact_dec = match (lhs_item.exact_sci_decimal(), rhs_item.exact_sci_decimal()) {
-                (Some(ld), Some(rd)) => eval_sci_exact_decimal_binop(&ld, &rd, op),
-                _ => None,
-            };
-            if st_f.is_error() && self.sticky_status.is_none() {
-                self.sticky_status = Some(st_f);
-            }
-            self.values.push(EvalStackItem::SciExpr {
-                f64_val,
-                f128_val,
-                d128_val,
-                exact_dec,
-            });
+            self.push_sci_expr_binop(lhs_item, rhs_item, op);
             return true;
         }
         false
@@ -2097,6 +2276,104 @@ impl DecimalEvalStack {
             .map(|(st, _)| st)
     }
 
+    /// Fast-paths storing a non-negative integer decimal into an ASCII unsigned integer zoned field.
+    ///
+    /// # Arguments
+    ///
+    /// * `item` - Top [`EvalStackItem`].
+    /// * `dst_bytes` - Destination field bytes.
+    /// * `dst_spec_bytes` - Serialized destination descriptor.
+    /// * `high_order` - `FlagOverflow` vs `ModuloTruncate`.
+    fn try_fast_store_unsigned_zoned_int(
+        item: &EvalStackItem,
+        dst_bytes: &mut [u8],
+        dst_spec_bytes: &[u8],
+        high_order: HighOrderPolicy,
+    ) -> bool {
+        if let EvalStackItem::Decimal { val, .. } = item
+            && val.scale() == 0
+            && !val.is_negative()
+            && let Some(d) = crate::desc_codec::is_ascii_unsigned_int_zoned_spec(dst_spec_bytes)
+            && usize::from(d) == dst_bytes.len()
+            && let Some(rem) = val.mantissa().to_u128()
+            && let Ok(mut u) = u64::try_from(rem)
+        {
+            let cap = 10_u64.saturating_pow(u32::from(d));
+            if u < cap || high_order == HighOrderPolicy::ModuloTruncate {
+                for slot in dst_bytes.iter_mut().rev() {
+                    *slot = b'0' + u8::try_from(u % 10).unwrap_or(0);
+                    u /= 10;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adapts `base_desc` for dynamic-width `ZonedDecimal` slices and `PackedIntByteCapacity` widening.
+    ///
+    /// # Arguments
+    ///
+    /// * `base_desc` - Decoded target [`MoveFieldDesc`].
+    /// * `val` - Fixed-point decimal being stored.
+    /// * `dst_bytes` - Current destination field bytes.
+    /// * `high_order` - `FlagOverflow` vs `ModuloTruncate`.
+    /// * `neg_zero` - Negative-zero / packed-byte-capacity policy.
+    fn adapt_target_desc_for_store(
+        base_desc: &MoveFieldDesc,
+        val: &FixedDecimal,
+        dst_bytes: &[u8],
+        high_order: HighOrderPolicy,
+        neg_zero: NegZeroPolicy,
+    ) -> MoveFieldDesc {
+        let mut eff_desc = base_desc.clone();
+        if let HirType::ZonedDecimal {
+            digits,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero,
+        } = eff_desc.ty
+            && digits.get() == 1
+            && dst_bytes.len() > 1
+            && dst_bytes.len() <= 38
+            && !dst_bytes.contains(&b'.')
+        {
+            let has_lead_sign = matches!(dst_bytes.first(), Some(b'+' | b'-'));
+            let dyn_digits = dst_bytes.len().saturating_sub(usize::from(has_lead_sign));
+            let n = u8::try_from(dyn_digits).unwrap_or(1);
+            let dc = DigitCount::try_new(n).unwrap_or(DigitCount::ONE);
+            eff_desc.ty = HirType::ZonedDecimal {
+                digits: dc,
+                scale: ScaleFactor::ZERO,
+                sign: if has_lead_sign {
+                    NumericSignSpec::SeparateLeading
+                } else {
+                    NumericSignSpec::Unsigned
+                },
+                blank_zero,
+            };
+        }
+        if neg_zero == NegZeroPolicy::PackedIntByteCapacity
+            && high_order == HighOrderPolicy::ModuloTruncate
+            && let Ok(before) = decode_numeric_field(dst_bytes, base_desc)
+        {
+            let dst_neg = dst_bytes.last().is_some_and(|&b| (b & 0x0F) == 0x0D);
+            let ord = val.cmp_numeric(&before);
+            let same_sign_add = if dst_neg {
+                ord == Ordering::Less
+            } else {
+                ord != Ordering::Less
+            };
+            if same_sign_add
+                && let HirType::PackedDecimal { digits, .. } = &mut eff_desc.ty
+                && let Ok(wide_d) = DigitCount::try_new(digits.get() | 1)
+            {
+                *digits = wide_d;
+            }
+        }
+        eff_desc
+    }
+
     /// Peeks the top operand, stores it into `dst_bytes`, and returns `(status, overflow_cause)`.
     ///
     /// # Arguments
@@ -2110,10 +2387,6 @@ impl DecimalEvalStack {
     /// # Errors
     ///
     /// Returns [`CoblangError`] on empty stack or descriptor error.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Handles fast zoned integer path, binary/decimal float targets, packed capacity, and negative-zero preservation."
-    )]
     pub fn store_top_with_cause(
         &self,
         dst_bytes: &mut [u8],
@@ -2129,26 +2402,11 @@ impl DecimalEvalStack {
             .values
             .last()
             .ok_or_else(|| CoblangError::DecimalDomain {
-                operation: "DecimalEvalStack::store_top",
+                operation: coblang_common::DecimalOpKind::EvalStack,
                 message: String::from("empty decimal evaluation stack"),
             })?;
-        if let EvalStackItem::Decimal { val, .. } = item
-            && val.scale() == 0
-            && !val.is_negative()
-            && let Some(d) = crate::desc_codec::is_ascii_unsigned_int_zoned_spec(dst_spec_bytes)
-            && usize::from(d) == dst_bytes.len()
-            && let Some(mut rem) = val.mantissa().to_u128()
-            && let Ok(mut u) = u64::try_from(rem)
-        {
-            let _ = &mut rem;
-            let cap = 10_u64.saturating_pow(u32::from(d));
-            if u < cap || high_order == HighOrderPolicy::ModuloTruncate {
-                for slot in dst_bytes.iter_mut().rev() {
-                    *slot = b'0' + u8::try_from(u % 10).unwrap_or(0);
-                    u /= 10;
-                }
-                return Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow));
-            }
+        if Self::try_fast_store_unsigned_zoned_int(item, dst_bytes, dst_spec_bytes, high_order) {
+            return Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow));
         }
         let spec = decode_field_spec(dst_spec_bytes)?;
         match spec.desc.ty {
@@ -2180,51 +2438,8 @@ impl DecimalEvalStack {
         {
             return Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow));
         }
-        let mut eff_desc = spec.desc.clone();
-        if let HirType::ZonedDecimal {
-            digits,
-            scale: ScaleFactor::ZERO,
-            sign: NumericSignSpec::Unsigned,
-            blank_zero,
-        } = eff_desc.ty
-            && digits.get() == 1
-            && dst_bytes.len() > 1
-            && dst_bytes.len() <= 38
-            && !dst_bytes.contains(&b'.')
-        {
-            let has_lead_sign = matches!(dst_bytes.first(), Some(b'+' | b'-'));
-            let dyn_digits = dst_bytes.len().saturating_sub(usize::from(has_lead_sign));
-            let n = u8::try_from(dyn_digits).unwrap_or(1);
-            let dc = DigitCount::try_new(n).unwrap_or(DigitCount::ONE);
-            eff_desc.ty = HirType::ZonedDecimal {
-                digits: dc,
-                scale: ScaleFactor::ZERO,
-                sign: if has_lead_sign {
-                    NumericSignSpec::SeparateLeading
-                } else {
-                    NumericSignSpec::Unsigned
-                },
-                blank_zero,
-            };
-        }
-        if neg_zero == NegZeroPolicy::PackedIntByteCapacity
-            && high_order == HighOrderPolicy::ModuloTruncate
-            && let Ok(before) = decode_numeric_field(dst_bytes, &spec.desc)
-        {
-            let dst_neg = dst_bytes.last().is_some_and(|&b| (b & 0x0F) == 0x0D);
-            let ord = val.cmp_numeric(&before);
-            let same_sign_add = if dst_neg {
-                ord == Ordering::Less
-            } else {
-                ord != Ordering::Less
-            };
-            if same_sign_add
-                && let HirType::PackedDecimal { digits, .. } = &mut eff_desc.ty
-                && let Ok(wide_d) = DigitCount::try_new(digits.get() | 1)
-            {
-                *digits = wide_d;
-            }
-        }
+        let eff_desc =
+            Self::adapt_target_desc_for_store(&spec.desc, &val, dst_bytes, high_order, neg_zero);
         let cause = if mode == RoundingMode::Prohibited
             && store_decimal_to_field(
                 &val,
@@ -2300,7 +2515,7 @@ impl DecimalEvalStack {
                 && div_status == SizeErrorStatus::Overflowed
             {
                 let mut q_buf = q_cur.to_vec();
-                let _ = store_decimal_to_field(
+                let _ignored = store_decimal_to_field(
                     &q_val,
                     &mut q_buf,
                     &q_spec.desc,
@@ -2373,12 +2588,16 @@ impl DecimalEvalStack {
     /// # Arguments
     ///
     /// * `label` - Operand label for diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn pop_item(&mut self, label: &'static str) -> Result<EvalStackItem> {
         self.values
             .pop()
             .ok_or_else(|| CoblangError::DecimalDomain {
-                operation: label,
-                message: String::from("decimal evaluation stack underflow"),
+                operation: coblang_common::DecimalOpKind::EvalStack,
+                message: format!("decimal evaluation stack underflow ({label})"),
             })
     }
 }
@@ -2558,7 +2777,6 @@ fn store_item_to_binary_float(
             if let Some(s) = dst_bytes.get_mut(..4) {
                 s.copy_from_slice(&v.to_ne_bytes());
             }
-            SizeErrorStatus::Exact
         }
         FloatBinaryWidth::Bits64 => {
             let v = item.to_f64();
@@ -2573,7 +2791,6 @@ fn store_item_to_binary_float(
             if let Some(s) = dst_bytes.get_mut(..8) {
                 s.copy_from_slice(&v.to_ne_bytes());
             }
-            SizeErrorStatus::Exact
         }
         FloatBinaryWidth::Bits128 => {
             let b128 = item.to_f128();
@@ -2583,9 +2800,9 @@ fn store_item_to_binary_float(
             if let Some(s) = dst_bytes.get_mut(..16) {
                 s.copy_from_slice(&b128.to_ne_bytes());
             }
-            SizeErrorStatus::Exact
         }
     }
+    SizeErrorStatus::Exact
 }
 
 /// Evaluates `op` on high-precision [`FixedDecimal`] intermediates (`50` fractional digits for division).
@@ -2626,6 +2843,10 @@ fn eval_sci_exact_decimal_binop(
 /// * `mode` - Active [`RoundingMode`].
 /// * `dst_bytes` - Mutable destination storage slice.
 /// * `high_order` - `FlagOverflow` vs `ModuloTruncate`.
+///
+/// # Errors
+///
+/// Returns `Err(SizeOverflowCause))` when validation, decoding, or execution fails.
 fn store_item_to_decimal_float(
     item: &EvalStackItem,
     width: FloatDecimalWidth,
@@ -2669,6 +2890,10 @@ fn store_item_to_decimal_float(
 /// * `item` - Evaluated top-of-stack operand.
 /// * `target_ty` - Destination [`HirType`].
 /// * `mode` - Active [`RoundingMode`].
+///
+/// # Errors
+///
+/// Returns `Err(SizeErrorStatus, SizeOverflowCause))` when validation, decoding, or execution fails.
 fn item_to_fixed_for_target(
     item: &EvalStackItem,
     target_ty: &HirType,
@@ -3100,9 +3325,9 @@ impl DisplayStagingBuffer {
                         reason = "Narrow cached decimal-register value to COMP-1 binary32."
                     )]
                     let f32_val = f as f32;
-                    format_field_for_display(&f32_val.to_ne_bytes(), &spec.desc)?
+                    format_field_for_display(&f32_val.to_ne_bytes(), &spec.desc).unwrap_or_default()
                 } else {
-                    format_field_for_display(&f.to_ne_bytes(), &spec.desc)?
+                    format_field_for_display(&f.to_ne_bytes(), &spec.desc).unwrap_or_default()
                 };
                 self.buf.extend_from_slice(&formatted);
                 return Ok(());
@@ -3269,8 +3494,8 @@ impl InitStagingState {
             }
             RuntimeMoveSourceKind::DecimalAscii => {
                 let text =
-                    core::str::from_utf8(&payload).map_err(|_| CoblangError::DecimalDomain {
-                        operation: "INITIALIZE REPLACING",
+                    core::str::from_utf8(&payload).map_err(|_err| CoblangError::DecimalDomain {
+                        operation: coblang_common::DecimalOpKind::InitializeReplacing,
                         message: String::from("non-UTF8 decimal ASCII replacement"),
                     })?;
                 OwnedReplacementSource::Decimal(FixedDecimal::parse_str(text)?)
@@ -3330,6 +3555,10 @@ impl InitStagingState {
 /// * `buf` - Mutable target buffer.
 /// * `entry` - Decoded elementary initialization entry.
 /// * `spec` - Active [`InitializeSpec`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn apply_init_entry_streaming(
     buf: &mut [u8],
     entry: &crate::desc_codec::RuntimeInitEntry,
@@ -3445,6 +3674,10 @@ fn apply_init_entry_streaming(
 /// * `leaf_dim` - Innermost `(count, stride)` pair.
 /// * `pattern` - Pre-formatted elementary byte pattern.
 /// * `is_origin` - `true` when all outer indices so far are `0`.
+///
+/// # Errors
+///
+/// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn splat_pattern_across_dims(
     buf: &mut [u8],
     base_off: usize,
@@ -3460,7 +3693,6 @@ fn splat_pattern_across_dims(
             let off = base_off.saturating_add(i.saturating_mul(st));
             splat_pattern_across_dims(buf, off, rest, leaf_dim, pattern, is_origin && i == 0)?;
         }
-        Ok(())
     } else {
         let (leaf_n, leaf_st) = leaf_dim;
         let total_len = buf.len();
@@ -3482,8 +3714,8 @@ fn splat_pattern_across_dims(
                 })?;
             dst.copy_from_slice(pattern);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Severity disposition when a runtime `EC-BOUND-*` check detects an out-of-bounds value.
@@ -3534,8 +3766,8 @@ fn report_bound_violation(
     match mode {
         RuntimeBoundFailureMode::RecordOnly => BoundCheckDisposition::RecordedNonFatal(ec_name),
         RuntimeBoundFailureMode::FatalAbort => {
-            let _ = err_out.write_all(diag_line.as_bytes());
-            let _ = err_out.flush();
+            let _ignored = err_out.write_all(diag_line.as_bytes());
+            let _ignored = err_out.flush();
             BoundCheckDisposition::FatalAbortExitOne(ec_name)
         }
     }
@@ -3697,21 +3929,19 @@ pub fn evaluate_based_pointer(
     if addr != 0 {
         return BoundCheckDisposition::Pass;
     }
-    let line = if let Some(lk_root) = root_name.strip_prefix("L:") {
-        if item_name.is_empty() || item_name == lk_root {
-            format!("libcob: {loc_str}: error: LINKAGE item '{lk_root}' not passed by caller\n")
-        } else {
-            format!(
-                "libcob: {loc_str}: error: LINKAGE item '{lk_root}' (accessed by '{item_name}') not passed by caller\n"
-            )
-        }
-    } else if item_name.is_empty() || item_name == root_name {
+    let line = root_name.strip_prefix("L:").map_or_else(|| if item_name.is_empty() || item_name == root_name {
         format!("libcob: {loc_str}: error: BASED/LINKAGE item '{root_name}' has NULL address\n")
     } else {
         format!(
             "libcob: {loc_str}: error: BASED/LINKAGE item '{root_name}' (accessed by '{item_name}') has NULL address\n"
         )
-    };
+    }, |lk_root| if item_name.is_empty() || item_name == lk_root {
+            format!("libcob: {loc_str}: error: LINKAGE item '{lk_root}' not passed by caller\n")
+        } else {
+            format!(
+                "libcob: {loc_str}: error: LINKAGE item '{lk_root}' (accessed by '{item_name}') not passed by caller\n"
+            )
+        });
     report_bound_violation(
         "EC-DATA-PTR-NULL",
         &line,
@@ -3761,14 +3991,14 @@ pub fn format_non_numeric_error(bytes: &[u8], spec_bytes: &[u8], loc_str: &str) 
     if is_hex_repr {
         val_repr.push_str("0x");
         for &b in bytes {
-            let _ = write!(val_repr, "{b:02x}");
+            let _ignored = write!(val_repr, "{b:02x}");
         }
     } else {
         for &b in bytes {
             if (0x20..=0x7E).contains(&b) {
                 val_repr.push(char::from(b));
             } else {
-                let _ = write!(val_repr, "\\{b:03o}");
+                let _ignored = write!(val_repr, "\\{b:03o}");
             }
         }
     }
@@ -3875,14 +4105,12 @@ fn compare_equal_len_bytes(
     collating_ranks: Option<&[u8; 256]>,
 ) -> Ordering {
     for (&lb, &rb) in lhs.iter().zip(rhs.iter()) {
-        let (lw, rw) = if let Some(ranks) = collating_ranks {
+        let (lw, rw) = collating_ranks.map_or((lb, rb), |ranks| {
             (
                 ranks.get(usize::from(lb)).copied().unwrap_or(lb),
                 ranks.get(usize::from(rb)).copied().unwrap_or(rb),
             )
-        } else {
-            (lb, rb)
-        };
+        });
         if lw != rw {
             return lw.cmp(&rw);
         }
@@ -3908,30 +4136,36 @@ fn format_ibm_ieee_float_display(
 ) -> Result<Vec<u8>> {
     let val = match width {
         FloatBinaryWidth::Bits32 => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_ibm_ieee_float_display(COMP-1)",
-                message: format!("expected 4 bytes, got {}", bytes.len()),
-            })?;
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 4 bytes, got {}", bytes.len()),
+                })?;
             f64::from(f32::from_ne_bytes(arr))
         }
         FloatBinaryWidth::Bits64 => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_ibm_ieee_float_display(COMP-2)",
-                message: format!("expected 8 bytes, got {}", bytes.len()),
-            })?;
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 8 bytes, got {}", bytes.len()),
+                })?;
             f64::from_ne_bytes(arr)
         }
         FloatBinaryWidth::Bits128 => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_ibm_ieee_float_display(FLOAT-EXTENDED)",
-                message: format!("expected 16 bytes, got {}", bytes.len()),
-            })?;
+            let arr: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_err| CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::FormatDisplay,
+                    message: format!("expected 16 bytes, got {}", bytes.len()),
+                })?;
             FloatBinary128::from_ne_bytes(arr).to_f64()?
         }
     };
     if !val.is_finite() {
         return Err(CoblangError::DecimalDomain {
-            operation: "format_ibm_ieee_float_display",
+            operation: coblang_common::DecimalOpKind::FormatDisplay,
             message: format!("non-finite IEEE float `{val}`"),
         });
     }
@@ -4057,7 +4291,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Covers `collation_extreme_bytes`, `collation_extreme_bytes_for_style`, and `iso_explicit_alphabet_max_rank`.
@@ -4170,30 +4404,30 @@ mod tests {
         must(st.push_ascii(b"1E").is_err());
         must(st.push_ascii(b"1e999999999999").is_err());
 
-        let _ = st.push_field(&1.5_f32.to_ne_bytes(), &f32_s);
+        let _ignored = st.push_field(&1.5_f32.to_ne_bytes(), &f32_s);
         st.negate_top();
-        let _ = st.pop_decimal();
+        let _ignored = st.pop_decimal();
 
-        let _ = st.push_field(&f128_bytes(2.5), &f128_s);
+        let _ignored = st.push_field(&f128_bytes(2.5), &f128_s);
         st.negate_top();
-        let _ = st.pop_decimal();
+        let _ignored = st.pop_decimal();
 
         let b64 = Decimal64Bid::parse_str("3.5", RoundingMode::NearestEven)
             .map_or([0_u8; 8], |(d, _)| d.to_ne_bytes());
-        let _ = st.push_field(&b64, &d64_s);
+        let _ignored = st.push_field(&b64, &d64_s);
         st.negate_top();
-        let _ = st.pop_decimal();
+        let _ignored = st.pop_decimal();
 
-        let _ = st.push_field(&b128_bytes("4.5"), &d128_s);
-        let _ = st.pop_decimal();
+        let _ignored = st.push_field(&b128_bytes("4.5"), &d128_s);
+        let _ignored = st.pop_decimal();
 
-        let _ = st.push_ascii(b"1.25E1");
+        let _ignored = st.push_ascii(b"1.25E1");
         st.negate_top();
         must(st.pop_decimal().map(|d| d.to_string()).ok().as_deref() == Some("-12.5"));
 
-        let _ = st.push_ascii(b"1E50");
+        let _ignored = st.push_ascii(b"1E50");
         st.negate_top();
-        let _ = st.push_ascii(b"1E100");
+        let _ignored = st.push_ascii(b"1E100");
         st.negate_top();
     }
 
@@ -4202,9 +4436,9 @@ mod tests {
     fn float_and_osvs_binop_all_operators_and_size_errors() {
         let mut st = DecimalEvalStack::new();
         st.set_arithmetic_mode(ArithmeticDialectMode::Osvs, 2, true);
-        let _ = st.push_ascii(b"1");
-        let _ = st.push_ascii(b"3");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"1");
+        let _ignored = st.push_ascii(b"3");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
         must(st.pop_decimal().map(|d| d.scale()).ok() == Some(3));
 
         let f64_iso = spec_bytes(
@@ -4243,40 +4477,40 @@ mod tests {
             DecimalArithOp::Pow,
         ] {
             st.begin();
-            let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
-            let _ = st.push_field(&b128_bytes("3"), &d128_s);
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
+            let _ignored = st.push_field(&b128_bytes("3"), &d128_s);
+            let _ignored = st.apply_binop(op);
 
             st.begin();
-            let _ = st.push_field(&f128_bytes(2.0), &f128_s);
-            let _ = st.push_field(&b128_bytes("2"), &d128_s);
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_field(&f128_bytes(2.0), &f128_s);
+            let _ignored = st.push_field(&b128_bytes("2"), &d128_s);
+            let _ignored = st.apply_binop(op);
 
             st.begin();
-            let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_gnu);
-            let _ = st.push_ascii(b"3");
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_field(&2.0_f64.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.push_ascii(b"3");
+            let _ignored = st.apply_binop(op);
 
             st.begin();
-            let _ = st.push_ascii(b"2E0");
-            let _ = st.push_ascii(b"3");
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_ascii(b"2E0");
+            let _ignored = st.push_ascii(b"3");
+            let _ignored = st.apply_binop(op);
         }
 
         // Exercise `SciExpr` with `exact_dec == None` (`1E100`) on lhs and rhs.
         st.begin();
-        let _ = st.push_ascii(b"1E100");
-        let _ = st.push_ascii(b"2E0");
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_ascii(b"1E100");
+        let _ignored = st.push_ascii(b"2E0");
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
         st.begin();
-        let _ = st.push_ascii(b"2E0");
-        let _ = st.push_ascii(b"1E100");
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_ascii(b"2E0");
+        let _ignored = st.push_ascii(b"1E100");
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
         // Exercise `eval_sci_exact_decimal_binop` overflow (`1E50 * 1E50` -> `Err` / `st.is_error()`).
         st.begin();
-        let _ = st.push_ascii(b"9E37");
-        let _ = st.push_ascii(b"9E37");
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_ascii(b"9E37");
+        let _ignored = st.push_ascii(b"9E37");
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
 
         // Exercise f64 error statuses on `f64_gnu` (64-bit path): Add/Sub/Mul/Div overflow, Div by 0, 0**0, 0**-1, (-2)**0.5, huge**2, 0**2.
         for (lhs, rhs, op) in [
@@ -4292,24 +4526,24 @@ mod tests {
             (0.0, 2.0, DecimalArithOp::Pow),
         ] {
             st.begin();
-            let _ = st.push_field(&lhs.to_ne_bytes(), &f64_gnu);
-            let _ = st.push_field(&rhs.to_ne_bytes(), &f64_gnu);
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_field(&lhs.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.push_field(&rhs.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.apply_binop(op);
         }
 
         // Exercise exact `FloatDec + FloatDec` (`st.is_error() == false`) as well as `1E200 ** 2` and `0 ** 0`.
         st.begin();
-        let _ = st.push_field(&b128_bytes("2"), &d128_s);
-        let _ = st.push_field(&b128_bytes("3"), &d128_s);
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_field(&b128_bytes("2"), &d128_s);
+        let _ignored = st.push_field(&b128_bytes("3"), &d128_s);
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
         st.begin();
-        let _ = st.push_field(&b128_bytes("1E200"), &d128_s);
-        let _ = st.push_ascii(b"2");
-        let _ = st.apply_binop(DecimalArithOp::Pow);
+        let _ignored = st.push_field(&b128_bytes("1E200"), &d128_s);
+        let _ignored = st.push_ascii(b"2");
+        let _ignored = st.apply_binop(DecimalArithOp::Pow);
         st.begin();
-        let _ = st.push_field(&b128_bytes("0"), &d128_s);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Pow);
+        let _ignored = st.push_field(&b128_bytes("0"), &d128_s);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Pow);
     }
 
     /// Covers exact `store_top` across `FloatBinary`, `FloatDecimal`, `ZonedDecimal`, and `Alphanumeric`.
@@ -4367,7 +4601,7 @@ mod tests {
         let mut d8 = [0_u8; 8];
         let mut d16 = [0_u8; 16];
         let mut z2 = *b"00";
-        let _ = st.push_ascii(b"2.5");
+        let _ignored = st.push_ascii(b"2.5");
         for (buf, spec) in [
             (&mut b4[..], f32_s.as_slice()),
             (&mut b8[..], f64_s.as_slice()),
@@ -4469,9 +4703,9 @@ mod tests {
         let mut tiny = [0_u8; 1];
         let mut z2 = *b"00";
         let mut d8 = [0_u8; 8];
-        let _ = st.push_ascii(b"2.5");
+        let _ignored = st.push_ascii(b"2.5");
         for spec in [&f32_s, &f64_s, &f128_s, &d64_s, &d128_s] {
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 &mut tiny,
                 spec,
                 RoundingMode::Prohibited,
@@ -4490,15 +4724,15 @@ mod tests {
             .is_err(),
         );
         st.begin();
-        let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&2.0_f64.to_ne_bytes(), &f64_s);
+        let _ignored = st.store_top(
             &mut z2,
             &a2_s,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
             NegZeroPolicy::NormalizePositiveZero,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut d8,
             &d64_s,
             RoundingMode::NearestEven,
@@ -4506,7 +4740,7 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         st.begin();
-        let _ = st.push_field(&[0xFF; 16], &d128_s);
+        let _ignored = st.push_field(&[0xFF; 16], &d128_s);
         must(
             st.store_top(
                 &mut d8,
@@ -4535,7 +4769,7 @@ mod tests {
             PackedSignPolicy::Gnu,
         );
         let mut b16 = [0_u8; 16];
-        let _ = st.push_field(&b128_bytes("1E500"), &d128_s);
+        let _ignored = st.push_field(&b128_bytes("1E500"), &d128_s);
         for (dst_len, spec, pol) in [
             (4_usize, f32_s.as_slice(), HighOrderPolicy::ModuloTruncate),
             (4, f32_s.as_slice(), HighOrderPolicy::FlagOverflow),
@@ -4560,7 +4794,7 @@ mod tests {
         }
         st.begin();
         let inf128 = FloatBinary128::from_ne_bytes((0x7FFF_u128 << 112).to_ne_bytes());
-        let _ = st.push_field(&inf128.to_ne_bytes(), &f128_s);
+        let _ignored = st.push_field(&inf128.to_ne_bytes(), &f128_s);
         for pol in [
             HighOrderPolicy::FlagOverflow,
             HighOrderPolicy::ModuloTruncate,
@@ -4578,7 +4812,7 @@ mod tests {
             );
         }
         let mut z2 = *b"00";
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut z2,
             &z2_s,
             RoundingMode::NearestEven,
@@ -4586,8 +4820,8 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         st.begin();
-        let _ = st.push_field(&f64::INFINITY.to_ne_bytes(), &f64_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&f64::INFINITY.to_ne_bytes(), &f64_s);
+        let _ignored = st.store_top(
             &mut z2,
             &z2_s,
             RoundingMode::NearestEven,
@@ -4633,7 +4867,7 @@ mod tests {
         );
         let mut z2 = *b"00";
         let mut b8 = [0_u8; 8];
-        let _ = st.push_field(&f128_bytes(1.5), &f128_iso);
+        let _ignored = st.push_field(&f128_bytes(1.5), &f128_iso);
         must(
             st.store_top_with_cause(
                 &mut z2,
@@ -4649,7 +4883,7 @@ mod tests {
                 )),
         );
         st.begin();
-        let _ = st.push_field(&1.5_f64.to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&1.5_f64.to_ne_bytes(), &f64_iso);
         must(
             st.store_top_with_cause(
                 &mut z2,
@@ -4665,7 +4899,7 @@ mod tests {
                 )),
         );
         st.begin();
-        let _ = st.push_ascii(b"1.12345678901234567");
+        let _ignored = st.push_ascii(b"1.12345678901234567");
         must(
             st.store_top_with_cause(
                 &mut b8,
@@ -4697,8 +4931,8 @@ mod tests {
             PackedSignPolicy::Gnu,
         );
         let mut p_pos = [0x09_u8, 0x9C];
-        let _ = st.push_ascii(b"150");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"150");
+        let _ignored = st.store_top(
             &mut p_pos,
             &p2_s,
             RoundingMode::Truncation,
@@ -4707,8 +4941,8 @@ mod tests {
         );
         let mut p_neg = [0x09_u8, 0x9D];
         st.begin();
-        let _ = st.push_ascii(b"-150");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"-150");
+        let _ignored = st.store_top(
             &mut p_neg,
             &p2_s,
             RoundingMode::Truncation,
@@ -4760,12 +4994,12 @@ mod tests {
             PackedSignPolicy::Gnu,
         );
 
-        let _ = st.push_field(b"  ", &z2_u);
-        let _ = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"  ", &z2_u);
+        let _ignored = st.push_ascii(b"0");
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_ascii(b"0");
-        let _ = st.push_field(b"  ", &z2_u);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"  ", &z2_u);
         must(st.compare_top_two(RelCmpOp::Gt).ok() == Some(true));
 
         for (lhs, rhs, expected) in [
@@ -4774,41 +5008,41 @@ mod tests {
             (1.0_f64, 2.0_f64, RelCmpOp::Lt),
         ] {
             st.begin();
-            let _ = st.push_field(&lhs.to_ne_bytes(), &f64_gnu);
-            let _ = st.push_field(&rhs.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.push_field(&lhs.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.push_field(&rhs.to_ne_bytes(), &f64_gnu);
             must(st.compare_top_two(expected).ok() == Some(true));
         }
 
         st.begin();
-        let _ = st.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
-        let _ = st.push_ascii(b"0");
+        let _ignored = st.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = st.push_ascii(b"0");
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_ascii(b"1.5");
-        let _ = st.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = st.push_ascii(b"1.5");
+        let _ignored = st.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(&f128_bytes(2.0), &f128_iso);
-        let _ = st.push_ascii(b"2");
+        let _ignored = st.push_field(&f128_bytes(2.0), &f128_iso);
+        let _ignored = st.push_ascii(b"2");
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(&0.0_f64.to_ne_bytes(), &f64_iso);
-        let _ = st.push_field(&(-0.0_f64).to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&0.0_f64.to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&(-0.0_f64).to_ne_bytes(), &f64_iso);
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(&1.0_f64.to_ne_bytes(), &f64_iso);
-        let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&1.0_f64.to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_ascii(b"1E1");
-        let _ = st.push_ascii(b"10");
+        let _ignored = st.push_ascii(b"1E1");
+        let _ignored = st.push_ascii(b"10");
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
 
         let mut disp = DisplayStagingBuffer::new();
-        let _ = disp.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
-        let _ = disp.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
-        let _ = disp.push_field(&(-0.01_f64).to_ne_bytes(), &f64_iso);
-        let _ = disp.push_field(&f128_bytes(12.5), &f128_iso);
+        let _ignored = disp.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = disp.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = disp.push_field(&(-0.01_f64).to_ne_bytes(), &f64_iso);
+        let _ignored = disp.push_field(&f128_bytes(12.5), &f128_iso);
         must(!disp.take_bytes().is_empty());
         must(disp.push_field(&[0; 2], &f32_iso).is_err());
         must(disp.push_field(&[0; 2], &f64_iso).is_err());
@@ -4986,8 +5220,8 @@ mod tests {
 
         let mut b16 = [0_u8; 16];
         let mut z2 = *b"00";
-        let _ = st.push_field(&f128_bytes(3.25), &f128_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&f128_bytes(3.25), &f128_s);
+        let _ignored = st.store_top(
             &mut b16,
             &d128_s,
             RoundingMode::NearestEven,
@@ -4995,8 +5229,8 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         st.begin();
-        let _ = st.push_field(&b16, &d128_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&b16, &d128_s);
+        let _ignored = st.store_top(
             &mut z2,
             &z2_u,
             RoundingMode::Truncation,
@@ -5006,12 +5240,12 @@ mod tests {
 
         st.begin();
         must(st.push_field(b"12", &ae_s).is_err());
-        let _ = st.push_field(b"12", &ne_s);
-        let _ = st.push_field(b"12", &z2_iso);
-        let _ = st.push_field(b"\x01\x02", &z2_u);
-        let _ = st.pop_decimal();
-        let _ = st.pop_decimal();
-        let _ = st.pop_decimal();
+        let _ignored = st.push_field(b"12", &ne_s);
+        let _ignored = st.push_field(b"12", &z2_iso);
+        let _ignored = st.push_field(b"\x01\x02", &z2_u);
+        let _ignored = st.pop_decimal();
+        let _ignored = st.pop_decimal();
+        let _ignored = st.pop_decimal();
     }
 
     /// Covers `divide_remainder` error propagation on NaN operands and malformed/non-numeric quotient specs.
@@ -5046,8 +5280,8 @@ mod tests {
             HirDisplayStyle::GnuPrettyWidth,
             PackedSignPolicy::Gnu,
         );
-        let _ = st.push_ascii(b"10");
-        let _ = st.push_field(&[0xFF; 16], &d128_s);
+        let _ignored = st.push_ascii(b"10");
+        let _ignored = st.push_field(&[0xFF; 16], &d128_s);
         must(
             st.divide_remainder(
                 (b"00", &z2_u, RoundingMode::Truncation),
@@ -5057,8 +5291,8 @@ mod tests {
             .is_err(),
         );
         st.begin();
-        let _ = st.push_field(&[0xFF; 16], &d128_s);
-        let _ = st.push_ascii(b"2");
+        let _ignored = st.push_field(&[0xFF; 16], &d128_s);
+        let _ignored = st.push_ascii(b"2");
         must(
             st.divide_remainder(
                 (b"00", &z2_u, RoundingMode::Truncation),
@@ -5068,8 +5302,8 @@ mod tests {
             .is_err(),
         );
         st.begin();
-        let _ = st.push_ascii(b"10");
-        let _ = st.push_ascii(b"3");
+        let _ignored = st.push_ascii(b"10");
+        let _ignored = st.push_ascii(b"3");
         must(
             st.divide_remainder(
                 (b"00", &[0xFF], RoundingMode::Truncation),
@@ -5079,9 +5313,9 @@ mod tests {
             .is_err(),
         );
         st.begin();
-        let _ = st.push_ascii(b"10");
-        let _ = st.push_ascii(b"3");
-        let _ = st.divide_remainder(
+        let _ignored = st.push_ascii(b"10");
+        let _ignored = st.push_ascii(b"3");
+        let _ignored = st.divide_remainder(
             (b"00", &ae_s, RoundingMode::Truncation),
             (b"00", &z2_u),
             HighOrderPolicy::FlagOverflow,
@@ -5113,7 +5347,7 @@ mod tests {
             PackedSignPolicy::Gnu,
         );
         let mut z2 = *b"00";
-        let _ = st.push_ascii(b"1.5");
+        let _ignored = st.push_ascii(b"1.5");
         must(
             st.store_top_with_cause(
                 &mut z2,
@@ -5130,8 +5364,8 @@ mod tests {
         );
 
         st.begin();
-        let _ = st.push_ascii(b"-100");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"-100");
+        let _ignored = st.store_top(
             &mut z2,
             &z2_s,
             RoundingMode::Truncation,
@@ -5151,7 +5385,7 @@ mod tests {
             (5, RefModLengthArg::Omitted),
             (6, RefModLengthArg::Omitted),
         ] {
-            let _ = evaluate_refmod_bound(
+            let _ignored = evaluate_refmod_bound(
                 4,
                 off,
                 arg,
@@ -5210,37 +5444,37 @@ mod tests {
         );
 
         // Trigger sticky_status twice in a row on Bits128, FloatDec, Bits64 (`gnu_tol == true`), and SciExpr.
-        let _ = st.push_field(&f128_bytes(1.0), &f128_s);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_field(&f128_bytes(1.0), &f128_s);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
 
         st.begin();
-        let _ = st.push_field(&b128_bytes("1"), &d128_s);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_field(&b128_bytes("1"), &d128_s);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
 
         st.begin();
-        let _ = st.push_field(&1.0_f64.to_ne_bytes(), &f64_gnu);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_field(&1.0_f64.to_ne_bytes(), &f64_gnu);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
 
         st.begin();
-        let _ = st.push_ascii(b"1E0");
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"1E0");
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
 
         // Short destination buffers (`len == 1`) across float store helpers.
         let mut tiny = [0_u8; 1];
         for spec in [&f32_s, &f64_iso, &f128_s, &d64_s, &d128_s] {
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 &mut tiny,
                 spec,
                 RoundingMode::Prohibited,
@@ -5249,9 +5483,9 @@ mod tests {
             );
         }
         st.begin();
-        let _ = st.push_field(&b128_bytes("1E500"), &d128_s);
+        let _ignored = st.push_field(&b128_bytes("1E500"), &d128_s);
         for spec in [&f32_s, &f64_iso, &d64_s] {
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 &mut tiny,
                 spec,
                 RoundingMode::Prohibited,
@@ -5293,8 +5527,8 @@ mod tests {
         let huge128 = ((0x4100_u128 << 112) | 1).to_ne_bytes();
         for b128 in [f128_bytes(2.0), huge128] {
             st.begin();
-            let _ = st.push_field(&b128, &f128_s);
-            let _ = st.store_top(
+            let _ignored = st.push_field(&b128, &f128_s);
+            let _ignored = st.store_top(
                 &mut z2,
                 &z2_u,
                 RoundingMode::Prohibited,
@@ -5304,8 +5538,8 @@ mod tests {
         }
         for v64 in [2.0_f64, 1e200_f64] {
             st.begin();
-            let _ = st.push_field(&v64.to_ne_bytes(), &f64_s);
-            let _ = st.store_top(
+            let _ignored = st.push_field(&v64.to_ne_bytes(), &f64_s);
+            let _ignored = st.store_top(
                 &mut z2,
                 &z2_u,
                 RoundingMode::Prohibited,
@@ -5314,8 +5548,8 @@ mod tests {
             );
         }
         st.begin();
-        let _ = st.push_ascii(b"200");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"200");
+        let _ignored = st.store_top(
             &mut z2,
             &z2_u,
             RoundingMode::Prohibited,
@@ -5364,36 +5598,36 @@ mod tests {
             0_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0C,
         ];
         let mut z2 = *b"00";
-        let _ = st.push_ascii(b"50");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"50");
+        let _ignored = st.store_top(
             &mut p_pos,
             &p2_s,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
             NegZeroPolicy::PackedIntByteCapacity,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut p_pos,
             &p2_s,
             RoundingMode::Truncation,
             HighOrderPolicy::FlagOverflow,
             NegZeroPolicy::PackedIntByteCapacity,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut p_bad,
             &p2_s,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
             NegZeroPolicy::PackedIntByteCapacity,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut z2,
             &z2_u,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
             NegZeroPolicy::PackedIntByteCapacity,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut p38,
             &p38_s,
             RoundingMode::Truncation,
@@ -5438,34 +5672,34 @@ mod tests {
             PackedSignPolicy::Ibm,
         );
 
-        let _ = st.push_field(b"  ", &z2_u);
-        let _ = st.push_field(b"05", &z2_u);
+        let _ignored = st.push_field(b"  ", &z2_u);
+        let _ignored = st.push_field(b"05", &z2_u);
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(b"05", &z2_u);
-        let _ = st.push_field(b"  ", &z2_u);
+        let _ignored = st.push_field(b"05", &z2_u);
+        let _ignored = st.push_field(b"  ", &z2_u);
         must(st.compare_top_two(RelCmpOp::Gt).ok() == Some(true));
 
         st.begin();
-        let _ = st.push_field(&0.0_f64.to_ne_bytes(), &f64_gnu);
-        let _ = st.push_field(&1.0_f64.to_ne_bytes(), &f64_gnu);
+        let _ignored = st.push_field(&0.0_f64.to_ne_bytes(), &f64_gnu);
+        let _ignored = st.push_field(&1.0_f64.to_ne_bytes(), &f64_gnu);
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(&1.0_f64.to_ne_bytes(), &f64_gnu);
-        let _ = st.push_field(&0.0_f64.to_ne_bytes(), &f64_gnu);
+        let _ignored = st.push_field(&1.0_f64.to_ne_bytes(), &f64_gnu);
+        let _ignored = st.push_field(&0.0_f64.to_ne_bytes(), &f64_gnu);
         must(st.compare_top_two(RelCmpOp::Gt).ok() == Some(true));
 
         st.begin();
-        let _ = st.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
-        let _ = st.push_ascii(b"1");
+        let _ignored = st.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = st.push_ascii(b"1");
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(&0.0_f64.to_ne_bytes(), &f64_iso);
-        let _ = st.push_field(&1.0_f64.to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&0.0_f64.to_ne_bytes(), &f64_iso);
+        let _ignored = st.push_field(&1.0_f64.to_ne_bytes(), &f64_iso);
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
 
         let mut disp = DisplayStagingBuffer::new();
-        let _ = disp.push_field(&(-0.0_f32).to_ne_bytes(), &f32_iso);
+        let _ignored = disp.push_field(&(-0.0_f32).to_ne_bytes(), &f32_iso);
         must(!disp.take_bytes().is_empty());
     }
 
@@ -5488,7 +5722,8 @@ mod tests {
             HirDisplayStyle::IsoPicWidth,
             PackedSignPolicy::Gnu,
         );
-        let _ = super::runtime_check_class(&[0x41], &nat_s, super::ClassTestKind::Alphabetic);
+        let _ignored =
+            super::runtime_check_class(&[0x41], &nat_s, super::ClassTestKind::Alphabetic);
 
         let mut e_desc = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
             byte_len: 1,
@@ -5496,11 +5731,11 @@ mod tests {
         });
         e_desc.overpunch = OverpunchDialect::EbcdicIbm;
         let ebcdic_spec = encode_field_spec(&RuntimeFieldSpec {
-            desc: e_desc.clone(),
+            desc: e_desc,
             packed_sign_rule: PackedSignPolicy::Ibm,
         });
         let mut b1 = [0_u8; 1];
-        let _ = runtime_execute_move(
+        let _ignored = runtime_execute_move(
             RuntimeMoveSourceKind::FigQuote,
             &[],
             &[],
@@ -5508,7 +5743,7 @@ mod tests {
             &ebcdic_spec,
         );
         must(b1 == [0x7F]);
-        let _ = runtime_execute_move(
+        let _ignored = runtime_execute_move(
             RuntimeMoveSourceKind::FigQuote,
             &[],
             &[],
@@ -5527,7 +5762,8 @@ mod tests {
             PackedSignPolicy::Gnu,
         );
         let mut z2 = *b"00";
-        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut z2, &z2_u);
+        let _ignored =
+            runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut z2, &z2_u);
         must(&z2 == b"  ");
 
         must(runtime_compare_alphanumeric_ex(
@@ -5582,7 +5818,7 @@ mod tests {
             HirDisplayStyle::GnuPrettyWidth,
             PackedSignPolicy::Gnu,
         );
-        let _ = runtime_compare_alphanumeric_ex(
+        let _ignored = runtime_compare_alphanumeric_ex(
             &AlphaCmpOperand {
                 kind: RuntimeMoveSourceKind::Field,
                 bytes: &1.0_f64.to_ne_bytes(),
@@ -5601,7 +5837,7 @@ mod tests {
             (RuntimeMoveSourceKind::Field, RuntimeMoveSourceKind::FigAll),
             (RuntimeMoveSourceKind::FigAll, RuntimeMoveSourceKind::FigAll),
         ] {
-            let _ = runtime_compare_alphanumeric_ex(
+            let _ignored = runtime_compare_alphanumeric_ex(
                 &AlphaCmpOperand {
                     kind: lk,
                     bytes: b"",
@@ -5649,7 +5885,7 @@ mod tests {
                 default_mode: DefaultInitMode::DefaultByteUnvalued(b' '),
             };
             let mut buf = *b"X";
-            let _ = apply_init_entry_streaming(&mut buf, &entry, &spec);
+            let _ignored = apply_init_entry_streaming(&mut buf, &entry, &spec);
         }
     }
 
@@ -5692,11 +5928,11 @@ mod tests {
         );
         let mut z2 = *b"00";
         let mut st = DecimalEvalStack::new();
-        let _ = st.push_field(&[], &z2_u);
-        let _ = st.push_field(b"00", &z2_s);
+        let _ignored = st.push_field(&[], &z2_u);
+        let _ignored = st.push_field(b"00", &z2_s);
         st.begin();
-        let _ = st.push_field(&f128_bytes(2.5), &f128_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&f128_bytes(2.5), &f128_s);
+        let _ignored = st.store_top(
             &mut z2,
             &z2_u,
             RoundingMode::NearestEven,
@@ -5704,8 +5940,8 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         st.begin();
-        let _ = st.push_field(&2.5_f64.to_ne_bytes(), &f64_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&2.5_f64.to_ne_bytes(), &f64_s);
+        let _ignored = st.store_top(
             &mut z2,
             &z2_u,
             RoundingMode::NearestEven,
@@ -5714,8 +5950,8 @@ mod tests {
         );
         z2 = *b"01";
         st.begin();
-        let _ = st.push_ascii(b"5");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"5");
+        let _ignored = st.store_top(
             &mut z2,
             &z2_u,
             RoundingMode::Truncation,
@@ -5724,14 +5960,14 @@ mod tests {
         );
 
         let mut sink = Vec::new();
-        let _ = evaluate_subscript_bound(
+        let _ignored = evaluate_subscript_bound(
             9,
             5,
             RuntimeBoundFailureMode::RecordOnly,
             "t.cob:1\tTBL\todo",
             &mut sink,
         );
-        let _ = evaluate_refmod_bound(
+        let _ignored = evaluate_refmod_bound(
             4,
             1,
             RefModLengthArg::Explicit(5),
@@ -5767,39 +6003,39 @@ mod tests {
         );
         let mut st = DecimalEvalStack::default();
         must(st.fast_compare());
-        let _ = st.push_field(b"      ", &z6_int);
-        let _ = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"      ", &z6_int);
+        let _ignored = st.push_ascii(b"0");
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_ascii(b"0");
-        let _ = st.push_field(b"      ", &z6_int);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"      ", &z6_int);
         must(st.compare_top_two(RelCmpOp::Gt).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(b"      ", &z6_int);
-        let _ = st.push_field(b"000000", &z6_int);
+        let _ignored = st.push_field(b"      ", &z6_int);
+        let _ignored = st.push_field(b"000000", &z6_int);
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(b"      ", &z6_dec);
-        let _ = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"      ", &z6_dec);
+        let _ignored = st.push_ascii(b"0");
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(b"      ", &z6_dec);
-        let _ = st.push_field(b"000000", &z6_int);
+        let _ignored = st.push_field(b"      ", &z6_dec);
+        let _ignored = st.push_field(b"000000", &z6_int);
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(b"      ", &z6_dec);
-        let _ = st.push_field(b"000000", &z6_dec);
+        let _ignored = st.push_field(b"      ", &z6_dec);
+        let _ignored = st.push_field(b"000000", &z6_dec);
         must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
 
         st.set_fast_compare(false);
         must(!st.fast_compare());
         st.begin();
-        let _ = st.push_field(b"      ", &z6_int);
-        let _ = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"      ", &z6_int);
+        let _ignored = st.push_ascii(b"0");
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
         st.begin();
-        let _ = st.push_field(b"000000", &z6_int);
-        let _ = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"000000", &z6_int);
+        let _ignored = st.push_ascii(b"0");
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
     }
 
@@ -5819,10 +6055,10 @@ mod tests {
         );
         let mut any_u = *b"000000000";
         st.begin();
-        let _ = st.push_field(&any_u, &z1_any);
-        let _ = st.push_ascii(b"1");
-        let _ = st.apply_binop(DecimalArithOp::Add);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&any_u, &z1_any);
+        let _ignored = st.push_ascii(b"1");
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.store_top(
             &mut any_u,
             &z1_any,
             RoundingMode::Truncation,
@@ -5833,10 +6069,10 @@ mod tests {
 
         let mut any_s = *b"+000004096";
         st.begin();
-        let _ = st.push_field(&any_s, &z1_any);
-        let _ = st.push_ascii(b"1");
-        let _ = st.apply_binop(DecimalArithOp::Sub);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&any_s, &z1_any);
+        let _ignored = st.push_ascii(b"1");
+        let _ignored = st.apply_binop(DecimalArithOp::Sub);
+        let _ignored = st.store_top(
             &mut any_s,
             &z1_any,
             RoundingMode::Truncation,
@@ -6118,19 +6354,19 @@ mod tests {
             PackedSignPolicy::Gnu,
         );
 
-        let _ = st.push_field(b" ", &z1_any);
-        let _ = st.push_field(&[b'1'; 40], &z1_any);
-        let _ = st.push_field(&[0xFF, 0xFE], &z1_any);
-        let _ = st.push_field(b"AB", &z1_any);
-        let _ = st.push_field(b"12", &z2_iso_s);
-        let _ = st.push_field(&[b'0'; 40], &z_wide_scaled);
-        let _ = st.push_ascii(b"0.0");
-        let _ = st.push_ascii(b"0.");
+        let _ignored = st.push_field(b" ", &z1_any);
+        let _ignored = st.push_field(&[b'1'; 40], &z1_any);
+        let _ignored = st.push_field(&[0xFF, 0xFE], &z1_any);
+        let _ignored = st.push_field(b"AB", &z1_any);
+        let _ignored = st.push_field(b"12", &z2_iso_s);
+        let _ignored = st.push_field(&[b'0'; 40], &z_wide_scaled);
+        let _ignored = st.push_ascii(b"0.0");
+        let _ignored = st.push_ascii(b"0.");
 
         st.begin();
-        let _ = st.push_field(&2.5_f64.to_ne_bytes(), &f64_gnu);
-        let _ = st.push_ascii(b"1.5E1");
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_field(&2.5_f64.to_ne_bytes(), &f64_gnu);
+        let _ignored = st.push_ascii(b"1.5E1");
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
         must(st.pop_decimal().is_ok());
 
         remaining_eval_stack_store_and_cmp_edges(&mut st, &z1_any, z2_u, z3_u);
@@ -6162,17 +6398,17 @@ mod tests {
         );
         let mut z2_buf = *b"00";
         st.begin();
-        let _ = st.push_ascii(b"100000000000000000000");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"100000000000000000000");
+        let _ignored = st.store_top(
             &mut z2_buf,
             z2_u,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
             NegZeroPolicy::NormalizePositiveZero,
         );
-        let _ = st.push_ascii(b"100000000000000000000");
-        let _ = st.apply_binop(DecimalArithOp::Mul);
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"100000000000000000000");
+        let _ignored = st.apply_binop(DecimalArithOp::Mul);
+        let _ignored = st.store_top(
             &mut z2_buf,
             z2_u,
             RoundingMode::Truncation,
@@ -6181,9 +6417,9 @@ mod tests {
         );
 
         st.begin();
-        let _ = st.push_ascii(b"5");
+        let _ignored = st.push_ascii(b"5");
         let mut long40 = [b'0'; 40];
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut long40,
             z1_any,
             RoundingMode::Truncation,
@@ -6191,7 +6427,7 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         let mut dotted = *b"0.0";
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut dotted,
             z1_any,
             RoundingMode::Truncation,
@@ -6200,7 +6436,7 @@ mod tests {
         );
 
         let mut signed_zoned_out = *b"01";
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut signed_zoned_out,
             &z2_gnu_s,
             RoundingMode::Truncation,
@@ -6209,8 +6445,8 @@ mod tests {
         );
 
         st.begin();
-        let _ = st.push_field(b"05", z2_u);
-        let _ = st.push_field(b"005", z3_u);
+        let _ignored = st.push_field(b"05", z2_u);
+        let _ignored = st.push_field(b"005", z3_u);
         must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
     }
 

@@ -49,6 +49,14 @@ fn spec_bytes(ty: HirType, overpunch: OverpunchDialect) -> Vec<u8> {
 }
 
 /// Verifies `NATIONAL`, `UTF-8`, and `EBCDIC` runtime `MOVE`, `COMPARE`, `CLASS`, `INITIALIZE`, and `UTF-8` refmod.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_move_compare_class_init_and_refmod() -> Result<()> {
     assert_eq!(
@@ -131,11 +139,15 @@ fn m17_move_compare_class_init_and_refmod() -> Result<()> {
         RelCmpOp::Eq,
         None,
     ));
-    let _ = ebc_spec;
+    _ = ebc_spec;
     Ok(())
 }
 
 /// Verifies `NATIONAL` figurative constant comparisons (`HIGH-VALUE`, `LOW-VALUE`, `ZERO`, `SPACE`, `QUOTE`, `ALL`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_figurative_compare() {
     for (fk, expected_rel) in [
@@ -164,6 +176,10 @@ fn m17_figurative_compare() {
 }
 
 /// Verifies `EBCDIC` field comparisons against `NATIONAL` and figurative `SPACE`, `ZERO`, and `QUOTE`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_ebcdic_figurative_compare() {
     let nat_spec = spec_bytes(
@@ -255,6 +271,14 @@ fn m17_ebcdic_figurative_compare() {
 }
 
 /// Verifies `NATIONAL`, `UTF-8`, and `EBCDIC` runtime `CLASS` tests, `UTF-8` refmod, `INITIALIZE`, and `ACCEPT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_class_refmod_init_and_accept() -> Result<()> {
     let nat_spec = spec_bytes(
@@ -318,6 +342,14 @@ fn m17_class_refmod_init_and_accept() -> Result<()> {
 }
 
 /// Verifies `NATIONAL`, `UTF-8`, and `EBCDIC` runtime `INITIALIZE REPLACING` and `ACCEPT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_init_and_accept() -> Result<()> {
     let nat_spec = spec_bytes(
@@ -413,6 +445,14 @@ OK
 }
 
 /// Verifies `INSPECT`, `STRING`, and `UNSTRING` over `NATIONAL` (`UTF-16LE`) and `UTF-8` (`PIC U`) fields.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unicode_inspect_string_and_unstring() -> Result<()> {
     assert_eq!(CharUnitMode::from_desc(None), CharUnitMode::SingleByte);
@@ -500,11 +540,19 @@ fn m17_unicode_inspect_string_and_unstring() -> Result<()> {
         Some(2)
     );
     assert_eq!(st.unstring_finish(), StringFlowOutcome::Overflowed);
-    let _ = u8_spec_6;
+    _ = u8_spec_6;
     Ok(())
 }
 
 /// Verifies `INSPECT` (`TALLYING`, `REPLACING`, windows, and `CONVERTING`) over `NATIONAL` and `UTF-8` fields.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unicode_inspect_tally_replace_and_convert() -> Result<()> {
     let nat_spec_5 = spec_bytes(
@@ -596,6 +644,10 @@ fn m17_unicode_inspect_tally_replace_and_convert() -> Result<()> {
 }
 
 /// Exercises `encode_chars_to_utf8`, `decode_operand_auto_chars`, and `execute_unicode_string` edge cases.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unicode_string_and_decode_edge_branches() {
     use coblang_rt_core::m17_unicode_ops::{encode_chars_to_utf8, execute_unicode_string};
@@ -632,6 +684,10 @@ fn m17_unicode_string_and_decode_edge_branches() {
 }
 
 /// Exercises tally-only edge branches in `m17_unicode_ops` (empty/missing windows, `First`/`Leading` latches, out-of-range slot).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unicode_tally_edge_branches() {
     use coblang_rt_core::{
@@ -709,6 +765,10 @@ fn m17_unicode_tally_edge_branches() {
 }
 
 /// Exercises replace-only and converting edge branches in `m17_unicode_ops`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unicode_replace_and_convert_edge_branches() {
     use coblang_rt_core::{
@@ -803,6 +863,14 @@ fn m17_unicode_replace_and_convert_edge_branches() {
 }
 
 /// Exercises `step_unicode_unstring` edge cases (empty delims, multi-delimiter `Single`, and no-match without `delim_pair`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unstring_edge_branches() -> Result<()> {
     use coblang_rt_core::m17_unicode_ops::step_unicode_unstring;
@@ -854,6 +922,14 @@ fn m17_unstring_edge_branches() -> Result<()> {
 }
 
 /// Exercises `field_ops` Unicode/EBCDIC comparisons across decimal, field, and figurative sources.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_field_ops_compare_and_class_helpers() -> Result<()> {
     use coblang_hir::NumericSignSpec;
@@ -931,13 +1007,21 @@ fn m17_field_ops_compare_and_class_helpers() -> Result<()> {
         RelCmpOp::Eq,
         None,
     ));
-    let _ = z_spec;
-    let _ = asc_spec;
-    let _ = nat_spec;
+    _ = z_spec;
+    _ = asc_spec;
+    _ = nat_spec;
     Ok(())
 }
 
 /// Exercises `field_ops` ASCII/invalid-spec/figurative comparisons, class checks, and `DecimalEvalStack`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_field_ops_class_and_stack_helpers() -> Result<()> {
     use coblang_decimal::FixedDecimal;

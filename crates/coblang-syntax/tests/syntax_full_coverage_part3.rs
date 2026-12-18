@@ -65,7 +65,7 @@ fn run_src_with_copybooks(
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("p3.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -75,7 +75,7 @@ fn run_src_with_copybooks(
 ///
 /// * `sym` - Interned symbol identifier for the word token.
 /// * `sp` - Source span attached to the token.
-fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
+const fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
     Token {
         kind: TokenKind::Word {
             sym,
@@ -258,7 +258,7 @@ fn cover_stmt_raw_token_slices(gnu: &DialectConfig, c85: &DialectConfig) -> Resu
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&int_at_eof, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&int_at_eof, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let tr_at_eof = [
         mk_word(kw_prog_id, eof_sp),
@@ -270,7 +270,7 @@ fn cover_stmt_raw_token_slices(gnu: &DialectConfig, c85: &DialectConfig) -> Resu
         dot.clone(),
         mk_word(s_tr, eof_sp),
     ];
-    let _ = parse_tokens(&tr_at_eof, eof_sp, c85, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&tr_at_eof, eof_sp, c85, &mut interner, &mut sink)?;
 
     let comma_num_para = [
         mk_word(kw_prog_id, eof_sp),
@@ -290,7 +290,7 @@ fn cover_stmt_raw_token_slices(gnu: &DialectConfig, c85: &DialectConfig) -> Resu
         },
         dot.clone(),
     ];
-    let _ = parse_tokens(&comma_num_para, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&comma_num_para, eof_sp, gnu, &mut interner, &mut sink)?;
     let raw_comma_first = [
         Token {
             kind: TokenKind::Comma,
@@ -300,9 +300,9 @@ fn cover_stmt_raw_token_slices(gnu: &DialectConfig, c85: &DialectConfig) -> Resu
             kind: TokenKind::IntegerLit(s_123),
             span: eof_sp,
         },
-        dot.clone(),
+        dot,
     ];
-    let _ = parse_tokens(&raw_comma_first, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&raw_comma_first, eof_sp, gnu, &mut interner, &mut sink)?;
     cover_stmt_inspect_eof_slices(gnu, eof_sp, &mut interner, &mut sink)
 }
 
@@ -364,13 +364,13 @@ fn cover_stmt_inspect_eof_slices(
         lit_a,
         mk_word(cnt_second, eof_sp),
     ];
-    let _ = parse_tokens(&insp_no_eof, eof_sp, gnu, interner, sink)?;
+    let _ignored = parse_tokens(&insp_no_eof, eof_sp, gnu, interner, sink)?;
     let mut insp_paren_no_eof = insp_no_eof.to_vec();
     insp_paren_no_eof.push(Token {
         kind: TokenKind::LParen,
         span: eof_sp,
     });
-    let _ = parse_tokens(&insp_paren_no_eof, eof_sp, gnu, interner, sink)?;
+    let _ignored = parse_tokens(&insp_paren_no_eof, eof_sp, gnu, interner, sink)?;
     Ok(())
 }
 
@@ -523,7 +523,7 @@ PROCEDURE DIVISION.
     let mut rel = gnu.clone();
     rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     rel.feature_rules.insert(
-        String::from("missing-statement"),
+        coblang_diag::FeatureRuleKey::MissingStatement,
         FeatureDisposition::Warning,
     );
     run_src(

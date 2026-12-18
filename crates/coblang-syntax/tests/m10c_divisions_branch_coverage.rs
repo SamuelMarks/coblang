@@ -46,7 +46,7 @@ fn run_cov(src: &str, dialect: &DialectConfig) -> Result<DiagnosticSink> {
         &mut sink,
     )?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -58,8 +58,10 @@ fn run_cov(src: &str, dialect: &DialectConfig) -> Result<DiagnosticSink> {
 #[test]
 fn data_division_fd_handle_and_occurs_coverage() -> Result<()> {
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
-    acu.feature_rules
-        .insert(String::from("acu-literals"), FeatureDisposition::Ok);
+    acu.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AcuLiterals,
+        FeatureDisposition::Ok,
+    );
     let src = r"IDENTIFICATION DIVISION.
 PROGRAM-ID. DCOV.
 ENVIRONMENT DIVISION.
@@ -110,7 +112,7 @@ WORKING-STORAGE SECTION
 01 K6 CONSTANT AS LENGTH OF C5-D.
 01 K7 CONSTANT AS LENGTH OF C5-X.
 ";
-    let _ = run_cov(src, &acu)?;
+    let _ignored = run_cov(src, &acu)?;
     Ok(())
 }
 
@@ -122,8 +124,10 @@ WORKING-STORAGE SECTION
 #[test]
 fn data_division_validate_and_comm_coverage() -> Result<()> {
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
-    acu.feature_rules
-        .insert(String::from("acu-literals"), FeatureDisposition::Ok);
+    acu.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AcuLiterals,
+        FeatureDisposition::Ok,
+    );
     let src = r"IDENTIFICATION DIVISION.
 PROGRAM-ID. DCOV2.
 DATA DIVISION.
@@ -167,16 +171,16 @@ noise-tokens.
 PROCEDURE DIVISION USING LK1.
     STOP RUN.
 ";
-    let _ = run_cov(src, &acu)?;
+    let _ignored = run_cov(src, &acu)?;
 
     let mut no_h = acu;
     no_h.explicit_not_reserved_words
         .insert(String::from("HANDLE"));
-    let _ = run_cov(
+    let _ignored = run_cov(
         "PROGRAM-ID. NH.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 HANDLE PIC X\n01 NEXT-L PIC X.\n",
         &no_h,
     )?;
-    let _ = run_cov(
+    let _ignored = run_cov(
         "PROGRAM-ID. FDEOF.\nDATA DIVISION.\nFILE SECTION.\nFD F1 EXTERNAL",
         &DialectConfig::for_dialect(Dialect::Gnu),
     )?;
@@ -264,7 +268,7 @@ P-START.
     SET X FROM LOCALE.
     SET X ATTRIBUTE BELL ON BLINK TO OFF.
 ";
-    let _ = run_cov(src, &gnu)?;
+    let _ignored = run_cov(src, &gnu)?;
     Ok(())
 }
 
@@ -327,14 +331,14 @@ P-START.
     STOP 1.
     GOBACK RETURNING 0.
 ";
-    let _ = run_cov(src, &gnu)?;
+    let _ignored = run_cov(src, &gnu)?;
     let acu = DialectConfig::for_dialect(Dialect::Acu);
-    let _ = run_cov(
+    let _ignored = run_cov(
         "PROGRAM-ID. ACUD.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 X PIC X.\nPROCEDURE DIVISION.\nDECLARATIVES.\nD1 SECTION.\nUSE FOR DEBUGGING ON ALL X.\nEND DECLARATIVES.\nMAIN SECTION.\nSTOP RUN.\n",
         &acu,
     )?;
     let cob85 = DialectConfig::for_dialect(Dialect::Cobol85);
-    let _ = run_cov(
+    let _ignored = run_cov(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. P85.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 I PIC 9.\nPROCEDURE DIVISION.\nPERFORM VARYING I FROM 1 UNTIL I > 2 CONTINUE END-PERFORM.\n",
         &cob85,
     )?;
@@ -404,7 +408,7 @@ PROCEDURE DIVISION.
     ACCEPT WS-S FROM USER NAME.
     STOP RUN.
 ";
-    let _ = run_cov(rpt_src, &gnu)?;
-    let _ = run_cov(rpt_src, &mf)?;
+    let _ignored = run_cov(rpt_src, &gnu)?;
+    let _ignored = run_cov(rpt_src, &mf)?;
     Ok(())
 }

@@ -152,11 +152,12 @@ impl Parser<'_> {
         let name = self.parse_qualified_name()?;
         let mut subscripts = Vec::new();
         let mut refmod = None;
-        let mut end_span = name.span;
-
-        if !self.preceded_by_separator() && self.peek().kind == TokenKind::LParen {
-            end_span = self.parse_data_ref_parens(&mut subscripts, &mut refmod)?;
-        }
+        let mut end_span = if !self.preceded_by_separator() && self.peek().kind == TokenKind::LParen
+        {
+            self.parse_data_ref_parens(&mut subscripts, &mut refmod)?
+        } else {
+            name.span
+        };
 
         if refmod.is_none()
             && !self.preceded_by_separator()
@@ -279,7 +280,11 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_explicit_refmod(&mut self) -> Result<RefModSpec> {
         let start = self.current_span();
-        self.check_era_feature("reference-modification", "reference modification", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ReferenceModification,
+            "reference modification",
+            start,
+        );
         self.enter_paren();
         let offset = match self.parse_expr() {
             Ok(e) => e,
@@ -376,8 +381,7 @@ impl Parser<'_> {
                     .eat_any_word_or_string_sym()
                     .unwrap_or((lhs_dummy_sym(self)?, self.current_span()));
                 let mut args = Vec::new();
-                let mut end_sp = m_span;
-                if self.peek().kind == TokenKind::LParen {
+                let end_sp = if self.peek().kind == TokenKind::LParen {
                     self.enter_paren();
                     while !self.at_eof()
                         && !self.at_period()
@@ -391,8 +395,10 @@ impl Parser<'_> {
                             }
                         }
                     }
-                    end_sp = self.exit_paren();
-                }
+                    self.exit_paren()
+                } else {
+                    m_span
+                };
                 let span = lhs.span().merge(end_sp);
                 lhs = Expr::InlineInvoke {
                     receiver: Box::new(lhs),
@@ -440,8 +446,10 @@ impl Parser<'_> {
 
             // Handle Tight-signed numeric tokens immediately following an operand (`Y +1` / `Y -1`),
             // except at the top level of `data-name(...)` subscripts where `+10 +10` / `IN1 +3` are separate subscripts.
-            if self.in_subscript_parens == 0 && 4 >= min_bp && self.peek_tight_signed_literal() {
-                let rhs = self.parse_prefix_expr()?;
+            if self.in_subscript_parens == 0
+                && 4 >= min_bp
+                && let Some(rhs) = self.try_eat_tight_signed_literal()
+            {
                 let span = lhs.span().merge(rhs.span());
                 lhs = Expr::Binary {
                     op: BinaryOp::Add,
@@ -489,7 +497,7 @@ impl Parser<'_> {
                     }
                 }
                 self.in_fn_arg_list = saved_fn_arg;
-                let _ = self.exit_paren();
+                let _ignored = self.exit_paren();
                 Ok(inner)
             }
             TokenKind::StringLit { bytes, prefix } => {
@@ -619,7 +627,7 @@ impl Parser<'_> {
         } else {
             self.kw_str(sym)
         };
-        if w == "FUNCTION" {
+        if w == "FUNCTION" && !self.declared_data_names.contains(&sym) {
             return self.parse_explicit_function_call(start);
         }
         if w == "B-NOT" && !self.declared_data_names.contains(&sym) {
@@ -693,7 +701,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_length_of_expr(&mut self, is_byte_len: bool, start: SourceSpan) -> Result<Expr> {
         self.advance();
-        let _ = self.consume_word("OF");
+        let _ignored = self.consume_word("OF");
         if let TokenKind::StringLit { bytes, prefix } = &self.peek().kind {
             let lit_span = self.current_span();
             let byte_count = bytes.len();
@@ -881,7 +889,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_single_call_arg(&mut self, default_mode: PassingMode) -> Result<CallArg> {
-        let _ = self.consume_word("BY");
+        let _ignored = self.consume_word("BY");
         let mode = if self.consume_word("VALUE") {
             PassingMode::ByValue
         } else if self.consume_word("CONTENT") {
@@ -898,8 +906,8 @@ impl Parser<'_> {
         }
         let had_sign_mod = self.consume_any_word(&["UNSIGNED", "SIGNED"]);
         if had_sign_mod || self.consume_word("SIZE") {
-            let _ = self.consume_word("SIZE");
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("SIZE");
+            let _ignored = self.consume_word("IS");
             if !self.consume_any_word(&["AUTO", "DEFAULT"])
                 && matches!(self.peek().kind, TokenKind::IntegerLit(_))
             {
@@ -946,20 +954,38 @@ impl Parser<'_> {
         }
     }
 
-    /// Returns `true` if the current token is an `IntegerLit`, `DecimalLit`, or `FloatLit` with explicit `+`/`-` sign.
-    #[must_use]
-    fn peek_tight_signed_literal(&self) -> bool {
+    /// Consumes and returns a literal [`Expr`] if the current token is an `IntegerLit`, `DecimalLit`,
+    /// or `FloatLit` with explicit `+`/`-` sign.
+    fn try_eat_tight_signed_literal(&mut self) -> Option<Expr> {
         if self.in_fn_arg_list > 0 || self.preceded_by_separator() {
-            return false;
+            return None;
         }
-        match self.peek().kind {
+        let span = self.current_span();
+        let atom = match self.peek().kind.clone() {
             TokenKind::IntegerLit(sym) | TokenKind::FloatLit(sym) => {
                 let s = self.sym_str(sym);
-                s.starts_with('+') || s.starts_with('-')
+                if !(s.starts_with('+') || s.starts_with('-')) {
+                    return None;
+                }
+                if matches!(self.peek().kind, TokenKind::IntegerLit(_)) {
+                    ValueAtom::Integer(sym)
+                } else {
+                    ValueAtom::Float(sym)
+                }
             }
-            TokenKind::DecimalLit { sign, .. } => sign != LiteralSign::Unsigned,
-            _ => false,
-        }
+            TokenKind::DecimalLit {
+                digits,
+                scale,
+                sign,
+            } if sign != LiteralSign::Unsigned => ValueAtom::Decimal {
+                digits,
+                scale,
+                sign,
+            },
+            _ => return None,
+        };
+        self.advance();
+        Some(Expr::Literal { atom, span })
     }
 
     /// Parses a full boolean [`Condition`] (`OR` -> `AND` -> `NOT` -> relation/class/sign/condition-name).
@@ -981,8 +1007,52 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_or_condition_with_origin(&mut self) -> Result<(Condition, CondOrigin)> {
-        let (mut lhs, mut lhs_orig) = self.parse_and_condition_with_origin()?;
+        let (mut lhs, mut lhs_orig) = self.parse_xor_condition_with_origin()?;
         while self.consume_word("OR") {
+            let lhs_was_bool = lhs_orig == CondOrigin::Boolean;
+            if let CondOrigin::NonBoolean(sp) = lhs_orig {
+                self.emit_syntax_error(sp, "invalid conditional expression");
+                lhs_orig = CondOrigin::Boolean;
+            }
+            let (rhs, rhs_orig) = self.parse_xor_condition_with_origin()?;
+            if lhs_was_bool && let CondOrigin::NonBoolean(sp) = rhs_orig {
+                self.emit_syntax_error(
+                    sp,
+                    "invalid expression: boolean expected with logical operator",
+                );
+            }
+            let span = condition_span(&lhs).merge(condition_span(&rhs));
+            lhs = Condition::Or {
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok((lhs, lhs_orig))
+    }
+
+    /// Returns `true` when `XOR` at the cursor acts as the ISO/IEC 1989:2023 logical operator (not a pre-2023 user data-name).
+    #[must_use]
+    fn at_active_xor_operator(&self) -> bool {
+        match self.peek_non_sep_at(0).map(|t| &t.kind) {
+            Some(TokenKind::Word { sym, .. }) if self.kw_str(*sym) == "XOR" => {
+                !self.declared_data_names.contains(sym) || self.dialect.is_reserved_word("XOR")
+            }
+            _ => false,
+        }
+    }
+
+    /// Parses `XOR`-conjoined conditions (`AND > XOR > OR` precedence, `ISO/IEC 1989:2023`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_xor_condition_with_origin(&mut self) -> Result<(Condition, CondOrigin)> {
+        let (mut lhs, mut lhs_orig) = self.parse_and_condition_with_origin()?;
+        while self.at_active_xor_operator() {
+            let xor_sp = self.current_span();
+            self.advance();
+            self.check_cobol2023_feature("XOR logical operator", xor_sp);
             let lhs_was_bool = lhs_orig == CondOrigin::Boolean;
             if let CondOrigin::NonBoolean(sp) = lhs_orig {
                 self.emit_syntax_error(sp, "invalid conditional expression");
@@ -996,7 +1066,7 @@ impl Parser<'_> {
                 );
             }
             let span = condition_span(&lhs).merge(condition_span(&rhs));
-            lhs = Condition::Or {
+            lhs = Condition::Xor {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span,
@@ -1095,7 +1165,7 @@ impl Parser<'_> {
             self.enter_depth()?;
             self.enter_paren();
             let cond_res = self.parse_condition();
-            let _ = self.exit_paren();
+            let _ignored = self.exit_paren();
             self.exit_depth();
             return Ok((cond_res?, CondOrigin::Boolean));
         }
@@ -1199,17 +1269,8 @@ impl Parser<'_> {
             NegationMode::Positive
         };
 
-        if self.consume_word("OMITTED")
-            && let Expr::Data(target) = subject
-        {
-            return Ok((
-                Condition::OmittedCheck {
-                    target,
-                    polarity,
-                    span: start.merge(self.current_span()),
-                },
-                CondOrigin::Boolean,
-            ));
+        if let Some(res) = self.try_parse_omitted_or_specified(&subject, polarity, start) {
+            return Ok(res);
         }
 
         if let Some(sign) = self.try_eat_sign_keyword()
@@ -1248,7 +1309,7 @@ impl Parser<'_> {
             while !self.at_eof() && !self.at_period() && self.peek().kind != TokenKind::RParen {
                 self.advance();
             }
-            let _ = self.exit_paren();
+            let _ignored = self.exit_paren();
             while !self.at_eof()
                 && !self.at_period()
                 && !is_condition_terminator(self.current_word())
@@ -1300,6 +1361,64 @@ impl Parser<'_> {
 
         self.pos = saved_pos;
         self.fallback_condition_from_subject(subject, start)
+    }
+
+    /// Parses an `OMITTED` or ISO-2014 `SPECIFIED` formal-parameter condition tail when `subject` is a [`DataRef`].
+    ///
+    /// # Arguments
+    ///
+    /// * `subject` - Tested subject [`Expr`].
+    /// * `polarity` - Leading `NOT` [`NegationMode`].
+    /// * `start` - Start [`SourceSpan`] of `subject`.
+    fn try_parse_omitted_or_specified(
+        &mut self,
+        subject: &Expr,
+        polarity: NegationMode,
+        start: SourceSpan,
+    ) -> Option<(Condition, CondOrigin)> {
+        let Expr::Data(target) = subject else {
+            return None;
+        };
+        if self.consume_word("OMITTED") {
+            return Some((
+                Condition::OmittedCheck {
+                    target: target.clone(),
+                    polarity,
+                    span: start.merge(self.current_span()),
+                },
+                CondOrigin::Boolean,
+            ));
+        }
+        if !self.at_word("SPECIFIED") {
+            return None;
+        }
+        let sp_kw = self.current_span();
+        self.advance();
+        if self.dialect.is_strict_standard_cobol()
+            && self
+                .dialect
+                .base_dialect
+                .standard_era()
+                .is_some_and(|e| e < coblang_common::StandardEra::Cobol2014)
+        {
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(sp_kw),
+                String::from("IS SPECIFIED condition does not conform to active dialect"),
+            ));
+        }
+        let inv_polarity = match polarity {
+            NegationMode::Positive => NegationMode::Negated,
+            NegationMode::Negated => NegationMode::Positive,
+        };
+        Some((
+            Condition::OmittedCheck {
+                target: target.clone(),
+                polarity: inv_polarity,
+                span: start.merge(sp_kw),
+            },
+            CondOrigin::Boolean,
+        ))
     }
 
     /// Parses the right-hand side and abbreviated continuation of a relational operator.
@@ -1370,8 +1489,11 @@ impl Parser<'_> {
     ) -> Result<(Condition, CondOrigin)> {
         if let Expr::Data(dref) = subject {
             let sym = dref.name.base;
+            let is_known_bool_bit =
+                self.declared_data_names.contains(&sym) && !self.non_cond_data_names.contains(&sym);
             let origin = if dref.refmod.is_none()
                 && (self.condition_names.contains(&sym)
+                    || is_known_bool_bit
                     || (dref.subscripts.is_empty() && !self.non_cond_data_names.contains(&sym)))
             {
                 CondOrigin::Boolean
@@ -1380,18 +1502,11 @@ impl Parser<'_> {
             };
             Ok((Condition::ConditionRef(dref), origin))
         } else {
-            let is_iso_bool_lit = self.dialect.base_dialect == Dialect::Cobol2023
-                && matches!(
-                    subject,
-                    Expr::Literal {
-                        atom: ValueAtom::String {
-                            prefix: StringPrefix::BitB | StringPrefix::BitHexBX,
-                            ..
-                        },
-                        ..
-                    }
-                );
-            let origin = if is_iso_bool_lit {
+            let is_iso_bool_expr = matches!(
+                self.dialect.base_dialect,
+                Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
+            ) && is_boolean_bit_ast_expr(&subject);
+            let origin = if is_iso_bool_expr {
                 CondOrigin::Boolean
             } else {
                 CondOrigin::NonBoolean(start)
@@ -1428,7 +1543,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_abbrev_tail(&mut self, first: AbbrevRhs) -> Result<AbbrevRhs> {
-        let mut lhs = self.parse_abbrev_and_chain(first, AbbrevParentOp::Initial)?;
+        let mut lhs = self.parse_abbrev_xor_chain(first, AbbrevParentOp::Initial)?;
         while self.at_word("OR") && self.next_after_logic_is_abbreviated() {
             let or_span = self.current_span();
             self.advance();
@@ -1449,9 +1564,40 @@ impl Parser<'_> {
                     String::from("suggest parentheses around AND within OR"),
                 ));
             }
-            let rhs = self.parse_abbrev_and_chain(atom, AbbrevParentOp::AfterOr)?;
+            let rhs = self.parse_abbrev_xor_chain(atom, AbbrevParentOp::AfterOr)?;
             lhs = AbbrevRhs::Binary {
                 logic: AbbrevLogicOp::Or,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    /// Parses `XOR`-chained abbreviated relation leaves (binding tighter than `OR` and looser than `AND`).
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - Initial abbreviated operand.
+    /// * `parent_op` - Enclosing abbreviated logical context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_abbrev_xor_chain(
+        &mut self,
+        first: AbbrevRhs,
+        parent_op: AbbrevParentOp,
+    ) -> Result<AbbrevRhs> {
+        let mut lhs = self.parse_abbrev_and_chain(first, parent_op)?;
+        while self.at_active_xor_operator() && self.next_after_logic_is_abbreviated() {
+            let xor_sp = self.current_span();
+            self.advance();
+            self.check_cobol2023_feature("XOR logical operator", xor_sp);
+            let atom = self.parse_abbrev_atom()?;
+            let rhs = self.parse_abbrev_and_chain(atom, parent_op)?;
+            lhs = AbbrevRhs::Binary {
+                logic: AbbrevLogicOp::Xor,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
@@ -1552,7 +1698,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_abbrev_atom(&mut self) -> Result<AbbrevRhs> {
         let start = self.current_span();
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         let raw_not = self.consume_word("NOT");
         let raw_op = self.try_eat_rel_op_without_not();
         let (negated, op) = match (raw_not, raw_op) {
@@ -1616,7 +1762,10 @@ impl Parser<'_> {
     /// * `start_idx` - Starting token index.
     #[must_use]
     fn scan_past_expr_at_raw(&self, start_idx: usize) -> Option<usize> {
-        let tok = self.tokens.get(start_idx)?;
+        let tok = self
+            .tokens
+            .get(start_idx)
+            .unwrap_or(&crate::parser::SENTINEL_EOF);
         if let TokenKind::Word { sym, .. } = tok.kind
             && is_condition_terminator(Some(self.sym_str(sym)))
         {
@@ -1713,6 +1862,7 @@ impl Parser<'_> {
                     | "ZEROS"
                     | "ZEROES"
                     | "OMITTED"
+                    | "SPECIFIED"
             )
         )
     }
@@ -1790,6 +1940,7 @@ impl Parser<'_> {
                         && matches!(
                             self.sym_str(sym),
                             "AND"
+                                | "XOR"
                                 | "OR"
                                 | "NOT"
                                 | "IS"
@@ -1804,6 +1955,7 @@ impl Parser<'_> {
                                 | "POSITIVE"
                                 | "NEGATIVE"
                                 | "OMITTED"
+                                | "SPECIFIED"
                                 | "TRUE"
                                 | "FALSE"
                         )
@@ -1867,11 +2019,14 @@ impl Parser<'_> {
 
     /// Consumes built-in character-class keywords (`NUMERIC`, `ALPHABETIC*`, `KANJI`).
     fn try_eat_builtin_class_keyword(&mut self) -> Option<ClassCheckKind> {
+        let sp = self.current_span();
         if self.consume_word("NUMERIC") {
             Some(ClassCheckKind::Numeric)
         } else if self.consume_word("ALPHABETIC-LOWER") {
+            self.reject_in_pre_cobol85("ALPHABETIC-LOWER class condition", sp);
             Some(ClassCheckKind::AlphabeticLower)
         } else if self.consume_word("ALPHABETIC-UPPER") {
+            self.reject_in_pre_cobol85("ALPHABETIC-UPPER class condition", sp);
             Some(ClassCheckKind::AlphabeticUpper)
         } else if self.consume_word("ALPHABETIC") {
             Some(ClassCheckKind::Alphabetic)
@@ -1914,27 +2069,27 @@ impl Parser<'_> {
         }
 
         if self.consume_word("EQUAL") || self.consume_word("EQUALS") {
-            let _ = self.consume_word("TO");
+            let _ignored = self.consume_word("TO");
             Some(RelOp::Eq)
         } else if self.dialect.base_dialect.is_pre_cobol85() && self.consume_word("EXCEEDS") {
             Some(RelOp::Gt)
         } else if self.dialect.base_dialect.is_pre_cobol85() && self.consume_word("UNEQUAL") {
-            let _ = self.consume_word("TO");
+            let _ignored = self.consume_word("TO");
             Some(RelOp::Ne)
         } else if self.consume_word("GREATER") {
-            let _ = self.consume_word("THAN");
+            let _ignored = self.consume_word("THAN");
             if self.consume_word("OR") {
-                let _ = self.consume_any_word(&["EQUAL", "EQUALS"]);
-                let _ = self.consume_word("TO");
+                let _ignored = self.consume_any_word(&["EQUAL", "EQUALS"]);
+                let _ignored = self.consume_word("TO");
                 Some(RelOp::Ge)
             } else {
                 Some(RelOp::Gt)
             }
         } else if self.consume_word("LESS") {
-            let _ = self.consume_word("THAN");
+            let _ignored = self.consume_word("THAN");
             if self.consume_word("OR") {
-                let _ = self.consume_any_word(&["EQUAL", "EQUALS"]);
-                let _ = self.consume_word("TO");
+                let _ignored = self.consume_any_word(&["EQUAL", "EQUALS"]);
+                let _ignored = self.consume_word("TO");
                 Some(RelOp::Le)
             } else {
                 Some(RelOp::Lt)
@@ -1999,7 +2154,7 @@ const fn negate_rel_op(op: RelOp) -> RelOp {
 ///
 /// * `cond` - Condition reference.
 #[must_use]
-pub(crate) fn condition_span(cond: &Condition) -> SourceSpan {
+pub(crate) const fn condition_span(cond: &Condition) -> SourceSpan {
     match cond {
         Condition::ConditionRef(d) => d.span,
         Condition::Relation { span, .. }
@@ -2009,6 +2164,7 @@ pub(crate) fn condition_span(cond: &Condition) -> SourceSpan {
         | Condition::BooleanConst { span, .. }
         | Condition::Not { span, .. }
         | Condition::And { span, .. }
+        | Condition::Xor { span, .. }
         | Condition::Or { span, .. } => *span,
     }
 }
@@ -2270,4 +2426,30 @@ fn abbrev_has_omitted_op(rhs: &AbbrevRhs) -> bool {
         AbbrevRhs::Leaf { op, .. } => op.is_none(),
         AbbrevRhs::Binary { rhs: inner, .. } => abbrev_has_omitted_op(inner),
     }
+}
+
+/// Returns `true` when `expr` syntactically forms an ISO-2002 boolean bit-string expression
+/// (`B"..."` / `BX"..."` literal, `B-NOT`, or `B-AND` / `B-OR` / `B-XOR`).
+///
+/// # Arguments
+///
+/// * `expr` - Candidate AST [`Expr`].
+#[must_use]
+const fn is_boolean_bit_ast_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: StringPrefix::BitB | StringPrefix::BitHexBX,
+                ..
+            },
+            ..
+        } | Expr::Unary {
+            op: UnaryOp::BitNot,
+            ..
+        } | Expr::Binary {
+            op: BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor,
+            ..
+        }
+    )
 }

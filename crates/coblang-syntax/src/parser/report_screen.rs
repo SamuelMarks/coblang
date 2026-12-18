@@ -8,7 +8,9 @@ use crate::ast::data_div::{
     BlankWhenZeroMode, DataEntryName, GlobalVisibility, JustificationMode, SignClause,
     SignPlacement, SignSeparation, UsageKind, ValueAtom,
 };
-use crate::ast::proc_div::{AcceptSource, DataRef, DisplayAdvancing, Expr, SetAction, Stmt};
+use crate::ast::proc_div::{
+    AcceptSource, DataRef, DisplayAdvancing, EventHandlers, Expr, SetAction, Stmt,
+};
 use crate::ast::report_screen::{
     RdCodeClauseAst, RdColLimitAst, RdEntry, ReportAfterNewAtomAst, ReportColAlignAst,
     ReportColCoordAst, ReportControlAst, ReportGroupEntry, ReportGroupType, ReportLineClauseAst,
@@ -101,7 +103,7 @@ impl Parser<'_> {
             return None;
         }
         if self.consume_word("CRT") {
-            let _ = self.consume_word("STATUS");
+            let _ignored = self.consume_word("STATUS");
             Some(SpecialNamesDataRole::CrtStatus)
         } else if self.consume_word("CURSOR") {
             Some(SpecialNamesDataRole::Cursor)
@@ -161,8 +163,8 @@ impl Parser<'_> {
 
         while !self.at_end_or_period() {
             self.tick()?;
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
             let clause_sp = self.current_span();
             self.parse_one_rd_header_clause(clause_sp, &mut hdr)?;
         }
@@ -198,7 +200,7 @@ impl Parser<'_> {
                 "cannot specify `HEADING`/`DETAIL`/`FOOTING` without number of lines on page",
             );
         }
-        let _ = self.consume_period();
+        let _ignored = self.consume_period();
         let groups = self.parse_rd_subordinate_groups()?;
 
         Ok(RdEntry {
@@ -239,14 +241,15 @@ impl Parser<'_> {
         hdr: &mut RdHeaderAccum,
     ) -> Result<()> {
         if self.consume_word("GLOBAL") {
+            self.reject_in_pre_cobol85("GLOBAL clause", clause_sp);
             hdr.global = GlobalVisibility::Global;
         } else if self.consume_word("CODE") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             hdr.code_clause = self.parse_rd_code_clause(clause_sp)?;
         } else if self.consume_any_word(&["CONTROL", "CONTROLS"]) {
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
-            self.parse_rd_controls(&mut hdr.control_items, &mut hdr.controls)?;
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
+            self.parse_rd_controls(&mut hdr.control_items, &mut hdr.controls);
         } else if self.at_word("PAGE")
             || (self.at_word("LINE")
                 && matches!(self.peek_word_str_at(1), Some("LIMIT" | "LIMITS")))
@@ -334,9 +337,9 @@ impl Parser<'_> {
         dup_col_limit: &mut bool,
     ) {
         if self.consume_word("PAGE") {
-            let _ = self.consume_any_word(&["LIMIT", "LIMITS"]);
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
+            let _ignored = self.consume_any_word(&["LIMIT", "LIMITS"]);
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
             if let Some((v, v_sp)) = self.eat_u32_with_span() {
                 if self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]) {
                     if col_limit.is_some() {
@@ -344,7 +347,7 @@ impl Parser<'_> {
                     }
                     *col_limit = Some(RdColLimitAst::Literal(v, clause_sp.merge(v_sp)));
                 } else {
-                    let _ = self.consume_any_word(&["LINE", "LINES"]);
+                    let _ignored = self.consume_any_word(&["LINE", "LINES"]);
                     *page_limit = Some(v);
                     *page_limit_span = Some(clause_sp.merge(v_sp));
                     if let Some(cl) = self.try_parse_rd_trailing_columns() {
@@ -363,25 +366,25 @@ impl Parser<'_> {
         } else if self.consume_word_pair("LINE", "LIMIT")
             || self.consume_word_pair("LINE", "LIMITS")
         {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if col_limit.is_some() {
                 *dup_col_limit = true;
             }
             if let Some((v, v_sp)) = self.eat_u32_with_span() {
-                let _ = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
+                let _ignored = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
                 *col_limit = Some(RdColLimitAst::Literal(v, clause_sp.merge(v_sp)));
             } else if !is_rd_clause_starter(self.current_word()) && !self.at_end_or_period() {
                 let p_sp = self.current_span();
                 let path = self.parse_simple_qualified_syms();
-                let _ = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
+                let _ignored = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
                 if !path.is_empty() {
                     *col_limit = Some(RdColLimitAst::DataName(path, clause_sp.merge(p_sp)));
                 }
             }
         } else {
-            let _ = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
-            let _ = self.consume_any_word(&["LIMIT", "LIMITS"]);
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
+            let _ignored = self.consume_any_word(&["LIMIT", "LIMITS"]);
+            let _ignored = self.consume_word("IS");
             if col_limit.is_some() {
                 *dup_col_limit = true;
             }
@@ -406,7 +409,7 @@ impl Parser<'_> {
         span_slot: &mut Option<SourceSpan>,
         dup_flag: &mut bool,
     ) {
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         if slot.is_some() {
             *dup_flag = true;
         }
@@ -415,11 +418,11 @@ impl Parser<'_> {
             *span_slot = Some(clause_sp.merge(v_sp));
         } else if !is_rd_clause_starter(self.current_word()) && !self.at_end_or_period() {
             let p_sp = self.current_span();
-            let _ = self.parse_simple_qualified_syms();
+            let _ignored = self.parse_simple_qualified_syms();
             *slot = Some(1);
             *span_slot = Some(clause_sp.merge(p_sp));
         }
-        let _ = self.try_consume_rd_optional_lines_word();
+        let _ignored = self.try_consume_rd_optional_lines_word();
     }
 
     /// Parses subordinate `01`..`49` `ReportGroupEntry` nodes following an `RD` header.
@@ -523,20 +526,16 @@ impl Parser<'_> {
     ///
     /// * `items` - Span-annotated control item accumulator.
     /// * `legacy` - Symbol-path accumulator.
-    ///
-    /// # Errors
-    ///
-    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rd_controls(
         &mut self,
         items: &mut Vec<ReportControlAst>,
         legacy: &mut Vec<Vec<SymbolId>>,
-    ) -> Result<()> {
+    ) {
         while !self.at_end_or_period() && !is_rd_clause_starter(self.current_word()) {
             self.skip_separators();
             let item_sp = self.current_span();
             if self.consume_word("FINAL") {
-                let sym = self.interner.intern("FINAL")?;
+                let sym = self.interner.lookup("FINAL").unwrap_or(SymbolId::new(0));
                 legacy.push(vec![sym]);
                 items.push(ReportControlAst::Final(item_sp));
             } else {
@@ -548,7 +547,6 @@ impl Parser<'_> {
                 items.push(ReportControlAst::Field(path, item_sp));
             }
         }
-        Ok(())
     }
 
     /// Parses a single `01`..`49` `ReportGroupEntry` inside `REPORT SECTION`.
@@ -613,7 +611,7 @@ impl Parser<'_> {
             )?;
         }
         let end_sp = self.current_span();
-        let _ = self.consume_period();
+        let _ignored = self.consume_period();
         entry.span = start.merge(end_sp);
         Ok(entry)
     }
@@ -637,7 +635,7 @@ impl Parser<'_> {
     ) -> Result<()> {
         let cl_sp = self.current_span();
         if self.consume_word("TYPE") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if let Some(gt) = self.parse_report_group_type_m18() {
                 entry.group_type = Some(gt);
                 entry.group_type_span = Some(cl_sp.merge(self.current_span()));
@@ -654,24 +652,24 @@ impl Parser<'_> {
                 }
             }
         } else if self.consume_word_pair("NEXT", "GROUP") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             entry.next_group = self.parse_report_next_group_m18(cl_sp);
         } else if self.consume_any_word(&["LINE", "LINES"]) {
-            let _ = self.consume_any_word(&["NUMBER", "NUMBERS"]);
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
+            let _ignored = self.consume_any_word(&["NUMBER", "NUMBERS"]);
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
             self.parse_report_line_clauses_m18(cl_sp, &mut entry.line_clauses);
         } else if self.consume_any_word(&["COLUMN", "COL", "COLUMNS", "COLS"]) {
-            let _ = self.consume_any_word(&["NUMBER", "NUMBERS"]);
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
+            let _ignored = self.consume_any_word(&["NUMBER", "NUMBERS"]);
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
             self.parse_report_column_coords_m18(cl_sp, &mut entry.columns);
         } else if matches!(self.current_word(), Some("LEFT" | "CENTER" | "RIGHT")) {
             self.parse_report_column_coords_m18(cl_sp, &mut entry.columns);
         } else if self.at_word("PIC") || self.at_word("PICTURE") {
             entry.picture = self.eat_picture_clause_m18_m19();
         } else if self.consume_word("USAGE") || is_bare_usage_keyword(self.current_word()) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let u_sp = self.current_span();
             let uk = self.parse_usage_kind();
             if let Some(ref k) = uk
@@ -690,25 +688,25 @@ impl Parser<'_> {
         } else if self.at_word("SIGN") || self.at_word("LEADING") || self.at_word("TRAILING") {
             entry.sign = Some(self.parse_report_or_screen_sign_clause());
         } else if self.consume_any_word(&["JUSTIFIED", "JUST"]) {
-            let _ = self.consume_word("RIGHT");
+            let _ignored = self.consume_word("RIGHT");
             entry.justified = JustificationMode::JustifiedRight;
         } else if self.consume_word("BLANK") {
-            let _ = self.consume_word("WHEN");
-            let _ = self.consume_any_word(&["ZERO", "ZEROS", "ZEROES"]);
+            let _ignored = self.consume_word("WHEN");
+            let _ignored = self.consume_any_word(&["ZERO", "ZEROS", "ZEROES"]);
             entry.blank_when_zero = BlankWhenZeroMode::BlankWhenZero;
         } else if self.consume_word("GROUP") {
-            let _ = self.consume_word("INDICATE");
+            let _ignored = self.consume_word("INDICATE");
             entry.group_indicate = Some(cl_sp);
         } else if self.consume_word("SOURCE") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let expr = self.parse_report_source_expr()?;
             let end_sp = expr.span();
             entry.sources.push((expr, cl_sp.merge(end_sp)));
         } else if self.consume_word("SUM") {
             entry.sums.push(self.parse_report_sum_clause_m18(cl_sp)?);
         } else if self.consume_any_word(&["VALUE", "VALUES"]) {
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
             while !self.at_end_or_period() && !is_report_clause_starter(self.current_word()) {
                 let a_sp = self.current_span();
                 let Some(atom) = self.parse_value_atom()? else {
@@ -741,7 +739,7 @@ impl Parser<'_> {
         pending_varying: &mut Option<(SymbolId, i64, i64, SourceSpan)>,
     ) {
         if self.consume_word("OCCURS") {
-            let base = self.parse_occurs_clause();
+            let base = self.parse_report_occurs_base();
             let mut step = pending_step.take();
             let mut varying = pending_varying.take();
             loop {
@@ -784,14 +782,14 @@ impl Parser<'_> {
         } else if self.consume_word_pair("PAGE", "HEADING") || self.consume_word("PH") {
             Some(ReportGroupType::PageHeading)
         } else if self.consume_word_pair("CONTROL", "HEADING") || self.consume_word("CH") {
-            let _ = self.consume_word("FOR");
-            let _ = self.consume_word("OR");
+            let _ignored = self.consume_word("FOR");
+            let _ignored = self.consume_word("OR");
             Some(ReportGroupType::ControlHeading)
         } else if self.consume_word("DETAIL") || self.consume_word("DE") {
             Some(ReportGroupType::Detail)
         } else if self.consume_word_pair("CONTROL", "FOOTING") || self.consume_word("CF") {
-            let _ = self.consume_word("FOR");
-            let _ = self.consume_word("OR");
+            let _ignored = self.consume_word("FOR");
+            let _ignored = self.consume_word("OR");
             Some(ReportGroupType::ControlFooting)
         } else if self.consume_word_pair("PAGE", "FOOTING") || self.consume_word("PF") {
             Some(ReportGroupType::PageFooting)
@@ -828,7 +826,7 @@ impl Parser<'_> {
         cl_sp: SourceSpan,
         out: &mut Vec<ReportLineClauseAst>,
     ) {
-        let _ = self.consume_word("ON");
+        let _ignored = self.consume_word("ON");
         if self.consume_word_pair("NEXT", "PAGE") {
             out.push(ReportLineClauseAst::OnNextPage {
                 line: 1,
@@ -889,7 +887,7 @@ impl Parser<'_> {
         let mut any_num = false;
         while let Some((ln, ln_sp)) = self.eat_u32_with_span() {
             any_num = true;
-            let _ = self.consume_word("ON");
+            let _ignored = self.consume_word("ON");
             if self.consume_word_pair("NEXT", "PAGE") {
                 out.push(ReportLineClauseAst::OnNextPage {
                     line: ln,
@@ -916,7 +914,7 @@ impl Parser<'_> {
     ///
     /// * `cl_sp` - Span of `NEXT GROUP`.
     fn parse_report_next_group_m18(&mut self, cl_sp: SourceSpan) -> Option<ReportNextGroupAst> {
-        let _ = self.consume_word("ON");
+        let _ignored = self.consume_word("ON");
         if self.consume_word_pair("NEXT", "PAGE") {
             return Some(ReportNextGroupAst::NextPage { span: cl_sp });
         }
@@ -1114,7 +1112,7 @@ impl Parser<'_> {
             }
         }
         if self.consume_word("RESET") {
-            let _ = self.consume_word("ON");
+            let _ignored = self.consume_word("ON");
             reset_on = self.try_parse_report_control_ref();
         }
         Ok(ReportSumClauseAst {
@@ -1139,20 +1137,20 @@ impl Parser<'_> {
         cl_sp: SourceSpan,
     ) -> Result<Option<ReportPresentGateAst>> {
         let polarity = if self.consume_word("NOT") {
-            let _ = self.consume_word("PRESENT");
+            let _ignored = self.consume_word("PRESENT");
             ReportPresentPolarity::Absent
         } else if self.consume_word("ABSENT") {
             ReportPresentPolarity::Absent
         } else {
-            let _ = self.consume_word("PRESENT");
+            let _ignored = self.consume_word("PRESENT");
             ReportPresentPolarity::Present
         };
-        let _ = self.consume_word("JUST");
+        let _ignored = self.consume_word("JUST");
         if self.consume_word("AFTER") {
-            let _ = self.consume_word("NEW");
+            let _ignored = self.consume_word("NEW");
             let mut triggers = Vec::new();
             loop {
-                let _ = self.consume_word("NEW");
+                let _ignored = self.consume_word("NEW");
                 let a_sp = self.current_span();
                 if self.consume_word("PAGE") {
                     triggers.push(ReportAfterNewAtomAst::Page(a_sp));
@@ -1178,7 +1176,7 @@ impl Parser<'_> {
                 span: cl_sp.merge(self.current_span()),
             }))
         } else {
-            let _ = self.consume_word("WHEN");
+            let _ignored = self.consume_word("WHEN");
             let cond = self.parse_condition()?;
             Ok(Some(ReportPresentGateAst::WhenCondition {
                 polarity,
@@ -1209,16 +1207,16 @@ impl Parser<'_> {
 
     /// Parses `SIGN [IS] {LEADING | TRAILING} [SEPARATE [CHARACTER]]`.
     fn parse_report_or_screen_sign_clause(&mut self) -> SignClause {
-        let _ = self.consume_word("SIGN");
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("SIGN");
+        let _ignored = self.consume_word("IS");
         let placement = if self.consume_word("LEADING") {
             SignPlacement::Leading
         } else {
-            let _ = self.consume_word("TRAILING");
+            let _ignored = self.consume_word("TRAILING");
             SignPlacement::Trailing
         };
         let separation = if self.consume_word("SEPARATE") {
-            let _ = self.consume_word("CHARACTER");
+            let _ignored = self.consume_word("CHARACTER");
             SignSeparation::SeparateCharacter
         } else {
             SignSeparation::Embedded
@@ -1232,7 +1230,7 @@ impl Parser<'_> {
     /// Consumes `PIC`/`PICTURE` `[IS] <picture-string>`.
     fn eat_picture_clause_m18_m19(&mut self) -> Option<(SymbolId, SourceSpan)> {
         self.advance();
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         if let TokenKind::PictureString(sym) = self.peek().kind {
             let sp = self.current_span();
             self.advance();
@@ -1328,7 +1326,7 @@ impl Parser<'_> {
             }
             let end_sp = self.current_span();
             self.finalize_graphical_screen_entry(gui_kind, data_pos, start, end_sp, &mut clauses);
-            let _ = self.consume_period();
+            let _ignored = self.consume_period();
             out.push(ScreenEntry {
                 level,
                 name,
@@ -1429,15 +1427,15 @@ impl Parser<'_> {
             "CLINES",
             "EVENT",
         ]) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if self.peek().kind == TokenKind::Eq {
                 self.advance();
             }
-            let _ = self.parse_screen_bounded_expr()?;
+            let _ignored = self.parse_screen_bounded_expr()?;
             return Ok(true);
         }
         if self.consume_word("LINES") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if self.peek().kind == TokenKind::Eq {
                 self.advance();
             }
@@ -1466,7 +1464,7 @@ impl Parser<'_> {
                 if s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                s.parse::<u8>().ok()?
+                s.parse::<u8>().unwrap_or(0)
             }
             _ => return None,
         };
@@ -1503,8 +1501,8 @@ impl Parser<'_> {
             return Ok(None);
         }
         if self.consume_word("VALUE") || self.consume_word("VALUES") {
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("ARE");
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("ARE");
             if let Some(atom) = self.parse_value_atom()? {
                 return Ok(Some(ScreenClauseAst::Value {
                     atom,
@@ -1536,7 +1534,7 @@ impl Parser<'_> {
             }));
         }
         if self.consume_word("USAGE") || is_bare_usage_keyword(self.current_word()) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if let Some(usage) = self.parse_usage_kind() {
                 return Ok(Some(ScreenClauseAst::Usage { usage, span: cl_sp }));
             }
@@ -1550,7 +1548,7 @@ impl Parser<'_> {
             }));
         }
         if self.consume_any_word(&["JUSTIFIED", "JUST"]) {
-            let _ = self.consume_word("RIGHT");
+            let _ignored = self.consume_word("RIGHT");
             return Ok(Some(ScreenClauseAst::Justified(cl_sp)));
         }
         if self.consume_word("OCCURS") {
@@ -1665,20 +1663,20 @@ impl Parser<'_> {
             }
         }
         if self.consume_word("LINE") {
-            let _ = self.consume_word("NUMBER");
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("NUMBER");
+            let _ignored = self.consume_word("IS");
             let coord = self.parse_screen_coord_ast(cl_sp, site, ScreenCoordAxis::Line)?;
             return Ok(Some(ScreenClauseAst::Line(coord)));
         }
         if !self.col_is_custom_register() && self.consume_any_word(&["COLUMN", "COL", "POS"]) {
-            let _ = self.consume_word("NUMBER");
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("NUMBER");
+            let _ignored = self.consume_word("IS");
             let coord = self.parse_screen_coord_ast(cl_sp, site, ScreenCoordAxis::Column)?;
             return Ok(Some(ScreenClauseAst::Column(coord)));
         }
         if self.consume_word("COLUMN") {
-            let _ = self.consume_word("NUMBER");
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("NUMBER");
+            let _ignored = self.consume_word("IS");
             let coord = self.parse_screen_coord_ast(cl_sp, site, ScreenCoordAxis::Column)?;
             return Ok(Some(ScreenClauseAst::Column(coord)));
         }
@@ -1690,20 +1688,20 @@ impl Parser<'_> {
                 return Ok(Some(ScreenClauseAst::BlankLine(cl_sp)));
             }
             if site == ScreenClauseSite::ScreenSection {
-                let _ = self.consume_word("WHEN");
-                let _ = self.consume_any_word(&["ZERO", "ZEROS", "ZEROES"]);
+                let _ignored = self.consume_word("WHEN");
+                let _ignored = self.consume_any_word(&["ZERO", "ZEROS", "ZEROES"]);
                 return Ok(Some(ScreenClauseAst::BlankWhenZero(cl_sp)));
             }
             return Ok(Some(ScreenClauseAst::BlankScreen(cl_sp)));
         }
         if self.consume_word("ERASE") {
-            let _ = self.consume_word("TO");
-            let _ = self.consume_word("END");
-            let _ = self.consume_word("OF");
+            let _ignored = self.consume_word("TO");
+            let _ignored = self.consume_word("END");
+            let _ignored = self.consume_word("OF");
             if self.consume_any_word(&["EOL", "LINE"]) {
                 return Ok(Some(ScreenClauseAst::EraseEol(cl_sp)));
             }
-            let _ = self.consume_any_word(&["EOS", "SCREEN"]);
+            let _ignored = self.consume_any_word(&["EOS", "SCREEN"]);
             return Ok(Some(ScreenClauseAst::EraseEos(cl_sp)));
         }
         if let Some(flag_cl) = self.try_parse_simple_screen_flag(cl_sp) {
@@ -1742,7 +1740,23 @@ impl Parser<'_> {
             Some(ScreenClauseAst::Auto(cl_sp))
         } else if self.consume_word("TAB") {
             Some(ScreenClauseAst::Tab(cl_sp))
-        } else if self.consume_any_word(&["SECURE", "NO-ECHO", "OFF"]) {
+        } else if self.consume_word("SECURE") {
+            Some(ScreenClauseAst::Secure(cl_sp))
+        } else if self.consume_any_word(&["NO-ECHO", "OFF"]) {
+            if self.dialect.screen_section_rules == coblang_diag::ScreenSectionRules::Std
+                && self.dialect.is_strict_standard_cobol()
+                && !self.dialect.is_cobc_flavor()
+                && !self.is_explicitly_relaxed()
+            {
+                self.sink.emit(coblang_diag::Diagnostic::error(
+                    coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                    Some(cl_sp),
+                    format!(
+                        "`NO-ECHO` screen clause does not conform to {}",
+                        self.dialect.base_dialect.display_label()
+                    ),
+                ));
+            }
             Some(ScreenClauseAst::Secure(cl_sp))
         } else if self.consume_any_word(&["REQUIRED", "EMPTY-CHECK"]) {
             Some(ScreenClauseAst::Required(cl_sp))
@@ -1773,8 +1787,8 @@ impl Parser<'_> {
         site: ScreenClauseSite,
     ) -> Result<Option<ScreenClauseAst>> {
         if self.consume_word("PROMPT") {
-            let _ = self.consume_word("CHARACTER");
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("CHARACTER");
+            let _ignored = self.consume_word("IS");
             let char_expr = if matches!(self.peek().kind, TokenKind::StringLit { .. })
                 || match_figurative_word(self.current_word().unwrap_or("")).is_some()
                 || (!self.at_end_or_period()
@@ -1804,7 +1818,7 @@ impl Parser<'_> {
         }
         if self.consume_word("PROTECTED") {
             if self.consume_word("SIZE") {
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("IS");
                 let expr = self.parse_screen_bounded_expr()?;
                 return Ok(Some(ScreenClauseAst::Size {
                     span: cl_sp.merge(expr.span()),
@@ -1817,7 +1831,7 @@ impl Parser<'_> {
             return Ok(Some(ScreenClauseAst::Conversion(cl_sp)));
         }
         if self.consume_word("SIZE") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if self.peek().kind == TokenKind::Eq {
                 self.advance();
             }
@@ -1828,7 +1842,7 @@ impl Parser<'_> {
             }));
         }
         if self.consume_any_word(&["FOREGROUND-COLOR", "FOREGROUND-COLOUR", " FOREGROUND"]) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let expr = self.parse_screen_color_expr()?;
             return Ok(Some(ScreenClauseAst::ForegroundColor {
                 span: cl_sp.merge(expr.span()),
@@ -1836,7 +1850,7 @@ impl Parser<'_> {
             }));
         }
         if self.consume_any_word(&["BACKGROUND-COLOR", "BACKGROUND-COLOUR", "BACKGROUND"]) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let expr = self.parse_screen_color_expr()?;
             return Ok(Some(ScreenClauseAst::BackgroundColor {
                 span: cl_sp.merge(expr.span()),
@@ -1844,7 +1858,7 @@ impl Parser<'_> {
             }));
         }
         if self.consume_any_word(&["COLOR", "COLOUR"]) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if self.peek().kind == TokenKind::Eq {
                 self.advance();
             }
@@ -1855,7 +1869,7 @@ impl Parser<'_> {
             }));
         }
         if self.consume_word("CONTROL") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let expr = self.parse_screen_bounded_expr()?;
             return Ok(Some(ScreenClauseAst::Control {
                 span: cl_sp.merge(expr.span()),
@@ -1863,8 +1877,8 @@ impl Parser<'_> {
             }));
         }
         if self.consume_word("MODE") {
-            let _ = self.consume_word("IS");
-            let _ = self.consume_word("BLOCK");
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.consume_word("BLOCK");
             return Ok(Some(ScreenClauseAst::ModeIsBlock(cl_sp)));
         }
         if self.is_screen_conversion_reserved() && self.consume_word("CONVERSION") {
@@ -1892,27 +1906,28 @@ impl Parser<'_> {
             let down = if self.consume_word("DOWN") {
                 true
             } else {
-                let _ = self.consume_word("UP");
+                let _ignored = self.consume_word("UP");
                 false
             };
-            let _ = self.consume_word("BY");
+            let _ignored = self.consume_word("BY");
             self.skip_separators();
             let lines = if !self.at_end_or_period()
                 && !is_screen_clause_starter(self.current_word(), self.peek())
                 && !self.at_screen_io_boundary()
             {
                 let e = self.parse_screen_bounded_expr()?;
-                let _ = self.consume_any_word(&["LINE", "LINES"]);
+                let _ignored = self.consume_any_word(&["LINE", "LINES"]);
                 Some(e)
             } else {
                 None
             };
-            let scroll_sp = if let Some(ref e) = lines {
-                e.span()
-            } else {
-                self.skip_separators();
-                self.current_span()
-            };
+            let scroll_sp = lines.as_ref().map_or_else(
+                || {
+                    self.skip_separators();
+                    self.current_span()
+                },
+                Expr::span,
+            );
             return Ok(Some(ScreenClauseAst::Scroll {
                 down,
                 lines,
@@ -1920,9 +1935,9 @@ impl Parser<'_> {
             }));
         }
         if self.consume_any_word(&["TIME-OUT", "TIMEOUT"]) {
-            let _ = self.consume_word("AFTER");
+            let _ignored = self.consume_word("AFTER");
             let expr = self.parse_screen_bounded_expr()?;
-            let _ = self.consume_any_word(&["SECOND", "SECONDS"]);
+            let _ignored = self.consume_any_word(&["SECOND", "SECONDS"]);
             return Ok(Some(ScreenClauseAst::Timeout {
                 span: cl_sp.merge(expr.span()),
                 expr,
@@ -1938,7 +1953,7 @@ impl Parser<'_> {
             }));
         }
         if site == ScreenClauseSite::AcceptOrDisplay && self.consume_word("CURSOR") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let expr = self.parse_screen_bounded_expr()?;
             return Ok(Some(ScreenClauseAst::CursorOffset {
                 span: cl_sp.merge(expr.span()),
@@ -2132,10 +2147,6 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses stream DISPLAY, M19 screen attributes, MS POSITION, WINDOW/MESSAGE forms, and event handlers."
-    )]
     pub(crate) fn parse_display_stmt_m19(&mut self, start: SourceSpan) -> Result<Stmt> {
         if self.at_display_window_start() {
             return Ok(self.parse_display_window_stmt(start));
@@ -2216,6 +2227,24 @@ impl Parser<'_> {
         }
 
         let handlers = self.parse_generic_event_handlers(&["EXCEPTION"], "END-DISPLAY")?;
+        Ok(self.finish_display_stmt_m19(start, operands, acc, handlers))
+    }
+
+    /// Consumes optional `END-DISPLAY`, emits terminator diagnostics if absent, and builds [`Stmt::Display`].
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening `DISPLAY` verb span.
+    /// * `operands` - Flat stream `DISPLAY` operand expressions.
+    /// * `acc` - Accumulated screen/stream display items and clauses.
+    /// * `handlers` - Parsed `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
+    fn finish_display_stmt_m19(
+        &mut self,
+        start: SourceSpan,
+        operands: Vec<Expr>,
+        acc: DisplayParseAccum,
+        handlers: EventHandlers,
+    ) -> Stmt {
         let end_span = self.current_span();
         if !self.consume_word("END-DISPLAY") {
             self.sink.emit(coblang_diag::Diagnostic::warning(
@@ -2242,14 +2271,14 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Stmt::Display {
+        Stmt::Display {
             operands,
             upon: acc.upon,
             advancing: acc.advancing,
             screen_ext,
             handlers,
             span: stmt_span,
-        })
+        }
     }
 
     /// Checks whether the cursor sits at `DISPLAY [FLOATING|STANDARD|INITIAL|INDEPENDENT] WINDOW` or `DISPLAY SUBWINDOW`.
@@ -2283,8 +2312,8 @@ impl Parser<'_> {
         ));
         while !self.at_gui_display_end() {
             if self.consume_word("POP-UP") {
-                let _ = self.consume_word("AREA");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("AREA");
+                let _ignored = self.consume_word("IS");
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                 }
@@ -2308,7 +2337,7 @@ impl Parser<'_> {
             }
             self.advance();
         }
-        let _ = self.consume_word("END-DISPLAY");
+        let _ignored = self.consume_word("END-DISPLAY");
         Stmt::Continue {
             after_seconds: None,
             span: start.merge(self.current_span()),
@@ -2333,7 +2362,7 @@ impl Parser<'_> {
     /// * `start` - Opening span of `DISPLAY`.
     fn parse_display_message_stmt(&mut self, start: SourceSpan) -> Stmt {
         self.advance();
-        let _ = self.consume_word("BOX");
+        let _ignored = self.consume_word("BOX");
         self.sink.emit(coblang_diag::Diagnostic::warning(
             coblang_diag::DiagnosticCode::W0006GeneralWarning,
             coblang_diag::WarningGroup::Unfinished,
@@ -2345,7 +2374,7 @@ impl Parser<'_> {
         while !self.at_gui_display_end() {
             self.advance();
         }
-        let _ = self.consume_word("END-DISPLAY");
+        let _ignored = self.consume_word("END-DISPLAY");
         Stmt::Continue {
             after_seconds: None,
             span: start.merge(self.current_span()),
@@ -2390,11 +2419,11 @@ impl Parser<'_> {
         {
             self.advance();
             if self.consume_word("NO") {
-                let _ = self.consume_word("ADVANCING");
+                let _ignored = self.consume_word("ADVANCING");
                 acc.advancing = DisplayAdvancing::NoAdvancing;
                 acc.no_advancing_span = Some(self.current_span());
             } else {
-                let _ = self.consume_word("ADVANCING");
+                let _ignored = self.consume_word("ADVANCING");
             }
             return true;
         }
@@ -2487,7 +2516,7 @@ impl Parser<'_> {
             self.parse_accept_screen_tail(&mut clauses, &mut from_crt)?;
             let handlers =
                 self.parse_generic_event_handlers(&["EXCEPTION", "ESCAPE"], "END-ACCEPT")?;
-            let _ = self.consume_word("END-ACCEPT");
+            let _ignored = self.consume_word("END-ACCEPT");
             let span = start.merge(self.current_span());
             return Ok(Stmt::AcceptOmitted(Box::new(ScreenAcceptStmtAst {
                 target: ScreenAcceptTargetAst::Omitted(start),
@@ -2499,11 +2528,10 @@ impl Parser<'_> {
         }
 
         let target = self.parse_data_ref()?;
-        if clauses.is_empty() && self.consume_word_pair("MESSAGE", "COUNT") {
-            return Ok(Stmt::Continue {
-                after_seconds: None,
-                span: start.merge(self.current_span()),
-            });
+        if clauses.is_empty()
+            && (self.consume_word_pair("MESSAGE", "COUNT") || self.consume_word("COUNT"))
+        {
+            return Ok(self.finish_comm_accept_count_stmt(target, start));
         }
         let mut source = AcceptSource::InputDevice(None);
         let mut from_crt = false;
@@ -2521,7 +2549,7 @@ impl Parser<'_> {
         }
 
         let handlers = self.parse_generic_event_handlers(&["EXCEPTION", "ESCAPE"], "END-ACCEPT")?;
-        let _ = self.consume_word("END-ACCEPT");
+        let _ignored = self.consume_word("END-ACCEPT");
         let span = start.merge(self.current_span());
         let screen_ext = if !clauses.is_empty() || from_crt {
             Some(Box::new(ScreenAcceptStmtAst {
@@ -2561,7 +2589,7 @@ impl Parser<'_> {
         is_non_screen_from: &mut bool,
     ) -> Result<()> {
         if self.consume_word("ESCAPE") {
-            let _ = self.consume_word("KEY");
+            let _ignored = self.consume_word("KEY");
             let sym = self.interner.intern("ESCAPE-KEY")?;
             *source = AcceptSource::ProcessInfo(sym);
             *is_non_screen_from = true;
@@ -2585,8 +2613,11 @@ impl Parser<'_> {
                 *source = AcceptSource::ProcessInfo(sym);
             }
             *is_non_screen_from = true;
-        } else if let Some((src_sym, _, _)) = self.eat_word() {
+        } else if let Some((src_sym, src_sp, _)) = self.eat_word() {
             let s = self.sym_str(src_sym).to_owned();
+            if s == "DAY-OF-WEEK" {
+                self.reject_in_pre_cobol85("ACCEPT FROM DAY-OF-WEEK", src_sp);
+            }
             if matches!(
                 s.as_str(),
                 "DATE" | "DAY" | "DAY-OF-WEEK" | "TIME" | "MICROSECOND-TIME"
@@ -2617,7 +2648,7 @@ impl Parser<'_> {
                 {
                     self.enter_paren();
                     let idx_expr = self.parse_expr()?;
-                    let _ = self.exit_paren();
+                    let _ignored = self.exit_paren();
                     *source = AcceptSource::ArgumentAt(Box::new(idx_expr));
                 } else {
                     *source = AcceptSource::ProcessInfo(src_sym);
@@ -2667,7 +2698,7 @@ impl Parser<'_> {
                 self.try_parse_common_screen_attr_clause(cl_sp, ScreenClauseSite::AcceptOrDisplay)?
             {
                 if matches!(sc, ScreenClauseAst::Timeout { .. }) {
-                    let _ = self.consume_word("KEY");
+                    let _ignored = self.consume_word("KEY");
                 }
                 clauses.push(sc);
             } else {
@@ -2691,7 +2722,7 @@ impl Parser<'_> {
             let Some((attr_name, a_sp, _)) = self.eat_word() else {
                 break;
             };
-            let _ = self.consume_any_word(&["IS", "TO"]);
+            let _ignored = self.consume_any_word(&["IS", "TO"]);
             let enabled = if self.consume_any_word(&["ON", "TRUE"]) {
                 true
             } else {
@@ -2737,7 +2768,7 @@ impl Parser<'_> {
     /// Consumes an unsigned integer token and returns `(value, span)`.
     pub(crate) fn eat_u32_with_span(&mut self) -> Option<(u32, SourceSpan)> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?;
+        let tok = self.peek();
         if let TokenKind::IntegerLit(sym) = tok.kind {
             let v = self.sym_str(sym).parse::<u32>().ok()?;
             let sp = tok.span;
@@ -3166,28 +3197,31 @@ fn is_screen_clause_starter(w: Option<&str>, tok: &crate::token::Token) -> bool 
 /// * `w` - Uppercase token text to classify.
 #[must_use]
 fn is_valid_reserved_expr_starter(w: &str) -> bool {
-    matches!(
-        w,
-        "FUNCTION"
-            | "LENGTH"
-            | "BYTE-LENGTH"
-            | "ADDRESS"
-            | "RETURN-CODE"
-            | "TALLY"
-            | "SORT-RETURN"
-            | "LINAGE-COUNTER"
-            | "LINE-COUNTER"
-            | "PAGE-COUNTER"
-            | "NUMBER-OF-CALL-PARAMETERS"
-            | "COB-CRT-STATUS"
-            | "XML-CODE"
-            | "XML-EVENT"
-            | "XML-TEXT"
-            | "XML-NTEXT"
-            | "XML-INFORMATION"
-            | "JSON-CODE"
-            | "JSON-STATUS"
-    )
+    match_figurative_word(w).is_some()
+        || matches!(
+            w,
+            "ALL"
+                | "FUNCTION"
+                | "LENGTH"
+                | "BYTE-LENGTH"
+                | "ADDRESS"
+                | "RETURN-CODE"
+                | "TALLY"
+                | "SORT-RETURN"
+                | "LINAGE-COUNTER"
+                | "LINE-COUNTER"
+                | "PAGE-COUNTER"
+                | "NUMBER-OF-CALL-PARAMETERS"
+                | "COB-CRT-STATUS"
+                | "XML-CODE"
+                | "XML-EVENT"
+                | "XML-TEXT"
+                | "XML-NTEXT"
+                | "XML-INFORMATION"
+                | "JSON-CODE"
+                | "JSON-STATUS"
+                | "EXCEPTION-OBJECT"
+        )
 }
 
 /// Maps standard COBOL color keywords (`BLACK`..`WHITE`) to `"0"`..`"7"`.

@@ -100,6 +100,14 @@ fn build_synthetic_terminfo(
 }
 
 /// Verifies `TerminfoCapId`, `TerminfoProfile` 16-bit & 32-bit binary parsers, error branches, and `$TERMINFO`/`$HOME` lookup.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn terminfo_binary_formats_env_lookup_and_cursor_formatting() -> Result<()> {
     assert_eq!(TerminfoCapId::FunctionKey(0).string_table_index(), None);
@@ -202,7 +210,7 @@ fn terminfo_binary_formats_env_lookup_and_cursor_formatting() -> Result<()> {
     );
 
     let os_fs = OsTerminfoFs;
-    let _ = os_fs.env_var("COBLANG_DEFINITELY_UNSET_VAR_12345");
+    let _ignored = os_fs.env_var("COBLANG_DEFINITELY_UNSET_VAR_12345");
     assert!(
         os_fs
             .read_file(Path::new("/definitely/missing/terminfo/entry"))
@@ -212,6 +220,14 @@ fn terminfo_binary_formats_env_lookup_and_cursor_formatting() -> Result<()> {
 }
 
 /// Verifies SGR-1006 & X10 mouse decoding, `AnsiVt100Backend` integration, and `ScreenEngine` `CURSOR`/`CRT STATUS`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn mouse_sgr1006_x10_and_screen_engine_accept() -> Result<()> {
     assert!(!MouseButtonMask::from_env_str("0").is_enabled());
@@ -310,6 +326,14 @@ fn mouse_sgr1006_x10_and_screen_engine_accept() -> Result<()> {
 }
 
 /// Verifies `AnsiVt100Backend::with_mouse_mask` and `ScreenEngine::accept_layout` `CURSOR`/`CRT STATUS` updates.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn screen_engine_accept_with_mouse_events() -> Result<()> {
     let x10_press = [0x1B, b'[', b'M', 32, 32 + 14, 32 + 7];
@@ -361,9 +385,13 @@ fn screen_engine_accept_with_mouse_events() -> Result<()> {
 }
 
 /// Verifies combined ACUCOBOL / Micro Focus / `GnuCOBOL` `COLOR` bitmask unpacking.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn combined_color_bitmask_unpacking() {
-    let _ = ColorIntensity::Standard;
+    _ = ColorIntensity::Standard;
     assert_eq!(
         unpack_combined_color_bitmask(0),
         (None, None, ScreenAttrFlags::NONE)
@@ -422,13 +450,21 @@ impl TerminfoFsPort for EmptyTermFs {
     ///
     /// * `path` - Candidate `terminfo` path.
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
-        let _ = path;
+        _ = path;
         None
     }
 }
 
 /// Covers truncated/release SGR-1006 & X10 escape sequences in `backend.rs`, `OsTerminfoFs::env_var`
 /// on present variables, empty `"TERM"` fallback, unterminated terminfo strings, and X10 coordinate bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn screen_backend_mouse_eof_and_terminfo_edge_branches() -> Result<()> {
     use coblang_screen::decode_next_key_event_with_mouse;
@@ -487,5 +523,103 @@ fn screen_backend_mouse_eof_and_terminfo_edge_branches() -> Result<()> {
         decode_mouse_escape_packet(b"\x1b[M !\x20", MouseButtonMask::ALL_BUTTONS),
         None
     );
+    Ok(())
+}
+
+/// Reader yielding a fixed byte prefix and then returning a deterministic [`std::io::Error`].
+struct PrefixThenFailReader {
+    /// Remaining prefix bytes to yield before failing.
+    prefix: Vec<u8>,
+    /// Current read cursor inside `prefix`.
+    cursor: usize,
+}
+
+impl std::io::Read for PrefixThenFailReader {
+    /// Yields one byte from `self.prefix` until exhausted, then returns `ErrorKind::BrokenPipe`.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Destination read buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] once `self.prefix` has been consumed.
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(&b) = self.prefix.get(self.cursor) {
+            if let Some(slot) = buf.first_mut() {
+                *slot = b;
+                self.cursor += 1;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated mouse packet read failure",
+        ))
+    }
+}
+
+/// Covers mouse packet I/O errors, malformed SGR-1006 fields, and out-of-range `terminfo` string offsets.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if valid `terminfo` parsing fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn mouse_packet_io_errors_malformed_sgr1006_and_terminfo_oob_offset() -> Result<()> {
+    use coblang_screen::decode_next_key_event_with_mouse;
+    use std::collections::VecDeque;
+
+    let mut la = VecDeque::new();
+    let mut fail_sgr = PrefixThenFailReader {
+        prefix: b"\x1b[<0;".to_vec(),
+        cursor: 0,
+    };
+    assert!(
+        decode_next_key_event_with_mouse(&mut fail_sgr, &mut la, MouseButtonMask::ALL_BUTTONS)
+            .is_err()
+    );
+
+    let mut fail_x10 = PrefixThenFailReader {
+        prefix: b"\x1b[M!".to_vec(),
+        cursor: 0,
+    };
+    assert!(
+        decode_next_key_event_with_mouse(&mut fail_x10, &mut la, MouseButtonMask::ALL_BUTTONS)
+            .is_err()
+    );
+
+    for bad_sgr in [
+        b"\x1b[<\xFFM".as_slice(),
+        b"\x1b[<0M".as_slice(),
+        b"\x1b[<0;x;1M".as_slice(),
+        b"\x1b[<0;1M".as_slice(),
+        b"\x1b[<0;1;xM".as_slice(),
+    ] {
+        assert_eq!(
+            decode_mouse_escape_packet(bad_sgr, MouseButtonMask::ALL_BUTTONS),
+            None
+        );
+    }
+
+    let mut ti_oob = Vec::new();
+    ti_oob.extend_from_slice(&TERMINFO_MAGIC_LEGACY_I16.to_le_bytes());
+    ti_oob.extend_from_slice(&2_u16.to_le_bytes());
+    ti_oob.extend_from_slice(&0_u16.to_le_bytes());
+    ti_oob.extend_from_slice(&0_u16.to_le_bytes());
+    ti_oob.extend_from_slice(&6_u16.to_le_bytes());
+    ti_oob.extend_from_slice(&2_u16.to_le_bytes());
+    ti_oob.extend_from_slice(b"v\0");
+    for idx in 0..6_u16 {
+        let off: i16 = if idx == 5 { 50 } else { -1 };
+        ti_oob.extend_from_slice(&off.to_le_bytes());
+    }
+    ti_oob.extend_from_slice(b"XY");
+    let parsed_oob = TerminfoProfile::parse_binary_terminfo("v", "v.ti", &ti_oob)?;
+    assert_eq!(parsed_oob.term_name, "v");
     Ok(())
 }

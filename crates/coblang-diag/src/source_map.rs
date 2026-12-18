@@ -119,7 +119,7 @@ impl SourceFile {
 
     /// Returns the total number of indexed lines (`>= 1`).
     #[must_use]
-    pub fn line_count(&self) -> usize {
+    pub const fn line_count(&self) -> usize {
         self.line_starts.len()
     }
 

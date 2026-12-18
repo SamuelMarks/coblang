@@ -21,7 +21,8 @@ use melior::ir::r#type::IntegerType;
 use melior::ir::{Block, Location, Operation, Type, Value};
 
 use crate::lower_from_hir::{
-    ModuleLowerState, ProgramLowerCtx, append_val, emit_const_slice, emit_i32, emit_i64, unimpl,
+    ModuleLowerState, ProgramLowerCtx, append_val, emit_const_slice, emit_i32, emit_i64, finish_ok,
+    unimpl,
 };
 use crate::ops::{CharByteWidth, llvm_ptr_type};
 use crate::storage_init::format_hir_decimal_ascii;
@@ -35,7 +36,7 @@ use crate::storage_init::format_hir_decimal_ascii;
 pub const fn char_width_for_hir_type(ty: &HirType) -> CharByteWidth {
     match ty {
         HirType::National { .. } | HirType::NationalEdited { .. } => CharByteWidth::Utf16TwoByte,
-        HirType::Utf8 { .. } => CharByteWidth::Utf8Variable,
+        HirType::Utf8 { .. } | HirType::Utf8Chars { .. } => CharByteWidth::Utf8Variable,
         _ => CharByteWidth::SingleByte,
     }
 }
@@ -152,7 +153,7 @@ pub fn encode_default_m17_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc)
             }
             true
         }
-        HirType::Utf8 { .. } => {
+        HirType::Utf8 { .. } | HirType::Utf8Chars { .. } => {
             slice.fill(b' ');
             true
         }
@@ -338,10 +339,10 @@ fn format_float_literal_for_display(raw: &str, fmt: HirProgramFormatting) -> Vec
         }
     }
     while out.contains(&fmt.decimal_char) && out.last() == Some(&b'0') {
-        let _ = out.pop();
+        let _ignored = out.pop();
     }
     if out.last() == Some(&fmt.decimal_char) {
-        let _ = out.pop();
+        let _ignored = out.pop();
     }
     out
 }
@@ -375,12 +376,12 @@ pub fn const_to_decimal_ascii_m17(
         HirConstValue::Float(sym) => {
             let raw = interner.resolve_original(*sym).unwrap_or("0");
             let norm = raw.trim().replace(',', ".");
-            let _ =
-                norm.parse::<f64>()
-                    .map_err(|_| coblang_common::CoblangError::DecimalDomain {
-                        operation: "const_to_decimal_ascii_m17",
-                        message: format!("invalid floating-point literal `{raw}`"),
-                    })?;
+            let _ignored = norm.parse::<f64>().map_err(|_err| {
+                coblang_common::CoblangError::DecimalDomain {
+                    operation: coblang_common::DecimalOpKind::ConstantFold,
+                    message: format!("invalid floating-point literal `{raw}`"),
+                }
+            })?;
             Ok(norm)
         }
         HirConstValue::Bytes(b) => {
@@ -447,10 +448,10 @@ pub(crate) fn emit_m17_const_move_args<'ctx, 'b, 'e: 'b>(
     Value<'ctx, 'b>,
     Value<'ctx, 'b>,
 )> {
-    let (empty_ptr, zero_i64) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
-    let (p, l) = emit_const_slice(bytes, block, prog_ctx, state, loc)?;
+    let (empty_ptr, zero_i64) = emit_const_slice(&[], block, prog_ctx, state, loc);
+    let (p, l) = emit_const_slice(bytes, block, prog_ctx, state, loc);
     let k = emit_i32(kind.to_abi_code(), block, prog_ctx, state, loc);
-    Ok((k, p, l, empty_ptr, zero_i64))
+    finish_ok((k, p, l, empty_ptr, zero_i64), state)
 }
 
 /// Computes the character-unit capacity SSA `i64` for `CheckRefMod` (`byte_len / 2` for `NATIONAL`).
@@ -468,7 +469,7 @@ pub(crate) fn compute_refmod_max_units<'ctx, 'b, 'e: 'b>(
     base_byte_len: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &mut ModuleLowerState<'_, 'ctx>,
+    state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Value<'ctx, 'b> {
     if matches!(
@@ -481,6 +482,8 @@ pub(crate) fn compute_refmod_max_units<'ctx, 'b, 'e: 'b>(
             arith::divui(base_byte_len, two, loc),
             prog_ctx.fallback_val,
         )
+    } else if let HirType::Utf8Chars { max_chars, .. } = base_ty {
+        emit_i64(i64::from(*max_chars), block, prog_ctx, state, loc)
     } else {
         base_byte_len
     }
@@ -576,7 +579,7 @@ pub(crate) fn lower_utf16_refmod_llvm<'ctx, 'b>(
     );
     let max_rem = append_block_res0(block, arith::select(rem_neg, z64, rem, loc), z64);
 
-    let final_len = if let Some(req_chars) = opt_char_len {
+    let final_len = opt_char_len.map_or(max_rem, |req_chars| {
         let req_bytes = append_block_res0(block, arith::muli(req_chars, two_64, loc), z64);
         let len_neg = append_block_res0(
             block,
@@ -595,9 +598,7 @@ pub(crate) fn lower_utf16_refmod_llvm<'ctx, 'b>(
             arith::select(len_over, max_rem, non_neg_len, loc),
             z64,
         )
-    } else {
-        max_rem
-    };
+    });
     (sliced_ptr, final_len)
 }
 
@@ -610,7 +611,7 @@ mod tests {
     use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
     use coblang_hir::{
         HirAlphabetTable, HirConstValue, HirDecimalSign, HirDisplayStyle, HirFigurative,
-        HirInternalCharset, HirProgram, HirProgramFormatting, HirSignConvention,
+        HirInternalCharset, HirProgram, HirProgramFormatting,
     };
     use coblang_pp::{
         DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
@@ -626,7 +627,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Builds a minimal [`HirProgram`] list via front-end lowering with `formatting` and optional custom alphabet.
@@ -686,12 +687,8 @@ mod tests {
     #[test]
     fn collated_figurative_single_byte_branches() {
         let fmt_iso = HirProgramFormatting {
-            decimal_char: b'.',
-            currency_symbol: '$',
-            sign_convention: HirSignConvention::AsciiGnu,
             display_style: HirDisplayStyle::IsoPicWidth,
-            internal_charset: HirInternalCharset::Ascii,
-            default_byte: None,
+            ..HirProgramFormatting::default()
         };
         for prog_native in make_progs(fmt_iso, false).iter().take(1) {
             must(
@@ -722,7 +719,7 @@ mod tests {
                 figurative_single_byte_for_program_m17(&HirFigurative::Space, prog_coll, false)
                     == Some(b' '),
             );
-            let _ =
+            let _ignored =
                 figurative_single_byte_for_program_m17(&HirFigurative::LowValue, prog_coll, true);
             must(
                 figurative_single_byte_for_program_m17(
@@ -739,12 +736,8 @@ mod tests {
     #[test]
     fn literal_display_bytes_decimal_and_float_branches() {
         let fmt_iso = HirProgramFormatting {
-            decimal_char: b'.',
-            currency_symbol: '$',
-            sign_convention: HirSignConvention::AsciiGnu,
             display_style: HirDisplayStyle::IsoPicWidth,
-            internal_charset: HirInternalCharset::Ascii,
-            default_byte: None,
+            ..HirProgramFormatting::default()
         };
         let fmt_gnu_comma = HirProgramFormatting {
             decimal_char: b',',
@@ -765,8 +758,8 @@ mod tests {
                 scale: sc1,
                 sign,
             };
-            let _ = const_to_display_bytes_m17(&dv, fmt_iso, &interner);
-            let _ = const_to_display_bytes_m17(&dv, fmt_gnu_comma, &interner);
+            let _ignored = const_to_display_bytes_m17(&dv, fmt_iso, &interner);
+            let _ignored = const_to_display_bytes_m17(&dv, fmt_gnu_comma, &interner);
         }
 
         for raw_f in [
@@ -775,8 +768,8 @@ mod tests {
         ] {
             let sym = interner.intern(raw_f).unwrap_or(SymbolId::new(0));
             let fv = HirConstValue::Float(sym);
-            let _ = const_to_display_bytes_m17(&fv, fmt_iso, &interner);
-            let _ = const_to_display_bytes_m17(&fv, fmt_gnu_comma, &interner);
+            let _ignored = const_to_display_bytes_m17(&fv, fmt_iso, &interner);
+            let _ignored = const_to_display_bytes_m17(&fv, fmt_gnu_comma, &interner);
         }
 
         let fmt_eb = HirProgramFormatting {
@@ -790,7 +783,7 @@ mod tests {
             coblang_common::ByteLength::ZERO,
             coblang_common::ExpansionId::ROOT,
         );
-        let _ = super::const_to_decimal_ascii_m17(
+        let _ignored = super::const_to_decimal_ascii_m17(
             &HirConstValue::Bytes(vec![0xF1]),
             fmt_eb,
             sp,

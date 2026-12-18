@@ -229,7 +229,7 @@ impl CompiledXmlSchema {
         if trimmed.is_empty() {
             return Err(CoblangError::XmlSchemaValidation {
                 schema_label: String::from(schema_label),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 reason: String::from("empty XML schema or DTD specification"),
             });
         }
@@ -347,6 +347,10 @@ impl XmlSchemaValidator {
     /// # Arguments
     ///
     /// * `raw_name` - Element `XML-TEXT` name.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
     fn on_start_element(&mut self, raw_name: &str) -> std::result::Result<(), XmlCode> {
         self.finalize_top_attributes()?;
         let local = String::from(strip_xml_prefix(raw_name.trim()));
@@ -383,6 +387,10 @@ impl XmlSchemaValidator {
     /// * `schema` - Active [`CompiledXmlSchema`].
     /// * `parent_frame` - Mutable frame of the enclosing parent element.
     /// * `child_name` - Local name of the newly opened child element.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
     fn record_child_on_parent(
         schema: &CompiledXmlSchema,
         parent_frame: &mut OpenElementFrame,
@@ -475,6 +483,10 @@ impl XmlSchemaValidator {
     /// # Arguments
     ///
     /// * `raw_attr` - Attribute `XML-TEXT` name.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
     fn on_attribute_name(&mut self, raw_attr: &str) -> std::result::Result<(), XmlCode> {
         let local = String::from(strip_xml_prefix(raw_attr.trim()));
         let Some(top) = self.stack.last_mut() else {
@@ -499,6 +511,10 @@ impl XmlSchemaValidator {
     /// # Arguments
     ///
     /// * `val` - Decoded attribute value text.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
     fn on_attribute_value(&mut self, val: &str) -> std::result::Result<(), XmlCode> {
         let Some(top) = self.stack.last_mut() else {
             return Ok(());
@@ -516,6 +532,10 @@ impl XmlSchemaValidator {
     }
 
     /// Ensures all `XmlAttributeUse::Required` attributes appeared on the top element's start tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
     fn finalize_top_attributes(&mut self) -> std::result::Result<(), XmlCode> {
         let Some(top) = self.stack.last_mut() else {
             return Ok(());
@@ -537,6 +557,10 @@ impl XmlSchemaValidator {
     }
 
     /// Finalizes `END-OF-ELEMENT`: verifies required attributes, child `minOccurs`, and simple-content facets.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
     fn on_end_element(&mut self) -> std::result::Result<(), XmlCode> {
         self.finalize_top_attributes()?;
         let Some(frame) = self.stack.pop() else {
@@ -571,27 +595,24 @@ impl XmlSchemaValidator {
     }
 }
 
-/// Runs streaming `XML PARSE ... VALIDATING` over `xml_doc` against `schema`, delivering events to `handler`.
+/// Non-generic core implementation of [`xml_parse_validating`] operating on a dynamic callback.
 ///
 /// # Arguments
 ///
 /// * `xml_doc` - Decoded `UTF-8` XML document text.
 /// * `options` - [`XmlParseOptions`] (`XmlNamespaceMode`).
 /// * `schema` - Compiled [`CompiledXmlSchema`] (`XSD` or `DTD`).
-/// * `handler` - Callback invoked for each event (`PROCESSING PROCEDURE`).
+/// * `handler` - Dynamic callback invoked for each event (`PROCESSING PROCEDURE`).
 ///
 /// # Errors
 ///
 /// Propagates callback [`CoblangError`]s.
-pub fn xml_parse_validating<F>(
+fn xml_parse_validating_dyn(
     xml_doc: &str,
     options: &XmlParseOptions,
     schema: CompiledXmlSchema,
-    mut handler: F,
-) -> Result<XmlParseOutcome>
-where
-    F: FnMut(&mut XmlRegisters) -> Result<()>,
-{
+    handler: &mut dyn FnMut(&mut XmlRegisters) -> Result<()>,
+) -> Result<XmlParseOutcome> {
     let mut session = XmlParseSession::new(xml_doc, options.clone());
     let mut validator = XmlSchemaValidator::new(schema);
     let mut code = XmlCode::ZERO;
@@ -618,6 +639,30 @@ where
         code = reg.xml_code;
     }
     Ok(session.into_outcome())
+}
+
+/// Runs streaming `XML PARSE ... VALIDATING` over `xml_doc` against `schema`, delivering events to `handler`.
+///
+/// # Arguments
+///
+/// * `xml_doc` - Decoded `UTF-8` XML document text.
+/// * `options` - [`XmlParseOptions`] (`XmlNamespaceMode`).
+/// * `schema` - Compiled [`CompiledXmlSchema`] (`XSD` or `DTD`).
+/// * `handler` - Callback invoked for each event (`PROCESSING PROCEDURE`).
+///
+/// # Errors
+///
+/// Propagates callback [`CoblangError`]s.
+pub fn xml_parse_validating<F>(
+    xml_doc: &str,
+    options: &XmlParseOptions,
+    schema: CompiledXmlSchema,
+    mut handler: F,
+) -> Result<XmlParseOutcome>
+where
+    F: FnMut(&mut XmlRegisters) -> Result<()>,
+{
+    xml_parse_validating_dyn(xml_doc, options, schema, &mut handler)
 }
 
 /// Pending `<xs:element ...>` entry on [`XsdCompilerState`]'s open-declaration stack.
@@ -882,7 +927,7 @@ impl XsdCompilerState {
                         self.deferred_elem_types
                             .insert(pe.rule.name.clone(), String::from(strip_xml_prefix(&tref)));
                     } else {
-                        let _ = self.deferred_elem_types.remove(&pe.rule.name);
+                        let _ignored = self.deferred_elem_types.remove(&pe.rule.name);
                     }
                     self.elements.insert(pe.rule.name.clone(), pe.rule);
                 }
@@ -926,7 +971,7 @@ fn compile_xsd_schema(xsd: &str, schema_label: &str) -> Result<CompiledXmlSchema
             XmlEventKind::Exception => {
                 return Err(CoblangError::XmlSchemaValidation {
                     schema_label: String::from(schema_label),
-                    line: 1,
+                    line: coblang_common::LineNumber::ONE,
                     reason: format!("malformed XSD XML markup (code {})", ev.xml_code.raw()),
                 });
             }
@@ -955,7 +1000,7 @@ fn compile_xsd_schema(xsd: &str, schema_label: &str) -> Result<CompiledXmlSchema
     if !st.saw_schema_root {
         return Err(CoblangError::XmlSchemaValidation {
             schema_label: String::from(schema_label),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             reason: String::from("missing <xs:schema> root element"),
         });
     }
@@ -1011,7 +1056,7 @@ fn compile_dtd_schema(dtd: &str, schema_label: &str) -> Result<CompiledXmlSchema
         let Some(end_gt) = after.find('>') else {
             return Err(CoblangError::XmlSchemaValidation {
                 schema_label: String::from(schema_label),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 reason: String::from("unterminated DTD declaration missing `>`"),
             });
         };
@@ -1027,7 +1072,7 @@ fn compile_dtd_schema(dtd: &str, schema_label: &str) -> Result<CompiledXmlSchema
     if elements.is_empty() && expected_root.is_none() {
         return Err(CoblangError::XmlSchemaValidation {
             schema_label: String::from(schema_label),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             reason: String::from("DTD contains no <!ELEMENT> or <!DOCTYPE> declarations"),
         });
     }
@@ -1076,15 +1121,12 @@ fn parse_dtd_element_decl(body: &str, elements: &mut BTreeMap<String, XmlElement
             if tok.is_empty() || tok == "#PCDATA" {
                 continue;
             }
-            let (cname, min_o, max_o) = if let Some(stem) = tok.strip_suffix('?') {
-                (stem.trim(), 0, Some(1))
-            } else if let Some(stem) = tok.strip_suffix('*') {
-                (stem.trim(), 0, None)
-            } else if let Some(stem) = tok.strip_suffix('+') {
-                (stem.trim(), 1, None)
-            } else {
-                (tok, 1, Some(1))
-            };
+            let (cname, min_o, max_o) = tok
+                .strip_suffix('?')
+                .map(|stem| (stem.trim(), 0, Some(1)))
+                .or_else(|| tok.strip_suffix('*').map(|stem| (stem.trim(), 0, None)))
+                .or_else(|| tok.strip_suffix('+').map(|stem| (stem.trim(), 1, None)))
+                .unwrap_or((tok, 1, Some(1)));
             rule.children.push(XmlChildParticle {
                 name: String::from(cname),
                 min_occurs: min_o,

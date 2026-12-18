@@ -243,6 +243,10 @@ pub enum InspectRegSlot {
 /// * `arena` - Reusable byte arena receiving normalized bytes.
 /// * `raw` - Raw operand bytes.
 /// * `spec_opt` - Optional serialized [`crate::desc_codec::RuntimeFieldSpec`].
+///
+/// # Errors
+///
+/// Returns `Err(usize))` when validation, decoding, or execution fails.
 fn append_normalized_to_arena(
     arena: &mut Vec<u8>,
     raw: &[u8],
@@ -766,6 +770,10 @@ impl M10StringInspectStaging {
     /// * `into_buf` - Mutable target storage slice.
     /// * `into_spec_bytes` - Serialized [`crate::desc_codec::RuntimeFieldSpec`] of `into_buf`.
     /// * `delim_buf_opt` - Optional `DELIMITER IN` storage buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `decode_field_spec` or a downstream fallible operation fails.
     fn unstring_step_into_general(
         &mut self,
         into_buf: &mut [u8],
@@ -837,7 +845,7 @@ impl M10StringInspectStaging {
             &mut stack_buf,
             &mut heap_fb,
         );
-        let _ = execute_unstring(
+        let _ignored = execute_unstring(
             self.unstring_src.as_slice(),
             delims,
             &mut slots,
@@ -890,7 +898,7 @@ impl M10StringInspectStaging {
     /// # Arguments
     ///
     /// * `direction` - Desired [`InspectDirection`].
-    pub fn inspect_set_direction(&mut self, direction: InspectDirection) {
+    pub const fn inspect_set_direction(&mut self, direction: InspectDirection) {
         self.insp_direction = direction;
     }
 
@@ -1116,7 +1124,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Verifies `FigurativeAll` decoding, `inspect_set_direction`, and `UTF-8` `INSPECT` tally/replace/convert.

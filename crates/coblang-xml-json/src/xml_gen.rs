@@ -223,6 +223,10 @@ pub fn xml_generate_into_buffer(
 ///
 /// # Arguments
 /// * `options` - `XML GENERATE` options to validate.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn validate_namespace(options: &XmlGenerateOptions) -> Result<ResolvedNamespace<'_>> {
     let uri = options
         .namespace_uri
@@ -260,6 +264,10 @@ fn validate_namespace(options: &XmlGenerateOptions) -> Result<ResolvedNamespace<
 /// * `options` - Active `XML GENERATE` options.
 /// * `ns` - Validated namespace configuration.
 /// * `depth` - Root vs nested placement.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `resolve_xml_tag_name`, `format_xml_scalar` or a downstream fallible operation fails.
 fn render_node(
     node: &DataNode,
     options: &XmlGenerateOptions,
@@ -267,10 +275,10 @@ fn render_node(
     depth: NodeDepth,
 ) -> Result<Option<String>> {
     let local_name = resolve_xml_tag_name(node, options)?;
-    let qtag = match ns.prefix {
-        Some(pfx) => format!("{pfx}:{local_name}"),
-        None => local_name.to_owned(),
-    };
+    let qtag = ns.prefix.map_or_else(
+        || local_name.to_owned(),
+        |pfx| format!("{pfx}:{local_name}"),
+    );
 
     match &node.kind {
         DataNodeKind::Elementary { category, value } => {
@@ -327,6 +335,10 @@ fn render_node(
 /// * `options` - Active `XML GENERATE` options.
 /// * `ns` - Validated namespace configuration.
 /// * `depth` - Root vs nested placement.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `effective_placement`, `resolve_xml_tag_name` or a downstream fallible operation fails.
 fn render_group_node(
     node: &DataNode,
     children: &[DataNode],
@@ -409,6 +421,10 @@ fn render_group_node(
 /// # Arguments
 /// * `child` - Subordinate [`DataNode`] to classify.
 /// * `mode` - Statement-level [`XmlAttributeMode`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn effective_placement(child: &DataNode, mode: XmlAttributeMode) -> Result<XmlNodePlacement> {
     match (&child.kind, child.xml_placement) {
         (DataNodeKind::Elementary { .. }, XmlNodePlacement::Default) => match mode {
@@ -435,6 +451,10 @@ fn effective_placement(child: &DataNode, mode: XmlAttributeMode) -> Result<XmlNo
 /// # Arguments
 /// * `node` - Source [`DataNode`] whose identifier is being resolved.
 /// * `options` - Active `XML GENERATE` options containing `NAME OF` mappings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn resolve_xml_tag_name<'a>(
     node: &'a DataNode,
     options: &'a XmlGenerateOptions,
@@ -460,9 +480,15 @@ fn resolve_xml_tag_name<'a>(
 /// # Arguments
 /// * `category` - COBOL [`ValueCategory`] of the scalar item.
 /// * `raw` - Raw value string.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `normalize_cobol_number` or a downstream fallible operation fails.
 fn format_xml_scalar(category: ValueCategory, raw: &str) -> Result<String> {
     let formatted = match category {
-        ValueCategory::Numeric => normalize_cobol_number("XML", raw)?,
+        ValueCategory::Numeric => {
+            normalize_cobol_number(coblang_common::MarkupFormatKind::Xml, raw)?
+        }
         ValueCategory::Alphanumeric | ValueCategory::National => {
             trim_trailing_spaces(raw).to_owned()
         }
@@ -554,7 +580,7 @@ pub fn is_valid_xml_ncname(name: &str) -> bool {
 /// * `msg` - Diagnostic explanation.
 fn xml_err(msg: &str) -> CoblangError {
     CoblangError::XmlJsonProcess {
-        kind: "XML",
+        kind: coblang_common::MarkupFormatKind::Xml,
         offset: 0,
         message: msg.to_owned(),
     }

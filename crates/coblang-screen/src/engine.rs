@@ -56,7 +56,7 @@ pub struct MapFieldStorage {
 impl MapFieldStorage {
     /// Creates an empty [`MapFieldStorage`].
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             items: BTreeMap::new(),
         }
@@ -216,7 +216,7 @@ impl ScreenEngine {
     }
 
     /// Clears any recorded [`ScreenExceptionKind`].
-    pub fn clear_last_exception(&mut self) {
+    pub const fn clear_last_exception(&mut self) {
         self.last_exception = None;
     }
 
@@ -225,7 +225,7 @@ impl ScreenEngine {
     /// # Arguments
     ///
     /// * `pos` - Optional 1-based [`CursorPosition`] (`None` uses the first editable field).
-    pub fn set_requested_accept_cursor(&mut self, pos: Option<CursorPosition>) {
+    pub const fn set_requested_accept_cursor(&mut self, pos: Option<CursorPosition>) {
         self.requested_accept_cursor = pos;
     }
 
@@ -309,7 +309,8 @@ impl ScreenEngine {
                 }
                 ResolvedScreenStep::Field(field) => {
                     let rendered = format_field_for_screen_display(field, storage)?;
-                    let _ = backend.write_span(field.pos, &rendered, field.attrs.cell_style())?;
+                    let _ignored =
+                        backend.write_span(field.pos, &rendered, field.attrs.cell_style())?;
                 }
             }
         }
@@ -455,6 +456,10 @@ struct AcceptLoopExit {
 /// * `layout` - Compiled [`ScreenLayout`].
 /// * `storage` - Backing COBOL [`FieldStorage`].
 /// * `backend` - Target [`TerminalBackend`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `execute_directive_step`, `load_initial_edit_chars` or a downstream fallible operation fails.
 fn prepare_accept_editors<'a>(
     layout: &'a ScreenLayout,
     storage: &dyn FieldStorage,
@@ -485,7 +490,8 @@ fn prepare_accept_editors<'a>(
                     editors.push(ed);
                 } else {
                     let rendered = format_field_for_screen_display(field, storage)?;
-                    let _ = backend.write_span(field.pos, &rendered, field.attrs.cell_style())?;
+                    let _ignored =
+                        backend.write_span(field.pos, &rendered, field.attrs.cell_style())?;
                 }
             }
         }
@@ -503,6 +509,10 @@ fn prepare_accept_editors<'a>(
 /// * `storage` - Mutable COBOL [`FieldStorage`].
 /// * `backend` - Target [`TerminalBackend`].
 /// * `exceptions` - Mutable `EC-SCREEN-*` accumulator.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `apply_erasure_key`, `commit_all_editors` or a downstream fallible operation fails.
 fn dispatch_accept_key(
     key: KeyEvent,
     editors: &mut [ActiveFieldEditor<'_>],
@@ -641,6 +651,10 @@ fn apply_motion_key(
 /// * `editors` - Mutable editable field buffers.
 /// * `focus` - Mutable [`AcceptFocusState`].
 /// * `backend` - Target [`TerminalBackend`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `render_editor_cells` or a downstream fallible operation fails.
 fn apply_erasure_key(
     key: KeyEvent,
     editors: &mut [ActiveFieldEditor<'_>],
@@ -685,6 +699,10 @@ fn apply_erasure_key(
 /// * `storage` - Mutable COBOL [`FieldStorage`].
 /// * `backend` - Target [`TerminalBackend`].
 /// * `exceptions` - Mutable `EC-SCREEN-*` accumulator.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `apply_char_input`, `ring_bell` or a downstream fallible operation fails.
 fn handle_printable_char(
     ch: char,
     editors: &mut [ActiveFieldEditor<'_>],
@@ -738,6 +756,10 @@ fn handle_printable_char(
 /// * `storage` - Mutable COBOL [`FieldStorage`].
 /// * `backend` - Target [`TerminalBackend`].
 /// * `exceptions` - Mutable `EC-SCREEN-*` accumulator.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `ring_bell`, `commit_all_editors` or a downstream fallible operation fails.
 fn try_validate_and_finish(
     exit_key: KeyEvent,
     editors: &[ActiveFieldEditor<'_>],
@@ -807,6 +829,10 @@ const fn extract_editable_binding(
 /// * `style` - Fill [`CellStyle`].
 /// * `mode` - [`DirectiveMode`] (`HonorAll` vs `IgnoreBlankAndErase`).
 /// * `backend` - Target [`TerminalBackend`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `clear_screen`, `clear_line` or a downstream fallible operation fails.
 fn execute_directive_step(
     pos: CursorPosition,
     flags: ScreenAttrFlags,
@@ -981,7 +1007,7 @@ fn format_literal_cells(
                 let pat_len = clean_chars.len();
                 let mut tiled = Vec::with_capacity(width);
                 for ch in clean_chars.iter().copied().cycle().take(width) {
-                    let _ = pat_len;
+                    _ = pat_len;
                     tiled.push(ch);
                 }
                 tiled
@@ -999,6 +1025,10 @@ fn format_literal_cells(
 /// * `pic` - [`ScreenFieldPic`] descriptor.
 /// * `attrs` - [`ScreenAttributeSet`].
 /// * `width` - Visible screen cell count.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `format_numeric` or a downstream fallible operation fails.
 fn format_bound_bytes_for_screen(
     raw_bytes: &[u8],
     pic: &ScreenFieldPic,
@@ -1007,13 +1037,14 @@ fn format_bound_bytes_for_screen(
 ) -> Result<String> {
     let raw_formatted = if let Some(prog) = pic.edit_program() {
         match prog.kind() {
-            PictureProgramKind::NumericEdited(_) => {
+            PictureProgramKind::NumericEdited(meta) => {
                 let dec = decode_numeric_field(raw_bytes, pic.move_desc())?;
-                prog.format_numeric(
+                prog.format_numeric_with_meta(
                     &dec,
+                    meta,
                     RoundingMode::Truncation,
                     HighOrderPolicy::ModuloTruncate,
-                )?
+                )
                 .0
             }
             PictureProgramKind::AlphanumericEdited
@@ -1056,6 +1087,10 @@ fn format_bound_bytes_for_screen(
 ///
 /// * `field` - Editable [`ResolvedScreenField`].
 /// * `storage` - Backing COBOL [`FieldStorage`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_field`, `format_bound_bytes_for_screen` or a downstream fallible operation fails.
 fn load_initial_edit_chars(
     field: &ResolvedScreenField,
     storage: &dyn FieldStorage,
@@ -1094,6 +1129,10 @@ fn load_initial_edit_chars(
 ///
 /// * `editor` - Active editable field state.
 /// * `backend` - Target [`TerminalBackend`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn render_editor_cells(
     editor: &ActiveFieldEditor<'_>,
     backend: &mut dyn TerminalBackend,
@@ -1111,7 +1150,8 @@ fn render_editor_cells(
         };
         rendered.push(out_ch);
     }
-    let _ = backend.write_span(editor.field.pos, &rendered, editor.field.attrs.cell_style())?;
+    let _ignored =
+        backend.write_span(editor.field.pos, &rendered, editor.field.attrs.cell_style())?;
     Ok(())
 }
 
@@ -1250,18 +1290,11 @@ fn editor_word_right(
 /// * `chars` - Mutable field character buffer.
 /// * `offset` - Index of character to delete.
 fn delete_char_at(chars: &mut [char], offset: usize) {
-    let tail: Vec<char> = chars
-        .iter()
-        .skip(offset.saturating_add(1))
-        .copied()
-        .collect();
-    for (slot, next_ch) in chars
-        .iter_mut()
-        .skip(offset)
-        .zip(tail.into_iter().chain(core::iter::once(' ')))
-    {
-        *slot = next_ch;
-    }
+    let tail = chars.get_mut(offset..).unwrap_or(&mut []);
+    tail.rotate_left(usize::from(!tail.is_empty()));
+    let _ignored: Option<char> = tail
+        .last_mut()
+        .map(|last_slot| core::mem::replace(last_slot, ' '));
 }
 
 /// Inserts or overwrites `ch` at `char_offset` inside `editors[field_idx]` and redraws the field.
@@ -1274,6 +1307,10 @@ fn delete_char_at(chars: &mut [char], offset: usize) {
 /// * `ch` - Printable character typed.
 /// * `insert_mode` - [`EditInsertMode::Overwrite`] vs [`EditInsertMode::Insert`].
 /// * `backend` - Target [`TerminalBackend`].
+///
+/// # Errors
+///
+/// Returns `Err(usize))` when validation, decoding, or execution fails.
 fn apply_char_input(
     editors: &mut [ActiveFieldEditor<'_>],
     field_idx: usize,
@@ -1362,6 +1399,10 @@ fn validate_editor_buffer(ed: &ActiveFieldEditor<'_>) -> bool {
 /// * `editors` - Slice of active field editors.
 /// * `storage` - Mutable COBOL [`FieldStorage`].
 /// * `exceptions` - Mutable `EC-SCREEN-*` accumulator.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `commit_single_editor` or a downstream fallible operation fails.
 fn commit_all_editors(
     editors: &[ActiveFieldEditor<'_>],
     storage: &mut dyn FieldStorage,
@@ -1380,6 +1421,10 @@ fn commit_all_editors(
 /// * `ed` - Active editable field buffer.
 /// * `storage` - Mutable COBOL [`FieldStorage`].
 /// * `exceptions` - Mutable `EC-SCREEN-*` accumulator.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `write_field_mut` or a downstream fallible operation fails.
 fn commit_single_editor(
     ed: &ActiveFieldEditor<'_>,
     storage: &mut dyn FieldStorage,

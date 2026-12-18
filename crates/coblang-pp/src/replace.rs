@@ -74,7 +74,10 @@ pub fn check_replace_era_conformance(
     dialect_cfg: &coblang_diag::DialectConfig,
     sink: &mut DiagnosticSink,
 ) {
-    if dialect_cfg.feature_rules.get("replace-statement").copied()
+    if dialect_cfg
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::ReplaceStatement)
+        .copied()
         != Some(coblang_diag::FeatureDisposition::Unconformable)
     {
         return;
@@ -272,7 +275,7 @@ fn handle_replace_directive(
             .get(1)
             .is_some_and(|t| t.text.eq_ignore_ascii_case("OFF"))
     {
-        let _ = rule_stack.pop();
+        let _ignored = rule_stack.pop();
         return Ok(end_idx + 1);
     }
 

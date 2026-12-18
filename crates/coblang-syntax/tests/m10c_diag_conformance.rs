@@ -70,6 +70,10 @@ fn has_diag(sink: &DiagnosticSink, severity: DiagnosticSeverity, needle: &str) -
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn missing_headers_empty_files_and_duplicate_ident_division() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -152,6 +156,10 @@ fn missing_headers_empty_files_and_duplicate_ident_division() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn missing_data_fd_and_duplicate_ident_division() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -216,6 +224,10 @@ END PROGRAM OUTER-P.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn optional_periods_terminators_next_sentence_and_empty_when() -> Result<()> {
     let mut pol = WarningPolicy::new();
@@ -303,6 +315,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn next_sentence_and_empty_when_disposition_variants() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -329,7 +345,7 @@ PROCEDURE DIVISION.
         .bounds_checks
         .apply_ec_cli_flag(BoundCheckToggle::EnabledFatal, "bound");
     dbg_cfg.feature_rules.insert(
-        String::from("missing-statement"),
+        coblang_diag::FeatureRuleKey::MissingStatement,
         FeatureDisposition::Warning,
     );
     let (_, s_dbg) = run_parse_with(
@@ -362,10 +378,10 @@ PROCEDURE DIVISION.
     ] {
         let mut cfg = gnu.clone();
         cfg.feature_rules
-            .insert(String::from("next-sentence-phrase"), disp);
+            .insert(coblang_diag::FeatureRuleKey::NextSentencePhrase, disp);
         cfg.feature_rules
-            .insert(String::from("missing-statement"), disp);
-        let _ = run_parse_with(
+            .insert(coblang_diag::FeatureRuleKey::MissingStatement, disp);
+        let _ignored = run_parse_with(
             next_and_when,
             SourceFormat::Free,
             &cfg,
@@ -380,6 +396,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn parentheses_warnings_and_invalid_conditional_expressions() -> Result<()> {
     let mut pol = WarningPolicy::new();
@@ -466,7 +486,8 @@ PROCEDURE DIVISION.
 
     let iso23 = DialectConfig::for_dialect(Dialect::Cobol2023);
     let (_, s_iso) = run_parse_with(
-        r#"PROGRAM-ID. B23.
+        r#"IDENTIFICATION DIVISION.
+PROGRAM-ID. B23.
 PROCEDURE DIVISION.
 IF B"1" CONTINUE END-IF.
 "#,
@@ -483,12 +504,18 @@ IF B"1" CONTINUE END-IF.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn inspect_examine_string_unstring_perform_and_conventions() -> Result<()> {
     let mut gnu = DialectConfig::for_dialect(Dialect::Gnu);
     gnu.explicit_reserved_words.insert(String::from("EXAMINE"));
-    gnu.feature_rules
-        .insert(String::from("section-exit-check"), FeatureDisposition::Ok);
+    gnu.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        FeatureDisposition::Ok,
+    );
     let mut pol = WarningPolicy::new();
     pol.apply_cli_flag("-Wall")?;
 
@@ -587,6 +614,10 @@ S2 SECTION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_convention_dialect_and_override_warnings(
     cob85: &DialectConfig,
     gnu: &DialectConfig,
@@ -640,6 +671,10 @@ PROCEDURE DIVISION CHAINING P1 WITH C LINKAGE.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobol_words_mf_set_and_cli_reserved_word_directives() -> Result<()> {
     let mut gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -741,6 +776,10 @@ WORKING-STORAGE SECTION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn minimal_program_id_unnamed_sections_and_context_aliases() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -796,7 +835,7 @@ fn minimal_program_id_unnamed_sections_and_context_aliases() -> Result<()> {
         WarningPolicy::new(),
     )?;
     assert!(!s_p2_def.has_errors());
-    let mut rel_def = def_cfg.clone();
+    let mut rel_def = def_cfg;
     rel_def.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let (_, s_p2_rel) = run_parse_with(
         "PROGRAM-ID. prog",
@@ -817,6 +856,10 @@ fn minimal_program_id_unnamed_sections_and_context_aliases() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn bare_program_id_missing_name_diagnostics() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -886,6 +929,10 @@ fn bare_program_id_missing_name_diagnostics() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobol85_unnamed_sections_and_context_aliases() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -961,6 +1008,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn continuation_overrun_ast_spans_and_directive_recovery_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1012,19 +1063,19 @@ PROCEDURE DIVISION.
     if let Some(coblang_syntax::ast::CompilationUnit::Program(p)) = grp_spans.units.first() {
         for s in &p.procedure.initial_sentences {
             for st in &s.statements {
-                let _ = st.span();
+                let _ignored = st.span();
             }
         }
         for rd in &p.data.report_section {
             for g in &rd.groups {
                 for lc in &g.line_clauses {
-                    let _ = lc.span();
+                    let _ignored = lc.span();
                 }
             }
         }
         for se in &p.data.screen_section {
             for cl in &se.clauses {
-                let _ = cl.span();
+                let _ignored = cl.span();
             }
         }
     }
@@ -1036,6 +1087,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn free_directives_and_missing_stmt_dispositions() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1056,7 +1111,8 @@ fn free_directives_and_missing_stmt_dispositions() -> Result<()> {
         ">>TURN EC-ALL CHECKING ON\nPROGRAM-ID. D5.\n",
         "$SET\n$\n$OTHER\n$SET ADDRSV '' 'K1'\n>>COBOL-WORDS-EXTRA\n>>COBOL-WORDS EQUATE 'A' BY 'B'\n>>COBOL-WORDS SUBSTITUTE 'NOTRES' BY 'X'\nPROGRAM-ID. D6.\n",
     ] {
-        let _ = run_parse_with(free_dir, SourceFormat::Free, &dir_cfg, WarningPolicy::new())?;
+        let _ignored =
+            run_parse_with(free_dir, SourceFormat::Free, &dir_cfg, WarningPolicy::new())?;
     }
     let mut rel_gnu = gnu.clone();
     rel_gnu.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
@@ -1082,9 +1138,9 @@ fn free_directives_and_missing_stmt_dispositions() -> Result<()> {
         if let Some(d) = disp {
             ms_cfg
                 .feature_rules
-                .insert(String::from("missing-statement"), d);
+                .insert(coblang_diag::FeatureRuleKey::MissingStatement, d);
         }
-        let _ = run_parse_with(
+        let _ignored = run_parse_with(
             r#"PROGRAM-ID. MSD.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -1133,9 +1189,9 @@ fn mod_unit_headers_implements_and_card_recovery_branches() -> Result<()> {
     ] {
         let mut pol = WarningPolicy::new();
         pol.apply_cli_flag("-Wall")?;
-        let _ = run_parse_with(mod_src, SourceFormat::Free, &gnu, pol.clone())?;
+        let _ignored = run_parse_with(mod_src, SourceFormat::Free, &gnu, pol.clone())?;
         let ibm = DialectConfig::for_dialect(Dialect::Ibm);
-        let _ = run_parse_with(mod_src, SourceFormat::Free, &ibm, pol)?;
+        let _ignored = run_parse_with(mod_src, SourceFormat::Free, &ibm, pol)?;
     }
 
     // Also test PROCESS / CBL cards via parse_tokens_with_limits (empty root_line_map branch).
@@ -1166,7 +1222,7 @@ fn mod_unit_headers_implements_and_card_recovery_branches() -> Result<()> {
     );
     let toks =
         coblang_syntax::lexer::lex_tokens(&unit.tokens, eof_span, &gnu, &mut interner, &mut sink)?;
-    let _ = coblang_syntax::parser::parse_tokens_with_limits(
+    let _ignored = coblang_syntax::parser::parse_tokens_with_limits(
         &toks,
         eof_span,
         &gnu,

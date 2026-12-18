@@ -113,6 +113,10 @@ fn open_test_tty_fd() -> c_int {
 }
 
 /// Creates a C-runtime `(read_fd, write_fd)` pipe pair across Unix and Windows UCRT.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn open_test_pipe_fds() -> (c_int, c_int) {
     #[cfg(unix)]
     #[expect(unsafe_code, reason = "Audited POSIX `pipe` call.")]
@@ -120,7 +124,7 @@ fn open_test_pipe_fds() -> (c_int, c_int) {
     unsafe {
         let mut fds = [0_i32; 2];
         assert_eq!(pipe(fds.as_mut_ptr()), 0);
-        (fds[0], fds[1])
+        fds.into()
     }
     #[cfg(windows)]
     {
@@ -151,13 +155,13 @@ fn write_test_fd(fd: c_int, bytes: &[u8]) {
     #[expect(unsafe_code, reason = "Audited POSIX `write` call.")]
     // SAFETY: `bytes` is a valid slice.
     unsafe {
-        let _ = write(fd, bytes.as_ptr().cast(), bytes.len());
+        let _ignored = write(fd, bytes.as_ptr().cast(), bytes.len());
     }
     #[cfg(windows)]
     #[expect(unsafe_code, reason = "Audited UCRT `_write` call.")]
     // SAFETY: `bytes` is a valid slice.
     unsafe {
-        let _ = _write(
+        let _ignored = _write(
             fd,
             bytes.as_ptr().cast(),
             core::ffi::c_uint::try_from(bytes.len()).unwrap_or(0),
@@ -176,13 +180,13 @@ fn close_test_fd(fd: c_int) {
         #[expect(unsafe_code, reason = "Audited POSIX `close` call.")]
         // SAFETY: Validated `fd >= 0`.
         unsafe {
-            let _ = close(fd);
+            let _ignored = close(fd);
         }
         #[cfg(windows)]
         #[expect(unsafe_code, reason = "Audited UCRT `_close` call.")]
         // SAFETY: Validated `fd >= 0`.
         unsafe {
-            let _ = _close(fd);
+            let _ignored = _close(fd);
         }
     }
 }
@@ -219,6 +223,10 @@ fn alpha_spec(len: u32) -> Vec<u8> {
 }
 
 /// Builds a signed zoned decimal `PIC S9(3)V9` [`RuntimeFieldSpec`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
 fn signed_num_spec() -> Result<Vec<u8>> {
     Ok(encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc {
@@ -262,6 +270,14 @@ fn run_omitted_with_bytes(seq: &[u8]) -> i32 {
 }
 
 /// Exercises all [`TerminalBackend`] methods on [`LiveAnsiBackend`] and [`fd_is_tty`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
     let mut cap = Vec::new();
@@ -296,7 +312,7 @@ fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
     b.erase_to_end_of_line(CursorPosition::HOME, low_style)?;
     b.erase_to_end_of_screen(CursorPosition::HOME, full_style)?;
     b.ring_bell()?;
-    let _ = b.write_span(CursorPosition::HOME, "A\x01B", full_style)?;
+    let _ignored = b.write_span(CursorPosition::HOME, "A\x01B", full_style)?;
     b.flush()?;
     assert_eq!(b.read_key()?, KeyEvent::Eof);
 
@@ -307,7 +323,7 @@ fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
     assert!(!fd_is_tty(-1));
     let pty_fd = open_test_tty_fd();
     if pty_fd >= 0 {
-        let _ = fd_is_tty(pty_fd);
+        let _ignored = fd_is_tty(pty_fd);
         close_test_fd(pty_fd);
     }
     Ok(())
@@ -409,7 +425,7 @@ fn m19_display_geometry_styles_and_exceptions() {
             b"00".as_ptr(),
             2,
         );
-        let _ = coblang_rt_screen_execute_display(
+        let _ignored = coblang_rt_screen_execute_display(
             ptr::null_mut(),
             0,
             crt4.as_mut_ptr(),
@@ -496,7 +512,7 @@ fn m19_display_edit_items_compact_at_and_exceptions() {
             ptr::null(),
             0,
         );
-        let _ = coblang_rt_screen_execute_display(
+        let _ignored = coblang_rt_screen_execute_display(
             ptr::null_mut(),
             0,
             crt4.as_mut_ptr(),
@@ -507,6 +523,10 @@ fn m19_display_edit_items_compact_at_and_exceptions() {
 }
 
 /// Exercises compact `AT` 4/6-digit coordinates and out-of-bounds `EC-SCREEN-*` status on `DISPLAY`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -610,6 +630,10 @@ fn m19_display_compact_at_and_exceptions() {
 
 /// Exercises `poll_stdin_byte`, `read_live_key_event`, `decode_live_escape`, and `decode_live_csi`
 /// over POSIX pipes and raw lookahead byte sequences.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -696,8 +720,8 @@ fn m19_live_stdin_pipe_and_vt100_escape_decoder() {
         );
     }
 
-    let _ = run_omitted_with_bytes(b"\x0dA");
-    let _ = run_omitted_with_bytes(b"");
+    let _ignored = run_omitted_with_bytes(b"\x0dA");
+    let _ignored = run_omitted_with_bytes(b"");
 }
 
 /// Exercises VT100 `SS3`, `Alt+key`, and `CSI` escape sequence decoding in `screen_abi`.
@@ -759,7 +783,7 @@ fn m19_vt100_escape_and_csi_sequences() {
         b"\x1b[1X",
         b"\x1b[?",
     ] {
-        let _ = run_omitted_with_bytes(seq);
+        let _ignored = run_omitted_with_bytes(seq);
     }
 }
 
@@ -889,7 +913,16 @@ fn stage_multi_field_form(f1: &mut [u8; 4], a4: &[u8], f2: &mut [u8; 4], n4: &[u
 }
 
 /// Exercises multi-field interactive editing (`Insert`, `Home`/`End`, `AltLeft`/`AltRight`, `Backspace`/`Delete`/`AltDelete`,
+///
 /// `Tab`/`BackTab`, `REQUIRED`, `FULL`, `AUTO`, `ZERO-FILL`, `PROMPT`, `SECURE`, numeric commits, and `CURSOR` registers).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -1047,6 +1080,14 @@ fn stage_three_focus_fields(d1: &mut [u8; 2], a2: &[u8], d2: &mut [u8; 4], n4: &
 }
 
 /// Exercises `ACCEPT` focus/termination paths (`initial_field_cursor`, `AUTO` advance, blank `REQUIRED`, duplicate `.`, `Function`/`Eof`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -1094,6 +1135,10 @@ fn m19_focus_termination_and_cbl_window_subroutines() -> Result<()> {
 }
 
 /// Exercises 4-digit `CURSOR` decoding and `CBL_GC_SET_SCR_SIZE` / `CBL_GET_CSR_POS` / `CBL_GC_WINDOW`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -1138,7 +1183,7 @@ fn m19_cbl_window_and_cursor_subroutines() {
                 a2.len(),
             );
             push_test_screen_keys([key]);
-            let _ = coblang_rt_screen_execute_accept(
+            let _ignored = coblang_rt_screen_execute_accept(
                 0,
                 0,
                 ptr::null_mut(),
@@ -1175,7 +1220,7 @@ fn m19_cbl_window_and_cursor_subroutines() {
         let mut list = [0_u8; 360];
         assert_eq!(CBL_GC_WINDOW(b"08".as_ptr(), list.as_mut_ptr()), 0);
         for m in [b"03", b"04", b"05", b"06", b"07", b"02", b"99", b"\xff\xff"] {
-            let _ = CBL_GC_WINDOW(m.as_ptr(), parms.as_mut_ptr());
+            let _ignored = CBL_GC_WINDOW(m.as_ptr(), parms.as_mut_ptr());
         }
         for m in [b"02", b"03", b"04", b"05", b"06", b"07"] {
             assert_eq!(CBL_GC_WINDOW(m.as_ptr(), parms.as_mut_ptr()), 1);
@@ -1184,6 +1229,10 @@ fn m19_cbl_window_and_cursor_subroutines() {
 }
 
 /// Covers all 8 COBOL color codes and `(stdout_fd, stdin_fd)` TTY branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(unsafe_code, reason = "Tests M19 C-ABI color/TTY branches.")]
 fn m19_color_codes_and_tty_fd_branches() {
@@ -1222,7 +1271,7 @@ fn m19_color_codes_and_tty_fd_branches() {
                     0,
                 );
             }
-            let _ = coblang_rt_screen_execute_display(
+            let _ignored = coblang_rt_screen_execute_display(
                 ptr::null_mut(),
                 0,
                 ptr::null_mut(),
@@ -1231,7 +1280,7 @@ fn m19_color_codes_and_tty_fd_branches() {
             );
             push_test_screen_keys([KeyEvent::Enter]);
             coblang_rt_screen_begin_stmt();
-            let _ = coblang_rt_screen_execute_accept(
+            let _ignored = coblang_rt_screen_execute_accept(
                 0,
                 0,
                 ptr::null_mut(),
@@ -1248,6 +1297,10 @@ fn m19_color_codes_and_tty_fd_branches() {
 }
 
 /// Covers zero-length slice pointers, `dst_len == 0` / empty `dst_spec` commits, trailing `-` numeric commit, and word jumps.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 #[expect(unsafe_code, reason = "Tests M19 C-ABI pointer and word-jump edges.")]
 fn m19_zero_len_pointer_and_word_jump_edges() -> Result<()> {
@@ -1339,7 +1392,7 @@ fn m19_zero_len_pointer_and_word_jump_edges() -> Result<()> {
             KeyEvent::Char('-'),
             KeyEvent::PageUp,
         ]);
-        let _ = coblang_rt_screen_execute_accept(
+        let _ignored = coblang_rt_screen_execute_accept(
             0,
             0,
             ptr::null_mut(),
@@ -1355,6 +1408,14 @@ fn m19_zero_len_pointer_and_word_jump_edges() -> Result<()> {
 }
 
 /// Covers `FULL` blank & numeric commits, `Home`/`Left`/`Right`/`Backspace`/`AltLeft`/`AltRight` boundaries, and blank `initial_field_cursor`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(unsafe_code, reason = "Tests M19 C-ABI `FULL` and boundary keys.")]
 fn m19_full_field_and_nav_boundary_edges() -> Result<()> {
@@ -1458,6 +1519,10 @@ fn m19_full_field_and_nav_boundary_edges() -> Result<()> {
 }
 
 /// Covers same-row out-of-bounds `CURSOR` (`"0102"` & `"0109"`), `cursor_reg_len == 2`, and `Escape`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -1559,6 +1624,16 @@ fn m19_same_row_cursor_bounds_and_escape() {
 }
 
 #[cfg(windows)]
+/// Simulated Win32 handle kind on [`MockScreenBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockHandleKind {
+    /// Non-pipe console or character device handle.
+    NonPipe,
+    /// Anonymous or named Win32 pipe handle.
+    Pipe,
+}
+
+#[cfg(windows)]
 /// Configurable mock [`coblang_rt::screen_abi::win32_test_support::Win32ScreenIoBackend`] for headless CI branch coverage.
 struct MockScreenBackend {
     /// Simulated stdout console mode.
@@ -1567,8 +1642,8 @@ struct MockScreenBackend {
     in_con: Option<u32>,
     /// Simulated `_get_osfhandle` return value.
     raw_h: isize,
-    /// Simulated `is_pipe_handle` result.
-    is_pipe: bool,
+    /// Simulated handle kind (`NonPipe` vs `Pipe`).
+    handle_kind: MockHandleKind,
     /// Remaining empty `peek_pipe` polls before reporting ready or broken pipe.
     peek_empty_calls: std::cell::Cell<u8>,
     /// Whether `peek_pipe` reports broken pipe (`false`) vs ready byte (`true`) once `peek_empty_calls == 0`.
@@ -1614,13 +1689,13 @@ impl coblang_rt::screen_abi::win32_test_support::Win32ScreenIoBackend for MockSc
         self.raw_h
     }
 
-    /// Returns `self.is_pipe`.
+    /// Returns `true` when `self.handle_kind == MockHandleKind::Pipe`.
     ///
     /// # Arguments
     ///
     /// * `_raw_h` - Ignored Win32 handle.
     fn is_pipe_handle(&self, _raw_h: isize) -> bool {
-        self.is_pipe
+        self.handle_kind == MockHandleKind::Pipe
     }
 
     /// Decrements `peek_empty_calls` before returning `(self.peek_ok, u32::from(self.peek_ok))`.
@@ -1669,7 +1744,7 @@ fn exercise_mock_console_and_nonpipe_branches() {
             out_con,
             in_con: None,
             raw_h: -1,
-            is_pipe: false,
+            handle_kind: MockHandleKind::NonPipe,
             peek_empty_calls: Cell::new(0),
             peek_ok: true,
             wait_ok: true,
@@ -1685,7 +1760,7 @@ fn exercise_mock_console_and_nonpipe_branches() {
                 out_con: None,
                 in_con: Some(3),
                 raw_h: -1,
-                is_pipe: false,
+                handle_kind: MockHandleKind::NonPipe,
                 peek_empty_calls: Cell::new(0),
                 peek_ok: true,
                 wait_ok: true,
@@ -1703,7 +1778,7 @@ fn exercise_mock_console_and_nonpipe_branches() {
                 out_con: None,
                 in_con: Some(3),
                 raw_h: 10,
-                is_pipe: false,
+                handle_kind: MockHandleKind::NonPipe,
                 peek_empty_calls: Cell::new(0),
                 peek_ok: true,
                 wait_ok: false,
@@ -1720,7 +1795,7 @@ fn exercise_mock_console_and_nonpipe_branches() {
                 out_con: None,
                 in_con: None,
                 raw_h: 10,
-                is_pipe: false,
+                handle_kind: MockHandleKind::NonPipe,
                 peek_empty_calls: Cell::new(0),
                 peek_ok: true,
                 wait_ok: true,
@@ -1746,7 +1821,7 @@ fn exercise_mock_pipe_branches() {
                 out_con: None,
                 in_con: None,
                 raw_h: 20,
-                is_pipe: true,
+                handle_kind: MockHandleKind::Pipe,
                 peek_empty_calls: Cell::new(1),
                 peek_ok: true,
                 wait_ok: false,
@@ -1764,7 +1839,7 @@ fn exercise_mock_pipe_branches() {
                 out_con: None,
                 in_con: None,
                 raw_h: 20,
-                is_pipe: true,
+                handle_kind: MockHandleKind::Pipe,
                 peek_empty_calls: Cell::new(2),
                 peek_ok: true,
                 wait_ok: false,
@@ -1781,7 +1856,7 @@ fn exercise_mock_pipe_branches() {
                 out_con: None,
                 in_con: None,
                 raw_h: 20,
-                is_pipe: true,
+                handle_kind: MockHandleKind::Pipe,
                 peek_empty_calls: Cell::new(1),
                 peek_ok: true,
                 wait_ok: false,
@@ -1799,7 +1874,7 @@ fn exercise_mock_pipe_branches() {
                 out_con: None,
                 in_con: None,
                 raw_h: 20,
-                is_pipe: true,
+                handle_kind: MockHandleKind::Pipe,
                 peek_empty_calls: Cell::new(0),
                 peek_ok: false,
                 wait_ok: false,
@@ -1850,8 +1925,8 @@ fn win32_screen_console_and_pipe_branches() {
     Kernel32ScreenIoBackend.set_console_mode(0, 0);
     assert!(!Kernel32ScreenIoBackend.is_pipe_handle(0));
     assert!(!Kernel32ScreenIoBackend.wait_handle(0, 0));
-    let _ = fd_is_tty(-1);
-    let _ = fd_is_tty(0);
+    let _ignored = fd_is_tty(-1);
+    let _ignored = fd_is_tty(0);
 
     #[expect(
         unsafe_code,
@@ -1865,8 +1940,8 @@ fn win32_screen_console_and_pipe_branches() {
         assert!(!ev_unsig.is_null());
         assert!(Kernel32ScreenIoBackend.wait_handle(ev_sig as isize, 0));
         assert!(!Kernel32ScreenIoBackend.wait_handle(ev_unsig as isize, 0));
-        let _ = CloseHandle(ev_sig);
-        let _ = CloseHandle(ev_unsig);
+        let _ignored = CloseHandle(ev_sig);
+        let _ignored = CloseHandle(ev_unsig);
     }
 
     exercise_mock_console_and_nonpipe_branches();
@@ -1878,7 +1953,7 @@ fn win32_screen_console_and_pipe_branches() {
         poll_stdin_byte(-1, &mut la, 0).and_then(Result::ok),
         Some(b'Z')
     );
-    let _ = poll_stdin_byte(-1, &mut la, 0);
+    let _ignored = poll_stdin_byte(-1, &mut la, 0);
 
     let (rfd, wfd) = open_test_pipe_fds();
     assert!(poll_stdin_byte(rfd, &mut la, 0).is_none());

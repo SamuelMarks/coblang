@@ -103,7 +103,7 @@ pub fn generate_stress_01_copybook_batch(
         String::from("      *> SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n");
     for idx in 1..=leaf_stmt_lines {
         let delta = (idx % 7) + 1;
-        let _ = writeln!(leaf, "           ADD {delta} TO :PFX:-ACC.");
+        let _ignored = writeln!(leaf, "           ADD {delta} TO :PFX:-ACC.");
     }
     let leaf_total_lines = u64::from(leaf_stmt_lines) + 1;
 
@@ -126,7 +126,7 @@ pub fn generate_stress_01_copybook_batch(
     let mut base_lines: u64 = 1;
 
     for p_idx in 1..=subprog_count {
-        let _ = writeln!(
+        let _ignored = writeln!(
             cob,
             "       IDENTIFICATION DIVISION.\n\
                     PROGRAM-ID. ENT-SUB-{p_idx:02}.\n\
@@ -135,14 +135,14 @@ pub fn generate_stress_01_copybook_batch(
         );
         base_lines += 4;
         for b_idx in 1..=mid_per_sub {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 cob,
                 "       01 WS-B{b_idx:02}-REC.\n\
                         05 WS-B{b_idx:02}-ACC PIC S9(11) COMP-5 VALUE 0."
             );
             base_lines += 2;
         }
-        let _ = writeln!(
+        let _ignored = writeln!(
             cob,
             "       LINKAGE SECTION.\n\
                     01 LK-TOTAL PIC S9(15) COMP-5.\n\
@@ -150,14 +150,14 @@ pub fn generate_stress_01_copybook_batch(
         );
         base_lines += 3;
         for b_idx in 1..=mid_per_sub {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 cob,
                 "           COPY ent_mid REPLACING ==:PFX:== BY ==WS-B{b_idx:02}==.\n\
                         ADD WS-B{b_idx:02}-ACC TO LK-TOTAL."
             );
             base_lines += 1;
         }
-        let _ = writeln!(
+        let _ignored = writeln!(
             cob,
             "           GOBACK.\n\
                     END PROGRAM ENT-SUB-{p_idx:02}."
@@ -176,7 +176,7 @@ pub fn generate_stress_01_copybook_batch(
     );
     base_lines += 7;
     for p_idx in 1..=subprog_count {
-        let _ = writeln!(
+        let _ignored = writeln!(
             cob,
             "           CALL \"ENT-SUB-{p_idx:02}\" USING WS-GRAND-TOTAL."
         );
@@ -562,7 +562,7 @@ pub fn render_enterprise_telemetry_markdown(
     for row in rows {
         let stem = row.stem.as_str();
         if stem == STRESS_01_STEM {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 "| `{stem}` | {expanded_stress_01_loc} expanded LOC (nested `COPY ... REPLACING`) | {} | {} | {} | {} |",
                 format_loc_throughput_cell(expanded_stress_01_loc, &row.coblang_o2),
@@ -592,7 +592,7 @@ pub fn render_enterprise_telemetry_markdown(
                 ),
                 OracleSlotState::Unavailable { reason } => format!("N/A ({reason})"),
             };
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 "| `{stem}` | {scale_desc} | {} (RSS {}) | {} (RSS {}) | {cobc_cell} | {gcob_cell} |",
                 row.coblang_o2.execution.median.format_ms(),

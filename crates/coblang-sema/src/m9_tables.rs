@@ -110,7 +110,8 @@ fn classify_turn_exception_bits(raw_ec: &str) -> ExceptionCheckMask {
         "EC-BOUND-SUBSCRIPT" => ExceptionCheckMask::BOUND_SUBSCRIPT,
         "EC-BOUND-ODO" => ExceptionCheckMask::BOUND_ODO,
         "EC-BOUND-REF-MOD" => ExceptionCheckMask::BOUND_REF_MOD,
-        "REF-MOD-ZERO-LENGTH" => ExceptionCheckMask::REF_MOD_ZERO_OK,
+        "REF-MOD-ZERO-LENGTH" | "SSRANGE-ZERO-LENGTH" => ExceptionCheckMask::REF_MOD_ZERO_OK,
+        "SSRANGE-GROUP-BOUNDS" => ExceptionCheckMask::REF_MOD_GROUP_BOUNDS,
         _ => ExceptionCheckMask::NONE,
     }
 }
@@ -131,6 +132,16 @@ pub(crate) struct SearchStmtParts<'a> {
     pub(crate) span: SourceSpan,
 }
 
+/// Lowered loop index, count, and match-flag places shared across `SEARCH` / `SEARCH ALL` helpers.
+struct SearchLoopFrame<'a> {
+    /// Primary `INDEXED BY` or loop counter place.
+    primary_idx: &'a HirPlace,
+    /// Active table occurrence count expression.
+    count_expr: HirExpr,
+    /// `0`/`1` match-found flag place.
+    matched_pl: &'a HirPlace,
+}
+
 /// Desugars serial `SEARCH` and binary `SEARCH ALL` into canonical `HirStmt::Loop` + `HirStmt::If` IR.
 ///
 /// # Arguments
@@ -143,20 +154,16 @@ pub(crate) fn lower_search_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let Some(ResolvedTableTarget {
-        table_item,
-        outer_subs,
-        own_dim,
-    }) = resolve_table_target(parts.table, ctx)
-    else {
+    let Some(target) = resolve_table_target(parts.table, ctx) else {
         return;
     };
     let varying_pl = parts.varying.and_then(|v| resolve_place(v, ctx));
     let primary_idx = if let Some(vp) = &varying_pl
-        && own_dim.indexed_by.contains(&vp.item)
+        && target.own_dim.indexed_by.contains(&vp.item)
     {
         vp.clone()
-    } else if let Some(idx_item) = own_dim
+    } else if let Some(idx_item) = target
+        .own_dim
         .indexed_by
         .first()
         .and_then(|&idx_id| ctx.layout.items.get(idx_id.as_u32() as usize))
@@ -182,7 +189,7 @@ pub(crate) fn lower_search_stmt(
         ));
     }
 
-    let count_expr = build_table_count_expr(&own_dim, parts.span, ctx);
+    let count_expr = build_table_count_expr(&target.own_dim, parts.span, ctx);
     let matched_pl = alloc_i64_counter_place(parts.span, ctx);
     out.push(HirStmt::Move {
         src: const_int_expr("0", parts.span, ctx),
@@ -202,12 +209,12 @@ pub(crate) fn lower_search_stmt(
         ),
         SearchMode::BinaryAll => emit_binary_search_all(
             parts,
-            &table_item,
-            &outer_subs,
-            &own_dim,
-            &primary_idx,
-            count_expr,
-            &matched_pl,
+            &target,
+            SearchLoopFrame {
+                primary_idx: &primary_idx,
+                count_expr,
+                matched_pl: &matched_pl,
+            },
             out,
             ctx,
         ),
@@ -241,27 +248,30 @@ fn emit_search_at_end_branch(
 ) {
     let mut end_stmts = Vec::new();
     if trace_s {
-        let at_end_span = if let Some(first_end) = parts.at_end.first() {
-            SourceSpan::new(
-                parts.span.file_id,
-                parts.span.start,
-                ByteLength::new(
-                    first_end
-                        .span()
-                        .start
-                        .as_u32()
-                        .saturating_sub(parts.span.start.as_u32()),
-                ),
-                parts.span.expansion_id,
-            )
-        } else {
-            SourceSpan::new(
-                parts.span.file_id,
-                parts.span.end_saturating(),
-                ByteLength::ZERO,
-                parts.span.expansion_id,
-            )
-        };
+        let at_end_span = parts.at_end.first().map_or_else(
+            || {
+                SourceSpan::new(
+                    parts.span.file_id,
+                    parts.span.end_saturating(),
+                    ByteLength::ZERO,
+                    parts.span.expansion_id,
+                )
+            },
+            |first_end| {
+                SourceSpan::new(
+                    parts.span.file_id,
+                    parts.span.start,
+                    ByteLength::new(
+                        first_end
+                            .span()
+                            .start
+                            .as_u32()
+                            .saturating_sub(parts.span.start.as_u32()),
+                    ),
+                    parts.span.expansion_id,
+                )
+            },
+        );
         end_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
             "AT END",
             at_end_span,
@@ -428,35 +438,23 @@ fn emit_serial_search_loop(
     });
 }
 
-/// Emits binary `SEARCH ALL` over `own_dim.keys` (falling back to `1..=count` scan when keys are unconstrained).
+/// Emits binary `SEARCH ALL` over `target.own_dim.keys` (falling back to `1..=count` scan when keys are unconstrained).
 ///
 /// # Arguments
 ///
 /// * `parts` - [`SearchStmtParts`] AST components.
-/// * `table_item` - Resolved table [`HirDataItem`].
-/// * `outer_subs` - Outer dimension `(expr, stride)` pairs.
-/// * `own_dim` - Own [`HirOccursDim`] of the searched table.
-/// * `primary_idx` - Primary `INDEXED BY` place.
-/// * `count_expr` - Active table occurrence count expression.
-/// * `matched_pl` - `0`/`1` match-found flag place.
+/// * `target` - Resolved table item, outer subscripts, and own [`HirOccursDim`].
+/// * `frame` - [`SearchLoopFrame`] holding primary index, table count, and match flag places.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threading lowered places and table metadata cleanly without wrapper churn"
-)]
 fn emit_binary_search_all(
     parts: &SearchStmtParts<'_>,
-    table_item: &HirDataItem,
-    outer_subs: &[(HirExpr, u32)],
-    own_dim: &HirOccursDim,
-    primary_idx: &HirPlace,
-    count_expr: HirExpr,
-    matched_pl: &HirPlace,
+    target: &ResolvedTableTarget,
+    frame: SearchLoopFrame<'_>,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let has_declared_keys = !own_dim.keys.is_empty();
+    let has_declared_keys = !target.own_dim.keys.is_empty();
     if !has_declared_keys {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
@@ -467,7 +465,7 @@ fn emit_binary_search_all(
     let Some((when_cond_ast, when_body_ast)) = parts.when_arms.first() else {
         return;
     };
-    let key_match = match_search_all_keys(&own_dim.keys, when_cond_ast, ctx);
+    let key_match = match_search_all_keys(&target.own_dim.keys, when_cond_ast, ctx);
     let key_targets = match key_match {
         SearchAllKeyMatch::LeadingPrefix(targets) => targets,
         SearchAllKeyMatch::SecondaryKeyOnly | SearchAllKeyMatch::NoDeclaredKey => {
@@ -475,9 +473,7 @@ fn emit_binary_search_all(
                 parts,
                 when_cond_ast,
                 has_declared_keys && matches!(key_match, SearchAllKeyMatch::NoDeclaredKey),
-                primary_idx,
-                count_expr,
-                matched_pl,
+                frame,
                 out,
                 ctx,
             );
@@ -486,7 +482,6 @@ fn emit_binary_search_all(
     };
 
     let one = const_int_expr("1", parts.span, ctx);
-    let two = const_u32_expr(2, parts.span, ctx);
     let low_pl = alloc_i64_counter_place(parts.span, ctx);
     let high_pl = alloc_i64_counter_place(parts.span, ctx);
     out.push(HirStmt::Move {
@@ -495,49 +490,87 @@ fn emit_binary_search_all(
         span: parts.span,
     });
     out.push(HirStmt::Move {
-        src: count_expr,
+        src: frame.count_expr,
         dst: high_pl.clone(),
         span: parts.span,
     });
 
     let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
     let full_cond = lower_condition(when_cond_ast, ctx);
-    let hit_body = build_search_hit_body(when_body_ast, one, matched_pl, parts.span, trace_s, ctx);
+    let hit_body = build_search_hit_body(
+        when_body_ast,
+        one,
+        frame.matched_pl,
+        parts.span,
+        trace_s,
+        ctx,
+    );
 
     let adjust_bounds = build_binary_key_cascade(
         &key_targets,
-        table_item,
-        outer_subs,
-        own_dim.element_byte_stride,
-        primary_idx,
+        target,
+        frame.primary_idx,
         (&low_pl, &high_pl),
         parts.span,
         ctx,
     );
+    out.push(build_binary_probe_loop(
+        when_cond_ast,
+        (full_cond, hit_body, adjust_bounds),
+        (low_pl, high_pl),
+        frame.primary_idx,
+        trace_s,
+        parts.span,
+        ctx,
+    ));
+}
 
+/// Constructs the `WHILE low <= high` midpoint probe [`HirStmt::Loop`] for `SEARCH ALL`.
+///
+/// # Arguments
+///
+/// * `when_cond_ast` - Primary `WHEN` AST [`Condition`] (for `-ftraceall` span attribution).
+/// * `branches` - `(full_cond, hit_body, adjust_bounds)` lowered probe `IF` components.
+/// * `bounds` - `(low_pl, high_pl)` binary search bound places.
+/// * `primary_idx` - Midpoint index place.
+/// * `trace_s` - Whether `-ftraceall` statement hooks are enabled.
+/// * `span` - Statement [`SourceSpan`].
+/// * `ctx` - Unit lowering context.
+fn build_binary_probe_loop(
+    when_cond_ast: &Condition,
+    branches: (HirCondition, Vec<HirStmt>, Vec<HirStmt>),
+    bounds: (HirPlace, HirPlace),
+    primary_idx: &HirPlace,
+    trace_s: bool,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirStmt {
+    let (full_cond, hit_body, adjust_bounds) = branches;
+    let (low_pl, high_pl) = bounds;
+    let two = const_u32_expr(2, span, ctx);
     let mid_sum = HirExpr::Binary {
         op: HirBinOp::Add,
         lhs: Box::new(HirExpr::Place(low_pl.clone())),
         rhs: Box::new(HirExpr::Place(high_pl.clone())),
-        span: parts.span,
+        span,
     };
     let calc_mid = HirStmt::AssignArith {
         expr: HirExpr::Binary {
             op: HirBinOp::Div,
             lhs: Box::new(mid_sum),
             rhs: Box::new(two),
-            span: parts.span,
+            span,
         },
         targets: vec![(primary_idx.clone(), HirRounding::Truncate)],
         on_size_error: Vec::new(),
         not_on_size_error: Vec::new(),
-        span: parts.span,
+        span,
     };
     let check_if = HirStmt::If {
         cond: full_cond,
         then_body: hit_body,
         else_body: adjust_bounds,
-        span: parts.span,
+        span,
     };
     let mut probe_body = vec![calc_mid];
     if trace_s {
@@ -548,7 +581,7 @@ fn emit_binary_search_all(
     }
     probe_body.push(check_if);
 
-    out.push(HirStmt::Loop {
+    HirStmt::Loop {
         kind: HirLoopKind::UserPerform,
         test_before: HirLoopTest::Before,
         until: HirCondition::Compare {
@@ -558,8 +591,8 @@ fn emit_binary_search_all(
         },
         body: probe_body,
         cycle_step: Vec::new(),
-        span: parts.span,
-    });
+        span,
+    }
 }
 
 /// Emits the serial-scan fallback and `SEARCH ALL` key-comparison diagnostics when `WHEN` does not constrain `own_dim.keys`.
@@ -569,22 +602,14 @@ fn emit_binary_search_all(
 /// * `parts` - [`SearchStmtParts`] AST components.
 /// * `when_cond_ast` - Primary `WHEN` [`Condition`] of the `SEARCH ALL` statement.
 /// * `has_declared_keys` - Whether the searched `OCCURS` table declared `ASCENDING`/`DESCENDING KEY`.
-/// * `primary_idx` - Primary `INDEXED BY` place.
-/// * `count_expr` - Active table occurrence count expression.
-/// * `matched_pl` - `0`/`1` match-found flag place.
+/// * `frame` - [`SearchLoopFrame`] holding primary index, table count, and match flag places.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal fallback helper threading lowered places and condition state cleanly"
-)]
 fn emit_search_all_non_key_fallback(
     parts: &SearchStmtParts<'_>,
     when_cond_ast: &Condition,
     has_declared_keys: bool,
-    primary_idx: &HirPlace,
-    count_expr: HirExpr,
-    matched_pl: &HirPlace,
+    frame: SearchLoopFrame<'_>,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
@@ -600,10 +625,18 @@ fn emit_search_all_non_key_fallback(
     );
     out.push(HirStmt::Move {
         src: const_int_expr("1", parts.span, ctx),
-        dst: primary_idx.clone(),
+        dst: frame.primary_idx.clone(),
         span: parts.span,
     });
-    emit_serial_search_loop(parts, primary_idx, None, count_expr, matched_pl, out, ctx);
+    emit_serial_search_loop(
+        parts,
+        frame.primary_idx,
+        None,
+        frame.count_expr,
+        frame.matched_pl,
+        out,
+        ctx,
+    );
     if has_declared_keys && ctx.sink.error_count() == errs_before {
         let cond_span = crate::m13_exceptions::condition_span(when_cond_ast);
         let msg = if search_all_cond_references_any_field(when_cond_ast) {
@@ -628,7 +661,9 @@ fn emit_search_all_non_key_fallback(
 fn search_all_cond_references_any_field(cond: &Condition) -> bool {
     match cond {
         Condition::ConditionRef(_) => true,
-        Condition::And { lhs, rhs, .. } | Condition::Or { lhs, rhs, .. } => {
+        Condition::And { lhs, rhs, .. }
+        | Condition::Xor { lhs, rhs, .. }
+        | Condition::Or { lhs, rhs, .. } => {
             search_all_cond_references_any_field(lhs) || search_all_cond_references_any_field(rhs)
         }
         Condition::Not { inner, .. } => search_all_cond_references_any_field(inner),
@@ -659,28 +694,21 @@ fn abbrev_rhs_references_any_field(rhs: &AbbrevRhs) -> bool {
 /// # Arguments
 ///
 /// * `key_targets` - Matched `(HirTableKey, target_expr)` prefix.
-/// * `table_item` - Searched table [`HirDataItem`].
-/// * `outer_subs` - Outer dimension `(expr, stride)` pairs.
-/// * `elem_stride` - Byte stride of the searched dimension.
+/// * `target` - Searched [`ResolvedTableTarget`].
 /// * `primary_idx` - Current midpoint index place.
 /// * `bounds` - `(low_pl, high_pl)` binary search bound places.
 /// * `span` - Statement span.
 /// * `ctx` - Unit lowering context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper constructing binary-search key cascade cleanly"
-)]
 fn build_binary_key_cascade(
     key_targets: &[(HirTableKey, HirExpr)],
-    table_item: &HirDataItem,
-    outer_subs: &[(HirExpr, u32)],
-    elem_stride: u32,
+    target: &ResolvedTableTarget,
     primary_idx: &HirPlace,
     bounds: (&HirPlace, &HirPlace),
     span: SourceSpan,
     ctx: &UnitLowerCtx<'_>,
 ) -> Vec<HirStmt> {
     let (low_pl, high_pl) = bounds;
+    let elem_stride = target.own_dim.element_byte_stride;
     let one = const_int_expr("1", span, ctx);
     let go_right = vec![HirStmt::AssignArith {
         expr: HirExpr::Binary {
@@ -713,8 +741,8 @@ fn build_binary_key_cascade(
             .layout
             .items
             .get(tk.key_item.as_u32() as usize)
-            .unwrap_or(table_item);
-        let mut subs = outer_subs.to_vec();
+            .unwrap_or(&target.table_item);
+        let mut subs = target.outer_subs.clone();
         subs.push((HirExpr::Place(primary_idx.clone()), elem_stride));
         let key_place = HirPlace {
             item: key_item.id,
@@ -948,10 +976,14 @@ pub(crate) fn lower_sort_table_stmt(
     else {
         return;
     };
-    if keys.is_empty()
-        && own_dim.keys.is_empty()
-        && ctx.dialect.base_dialect != coblang_common::Dialect::Cobol2023
-    {
+    let allows_elementary_default_key = ctx.dialect.is_gcobol_flavor()
+        || (matches!(
+            ctx.dialect.base_dialect,
+            coblang_common::Dialect::Cobol2002
+                | coblang_common::Dialect::Cobol2014
+                | coblang_common::Dialect::Cobol2023
+        ) && !matches!(table_item.ty, coblang_hir::HirType::Group { .. }));
+    if keys.is_empty() && own_dim.keys.is_empty() && !allows_elementary_default_key {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
@@ -1011,16 +1043,18 @@ fn build_sort_table_keys(
         ty: table_item.ty.clone(),
     };
     let item_to_key = |direction: HirSortDirection, key_id: DataItemId| {
-        let (rel_offset, byte_len, ty) = ctx.layout.items.get(key_id.as_u32() as usize).map_or(
-            (0, stride, table_item.ty.clone()),
-            |kit| {
-                (
-                    kit.byte_offset.as_u32().saturating_sub(base_off),
-                    kit.ty.static_byte_size().max(1),
-                    kit.ty.clone(),
-                )
-            },
-        );
+        let fallback_key = (0, stride, table_item.ty.clone());
+        let (rel_offset, byte_len, ty) =
+            ctx.layout
+                .items
+                .get(key_id.as_u32() as usize)
+                .map_or(fallback_key, |kit| {
+                    (
+                        kit.byte_offset.as_u32().saturating_sub(base_off),
+                        kit.ty.static_byte_size().max(1),
+                        kit.ty.clone(),
+                    )
+                });
         HirSortTableKey {
             direction,
             rel_offset,
@@ -1137,40 +1171,45 @@ fn resolve_table_target(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Option<Re
         ));
         return None;
     };
-    let table_item = ctx.layout.items.get(item_id.as_u32() as usize)?.clone();
-    let Some(own_dim) = table_item.dimensions.last().cloned() else {
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0008TypeMismatch,
-            Some(dref.span),
-            String::from("`SEARCH`/`SORT` target must have an `OCCURS` clause"),
-        ));
-        return None;
-    };
-    let outer_dims = table_item.dimensions.len().saturating_sub(1);
-    let mut outer_subs = Vec::with_capacity(outer_dims);
-    for i in 0..outer_dims {
-        let dim_opt = table_item.dimensions.get(i);
-        let stride = dim_opt.map_or(1, |d| d.element_byte_stride);
-        let expr = if let Some(sub) = dref.subscripts.get(i) {
-            match sub {
-                SubscriptItem::Expr(e) => lower_expr_with_cat(e, ctx).0,
-                SubscriptItem::AllWildcard(sp) => const_int_expr("1", *sp, ctx),
+    ctx.layout
+        .items
+        .get(item_id.as_u32() as usize)
+        .cloned()
+        .and_then(|table_item| {
+            let Some(own_dim) = table_item.dimensions.last().cloned() else {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(dref.span),
+                    String::from("`SEARCH`/`SORT` target must have an `OCCURS` clause"),
+                ));
+                return None;
+            };
+            let outer_dims = table_item.dimensions.len().saturating_sub(1);
+            let mut outer_subs = Vec::with_capacity(outer_dims);
+            for i in 0..outer_dims {
+                let dim_opt = table_item.dimensions.get(i);
+                let stride = dim_opt.map_or(1, |d| d.element_byte_stride);
+                let expr = if let Some(sub) = dref.subscripts.get(i) {
+                    match sub {
+                        SubscriptItem::Expr(e) => lower_expr_with_cat(e, ctx).0,
+                        SubscriptItem::AllWildcard(sp) => const_int_expr("1", *sp, ctx),
+                    }
+                } else if let Some(idx_item) = dim_opt
+                    .and_then(|d| d.indexed_by.first())
+                    .and_then(|&idx_id| ctx.layout.items.get(idx_id.as_u32() as usize))
+                {
+                    HirExpr::Place(simple_place_for_item(idx_item, dref.span))
+                } else {
+                    const_int_expr("1", dref.span, ctx)
+                };
+                outer_subs.push((expr, stride));
             }
-        } else if let Some(idx_item) = dim_opt
-            .and_then(|d| d.indexed_by.first())
-            .and_then(|&idx_id| ctx.layout.items.get(idx_id.as_u32() as usize))
-        {
-            HirExpr::Place(simple_place_for_item(idx_item, dref.span))
-        } else {
-            const_int_expr("1", dref.span, ctx)
-        };
-        outer_subs.push((expr, stride));
-    }
-    Some(ResolvedTableTarget {
-        table_item,
-        outer_subs,
-        own_dim,
-    })
+            Some(ResolvedTableTarget {
+                table_item,
+                outer_subs,
+                own_dim,
+            })
+        })
 }
 
 /// Builds the active element count [`HirExpr`] (`depending_on` place or static `max` constant).
@@ -1185,14 +1224,11 @@ fn build_table_count_expr(
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> HirExpr {
-    if let Some(odo_item) = own_dim
+    let odo_expr = own_dim
         .depending_on
         .and_then(|odo_id| ctx.layout.items.get(odo_id.as_u32() as usize))
-    {
-        HirExpr::Place(simple_place_for_item(odo_item, span))
-    } else {
-        const_u32_expr(own_dim.max, span, ctx)
-    }
+        .map(|odo_item| HirExpr::Place(simple_place_for_item(odo_item, span)));
+    odo_expr.unwrap_or_else(|| const_u32_expr(own_dim.max, span, ctx))
 }
 
 /// Interns `val` and returns a decimal integer [`HirExpr::Const`].

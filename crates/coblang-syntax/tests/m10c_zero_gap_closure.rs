@@ -45,7 +45,7 @@ fn run_one(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> 
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("zg.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -87,7 +87,7 @@ WORKING-STORAGE SECTION.
         zone: MarginZone::AreaB,
         spacing,
     };
-    let _ = lex_tokens(
+    let _ignored = lex_tokens(
         &[
             mk_pp(PpTokenKind::Word, "+@OPTIONS1", SpacingHint::Space),
             mk_pp(PpTokenKind::Word, "DECIMAL-POINT", SpacingHint::Newline),
@@ -254,7 +254,7 @@ IF X = 1 OR",
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&two_dots, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&two_dots, eof_sp, &gnu, &mut interner, &mut sink)?;
     Ok(())
 }
 

@@ -14,7 +14,9 @@ Audits all six clean-room distribution recipes under `packaging/`:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import io
 import pathlib
 import re
 import sys
@@ -209,13 +211,16 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         )
         assert any("missing required token" in e for e in mismatch_errs)
 
-    live_errors = validate_all_distro_manifests(repo_root)
-    if live_errors:
-        for err in live_errors:
-            print(err, file=sys.stderr)
-        return 1
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            assert main(["--repo-root", str(tmp_path)]) == 1
+        assert "packaging/homebrew/coblang.rb" in err_buf.getvalue()
+
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf):
+        live_rc = main(["--repo-root", str(repo_root)])
     print("validate_distro_manifests.py: self-test and manifest audit passed.")
-    return 0
+    return live_rc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -233,8 +238,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Run negative/positive self-tests and audit live packaging manifests.",
     )
+    parser.add_argument(
+        "--repo-root",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent.parent,
+        help="Repository root directory containing Cargo.toml and packaging/.",
+    )
     args = parser.parse_args(argv)
-    repo_root = pathlib.Path(__file__).resolve().parent.parent.parent
+    repo_root = args.repo_root.resolve()
     if args.self_test:
         return run_self_test(repo_root)
     errors = validate_all_distro_manifests(repo_root)

@@ -67,7 +67,7 @@ impl SystemCodepageFallbackPort for NoFallbackCodepagePort {
     ///
     /// Always returns [`CoblangError::UnsupportedCodepage`].
     fn transcode_to_utf8(&self, codepage_name: &str, input: &[u8]) -> Result<String> {
-        let _ = input;
+        _ = input;
         Err(CoblangError::UnsupportedCodepage {
             requested: String::from(codepage_name),
             supported_hint: SUPPORTED_CODEPAGES_HINT,
@@ -85,7 +85,7 @@ impl SystemCodepageFallbackPort for NoFallbackCodepagePort {
     ///
     /// Always returns [`CoblangError::UnsupportedCodepage`].
     fn transcode_from_utf8(&self, codepage_name: &str, input: &str) -> Result<Vec<u8>> {
-        let _ = input;
+        _ = input;
         Err(CoblangError::UnsupportedCodepage {
             requested: String::from(codepage_name),
             supported_hint: SUPPORTED_CODEPAGES_HINT,
@@ -127,11 +127,10 @@ pub fn decode_named_codepage_to_utf8(
     policy: UnmappedCodepagePolicy,
     fallback: &dyn SystemCodepageFallbackPort,
 ) -> Result<String> {
-    if let Some(cp) = CodepageId::from_alias(alias) {
-        decode_codepage_to_utf8(cp, input, policy)
-    } else {
-        fallback.transcode_to_utf8(alias, input)
-    }
+    CodepageId::from_alias(alias).map_or_else(
+        || fallback.transcode_to_utf8(alias, input),
+        |cp| decode_codepage_to_utf8(cp, input, policy),
+    )
 }
 
 /// Encodes `input` `UTF-8` text into `alias`, delegating unknown names to `fallback`.
@@ -152,11 +151,10 @@ pub fn encode_utf8_to_named_codepage(
     policy: UnmappedCodepagePolicy,
     fallback: &dyn SystemCodepageFallbackPort,
 ) -> Result<Vec<u8>> {
-    if let Some(cp) = CodepageId::from_alias(alias) {
-        encode_utf8_to_codepage(cp, input, policy)
-    } else {
-        fallback.transcode_from_utf8(alias, input)
-    }
+    CodepageId::from_alias(alias).map_or_else(
+        || fallback.transcode_from_utf8(alias, input),
+        |cp| encode_utf8_to_codepage(cp, input, policy),
+    )
 }
 
 /// Transcodes `input` bytes from `src` [`CodepageId`] into `dst` [`CodepageId`].
@@ -609,14 +607,12 @@ fn decode_utf16(
                 }
             }
             on_decode_unmapped(cp, idx, "unpaired UTF-16 high surrogate", policy, &mut out)?;
-            idx += 2;
         } else if (0xDC00..=0xDFFF).contains(&u0) {
             on_decode_unmapped(cp, idx, "unpaired UTF-16 low surrogate", policy, &mut out)?;
-            idx += 2;
         } else {
             out.push(char::from_u32(u32::from(u0)).unwrap_or('\u{FFFD}'));
-            idx += 2;
         }
+        idx += 2;
     }
     Ok(out)
 }
@@ -846,7 +842,6 @@ fn decode_shift_jis(input: &[u8], policy: UnmappedCodepagePolicy) -> Result<Stri
                 && let Some(ch) = jis_kuten_to_char(ku, ten)
             {
                 out.push(ch);
-                idx += 2;
             } else {
                 on_decode_unmapped(
                     CodepageId::ShiftJisCp932,
@@ -855,8 +850,8 @@ fn decode_shift_jis(input: &[u8], policy: UnmappedCodepagePolicy) -> Result<Stri
                     policy,
                     &mut out,
                 )?;
-                idx += 2;
             }
+            idx += 2;
         } else {
             on_decode_unmapped(
                 CodepageId::ShiftJisCp932,
@@ -891,7 +886,7 @@ fn encode_shift_jis(input: &str, policy: UnmappedCodepagePolicy) -> Result<Vec<u
             out.push(u8::try_from(0xA1 + (u - 0xFF61)).unwrap_or(0xA1));
         } else if let Some((ku, ten)) = char_to_jis_kuten(ch) {
             let (lead, trail) = kuten_to_sjis_pair(ku, ten);
-            out.extend_from_slice(&[lead, trail]);
+            out.extend_from_slice(&<[_; 2]>::from((lead, trail)));
         } else {
             match policy {
                 UnmappedCodepagePolicy::StrictError => {
@@ -1207,7 +1202,6 @@ fn decode_big5(input: &[u8], policy: UnmappedCodepagePolicy) -> Result<String> {
             let packed = (u16::from(b0) << 8) | u16::from(b1);
             if let Some(&(_, bmp)) = BIG5_COMMON_PAIRS.iter().find(|&&(k, _)| k == packed) {
                 out.push(char::from_u32(u32::from(bmp)).unwrap_or('\u{FFFD}'));
-                idx += 2;
             } else {
                 on_decode_unmapped(
                     CodepageId::Big5,
@@ -1216,8 +1210,8 @@ fn decode_big5(input: &[u8], policy: UnmappedCodepagePolicy) -> Result<String> {
                     policy,
                     &mut out,
                 )?;
-                idx += 2;
             }
+            idx += 2;
         } else {
             on_decode_unmapped(
                 CodepageId::Big5,

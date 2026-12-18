@@ -57,10 +57,11 @@ impl FieldValue {
         if let Some(desc) = &self.desc {
             return decode_numeric_field(&self.bytes, desc);
         }
-        let text = std::str::from_utf8(&self.bytes).map_err(|_| CoblangError::DecimalDomain {
-            operation: "FieldValue::decode_decimal",
-            message: String::from("non-UTF-8 bytes in untyped numeric field"),
-        })?;
+        let text =
+            std::str::from_utf8(&self.bytes).map_err(|_err| CoblangError::DecimalDomain {
+                operation: coblang_common::DecimalOpKind::FixedDecimalConstruct,
+                message: String::from("non-UTF-8 bytes in untyped numeric field"),
+            })?;
         FixedDecimal::parse_str(text)
     }
 }
@@ -96,7 +97,7 @@ impl<'a> ReportHookContext<'a> {
     /// * `line_counter` - Current `LINE-COUNTER` value.
     /// * `suppressed` - Mutable `SUPPRESS PRINTING` flag for this group.
     /// * `sum_values` - Borrowed `SUM` accumulator values.
-    pub(crate) fn new(
+    pub(crate) const fn new(
         report_name: &'a str,
         group_name: Option<&'a str>,
         group_kind: ReportGroupKind,
@@ -145,7 +146,7 @@ impl<'a> ReportHookContext<'a> {
     /// # Arguments
     ///
     /// * `value` - New `PAGE-COUNTER` integer value.
-    pub fn set_page_counter(&mut self, value: u32) {
+    pub const fn set_page_counter(&mut self, value: u32) {
         *self.page_counter = value;
     }
 
@@ -156,7 +157,7 @@ impl<'a> ReportHookContext<'a> {
     }
 
     /// Executes `SUPPRESS PRINTING`, skipping emission of the current report group.
-    pub fn suppress_printing(&mut self) {
+    pub const fn suppress_printing(&mut self) {
         *self.suppressed = true;
     }
 

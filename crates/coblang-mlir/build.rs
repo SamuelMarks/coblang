@@ -2,14 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+/// Shared pure-safe Homebrew native search-path directive planner.
+#[path = "src/build_directives.rs"]
+pub mod build_directives;
 
 /// Emits native link search directories for Homebrew system dependencies required by MLIR 20 and MLIR 23.
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    for candidate in ["/opt/homebrew/lib", "/usr/local/lib"] {
-        if Path::new(candidate).is_dir() {
-            println!("cargo:rustc-link-search=native={candidate}");
-        }
+    for directive in build_directives::collect_mlir_build_directives_from_env() {
+        println!("{directive}");
     }
 }

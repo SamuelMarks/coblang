@@ -45,14 +45,14 @@ pub fn render_driver_query(
     match query {
         DriverQuery::Version => {
             let banner = coblang_codegen::active_llvm_toolchain_version().version_banner_tag();
-            let _ = write!(
+            let _ignored = write!(
                 stdout,
                 "{label} (coblang compiler) 0.0.2 {banner}{LF}Built     Nov 24 2026{LF}"
             );
             CobolExitCode::SUCCESS
         }
         DriverQuery::DumpVersion => {
-            let _ = write!(stdout, "0.0.2{LF}");
+            let _ignored = write!(stdout, "0.0.2{LF}");
             CobolExitCode::SUCCESS
         }
         DriverQuery::Help => {
@@ -65,16 +65,16 @@ pub fn render_driver_query(
         }
         DriverQuery::GenerateEbcdicTable(spec) => match generate_translation_table(spec) {
             Ok(gen_tbl) => {
-                let _ = stdout.write_all(gen_tbl.table_text.as_bytes());
+                let _ignored = stdout.write_all(gen_tbl.table_text.as_bytes());
                 if let Some(note) = &gen_tbl.stderr_note {
-                    let _ = write!(stderr, "{note}{LF}");
+                    let _ignored = write!(stderr, "{note}{LF}");
                 }
                 CobolExitCode::SUCCESS
             }
             Err(err) => {
                 let msg = err.to_string();
                 let clean = msg.strip_prefix("invalid CLI usage: ").unwrap_or(&msg);
-                let _ = write!(stderr, "{clean}{LF}");
+                let _ignored = write!(stderr, "{clean}{LF}");
                 CobolExitCode::ERROR
             }
         },
@@ -97,13 +97,13 @@ fn write_driver_catalog_list(dialect: Dialect, query: &DriverQuery, stdout: &mut
     let entries: &[&str] = match query {
         DriverQuery::ListReserved => {
             let cfg = DialectConfig::for_dialect(dialect);
-            let _ = write!(
+            let _ignored = write!(
                 stdout,
                 "Reserved Words (dialect: {}):{LF}",
                 dialect.as_str()
             );
             for word in &cfg.reserved_words {
-                let _ = write!(stdout, "{word}{LF}");
+                let _ignored = write!(stdout, "{word}{LF}");
             }
             return;
         }
@@ -180,7 +180,7 @@ fn write_driver_catalog_list(dialect: Dialect, query: &DriverQuery, stdout: &mut
         ],
     };
     for item in entries {
-        let _ = write!(stdout, "{item}{LF}");
+        let _ignored = write!(stdout, "{item}{LF}");
     }
 }
 
@@ -221,7 +221,7 @@ fn write_compiler_help(label: &str, stdout: &mut dyn Write) {
         String::from("  --gentable=<ebcdic,ascii> generate EBCDIC/ASCII translation table"),
     ];
     for line in &lines {
-        let _ = write!(stdout, "{line}{LF}");
+        let _ignored = write!(stdout, "{line}{LF}");
     }
 }
 
@@ -245,7 +245,7 @@ fn write_compiler_info(label: &str, stdout: &mut dyn Write) {
         String::from("  math / decimal   : built-in 128-bit exact fixed-point decimal"),
     ];
     for line in &info_lines {
-        let _ = write!(stdout, "{line}{LF}");
+        let _ignored = write!(stdout, "{line}{LF}");
     }
 }
 
@@ -389,14 +389,14 @@ pub fn format_makefile_rule(
 
     let mut out = format!("{target_header}:");
     for item in &all_prereqs {
-        let _ = write!(out, " {BS}{LF} {item}");
+        let _ignored = write!(out, " {BS}{LF} {item}");
     }
     out.push(LF);
     out.push(LF);
 
     if spec.emit_phony_targets {
         for dep in copybooks {
-            let _ = write!(out, "{dep}:{LF}{LF}");
+            let _ignored = write!(out, "{dep}:{LF}{LF}");
         }
     }
     out
@@ -432,10 +432,15 @@ pub fn quote_makefile_target(raw: &str) -> String {
 /// # Arguments
 ///
 /// * `path` - Output file path whose parent directory should exist.
-pub fn ensure_parent_dir(path: &Path) {
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError::Io`] if directory creation fails.
+pub fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
+    Ok(())
 }
 
 /// Writes accumulated Makefile dependency rules to `-MF <file>`, `<output_or_stem>.d` (`-MD`), or `stdout` (`-M`).
@@ -462,26 +467,27 @@ pub fn write_dependency_rules(
 ) -> Result<()> {
     if let Some(mf) = &spec.output_file {
         let target = cwd.join(mf);
-        ensure_parent_dir(&target);
+        ensure_parent_dir(&target)?;
         std::fs::write(target, rules_text.as_bytes())?;
         return Ok(());
     }
     if spec.mode == DependencyEmissionMode::SideEffectMd {
-        let base_path = if let Some(out_p) = explicit_output_path {
-            cwd.join(out_p)
-        } else {
-            let stem = primary_input
-                .and_then(|s| Path::new(s).file_stem())
-                .and_then(|s| s.to_str())
-                .unwrap_or("a");
-            cwd.join(format!("{stem}.o"))
-        };
+        let base_path = explicit_output_path.map_or_else(
+            || {
+                let stem = primary_input
+                    .and_then(|s| Path::new(s).file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("a");
+                cwd.join(format!("{stem}.o"))
+            },
+            |out_p| cwd.join(out_p),
+        );
         let dep_path = base_path.with_extension("d");
-        ensure_parent_dir(&dep_path);
+        ensure_parent_dir(&dep_path)?;
         std::fs::write(dep_path, rules_text.as_bytes())?;
         return Ok(());
     }
-    let _ = stdout.write_all(rules_text.as_bytes());
+    stdout.write_all(rules_text.as_bytes())?;
     Ok(())
 }
 
@@ -517,14 +523,14 @@ pub fn validate_c_include_headers(
     for raw_hdr in &parsed.c_include_headers {
         let clean_hdr = strip_return_path_wrapper(raw_hdr);
         let Some(hdr_text) = read_c_header(&clean_hdr, &parsed.include_dirs, cwd) else {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{label}: error: {clean_hdr}: No such file or directory{LF}"
             );
             return false;
         };
         if !has_balanced_c_header_delimiters(&hdr_text) {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{label}: error: {clean_hdr}: invalid C header syntax{LF}"
             );
@@ -541,7 +547,7 @@ pub fn validate_c_include_headers(
             && let Some(arity) = prototypes.get(&callee)
             && !(arg_count >= arity.min_args && arg_count <= arity.max_args)
         {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{label}: error: conflicting types / argument count for static CALL '{callee}': passed {arg_count}, prototype expects {}{LF}",
                 arity.min_args
@@ -687,7 +693,7 @@ fn strip_c_comments(src: &str) -> String {
     let mut chars = src.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '/' && chars.peek().copied() == Some('*') {
-            let _ = chars.next();
+            let _ignored = chars.next();
             let mut prev_star = false;
             for inner in chars.by_ref() {
                 if prev_star && inner == '/' {
@@ -896,8 +902,14 @@ pub fn render_diagnostics_with_caret(
     let mut out = String::new();
     let mut last_caret: Option<(FileId, usize)> = None;
     for diag in ordered {
-        let single_line =
-            format_single_diagnostic(diag, source_map, parsed.flavor, abs_paths, show_option, cwd)?;
+        let single_line = format_single_diagnostic(
+            diag,
+            source_map,
+            parsed.flavor,
+            abs_paths,
+            OptionFlagVisibility::from_bool(show_option),
+            cwd,
+        )?;
         let (adjusted_header, target_line) = adjust_empty_eof_header(
             &single_line,
             diag,
@@ -910,21 +922,31 @@ pub fn render_diagnostics_with_caret(
         out.push_str(&adjusted_header);
 
         if show_caret {
-            let caret_target = if let Some(span) = diag.primary_span {
-                let sf = source_map.get_file(span.file_id)?;
-                let loc = source_map.resolve_span(span)?;
-                Some((
-                    span.file_id,
-                    sf.content(),
-                    target_line.unwrap_or(loc.line.get()) as usize,
-                ))
-            } else if let Some(eof_ln) = target_line
-                && let Ok(sf) = source_map.get_file(FileId::new(0))
-            {
-                Some((FileId::new(0), sf.content(), eof_ln as usize))
-            } else {
-                None
-            };
+            let caret_target = diag.primary_span.map_or_else(
+                || {
+                    if let Some(eof_ln) = target_line
+                        && let Ok(sf) = source_map.get_file(FileId::new(0))
+                    {
+                        Some((FileId::new(0), sf.content(), eof_ln as usize))
+                    } else {
+                        None
+                    }
+                },
+                |span| {
+                    source_map
+                        .get_file(span.file_id)
+                        .and_then(|sf| {
+                            source_map.resolve_span(span).map(|loc| {
+                                (
+                                    span.file_id,
+                                    sf.content(),
+                                    target_line.unwrap_or_else(|| loc.line.get()) as usize,
+                                )
+                            })
+                        })
+                        .ok()
+                },
+            );
             if let Some((fid, content, disp_line)) = caret_target {
                 let min_start = match last_caret {
                     Some((prev_fid, prev_end)) if prev_fid == fid && disp_line > prev_end => {
@@ -937,7 +959,7 @@ pub fn render_diagnostics_with_caret(
                     content,
                     disp_line,
                     min_start,
-                    show_line_nums,
+                    CaretGutterStyle::from_line_nums(show_line_nums),
                     diag.code == DiagnosticCode::E0003Syntax,
                 ) {
                     last_caret = Some((fid, printed_end));
@@ -982,6 +1004,56 @@ fn order_diagnostics_for_rendering(
     refs
 }
 
+/// Whether `-fdiagnostics-show-option` suffixes (`[-W...]`) are appended to diagnostic messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionFlagVisibility {
+    /// Omit `[-W...]` suffix.
+    HideOption,
+    /// Append `[-W...]` / `[-Werror=...]` suffix.
+    ShowOption,
+}
+
+impl OptionFlagVisibility {
+    /// Classifies `-fdiagnostics-show-option` flag into [`OptionFlagVisibility`].
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - `true` when `-fdiagnostics-show-option` is active.
+    #[must_use]
+    const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::ShowOption
+        } else {
+            Self::HideOption
+        }
+    }
+}
+
+/// Gutter width and line-number style for `-fdiagnostics-show-caret` source context lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaretGutterStyle {
+    /// Compact 3-column gutter (`" > "` / `"   "`, 78 max source characters).
+    Compact,
+    /// 8-column line-numbered gutter (`"{ln:5} > "` / `"{ln:5} | "`, 73 max source characters).
+    WithLineNumbers,
+}
+
+impl CaretGutterStyle {
+    /// Classifies `-fdiagnostics-show-line-numbers` flag into [`CaretGutterStyle`].
+    ///
+    /// # Arguments
+    ///
+    /// * `show_line_nums` - `true` when `-fdiagnostics-show-line-numbers` is active.
+    #[must_use]
+    const fn from_line_nums(show_line_nums: bool) -> Self {
+        if show_line_nums {
+            Self::WithLineNumbers
+        } else {
+            Self::Compact
+        }
+    }
+}
+
 /// Formats a single [`coblang_diag::Diagnostic`] (plus expansion trace and notes) for driver output.
 ///
 /// # Arguments
@@ -990,7 +1062,7 @@ fn order_diagnostics_for_rendering(
 /// * `source_map` - [`SourceMap`] used to resolve spans.
 /// * `flavor` - Active [`DriverFlavor`].
 /// * `abs_paths` - Whether `-fdiagnostics-absolute-paths` was requested.
-/// * `show_option` - Whether `-fdiagnostics-show-option` was requested.
+/// * `option_vis` - Whether `-fdiagnostics-show-option` was requested.
 /// * `cwd` - Working directory for resolving relative paths.
 ///
 /// # Errors
@@ -1001,11 +1073,13 @@ fn format_single_diagnostic(
     source_map: &SourceMap,
     flavor: DriverFlavor,
     abs_paths: bool,
-    show_option: bool,
+    option_vis: OptionFlagVisibility,
     cwd: &Path,
 ) -> Result<String> {
     let mut buf = String::new();
-    let msg_with_opt = if show_option && let Some(grp) = diag.warning_group {
+    let msg_with_opt = if option_vis == OptionFlagVisibility::ShowOption
+        && let Some(grp) = diag.warning_group
+    {
         let stem = if diag.code == DiagnosticCode::W0005SourceLayout
             && diag.message == "line not terminated by a newline"
         {
@@ -1021,28 +1095,31 @@ fn format_single_diagnostic(
     } else {
         diag.message.clone()
     };
-    append_diag_header(
-        &mut buf,
+    let hdr_ctx = DiagHeaderRenderCtx {
         source_map,
-        diag.primary_span,
-        diag.severity,
-        &msg_with_opt,
         flavor,
         abs_paths,
         cwd,
+    };
+    append_diag_header(
+        &mut buf,
+        &hdr_ctx,
+        diag.primary_span,
+        diag.severity,
+        &msg_with_opt,
     )?;
     if let Some(span) = diag.primary_span {
         for (call_loc, kind) in source_map.unwind_expansion_chain(span)? {
             let f_disp = resolve_display_file_path(&call_loc.file_path, abs_paths, cwd);
             if flavor == DriverFlavor::Cobc {
-                let _ = write!(
+                let _ignored = write!(
                     buf,
                     "{f_disp}:{}: note: {}{LF}",
                     call_loc.line.get(),
                     kind.diagnostic_note_text()
                 );
             } else {
-                let _ = write!(
+                let _ignored = write!(
                     buf,
                     "{f_disp}:{}:{}: note: {}{LF}",
                     call_loc.line.get(),
@@ -1055,13 +1132,10 @@ fn format_single_diagnostic(
     for note in &diag.notes {
         append_diag_header(
             &mut buf,
-            source_map,
+            &hdr_ctx,
             note.span,
             coblang_common::DiagnosticSeverity::Note,
             &note.message,
-            flavor,
-            abs_paths,
-            cwd,
         )?;
     }
     Ok(buf)
@@ -1102,49 +1176,58 @@ pub fn strip_call_convention_modifiers(tokens: &mut Vec<PpToken>) -> Vec<String>
     static_callees
 }
 
+/// Shared formatting options for rendering diagnostic headers and notes.
+#[derive(Debug, Clone, Copy)]
+struct DiagHeaderRenderCtx<'a> {
+    /// [`SourceMap`] for span resolution.
+    source_map: &'a SourceMap,
+    /// Active [`DriverFlavor`].
+    flavor: DriverFlavor,
+    /// Whether `-fdiagnostics-absolute-paths` was requested.
+    abs_paths: bool,
+    /// Working directory for absolute path expansion.
+    cwd: &'a Path,
+}
+
 /// Formats and appends a single diagnostic or note header line (`file:line: error: msg`).
 ///
 /// # Arguments
 ///
 /// * `buf` - Output accumulator.
-/// * `source_map` - [`SourceMap`] for span resolution.
+/// * `ctx` - Shared [`DiagHeaderRenderCtx`] containing source map, flavor, and path options.
 /// * `span` - Optional diagnostic span.
 /// * `severity` - Diagnostic severity.
 /// * `message` - Diagnostic message text.
-/// * `flavor` - Active [`DriverFlavor`].
-/// * `abs_paths` - Whether `-fdiagnostics-absolute-paths` was requested.
-/// * `cwd` - Working directory for absolute path expansion.
 ///
 /// # Errors
 ///
 /// Propagates [`SourceMap`] span lookup errors.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal diagnostic header formatter forwarding span, severity, flavor, and path flags."
-)]
 fn append_diag_header(
     buf: &mut String,
-    source_map: &SourceMap,
+    ctx: &DiagHeaderRenderCtx<'_>,
     span: Option<coblang_common::SourceSpan>,
     severity: coblang_common::DiagnosticSeverity,
     message: &str,
-    flavor: DriverFlavor,
-    abs_paths: bool,
-    cwd: &Path,
 ) -> Result<()> {
+    let DiagHeaderRenderCtx {
+        source_map,
+        flavor,
+        abs_paths,
+        cwd,
+    } = *ctx;
     let effective_msg = format_cobc_diagnostic_message(source_map, span, message, flavor);
     if let Some(sp) = span {
         let loc = source_map.resolve_span(sp)?;
         let f_disp = resolve_display_file_path(&loc.file_path, abs_paths, cwd);
         if flavor == DriverFlavor::Cobc {
-            let _ = write!(
+            let _ignored = write!(
                 buf,
                 "{f_disp}:{}: {}: {effective_msg}{LF}",
                 loc.line.get(),
                 severity.as_str()
             );
         } else {
-            let _ = write!(
+            let _ignored = write!(
                 buf,
                 "{f_disp}:{}:{}: {}: {effective_msg}{LF}",
                 loc.line.get(),
@@ -1154,9 +1237,9 @@ fn append_diag_header(
         }
     } else if let Ok(sf) = source_map.get_file(FileId::new(0)) {
         let f_disp = resolve_display_file_path(sf.path(), abs_paths, cwd);
-        let _ = write!(buf, "{f_disp}: {}: {effective_msg}{LF}", severity.as_str());
+        let _ignored = write!(buf, "{f_disp}: {}: {effective_msg}{LF}", severity.as_str());
     } else {
-        let _ = write!(buf, "coblang: {}: {effective_msg}{LF}", severity.as_str());
+        let _ignored = write!(buf, "coblang: {}: {effective_msg}{LF}", severity.as_str());
     }
     Ok(())
 }
@@ -1252,7 +1335,8 @@ fn resolve_display_file_path(raw_path: &str, abs_paths: bool, cwd: &Path) -> Str
     let full = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        let base = cwd.canonicalize().unwrap_or(cwd.to_path_buf());
+        let fallback = cwd.to_path_buf();
+        let base = cwd.canonicalize().unwrap_or(fallback);
         base.join(p)
     };
     let normalized = full.to_string_lossy().replace(BS, "/");
@@ -1331,14 +1415,14 @@ fn adjust_empty_eof_header(
 /// * `content` - Full source file content.
 /// * `line_1based` - 1-based line number of the diagnostic.
 /// * `min_start` - Minimum 1-based line number not yet printed for this file.
-/// * `show_line_nums` - Whether `-fdiagnostics-show-line-numbers` was requested.
+/// * `gutter_style` - Compact vs line-numbered caret gutter style.
 /// * `is_syntax_eof_diag` - Whether the diagnostic is an `E0003Syntax` EOF diagnostic.
 fn append_caret_context(
     out: &mut String,
     content: &str,
     line_1based: usize,
     min_start: usize,
-    show_line_nums: bool,
+    gutter_style: CaretGutterStyle,
     is_syntax_eof_diag: bool,
 ) -> Option<usize> {
     let has_trailing_nl = content.is_empty() || content.ends_with(LF);
@@ -1351,7 +1435,7 @@ fn append_caret_context(
             .collect()
     };
     if content.ends_with(LF) {
-        let _ = raw_lines.pop();
+        let _ignored = raw_lines.pop();
     }
     let total = raw_lines.len();
     if is_syntax_eof_diag && !has_trailing_nl && line_1based > total {
@@ -1366,19 +1450,17 @@ fn append_caret_context(
 
     for ln in start..=end {
         let is_focus = ln == line_1based;
-        let text = match raw_lines.get(ln - 1) {
-            Some(src_ln) => {
-                format_caret_line(src_ln, show_line_nums, !has_trailing_nl && ln == total)
-            }
-            None => String::from("<EOF>"),
-        };
+        let text = raw_lines.get(ln - 1).map_or_else(
+            || String::from("<EOF>"),
+            |src_ln| format_caret_line(src_ln, gutter_style, !has_trailing_nl && ln == total),
+        );
         let sep = if is_focus { '>' } else { '|' };
-        if show_line_nums {
-            let _ = write!(out, "{ln:5} {sep} {text}{LF}");
+        if gutter_style == CaretGutterStyle::WithLineNumbers {
+            let _ignored = write!(out, "{ln:5} {sep} {text}{LF}");
         } else if is_focus {
-            let _ = write!(out, " > {text}{LF}");
+            let _ignored = write!(out, " > {text}{LF}");
         } else {
-            let _ = write!(out, "   {text}{LF}");
+            let _ignored = write!(out, "   {text}{LF}");
         }
     }
     Some(end)
@@ -1389,13 +1471,21 @@ fn append_caret_context(
 /// # Arguments
 ///
 /// * `line` - Single source line without trailing CR/LF.
-/// * `show_line_nums` - Whether 8-column line-number gutter (`73` max chars) vs 3-column gutter (`78` max chars) is active.
+/// * `gutter_style` - 8-column line-number gutter (`73` max chars) vs 3-column gutter (`78` max chars).
 /// * `append_inline_eof` - Whether `<EOF>` should be appended when the final line lacks a trailing newline and fits.
 #[must_use]
-fn format_caret_line(line: &str, show_line_nums: bool, append_inline_eof: bool) -> String {
+fn format_caret_line(
+    line: &str,
+    gutter_style: CaretGutterStyle,
+    append_inline_eof: bool,
+) -> String {
     let trimmed = line.trim_end_matches([' ', TAB]);
     let expanded = trimmed.replace(TAB, "        ");
-    let max_chars = if show_line_nums { 73 } else { 78 };
+    let max_chars = if gutter_style == CaretGutterStyle::WithLineNumbers {
+        73
+    } else {
+        78
+    };
     if expanded.chars().count() > max_chars {
         let prefix: String = expanded.chars().take(max_chars).collect();
         format!("{prefix} ...")

@@ -2,7 +2,8 @@
 
 use coblang_common::{ByteLength, ByteOffset, SourceSpan};
 use coblang_diag::{
-    Diagnostic, DiagnosticCode, DiagnosticSink, PartialReplaceLiteralMode, WarningGroup,
+    Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, FeatureDisposition, FeatureRuleKey,
+    PartialReplaceLiteralMode, WarningGroup,
 };
 
 use crate::format::{MarginZone, NormalizedLine};
@@ -96,8 +97,79 @@ pub fn tokenize_normalized_lines(
     lines: &[NormalizedLine],
     sink: &mut DiagnosticSink,
 ) -> Vec<PpToken> {
+    tokenize_normalized_lines_with_note_mode(lines, NoteCommentaryPolicy::Disabled, sink)
+}
+
+/// Tokenizes [`NormalizedLine`] records into [`PpToken`]s honoring dialect `NOTE` commentary rules (`COBOL-60`..=`COBOL-68`).
+///
+/// # Arguments
+///
+/// * `lines` - Normalized source lines (with comments already stripped).
+/// * `dialect_cfg` - Active [`DialectConfig`] governing whether `NOTE` commentary scanning is active.
+/// * `sink` - [`DiagnosticSink`] receiving unterminated literal diagnostics.
+#[must_use]
+pub fn tokenize_normalized_lines_for_dialect(
+    lines: &[NormalizedLine],
+    dialect_cfg: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) -> Vec<PpToken> {
+    let policy = if is_note_commentary_enabled(dialect_cfg) {
+        NoteCommentaryPolicy::Enabled
+    } else {
+        NoteCommentaryPolicy::Disabled
+    };
+    tokenize_normalized_lines_with_note_mode(lines, policy, sink)
+}
+
+/// Whether CODASYL `NOTE` free-form commentary suppression is active during tokenization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteCommentaryPolicy {
+    /// Standard tokenization (`NOTE` is not treated as free-form commentary).
+    Disabled,
+    /// `COBOL-60`..=`COBOL-68` `NOTE` commentary mode (suppresses quote lexing inside `NOTE` sentences/paragraphs).
+    Enabled,
+}
+
+/// Returns `true` when CODASYL `NOTE` commentary scanning is active in `dialect_cfg`.
+///
+/// # Arguments
+///
+/// * `dialect_cfg` - Active [`DialectConfig`].
+#[must_use]
+fn is_note_commentary_enabled(dialect_cfg: &DialectConfig) -> bool {
+    dialect_cfg.reserved_words.contains("NOTE")
+        && dialect_cfg
+            .feature_rules
+            .get(&FeatureRuleKey::NoteStatement)
+            .copied()
+            .is_some_and(|d| {
+                !matches!(
+                    d,
+                    FeatureDisposition::Ignore | FeatureDisposition::Unconformable
+                )
+            })
+}
+
+/// Tokenizes [`NormalizedLine`] records under an explicit [`NoteCommentaryPolicy`].
+///
+/// # Arguments
+///
+/// * `lines` - Normalized source lines.
+/// * `note_policy` - Whether `NOTE` commentary quote suppression is active.
+/// * `sink` - [`DiagnosticSink`].
+#[must_use]
+fn tokenize_normalized_lines_with_note_mode(
+    lines: &[NormalizedLine],
+    note_policy: NoteCommentaryPolicy,
+    sink: &mut DiagnosticSink,
+) -> Vec<PpToken> {
     let mut tokens = Vec::new();
-    let mut quote_mode = QuoteDiagMode::ReportUnclosed;
+    let mut state = PpQuoteScanState {
+        quote_mode: QuoteDiagMode::ReportUnclosed,
+        note_policy,
+        in_proc_div: false,
+        after_para_header: false,
+    };
     for line in lines {
         if line.indicator == crate::format::LineIndicator::VendorDirectiveDollar
             || line.code.trim().is_empty()
@@ -105,11 +177,16 @@ pub fn tokenize_normalized_lines(
         {
             continue;
         }
+        if state.quote_mode == QuoteDiagMode::NoteParagraph
+            && line_exits_note_paragraph(&line.code, line.zone)
+        {
+            state.quote_mode = QuoteDiagMode::ReportUnclosed;
+        }
         tokenize_single_line(
             &line.code,
             line.zone,
             line.span,
-            &mut quote_mode,
+            &mut state,
             &mut tokens,
             sink,
         );
@@ -117,13 +194,73 @@ pub fn tokenize_normalized_lines(
     tokens
 }
 
-/// Controls whether unclosed quotes on a normalized line emit lexical errors or are inside an ID comment paragraph.
+/// Controls whether unclosed quotes on a normalized line emit lexical errors or are inside commentary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuoteDiagMode {
     /// Normal COBOL source: report unclosed string literals.
     ReportUnclosed,
     /// Inside `AUTHOR.`..`REMARKS.` free-form comment entry: tolerate English apostrophes/quotes.
     IdCommentEntry,
+    /// Inside an inline `NOTE ... .` commentary sentence (`COBOL-60`..=`COBOL-68`).
+    NoteSentence,
+    /// Inside a paragraph-leading `NOTE` commentary paragraph (`COBOL-60`..=`COBOL-68`).
+    NoteParagraph,
+}
+
+/// Mutable state tracking `IDENTIFICATION DIVISION` and `PROCEDURE DIVISION` `NOTE` commentary zones.
+#[derive(Debug, Clone, Copy)]
+struct PpQuoteScanState {
+    /// Active quote/commentary lexing mode.
+    quote_mode: QuoteDiagMode,
+    /// Whether `NOTE` commentary scanning is enabled for the active dialect.
+    note_policy: NoteCommentaryPolicy,
+    /// `true` once `PROCEDURE DIVISION` has been entered in the current unit.
+    in_proc_div: bool,
+    /// `true` immediately after `<paragraph-name> .` before the first token of the paragraph body.
+    after_para_header: bool,
+}
+
+/// Checks whether a normalized line begins an Area-A (or free-format) paragraph, section, or `END` header
+/// that terminates a paragraph-level `NOTE` block.
+///
+/// # Arguments
+///
+/// * `code` - Normalized line code slice.
+/// * `zone` - Margin zone of the line.
+#[must_use]
+fn line_exits_note_paragraph(code: &str, zone: MarginZone) -> bool {
+    if zone == MarginZone::AreaA {
+        return true;
+    }
+    if zone != MarginZone::FreeFlow {
+        return false;
+    }
+    let trimmed = code.trim_start();
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    if let Some(stem) = first.strip_suffix('.') {
+        return !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && parts.next().is_none();
+    }
+    match parts.next() {
+        Some(".") => first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        Some(second) if second.trim_end_matches('.').eq_ignore_ascii_case("SECTION") => true,
+        Some(second)
+            if first.eq_ignore_ascii_case("END")
+                && matches!(
+                    second.trim_end_matches('.').to_ascii_uppercase().as_str(),
+                    "DECLARATIVES" | "PROGRAM"
+                ) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Tokenizes a single line's code payload into `out`.
@@ -133,14 +270,14 @@ enum QuoteDiagMode {
 /// * `code` - Code payload of the line.
 /// * `line_zone` - Line margin zone (`AreaA`, `AreaB`, or `FreeFlow`).
 /// * `base_span` - Line [`SourceSpan`].
-/// * `quote_mode` - Active [`QuoteDiagMode`] tracking `IDENTIFICATION DIVISION` comment paragraphs.
+/// * `state` - Active [`PpQuoteScanState`] tracking commentary modes.
 /// * `out` - Output token vector.
 /// * `sink` - Diagnostic sink.
 fn tokenize_single_line(
     code: &str,
     line_zone: MarginZone,
     base_span: SourceSpan,
-    quote_mode: &mut QuoteDiagMode,
+    state: &mut PpQuoteScanState,
     out: &mut Vec<PpToken>,
     sink: &mut DiagnosticSink,
 ) {
@@ -179,24 +316,25 @@ fn tokenize_single_line(
             byte_pos,
         };
         let prev_len = out.len();
-        idx = lex_one_pp_token(code, &chars, idx, loc, *quote_mode, out, sink);
-        update_id_comment_mode(out, prev_len, base_span, quote_mode);
+        idx = lex_one_pp_token(code, &chars, idx, loc, state.quote_mode, out, sink);
+        update_commentary_scan_state(out, prev_len, base_span, state);
     }
 }
 
-/// Updates [`QuoteDiagMode`] when entering or leaving an `IDENTIFICATION DIVISION` comment paragraph.
+/// Updates [`PpQuoteScanState`] when entering or leaving an `IDENTIFICATION DIVISION` comment paragraph
+/// or a `PROCEDURE DIVISION` `NOTE` sentence/paragraph.
 ///
 /// # Arguments
 ///
 /// * `out` - Accumulated preprocessor tokens.
 /// * `prev_len` - Length of `out` prior to appending the latest token.
 /// * `base_span` - Fallback line span.
-/// * `mode` - Mutable [`QuoteDiagMode`] state.
-fn update_id_comment_mode(
+/// * `state` - Mutable [`PpQuoteScanState`].
+fn update_commentary_scan_state(
     out: &[PpToken],
     prev_len: usize,
     base_span: SourceSpan,
-    mode: &mut QuoteDiagMode,
+    state: &mut PpQuoteScanState,
 ) {
     let fallback = PpToken {
         text: String::new(),
@@ -206,16 +344,28 @@ fn update_id_comment_mode(
         span: base_span,
     };
     let latest = out.get(prev_len).unwrap_or(&fallback);
-    if *mode == QuoteDiagMode::IdCommentEntry
+    if state.quote_mode == QuoteDiagMode::NoteSentence {
+        if latest.kind == PpTokenKind::Period {
+            state.quote_mode = QuoteDiagMode::ReportUnclosed;
+        }
+        return;
+    }
+    if state.quote_mode == QuoteDiagMode::NoteParagraph {
+        return;
+    }
+    if state.quote_mode == QuoteDiagMode::IdCommentEntry
         && latest.kind == PpTokenKind::Word
         && (latest.zone == MarginZone::AreaA
             || (latest.zone == MarginZone::FreeFlow
                 && latest.spacing == SpacingHint::Newline
                 && is_id_comment_exit_header(&latest.text)))
     {
-        *mode = QuoteDiagMode::ReportUnclosed;
+        state.quote_mode = QuoteDiagMode::ReportUnclosed;
     }
-    if *mode == QuoteDiagMode::ReportUnclosed && latest.kind == PpTokenKind::Period {
+    if state.note_policy == NoteCommentaryPolicy::Enabled {
+        update_note_proc_state(out, prev_len, latest, state);
+    }
+    if state.quote_mode == QuoteDiagMode::ReportUnclosed && latest.kind == PpTokenKind::Period {
         let mut back = prev_len;
         while let Some(idx) = back.checked_sub(1)
             && out
@@ -229,8 +379,65 @@ fn update_id_comment_mode(
             && (prev.zone == MarginZone::AreaA || prev.spacing == SpacingHint::Newline)
             && is_id_comment_paragraph_name(&prev.text)
         {
-            *mode = QuoteDiagMode::IdCommentEntry;
+            state.quote_mode = QuoteDiagMode::IdCommentEntry;
         }
+    }
+}
+
+/// Tracks `PROCEDURE DIVISION` entry, paragraph headers, and `NOTE` transitions inside [`PpQuoteScanState`].
+///
+/// # Arguments
+///
+/// * `out` - Accumulated preprocessor tokens.
+/// * `prev_len` - Index of `latest` in `out`.
+/// * `latest` - Most recently appended [`PpToken`].
+/// * `state` - Mutable [`PpQuoteScanState`].
+fn update_note_proc_state(
+    out: &[PpToken],
+    prev_len: usize,
+    latest: &PpToken,
+    state: &mut PpQuoteScanState,
+) {
+    if latest.kind == PpTokenKind::Word && latest.text.eq_ignore_ascii_case("DIVISION") {
+        state.in_proc_div = prev_len
+            .checked_sub(1)
+            .and_then(|p| out.get(p))
+            .is_some_and(|prev| {
+                prev.kind == PpTokenKind::Word && prev.text.eq_ignore_ascii_case("PROCEDURE")
+            });
+        state.after_para_header = false;
+        return;
+    }
+    if !state.in_proc_div {
+        return;
+    }
+    if latest.kind == PpTokenKind::Word && latest.text.eq_ignore_ascii_case("NOTE") {
+        state.quote_mode = if state.after_para_header {
+            QuoteDiagMode::NoteParagraph
+        } else {
+            QuoteDiagMode::NoteSentence
+        };
+        state.after_para_header = false;
+        return;
+    }
+    if latest.kind == PpTokenKind::Period {
+        let prev1 = prev_len.checked_sub(1).and_then(|p| out.get(p));
+        let prev2 = prev_len.checked_sub(2).and_then(|p| out.get(p));
+        let is_non_para_header = prev1.is_some_and(|p1| {
+            p1.text.eq_ignore_ascii_case("DIVISION")
+                || p1.text.eq_ignore_ascii_case("SECTION")
+                || p1.text.eq_ignore_ascii_case("DECLARATIVES")
+        }) || prev2.is_some_and(|p2| {
+            p2.text.eq_ignore_ascii_case("SECTION") || p2.text.eq_ignore_ascii_case("DIVISION")
+        });
+        state.after_para_header = !is_non_para_header
+            && prev1.is_some_and(|p1| {
+                p1.kind == PpTokenKind::Word
+                    && (p1.zone == MarginZone::AreaA || p1.spacing == SpacingHint::Newline)
+                    && prev2.is_none_or(|p2| p2.kind == PpTokenKind::Period)
+            });
+    } else {
+        state.after_para_header = false;
     }
 }
 
@@ -308,6 +515,32 @@ fn lex_one_pp_token(
     sink: &mut DiagnosticSink,
 ) -> usize {
     let ch = chars.get(idx).map_or(' ', |p| p.1);
+
+    if matches!(
+        quote_mode,
+        QuoteDiagMode::NoteSentence | QuoteDiagMode::NoteParagraph
+    ) {
+        if ch == '.' && is_period_boundary(chars, idx + 1) {
+            out.push(make_tok(".", PpTokenKind::Period, loc, 1));
+            return idx + 1;
+        }
+        let mut end_idx = idx + 1;
+        while let Some(&(_, c)) = chars.get(end_idx) {
+            if c.is_ascii_whitespace() || (c == '.' && is_period_boundary(chars, end_idx + 1)) {
+                break;
+            }
+            end_idx += 1;
+        }
+        let end_byte = chars.get(end_idx).map_or(code.len(), |p| p.0);
+        let text = code.get(loc.byte_pos..end_byte).unwrap_or("");
+        out.push(make_tok(
+            text,
+            PpTokenKind::Word,
+            loc,
+            end_byte - loc.byte_pos,
+        ));
+        return end_idx;
+    }
 
     // Pseudo-text delimiter `==`.
     if ch == '=' && chars.get(idx + 1).map(|p| p.1) == Some('=') {
@@ -986,7 +1219,7 @@ pub fn apply_replacement_rules(input: &[PpToken], rules: &[ReplacementRule]) -> 
 /// * `prior` - Carried [`SpacingHint`] from an erased token sequence.
 /// * `current` - [`SpacingHint`] of the surviving token.
 #[must_use]
-fn wider_spacing(prior: SpacingHint, current: SpacingHint) -> SpacingHint {
+const fn wider_spacing(prior: SpacingHint, current: SpacingHint) -> SpacingHint {
     match (prior, current) {
         (SpacingHint::Newline, _) | (_, SpacingHint::Newline) => SpacingHint::Newline,
         (SpacingHint::Space, _) | (_, SpacingHint::Space) => SpacingHint::Space,

@@ -349,14 +349,13 @@ impl MouseButtonMask {
     #[must_use]
     pub fn from_env_str(raw: &str) -> Self {
         let trimmed = raw.trim();
-        if let Some(hex) = trimmed
+        trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
-        {
-            Self(u32::from_str_radix(hex, 16).unwrap_or(0))
-        } else {
-            Self(trimmed.parse::<u32>().unwrap_or(0))
-        }
+            .map_or_else(
+                || Self(trimmed.parse::<u32>().unwrap_or(0)),
+                |hex| Self(u32::from_str_radix(hex, 16).unwrap_or(0)),
+            )
     }
 
     /// Returns `true` when any mouse reporting flag bit is active.
@@ -452,7 +451,7 @@ fn decode_sgr1006_packet(buf: &[u8]) -> Option<DecodedMouseEvent> {
     let term_byte = tail.get(term_offset).copied().unwrap_or(b'M');
     let body = std::str::from_utf8(tail.get(..term_offset).unwrap_or(&[])).ok()?;
     let mut parts = body.split(';');
-    let btn_code = parts.next()?.parse::<u16>().ok()?;
+    let btn_code = parts.next().unwrap_or("").parse::<u16>().ok()?;
     let col_raw = parts.next()?.parse::<u16>().ok()?;
     let row_raw = parts.next()?.parse::<u16>().ok()?;
     if parts.next().is_some() {

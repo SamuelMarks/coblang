@@ -1,16 +1,26 @@
 //! Audited LLVM 20 & LLVM 23 `TargetMachine` artifact emission (`.ll`, `.s`, `.o`), `-g` DWARF debug info, and native executable/module linking.
 
-/// Audited `LLVMDIBuilder` DWARF v4 debug info emitter (`DICompileUnit`, `DISubprogram`, `DILocalVariable`, `DIGlobalVariableExpression`).
+/// Pure-safe native library search-path directive planner for `coblang-codegen/build.rs`.
+pub mod build_directives;
+/// Audited `LLVMDIBuilder` DWARF v4 debug info emitter (`DICompileUnit`, `DISubprogram`, `DILocalVariable`,
+///
+/// `DIGlobalVariableExpression`).
 pub mod debug_info;
 /// Pure-safe system linker invocation builder for `-x` executables and `-m` shared modules.
 pub mod linker;
 /// Audited `coblang-mlir-ffi` MLIR 20/23 -> LLVM 20/23 translation and `TargetMachine` emission bridge.
 pub mod llvm_bridge;
-/// Pure-safe Visual Studio Build Tools and Windows 10/11 SDK discovery (`cl.exe`, `link.exe`, `lld-link.exe`, `ucrt`, `um`).
+/// Pure-safe Visual Studio Build Tools and Windows 10/11 SDK discovery (`cl.exe`, `link.exe`, `lld-link.exe`, `ucrt`,
+///
+/// `um`).
 pub mod msvc_sdk;
-/// Pure-safe WebAssembly (`wasm-ld` / `rust-lld -flavor wasm`) linker and sysroot discovery & invocation builder.
+/// Pure-safe WebAssembly (`wasm-ld` / `rust-lld -flavor wasm`) linker and sysroot discovery & invocation
+///
+/// builder.
 pub mod wasm_linker;
-/// Pure-safe Binaryen `wasm-opt` post-link WebAssembly binary optimizer discovery and invocation builder.
+/// Pure-safe Binaryen `wasm-opt` post-link WebAssembly binary optimizer discovery and invocation
+///
+/// builder.
 pub mod wasm_opt;
 
 pub use coblang_mlir_ffi::active_llvm_toolchain_version;
@@ -22,9 +32,10 @@ pub use debug_info::{
 };
 pub use linker::{
     LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, UnixLinkerSpec,
-    collect_coff_object_c_exports, extract_coff_defined_c_exports, format_combined_command_error,
-    has_runtime_lib, invoke_msvc_linker, invoke_system_linker, invoke_unix_linker,
-    locate_runtime_lib_dir, resolve_output_path,
+    collect_coff_object_c_exports, ensure_valid_child_temp_env, ensure_valid_child_temp_env_with,
+    extract_coff_defined_c_exports, format_combined_command_error, has_runtime_lib,
+    invoke_msvc_linker, invoke_system_linker, invoke_unix_linker, locate_runtime_lib_dir,
+    resolve_output_path,
 };
 pub use llvm_bridge::{
     CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,
@@ -47,4 +58,6 @@ pub use wasm_linker::{
     WasmLinkerSpec, classify_wasm_ld_driver_kind, discover_wasm_ld, discover_wasm_sysroot,
     invoke_wasm_linker, query_rustc_sysroot_from_bin, split_host_path_list,
 };
-pub use wasm_opt::{WasmOptSpec, discover_wasm_opt, invoke_wasm_opt, maybe_run_wasm_opt};
+pub use wasm_opt::{
+    WasmOptRunRequest, WasmOptSpec, discover_wasm_opt, invoke_wasm_opt, maybe_run_wasm_opt,
+};

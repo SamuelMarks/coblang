@@ -1,5 +1,5 @@
 # coblang expectation baseline v1
-canary/scaffold-skip	SKIP	canary skip verification
+canary/scaffold-run	PASS	
 canary/scaffold-syntax	PASS	
 gcobol/group1/check_88	PASS	
 gcobol/group1/comp5	PASS	
@@ -873,7 +873,7 @@ gnucobol/run_file/0093_extfh_changing_record_address	PASS
 gnucobol/run_file/0094_extfh_indexed_with_multiple_keys	PASS	
 gnucobol/run_file/0095_extfh_relative_files	PASS	
 gnucobol/run_file/0096_extfh_reading_two_files_with_one_fcd	PASS	
-gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit	SKIP	Autotest group skipped (exit 77)
+gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit	PASS	
 gnucobol/run_file/0098_relative_multi_record	PASS	
 gnucobol/run_file/0099_relative_one_record	PASS	
 gnucobol/run_file/0100_sequential_multi_record	PASS	
@@ -1056,7 +1056,7 @@ gnucobol/run_functions/0122_intrinsics_without_function_keyword_2	PASS
 gnucobol/run_functions/0123_user_defined_function_with_without_parameter	PASS	
 gnucobol/run_functions/0124_udf_in_compute	PASS	
 gnucobol/run_functions/0125_udf_replacing_intrinsic_function	PASS	
-gnucobol/run_functions/0126_udf_with_recursion_1	SKIP	AT_SKIP_IF([true])
+gnucobol/run_functions/0126_udf_with_recursion_1	PASS	
 gnucobol/run_functions/0127_udf_with_recursion_2	PASS	
 gnucobol/run_fundamental/0001_display_literals	PASS	
 gnucobol/run_fundamental/0002_display_literals_decimal_point_is_comma	PASS	
@@ -1422,7 +1422,7 @@ gnucobol/run_misc/0147_void_procedure_nothing_return	PASS
 gnucobol/run_misc/0148_ready_trace_reset_trace	PASS	
 gnucobol/run_misc/0149_stack_and_dump_feature	PASS	
 gnucobol/run_misc/0150_dump_feature_with_null_address	PASS	
-gnucobol/run_misc/0151_test_dump_feature_3	SKIP	AT_SKIP_IF([true])
+gnucobol/run_misc/0151_test_dump_feature_3	PASS	
 gnucobol/run_misc/0152_test_dump_feature_4	PASS	
 gnucobol/run_misc/0153_test_dump_feature_5	PASS	
 gnucobol/run_misc/0154_program_id_call_with_hyphen_and_underscore	PASS	
@@ -1451,7 +1451,7 @@ gnucobol/run_misc/0176_define_override	PASS
 gnucobol/run_misc/0177_define_defaults	PASS	
 gnucobol/run_misc/0178_78_value	PASS	
 gnucobol/run_misc/0179_01_constant	PASS	
-gnucobol/run_misc/0180_display_upon	SKIP	AT_SKIP_IF([true])
+gnucobol/run_misc/0180_display_upon	PASS	
 gnucobol/run_misc/0181_float_decimal_w_o_size_error	PASS	
 gnucobol/run_misc/0182_float_short_float_long_w_o_size_error	PASS	
 gnucobol/run_misc/0183_float_short_with_size_error	PASS	
@@ -1468,7 +1468,7 @@ gnucobol/run_misc/0193_test_cobol_c_interface	PASS
 gnucobol/run_misc/0194_test_cobol_c_interface_2	PASS	
 gnucobol/run_misc/0195_cobol2002_sync	PASS	
 gnucobol/run_misc/0196_no_subscript	PASS	
-gnucobol/run_misc/0197_no_subscript_acu	SKIP	AT_SKIP_IF([true])
+gnucobol/run_misc/0197_no_subscript_acu	PASS	
 gnucobol/run_misc/0198_ibm_sync	PASS	
 gnucobol/run_misc/0199_mf_ibmcomp_sync	PASS	
 gnucobol/run_misc/0200_mf_sync	PASS	
@@ -1482,7 +1482,7 @@ gnucobol/run_misc/0207_assorted_math	PASS
 gnucobol/run_misc/0208_compare_numeric_display_space_with_zero	PASS	
 gnucobol/run_misc/0209_runtime_checks_within_conditions	PASS	
 gnucobol/run_misc/0210_runtime_check_write_to_internal_storage_1	PASS	
-gnucobol/run_misc/0211_runtime_check_write_to_internal_storage_2	SKIP	AT_SKIP_IF([true])
+gnucobol/run_misc/0211_runtime_check_write_to_internal_storage_2	PASS	
 gnucobol/run_misc/0212_libcob_version_check	PASS	
 gnucobol/run_misc/0213_decimal_constants_and_programs_in_same_source	PASS	
 gnucobol/run_misc/0214_run_profiling	PASS	
@@ -1541,7 +1541,7 @@ gnucobol/run_refmod/0007_length_overflow_with_offset_1	PASS
 gnucobol/run_refmod/0008_length_overflow_with_offset_2	PASS	
 gnucobol/run_refmod/0009_length_overflow_with_offset_3	PASS	
 gnucobol/run_refmod/0010_enable_disable_ref_mod_check	PASS	
-gnucobol/run_refmod/0011_mf_ssrange_and_nossrange_directives	SKIP	AT_SKIP_IF([true])
+gnucobol/run_refmod/0011_mf_ssrange_and_nossrange_directives	PASS	
 gnucobol/run_refmod/0012_reference_modification_checks_in_group	PASS	
 gnucobol/run_reportwriter/0001_report_line_order	PASS	
 gnucobol/run_reportwriter/0002_report_col_plus	PASS	
@@ -1769,7 +1769,7 @@ gnucobol/syn_literals/0008_binary_literals	PASS
 gnucobol/syn_literals/0009_binary_hexadecimal_literals	PASS	
 gnucobol/syn_literals/0010_hp_cobol_octal_literals	PASS	
 gnucobol/syn_literals/0011_acucobol_literals	PASS	
-gnucobol/syn_literals/0012_acucobol_32bit_literal_size	SKIP	AT_SKIP_IF([true])
+gnucobol/syn_literals/0012_acucobol_32bit_literal_size	PASS	
 gnucobol/syn_literals/0013_zero_length_literals	PASS	
 gnucobol/syn_literals/0014_very_long_literal_in_error_message_max_1024	PASS	
 gnucobol/syn_literals/0015_literal_missing_terminating_character	PASS	
@@ -1828,8 +1828,8 @@ gnucobol/syn_misc/0051_adding_removing_reserved_words	PASS
 gnucobol/syn_misc/0052_adding_aliases	PASS	
 gnucobol/syn_misc/0053_overriding_default_words	PASS	
 gnucobol/syn_misc/0054_complete_specified_word_list	PASS	
-gnucobol/syn_misc/0055_any_length_item_as_formal_parameter	SKIP	AT_SKIP_IF([true])
-gnucobol/syn_misc/0056_any_length_item_as_by_value_formal_parameter	SKIP	AT_SKIP_IF([true])
+gnucobol/syn_misc/0055_any_length_item_as_formal_parameter	PASS	
+gnucobol/syn_misc/0056_any_length_item_as_by_value_formal_parameter	PASS	
 gnucobol/syn_misc/0057_swapped_source_and_object_computer	PASS	
 gnucobol/syn_misc/0058_conf_section_paragraphs_in_wrong_order	PASS	
 gnucobol/syn_misc/0059_not_on_exception_with_static_call_convention	PASS	
@@ -2100,6 +2100,15 @@ gnucobol/used_binaries/0032_signal_handling_sigpipe_cobc	PASS
 gnucobol/used_binaries/0033_signal_handling_sigpipe_in_cobol	PASS	
 gnucobol/used_binaries/0034_signal_handling_sigterm_in_cobol	PASS	
 gnucobol/used_binaries/0035_ebcdic_ascii_table_generation	PASS	
+nist85/CM/CM101M	PASS	
+nist85/CM/CM102M	PASS	
+nist85/CM/CM103M	PASS	
+nist85/CM/CM104M	PASS	
+nist85/CM/CM105M	PASS	
+nist85/CM/CM201M	PASS	
+nist85/CM/CM202M	PASS	
+nist85/CM/CM303M	PASS	
+nist85/CM/CM401M	PASS	
 nist85/DB/DB101A	PASS	
 nist85/DB/DB102A	PASS	
 nist85/DB/DB103M	PASS	
@@ -2526,3 +2535,53 @@ nist85/ST/ST144A	PASS
 nist85/ST/ST146A	PASS	
 nist85/ST/ST147A	PASS	
 nist85/ST/ST301M	PASS	
+standards/cobol2002/exec-bit-algebra-validate-allocate-and-2002-intrinsics	PASS	
+standards/cobol2002/exec-oo-generics-property-exception-and-strong-typedef	PASS	
+standards/cobol2002/reject-cobol2014-dynamic-table-and-trim	PASS	
+standards/cobol2002/reject-deleted-alter-author-and-cd	PASS	
+standards/cobol2002/reject-strong-typedef-cross-move	PASS	
+standards/cobol2014/exec-dynamic-capacity-tables-and-2014-intrinsics	PASS	
+standards/cobol2014/exec-oo-overloading-standard-decimal-raising-and-fn-ptr	PASS	
+standards/cobol2014/reject-cobol2023-async-and-wait	PASS	
+standards/cobol2014/reject-cobol2023-mcs-and-xor	PASS	
+standards/cobol2014/reject-cobol2023-pic-u-and-intrinsics	PASS	
+standards/cobol2023/exec-async-wait-mcs-and-apply-commit	PASS	
+standards/cobol2023/exec-xor-utf8-chars-vs-bytes-and-2023-intrinsics	PASS	
+standards/cobol2023/reject-deleted-cd-send-and-vendor-extensions	PASS	
+standards/cobol2023/reject-missing-identification-division	PASS	
+standards/cobol2023/reject-pic-u-static-char-refmod-overflow	PASS	
+standards/cobol60/exec-seq-file-and-post-era-identifiers	PASS	
+standards/cobol60/exec-size-class-point-define-note	PASS	
+standards/cobol60/reject-constant-section-mutation	PASS	
+standards/cobol60/reject-missing-label-records-and-vendor-exhibit	PASS	
+standards/cobol60/reject-picture-clause	PASS	
+standards/cobol61/exec-edited-picture-and-perform-loop	PASS	
+standards/cobol61/exec-picture-with-size-and-seek	PASS	
+standards/cobol61/reject-call-and-copy	PASS	
+standards/cobol61/reject-size-picture-mismatch	PASS	
+standards/cobol61/reject-sort-before-61ext	PASS	
+standards/cobol61ext/exec-report-writer	PASS	
+standards/cobol61ext/exec-sort-renames-and-corresponding	PASS	
+standards/cobol61ext/reject-call-before-cobol68	PASS	
+standards/cobol61ext/reject-cd-before-cobol68	PASS	
+standards/cobol61ext/reject-copy-before-cobol65	PASS	
+standards/cobol65/exec-actual-key-random-mass-storage	PASS	
+standards/cobol65/exec-copy-and-table-search	PASS	
+standards/cobol65/reject-call-before-cobol68	PASS	
+standards/cobol65/reject-cd-before-cobol68	PASS	
+standards/cobol65/reject-indexed-org-before-cobol74	PASS	
+standards/cobol68/exec-communications-cd-queue	PASS	
+standards/cobol68/exec-interprogram-call-using	PASS	
+standards/cobol68/reject-indexed-and-file-status	PASS	
+standards/cobol68/reject-inspect-and-star-comment	PASS	
+standards/cobol68/reject-open-extend-and-rewrite	PASS	
+standards/cobol74/exec-indexed-io-and-1974-file-status	PASS	
+standards/cobol74/exec-varying-after-alphabetic-and-string-inspect	PASS	
+standards/cobol74/reject-cobol85-end-if-and-evaluate	PASS	
+standards/cobol74/reject-deleted-remarks-and-note	PASS	
+standards/cobol74/reject-inline-perform-and-converting	PASS	
+standards/cobol85/exec-evaluate-inline-perform-nested-and-intrinsics	PASS	
+standards/cobol85/exec-replace-initialize-and-obsolete-alter	PASS	
+standards/cobol85/reject-cdf-xml-and-deediting-move	PASS	
+standards/cobol85/reject-cobol2002-intrinsics-and-floating-comment	PASS	
+standards/cobol85/reject-cobol2002-oo-typedef-and-goback	PASS	

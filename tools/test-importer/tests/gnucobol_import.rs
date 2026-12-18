@@ -21,6 +21,14 @@ use coblang_test_runner::engine::{
 };
 
 /// Tests quadrigraph decoding, M4 lexer/macro expansion, and M4 error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m4_parser_and_quadrigraph_coverage() -> Result<()> {
     assert_eq!(
@@ -99,6 +107,14 @@ plain
 }
 
 /// Tests synthetic `.at` structural errors and specialized `AT_CHECK` step translations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_autotest_edge_cases() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-gnu-syn-{}", std::process::id()));
@@ -144,7 +160,7 @@ fn synthetic_autotest_edge_cases() -> Result<()> {
 }
 
 /// Returns a synthetic `.at` script exercising all rare `AT_*` and `cobc`/`$CC` option shapes.
-fn sample_rich_autotest_script() -> &'static str {
+const fn sample_rich_autotest_script() -> &'static str {
     r#"
 AT_SETUP([---])
 RAW_SHELL()
@@ -221,6 +237,14 @@ AT_CLEANUP
 }
 
 /// Imports all 38 real `GnuCOBOL` `.at` files + 3 standalone `.cob` files, dry-runs all 1,556 tests, and runs `cobc` oracle!
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn import_full_gnucobol_suite_and_verify_oracle() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -308,10 +332,140 @@ fn import_full_gnucobol_suite_and_verify_oracle() -> Result<()> {
         );
     }
     let regen_dir = std::env::temp_dir().join("coblang-ported-m18-m19");
-    let _ = std::fs::remove_dir_all(&regen_dir);
-    let _ = coblang_test_importer::import_and_write_all_ported_suites(
+    let _ignored = std::fs::remove_dir_all(&regen_dir);
+    let _ignored = coblang_test_importer::import_and_write_all_ported_suites(
         &root.join(".upstream-cache"),
         &regen_dir,
     )?;
+    Ok(())
+}
+
+/// Covers `--free`, `--fixed`, `-D X`, `-K sym`, `mkdir -p`, `AT_DATA` after `AT_CHECK`, and multi-object `.o` link steps.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn autotest_importer_multi_at_data_flags_mkdir_and_object_linking_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-imp-flags-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let at_path = tmp.join("multi_step.at");
+    let at_src = r#"
+AT_SETUP([multi step flags and link])
+AT_DATA([caller.cob], [
+PROGRAM-ID. caller.
+PROCEDURE DIVISION.
+    CALL "callee".
+    STOP RUN.
+])
+AT_CHECK([mkdir -p tstdir/SUBDIR])
+AT_CHECK([$COBC -c --free -D X -K callee caller.cob], [0], [], [])
+AT_DATA([callee.cob], [
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. callee.
+       PROCEDURE DIVISION.
+           GOBACK.
+])
+AT_CHECK([mkdir ./ sub && $COBC -c --fixed callee.cob], [0], [], [])
+AT_CHECK([$COBC -x -o prog caller.$COB_OBJECT_EXT callee.${COB_OBJECT_EXT}], [0], [], [])
+AT_CHECK([$COBCRUN_DIRECT ./prog], [0], [], [])
+AT_CLEANUP
+"#;
+    std::fs::write(&at_path, at_src)?;
+    let manifests =
+        import_autotest_file(&at_path, "run_misc", "tests/testsuite.src/run_misc.at", "")?;
+    assert_eq!(manifests.len(), 1);
+    let m = manifests.first().ok_or_else(|| CoblangError::InvalidCli {
+        message: String::from("missing imported manifest"),
+    })?;
+    assert!(
+        m.files
+            .iter()
+            .any(|f| f.relative_path == "tstdir/SUBDIR/.keep")
+    );
+    assert!(m.steps.iter().any(
+        |s| matches!(s, coblang_common::TestStep::WriteFile(wf) if wf.relative_path == "callee.cob")
+    ));
+    assert!(m.steps.iter().any(
+        |s| matches!(s, coblang_common::TestStep::WriteFile(wf) if wf.relative_path == "sub/.keep")
+    ));
+    assert!(m.steps.iter().any(|s| {
+        matches!(
+            s,
+            coblang_common::TestStep::CompileCobol(cb)
+                if cb.format == coblang_common::SourceFormat::Free
+                    && cb.raw_flags.iter().any(|f| f == "-DX")
+                    && cb.raw_flags.iter().any(|f| f == "-K=callee")
+        )
+    }));
+    assert!(m.steps.iter().any(|s| {
+        matches!(
+            s,
+            coblang_common::TestStep::CompileCobol(cb)
+                if cb.mode == coblang_common::CompilationMode::BuildExecutable
+                    && cb.output == "prog"
+                    && cb.sources == vec![String::from("caller.o"), String::from("callee.o")]
+        )
+    }));
+    let _ignored = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Verifies M4 macro expansion errors, sibling `.cob` directory errors, and `import_gnucobol_tree` I/O failures.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if temporary directory creation fails.
+///
+/// # Panics
+///
+/// Panics if any malformed M4 input or missing/invalid tree path unexpectedly succeeds.
+#[test]
+fn gnucobol_importer_error_propagation_branches() -> Result<()> {
+    assert!(
+        parse_m4_calls(
+            "m4_define([BAD_MAC], [AT_CHECK(unclosed])\nBAD_MAC([])\n",
+            "bad.at",
+        )
+        .is_err()
+    );
+
+    let tmp = std::env::temp_dir().join(format!("coblang-gnu-err-{}", std::process::id()));
+    let _ignored = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    assert!(import_autotest_file(&tmp.join("missing.at"), "m", "m.at", "").is_err());
+
+    let unclosed_at = tmp.join("unclosed.at");
+    std::fs::write(&unclosed_at, "AT_SETUP([unclosed")?;
+    assert!(import_autotest_file(&unclosed_at, "u", "u.at", "").is_err());
+
+    let bad_tpl_dir = tmp.join("tpl_err");
+    std::fs::create_dir_all(bad_tpl_dir.join("dir_as_tpl.cob"))?;
+    let ok_at = bad_tpl_dir.join("ok.at");
+    std::fs::write(&ok_at, "AT_SETUP([t])\nAT_CLEANUP\n")?;
+    assert!(import_autotest_file(&ok_at, "ok", "ok.at", "").is_err());
+
+    let tree = tmp.join("gnu_tree");
+    std::fs::create_dir_all(&tree)?;
+    assert!(import_gnucobol_tree(&tree).is_err());
+
+    std::fs::write(tree.join("testsuite_manual.at"), "")?;
+    assert!(import_gnucobol_tree(&tree).is_err());
+
+    let src_dir = tree.join("testsuite.src");
+    std::fs::create_dir_all(&src_dir)?;
+    std::fs::write(src_dir.join("broken.at"), "AT_SETUP([unclosed")?;
+    assert!(import_gnucobol_tree(&tree).is_err());
+    std::fs::remove_file(src_dir.join("broken.at"))?;
+
+    std::fs::create_dir_all(src_dir.join("dir_standalone.cob"))?;
+    assert!(import_gnucobol_tree(&tree).is_err());
+
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

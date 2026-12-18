@@ -47,17 +47,22 @@ fn elem_node(
 /// * `mode` - `Xmlss` vs `Compat`.
 /// * `segments` - Ordered input byte slices fed across `END-OF-INPUT` boundaries.
 /// * `recover_ns` - Whether recoverable namespace exceptions reset `XML-CODE` to `0`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn run_stream(
     mode: CobolXmlStreamMode,
     segments: &[&[u8]],
     recover_ns: bool,
 ) -> (Vec<CobolXmlStreamEvent>, bool, bool) {
     let mut parser = CobolXmlStreamParser::new(String::from("prog.cob"), 42, mode);
-    let mut seg_idx = 0_usize;
-    if let Some(&first) = segments.first() {
+    let mut seg_idx = if let Some(&first) = segments.first() {
         parser.feed_segment(first);
-        seg_idx = 1;
-    }
+        1_usize
+    } else {
+        0_usize
+    };
     let mut out = Vec::new();
     while let Some(ev) = parser.next_event() {
         let code_after = if ev.event_name == "END-OF-INPUT" {
@@ -90,6 +95,10 @@ fn run_stream(
 
 /// Tests `CobolSuppressMask`, `SuppressPlacementFilter`, and `cobol_xml_generate_into_buffer` across
 /// namespaces, declarations, attributes, content, hex encoding, suppression, and overflow.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_namespaces_attributes_suppression_hex_and_overflow() {
     let alpha_std = CobolGenCategory::Alphanumeric(JustifiedTrim::Standard);
@@ -274,6 +283,10 @@ fn build_complex_xml_tree() -> CobolGenNode {
 }
 
 /// Tests `cobol_xml_generate_into_buffer` complex group/table/attribute/content/hex/suppression tree.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_complex_hierarchy_hex_and_omitted_roots() {
     let tree = build_complex_xml_tree();
@@ -341,6 +354,10 @@ fn xml_generate_complex_hierarchy_hex_and_omitted_roots() {
 }
 
 /// Tests `cobol_xml_generate_into_buffer` omitted/filler/suppressed root nodes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_omitted_filler_and_suppressed_roots() {
     let alpha_std = CobolGenCategory::Alphanumeric(JustifiedTrim::Standard);
@@ -373,6 +390,10 @@ fn xml_generate_omitted_filler_and_suppressed_roots() {
 }
 
 /// Tests `cobol_json_generate_into_buffer` across all categories, suppression, OMITTED root/child, and overflow.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_generate_categories_suppression_omitted_and_overflow() {
     let alpha = CobolGenCategory::Alphanumeric(JustifiedTrim::Standard);
@@ -463,6 +484,10 @@ fn json_generate_categories_suppression_omitted_and_overflow() {
 }
 
 /// Tests `cobol_json_generate_into_buffer` root table, empty named group, and elementary root.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_generate_root_table_empty_group_and_scalar() {
     let mut buf = [0_u8; 64];
@@ -497,6 +522,10 @@ fn json_generate_root_table_empty_group_and_scalar() {
 
 /// Tests [`CobolXmlStreamParser`] across `Xmlss` and `Compat` modes, segmented `END-OF-INPUT`,
 /// declarations, comments, CDATA, PIs, DOCTYPE, namespaces, entities, 300-byte splits, and errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_stream_parser_segmented_constructs_namespaces_entities_and_errors() {
     let mut seg4 = Vec::new();
@@ -587,26 +616,30 @@ fn xml_stream_parser_segmented_constructs_namespaces_entities_and_errors() {
 }
 
 /// Verifies negative/non-zero `after_handler` exit transitions and empty-document syntax error reporting.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_stream_handler_exit_and_empty_input() {
     let mut p_minus1 =
         CobolXmlStreamParser::new(String::from("p.cob"), 1, CobolXmlStreamMode::Xmlss);
     p_minus1.feed_segment(b"<a/>");
-    let _ = p_minus1.next_event();
+    let _ignored = p_minus1.next_event();
     assert_eq!(p_minus1.after_handler(-1), CobolXmlPostAction::Finished);
     assert!(p_minus1.had_exception() && p_minus1.clear_event_on_exit());
 
     let mut p_nz = CobolXmlStreamParser::new(String::from("p.cob"), 1, CobolXmlStreamMode::Xmlss);
     p_nz.feed_segment(b"<a/>");
-    let _ = p_nz.next_event();
+    let _ignored = p_nz.next_event();
     assert_eq!(p_nz.after_handler(99), CobolXmlPostAction::Finished);
     assert!(p_nz.had_exception() && !p_nz.clear_event_on_exit());
 
     let mut p_eoi_nz =
         CobolXmlStreamParser::new(String::from("p.cob"), 1, CobolXmlStreamMode::Xmlss);
     p_eoi_nz.feed_segment(b"<a");
-    let _ = p_eoi_nz.next_event();
+    let _ignored = p_eoi_nz.next_event();
     assert_eq!(p_eoi_nz.after_handler(0), CobolXmlPostAction::Continue);
-    let _ = p_eoi_nz.next_event();
+    let _ignored = p_eoi_nz.next_event();
     assert_eq!(p_eoi_nz.after_handler(5), CobolXmlPostAction::Finished);
     assert!(p_eoi_nz.had_exception());
 
@@ -620,6 +653,10 @@ fn assert_stream_handler_exit_and_empty_input() {
 }
 
 /// Tests [`CobolXmlStreamParser`] fatal syntax diagnostics and 305-byte split boundaries.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_stream_parser_malformed_inputs_and_split_boundaries() {
     let bad_inputs: &[&[u8]] = &[
@@ -652,6 +689,8 @@ fn xml_stream_parser_malformed_inputs_and_split_boundaries() {
         b"<a>&#x0;</a>",
         b"<a>&#0;</a>",
         b"<a>&#xZZ;</a>",
+        b"<a>&#xyz;</a>",
+        b"<a>&#;</a>",
         b"<a>&#99999999;</a>",
         b"<a>",
         b"<a>dangling",

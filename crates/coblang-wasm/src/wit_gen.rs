@@ -108,7 +108,7 @@ pub fn sanitize_cobol_ident_to_wit(raw: &str) -> Result<String> {
     if out.is_empty() {
         return Err(CoblangError::WitGeneration {
             program_id: String::from(raw),
-            construct: "IDENTIFIER",
+            construct: coblang_common::WitConstructKind::Identifier,
             reason: format!(
                 "identifier `{raw}` contains no ASCII letters or digits for WIT kebab-case mapping"
             ),
@@ -120,15 +120,43 @@ pub fn sanitize_cobol_ident_to_wit(raw: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Bitmask tracking which auxiliary built-in WIT `record` typedefs (`fixed-decimal`, `int128`, `uint128`) are needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AuxWitRecordsMask(u8);
+
+impl AuxWitRecordsMask {
+    /// `record fixed-decimal` is referenced.
+    const FIXED_DECIMAL: u8 = 1 << 0;
+    /// `record int128` is referenced.
+    const INT128: u8 = 1 << 1;
+    /// `record uint128` is referenced.
+    const UINT128: u8 = 1 << 2;
+
+    /// Marks `flag` as required.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - One of [`Self::FIXED_DECIMAL`], [`Self::INT128`], or [`Self::UINT128`].
+    const fn insert(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    /// Returns `true` when `flag` was marked required.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - One of [`Self::FIXED_DECIMAL`], [`Self::INT128`], or [`Self::UINT128`].
+    #[must_use]
+    const fn contains(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+}
+
 /// Accumulator tracking auxiliary WIT `record` definitions and exported `func` declarations.
 #[derive(Default)]
 struct WitWorldBuilder {
-    /// Whether `record fixed-decimal` is referenced by at least one parameter, field, or return type.
-    needs_fixed_decimal: bool,
-    /// Whether `record int128` is referenced by a wide signed binary integer (`9..=16` bytes).
-    needs_int128: bool,
-    /// Whether `record uint128` is referenced by a wide unsigned binary integer (`9..=16` bytes).
-    needs_uint128: bool,
+    /// Bitmask of required auxiliary built-in WIT `record` definitions.
+    aux_records: AuxWitRecordsMask,
     /// Set of group `record` WIT identifiers already emitted to prevent duplicate typedefs.
     emitted_records: BTreeSet<String>,
     /// Ordered custom group `record` definition blocks rendered inside `world`.
@@ -163,7 +191,7 @@ pub fn generate_wit_for_hir(
         (None, None) => {
             return Err(CoblangError::WitGeneration {
                 program_id: String::from("<empty>"),
-                construct: "MODULE",
+                construct: coblang_common::WitConstructKind::Module,
                 reason: String::from(
                     "resolved HIR module contains no PROGRAM-ID or FUNCTION-ID units to export",
                 ),
@@ -205,7 +233,7 @@ fn validate_package_name(pkg: &str) -> Result<()> {
     if !valid {
         return Err(CoblangError::WitGeneration {
             program_id: String::from("<package>"),
-            construct: "PACKAGE",
+            construct: coblang_common::WitConstructKind::Package,
             reason: format!("invalid WIT package name `{pkg}`; expected `<namespace>:<name>`"),
         });
     }
@@ -361,7 +389,12 @@ fn emit_callable_signature(
     let mut has_fixed_decimal = false;
 
     for (idx, param) in using_params.iter().enumerate() {
-        let item = lookup_data_item(prog, param.item, callable_raw_name, "PROCEDURE USING")?;
+        let item = lookup_data_item(
+            prog,
+            param.item,
+            callable_raw_name,
+            coblang_common::WitConstructKind::ProcedureUsing,
+        )?;
         let raw_param = item.name.map_or_else(
             || format!("arg-{}", idx + 1),
             |sym| resolve_sym_text(interner, sym).to_owned(),
@@ -385,7 +418,12 @@ fn emit_callable_signature(
     }
 
     let (primary_ret, text_ret) = if let Some(ret_id) = returning_item {
-        let ret_item = lookup_data_item(prog, ret_id, callable_raw_name, "PROCEDURE RETURNING")?;
+        let ret_item = lookup_data_item(
+            prog,
+            ret_id,
+            callable_raw_name,
+            coblang_common::WitConstructKind::ProcedureReturning,
+        )?;
         let mapped = map_data_item_to_wit_type(
             ret_item,
             0,
@@ -409,8 +447,7 @@ fn emit_callable_signature(
     ));
 
     if has_fixed_decimal {
-        let raw_text_name = format!("{}-decimal-text", fn_wit_name.trim_start_matches('%'));
-        let clean_text_name = sanitize_cobol_ident_to_wit(&raw_text_name)?;
+        let clean_text_name = format!("{}-decimal-text", fn_wit_name.trim_start_matches('%'));
         let unique_text_name = deduplicate_ident(&clean_text_name, &mut builder.emitted_exports);
         builder.export_lines.push(format!(
             "  export {unique_text_name}: func({}) -> {text_ret};",
@@ -470,7 +507,7 @@ fn map_data_item_to_wit_type(
         }),
         HirType::FloatDecimal { .. } => MappedWitType::scalar("f64"),
         HirType::PackedDecimal { .. } | HirType::ZonedDecimal { .. } => {
-            builder.needs_fixed_decimal = true;
+            builder.aux_records.insert(AuxWitRecordsMask::FIXED_DECIMAL);
             MappedWitType {
                 primary_wit_ty: String::from("fixed-decimal"),
                 decimal_text_wit_ty: String::from("string"),
@@ -490,7 +527,8 @@ fn map_data_item_to_wit_type(
         | HirType::NumericEdited { .. }
         | HirType::National { .. }
         | HirType::NationalEdited { .. }
-        | HirType::Utf8 { .. } => MappedWitType::scalar("string"),
+        | HirType::Utf8 { .. }
+        | HirType::Utf8Chars { .. } => MappedWitType::scalar("string"),
     };
 
     for _ in 0..own_dims {
@@ -522,7 +560,7 @@ impl MappedWitType {
 /// * `byte_width` - Storage width in bytes (`1..=16`).
 /// * `sign` - Signed vs unsigned.
 /// * `builder` - Mutable [`WitWorldBuilder`] tracking `int128`/`uint128` helper records.
-fn map_binary_int_wit_kw(
+const fn map_binary_int_wit_kw(
     byte_width: u8,
     sign: Signedness,
     builder: &mut WitWorldBuilder,
@@ -537,11 +575,11 @@ fn map_binary_int_wit_kw(
         (5..=8, Signedness::Signed) => "s64",
         (5..=8, Signedness::Unsigned) => "u64",
         (_, Signedness::Signed) => {
-            builder.needs_int128 = true;
+            builder.aux_records.insert(AuxWitRecordsMask::INT128);
             "int128"
         }
         (_, Signedness::Unsigned) => {
-            builder.needs_uint128 = true;
+            builder.aux_records.insert(AuxWitRecordsMask::UINT128);
             "uint128"
         }
     }
@@ -581,7 +619,12 @@ fn synthesize_group_record(
     let parent_dims = group_item.dimensions.len();
 
     for (idx, &child_id) in group_item.children.iter().enumerate() {
-        let child = lookup_data_item(prog, child_id, program_label, "GROUP RECORD")?;
+        let child = lookup_data_item(
+            prog,
+            child_id,
+            program_label,
+            coblang_common::WitConstructKind::GroupRecord,
+        )?;
         if child.redefines.is_some() {
             continue;
         }
@@ -609,7 +652,7 @@ fn synthesize_group_record(
 
     let mut block = format!("  record {rec_name} {{\n");
     for line in field_lines {
-        let _ = writeln!(block, "{line}");
+        let _ignored = writeln!(block, "{line}");
     }
     block.push_str("  }");
     builder.group_records.push(block);
@@ -632,7 +675,7 @@ fn lookup_data_item<'a>(
     prog: &'a HirProgram,
     id: DataItemId,
     program_label: &str,
-    construct: &'static str,
+    construct: coblang_common::WitConstructKind,
 ) -> Result<&'a HirDataItem> {
     prog.data_items
         .iter()
@@ -680,29 +723,32 @@ fn render_wit_document(
     let mut doc = String::new();
     match &opts.package_version {
         Some(ver) => {
-            let _ = writeln!(doc, "package {}@{ver};\n", opts.package_name);
+            let _ignored = writeln!(doc, "package {}@{ver};\n", opts.package_name);
         }
         None => {
-            let _ = writeln!(doc, "package {};\n", opts.package_name);
+            let _ignored = writeln!(doc, "package {};\n", opts.package_name);
         }
     }
-    let _ = writeln!(doc, "world {world_ident} {{");
-    if builder.needs_fixed_decimal {
+    let _ignored = writeln!(doc, "world {world_ident} {{");
+    if builder
+        .aux_records
+        .contains(AuxWitRecordsMask::FIXED_DECIMAL)
+    {
         doc.push_str(
             "  record fixed-decimal {\n    unscaled-lo: u64,\n    unscaled-hi: s64,\n    scale: s16,\n  }\n\n",
         );
     }
-    if builder.needs_int128 {
+    if builder.aux_records.contains(AuxWitRecordsMask::INT128) {
         doc.push_str("  record int128 {\n    lo: u64,\n    hi: s64,\n  }\n\n");
     }
-    if builder.needs_uint128 {
+    if builder.aux_records.contains(AuxWitRecordsMask::UINT128) {
         doc.push_str("  record uint128 {\n    lo: u64,\n    hi: u64,\n  }\n\n");
     }
     for rec in &builder.group_records {
-        let _ = writeln!(doc, "{rec}\n");
+        let _ignored = writeln!(doc, "{rec}\n");
     }
     for exp in &builder.export_lines {
-        let _ = writeln!(doc, "{exp}");
+        let _ignored = writeln!(doc, "{exp}");
     }
     doc.push_str("}\n");
     doc

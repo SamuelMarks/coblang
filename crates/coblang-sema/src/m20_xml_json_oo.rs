@@ -43,7 +43,10 @@ use crate::symbols::ResolvedSymbol;
 /// * `dialect` - Active [`DialectConfig`].
 #[must_use]
 pub fn oo_supported_in_dialect(dialect: &DialectConfig) -> bool {
-    if let Some(&disp) = dialect.feature_rules.get("oo-cobol") {
+    if let Some(&disp) = dialect
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::OoCobol)
+    {
         return disp != FeatureDisposition::Unconformable;
     }
     !matches!(dialect.base_dialect, Dialect::Gnu | Dialect::Cobol85)
@@ -56,12 +59,22 @@ pub struct OoMethodSig {
     pub compartment: HirOoCompartment,
     /// `true` per `USING` parameter when marked `OPTIONAL`.
     pub param_optional: Vec<bool>,
+    /// Inferred formal `LINKAGE` [`HirType`] for each `USING` parameter.
+    pub param_types: Vec<HirType>,
+    /// Per-parameter nominal `STRONG` `TYPEDEF` canonical names (`None` for non-strong parameters).
+    pub param_strong_types: Vec<Option<String>>,
+    /// Per-parameter `OBJECT REFERENCE` `(class_sym, modifiers)` constraints, if any.
+    pub param_oo_refs: Vec<Option<(Option<SymbolId>, coblang_syntax::ast::ObjectRefModifiers)>>,
     /// Whether `PROCEDURE DIVISION RETURNING` was declared.
     pub has_returning: bool,
     /// Approximate return [`DataCategory`] (`Alphanumeric` or `Numeric`).
     pub return_cat: DataCategory,
     /// Approximate return [`HirType`].
     pub return_ty: HirType,
+    /// Nominal `STRONG` `TYPEDEF` canonical name on `RETURNING`, if any.
+    pub return_strong_type: Option<String>,
+    /// `OBJECT REFERENCE` modifiers on `RETURNING`, if any.
+    pub return_oo_modifiers: coblang_syntax::ast::ObjectRefModifiers,
 }
 
 /// Summary of a `CLASS-ID` or `INTERFACE-ID` across the compilation group.
@@ -73,8 +86,20 @@ pub struct OoTypeInfo {
     pub external_name: String,
     /// Ordered parent internal/external names from `INHERITS`.
     pub parent_names: Vec<String>,
+    /// Interfaces implemented by `FACTORY IMPLEMENTS` (resolved external names).
+    pub factory_implements: Vec<String>,
+    /// Interfaces implemented by `OBJECT IMPLEMENTS` (resolved external names).
+    pub object_implements: Vec<String>,
+    /// Data-item `PROPERTY` access modes keyed by `(compartment, UPPER_PROP_NAME)`.
+    pub properties: BTreeMap<(HirOoCompartment, String), coblang_syntax::ast::DataPropertyAccess>,
+    /// Whether `CLASS-ID ... IS FINAL` was specified.
+    pub is_final: bool,
+    /// Whether `CLASS-ID ... IS ABSTRACT` was specified.
+    pub is_abstract: bool,
     /// Per-compartment method table keyed by canonical uppercase method name.
     pub methods: BTreeMap<(HirOoCompartment, String), OoMethodSig>,
+    /// Per-compartment overloaded `(dispatch_name, OoMethodSig)` candidates keyed by `(compartment, UPPER_METHOD_NAME)`.
+    pub method_overloads: BTreeMap<(HirOoCompartment, String), Vec<(String, OoMethodSig)>>,
     /// Cloned `OBJECT. WORKING-STORAGE` AST entries for subclass field inheritance.
     pub object_ws_entries: Vec<DataEntry>,
 }
@@ -95,14 +120,17 @@ impl OoGroupCatalog {
     ///
     /// # Arguments
     /// * `group` - Parsed [`CompilationGroup`].
+    /// * `dialect` - Active [`DialectConfig`].
     /// * `interner` - Symbol interner.
     /// * `sink` - Compiler diagnostic sink.
     #[must_use]
     pub fn build(
         group: &CompilationGroup,
+        dialect: &DialectConfig,
         interner: &SymbolInterner,
         sink: &mut DiagnosticSink,
     ) -> Self {
+        let is_pre_2014_std = crate::cobol2014::is_pre_cobol2014_standard(dialect);
         let mut cat = Self::default();
         let mut seen_class_ids = BTreeSet::new();
         let mut seen_iface_ids = BTreeSet::new();
@@ -126,7 +154,7 @@ impl OoGroupCatalog {
                             format!("redefinition of class ID '{orig}'"),
                         ));
                     }
-                    let info = extract_class_type_info(cls, interner);
+                    let info = extract_class_type_info(cls, is_pre_2014_std, interner, sink);
                     cat.classes_by_ext
                         .insert(info.external_name.to_ascii_uppercase(), info);
                 }
@@ -140,7 +168,7 @@ impl OoGroupCatalog {
                             format!("redefinition of interface ID '{orig}'"),
                         ));
                     }
-                    let info = extract_interface_type_info(iface, interner);
+                    let info = extract_interface_type_info(iface, is_pre_2014_std, interner, sink);
                     cat.interfaces_by_ext
                         .insert(info.external_name.to_ascii_uppercase(), info);
                 }
@@ -165,6 +193,62 @@ impl OoGroupCatalog {
     ) -> Option<&OoMethodSig> {
         let mut visited = BTreeSet::new();
         self.lookup_method_rec(ext_class, method_canon, pref_comp, &mut visited)
+    }
+
+    /// Looks up a data-item `PROPERTY` access mode on `ext_class` (walking `INHERITS` ancestors).
+    ///
+    /// # Arguments
+    ///
+    /// * `ext_class` - External class name.
+    /// * `prop_canon` - Uppercase canonical property name.
+    /// * `pref_comp` - Preferred compartment (`None` checks `Object` then `Factory`).
+    #[must_use]
+    pub fn lookup_property_access(
+        &self,
+        ext_class: &str,
+        prop_canon: &str,
+        pref_comp: Option<HirOoCompartment>,
+    ) -> Option<coblang_syntax::ast::DataPropertyAccess> {
+        let mut visited = BTreeSet::new();
+        self.lookup_property_rec(ext_class, prop_canon, pref_comp, &mut visited)
+    }
+
+    /// Recursive helper for [`Self::lookup_property_access`].
+    ///
+    /// # Arguments
+    ///
+    /// * `ext_class` - External class name.
+    /// * `prop_canon` - Uppercase canonical property name.
+    /// * `pref_comp` - Preferred compartment.
+    /// * `visited` - Cycle-guard set.
+    fn lookup_property_rec(
+        &self,
+        ext_class: &str,
+        prop_canon: &str,
+        pref_comp: Option<HirOoCompartment>,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<coblang_syntax::ast::DataPropertyAccess> {
+        let key = ext_class.to_ascii_uppercase();
+        if !visited.insert(key.clone()) {
+            return None;
+        }
+        let info = self.classes_by_ext.get(&key)?;
+        let comps: &[HirOoCompartment] = match pref_comp {
+            Some(HirOoCompartment::Factory) => &[HirOoCompartment::Factory],
+            Some(HirOoCompartment::Object) => &[HirOoCompartment::Object],
+            None => &[HirOoCompartment::Object, HirOoCompartment::Factory],
+        };
+        for &c in comps {
+            if let Some(&acc) = info.properties.get(&(c, prop_canon.to_owned())) {
+                return Some(acc);
+            }
+        }
+        for parent in &info.parent_names {
+            if let Some(acc) = self.lookup_property_rec(parent, prop_canon, pref_comp, visited) {
+                return Some(acc);
+            }
+        }
+        None
     }
 
     /// Recursive helper for [`Self::lookup_method`].
@@ -461,8 +545,15 @@ fn validate_class_modifiers(class_id: &ClassIdClause, sink: &mut DiagnosticSink)
 /// # Arguments
 ///
 /// * `cls` - Parsed [`ClassUnit`].
+/// * `is_pre_2014_std` - Whether active dialect forbids ISO-2014 method overloading.
 /// * `interner` - Symbol interner.
-fn extract_class_type_info(cls: &ClassUnit, interner: &SymbolInterner) -> OoTypeInfo {
+/// * `sink` - Diagnostic sink.
+fn extract_class_type_info(
+    cls: &ClassUnit,
+    is_pre_2014_std: bool,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> OoTypeInfo {
     let source_name = sym_orig(cls.class_id.name, interner);
     let ext_sym = cls.class_id.external_alias.unwrap_or(cls.class_id.name);
     let external_name = sym_orig(ext_sym, interner);
@@ -481,38 +572,186 @@ fn extract_class_type_info(cls: &ClassUnit, interner: &SymbolInterner) -> OoType
         .collect();
 
     let mut methods = BTreeMap::new();
-    methods.insert(
-        (HirOoCompartment::Factory, String::from("NEW")),
-        OoMethodSig {
-            compartment: HirOoCompartment::Factory,
-            param_optional: Vec::new(),
-            has_returning: true,
-            return_cat: DataCategory::ObjectReference,
-            return_ty: HirType::ObjectRef {
-                class_sym: Some(cls.class_id.name),
-            },
-        },
-    );
+    let mut method_overloads = BTreeMap::new();
+    let mut properties = BTreeMap::new();
+    let mut cls_strong = BTreeSet::new();
+    insert_builtin_factory_methods(cls.class_id.name, &mut methods);
+    let resolve_impls = |list: &[(SymbolId, SourceSpan)]| -> Vec<String> {
+        list.iter()
+            .map(|&(s, _)| {
+                let c = sym_canon(s, interner);
+                let orig = sym_orig(s, interner);
+                repo_map.get(&c).cloned().unwrap_or(orig)
+            })
+            .collect()
+    };
+    let mut factory_implements = Vec::new();
     if let Some(fac) = &cls.factory {
-        for m in &fac.methods {
-            let (mname, sig) = extract_method_sig(m, HirOoCompartment::Factory, interner);
-            methods.insert((HirOoCompartment::Factory, mname), sig);
-        }
+        factory_implements = resolve_impls(&fac.implements);
+        cls_strong = crate::typecheck::collect_data_division_strong_typedefs(
+            &fac.data,
+            &cls_strong,
+            interner,
+        );
+        record_compartment_properties(
+            &fac.data.working_storage,
+            HirOoCompartment::Factory,
+            &mut properties,
+            interner,
+        );
+        record_compartment_method_sigs(
+            &fac.methods,
+            HirOoCompartment::Factory,
+            &cls_strong,
+            (is_pre_2014_std, interner, sink),
+            (&mut methods, &mut method_overloads),
+        );
     }
+    let mut object_implements = Vec::new();
     let mut object_ws_entries = Vec::new();
     if let Some(obj) = &cls.object {
+        object_implements = resolve_impls(&obj.implements);
+        cls_strong = crate::typecheck::collect_data_division_strong_typedefs(
+            &obj.data,
+            &cls_strong,
+            interner,
+        );
+        record_compartment_properties(
+            &obj.data.working_storage,
+            HirOoCompartment::Object,
+            &mut properties,
+            interner,
+        );
         object_ws_entries.clone_from(&obj.data.working_storage);
-        for m in &obj.methods {
-            let (mname, sig) = extract_method_sig(m, HirOoCompartment::Object, interner);
-            methods.insert((HirOoCompartment::Object, mname), sig);
-        }
+        record_compartment_method_sigs(
+            &obj.methods,
+            HirOoCompartment::Object,
+            &cls_strong,
+            (is_pre_2014_std, interner, sink),
+            (&mut methods, &mut method_overloads),
+        );
     }
+    let is_final = cls
+        .class_id
+        .modifiers
+        .iter()
+        .any(|&(k, _)| k == ClassModifierKind::Final);
+    let is_abstract = cls
+        .class_id
+        .modifiers
+        .iter()
+        .any(|&(k, _)| k == ClassModifierKind::Abstract);
     OoTypeInfo {
         source_name,
         external_name,
         parent_names,
+        factory_implements,
+        object_implements,
+        properties,
+        is_final,
+        is_abstract,
         methods,
+        method_overloads,
         object_ws_entries,
+    }
+}
+
+/// Registers ISO-2002 built-in `"NEW"` and `"FACTORY-OBJECT"` factory methods on `methods`.
+///
+/// # Arguments
+///
+/// * `class_sym` - Class identifier [`SymbolId`].
+/// * `methods` - Mutable class method table.
+fn insert_builtin_factory_methods(
+    class_sym: SymbolId,
+    methods: &mut BTreeMap<(HirOoCompartment, String), OoMethodSig>,
+) {
+    let mk_builtin = |comp_target: coblang_syntax::ast::ObjectRefTargetCompartment| OoMethodSig {
+        compartment: HirOoCompartment::Factory,
+        param_optional: Vec::new(),
+        param_types: Vec::new(),
+        param_strong_types: Vec::new(),
+        param_oo_refs: Vec::new(),
+        has_returning: true,
+        return_cat: DataCategory::ObjectReference,
+        return_ty: HirType::ObjectRef {
+            class_sym: Some(class_sym),
+        },
+        return_strong_type: None,
+        return_oo_modifiers: coblang_syntax::ast::ObjectRefModifiers {
+            compartment: comp_target,
+            polymorphism: coblang_syntax::ast::ObjectRefPolymorphism::ExactOnly,
+            explicit_only_span: None,
+        },
+    };
+    methods.insert(
+        (HirOoCompartment::Factory, String::from("NEW")),
+        mk_builtin(coblang_syntax::ast::ObjectRefTargetCompartment::Object),
+    );
+    methods.insert(
+        (HirOoCompartment::Factory, String::from("FACTORY-OBJECT")),
+        mk_builtin(coblang_syntax::ast::ObjectRefTargetCompartment::FactoryOf),
+    );
+}
+
+/// Records declared `PROPERTY` access modes from `ws` into `out`.
+///
+/// # Arguments
+///
+/// * `ws` - Compartment `WORKING-STORAGE` entries.
+/// * `comp` - `Factory` vs `Object` compartment.
+/// * `out` - Output property table.
+/// * `interner` - Symbol interner.
+fn record_compartment_properties(
+    ws: &[DataEntry],
+    comp: HirOoCompartment,
+    out: &mut BTreeMap<(HirOoCompartment, String), coblang_syntax::ast::DataPropertyAccess>,
+    interner: &SymbolInterner,
+) {
+    for entry in ws {
+        if let (Some(acc), DataEntryName::Named(sym)) = (entry.flags.property, entry.name) {
+            let _ignored = out.insert((comp, sym_canon(sym, interner)), acc);
+        }
+    }
+}
+
+/// Output method signature and overload maps populated by [`record_compartment_method_sigs`].
+type OoMethodSigMaps<'a> = (
+    &'a mut BTreeMap<(HirOoCompartment, String), OoMethodSig>,
+    &'a mut BTreeMap<(HirOoCompartment, String), Vec<(String, OoMethodSig)>>,
+);
+
+/// Extracts and validates all [`MethodUnit`] signatures and ISO-2014 overloads in one compartment.
+///
+/// # Arguments
+///
+/// * `method_units` - Compartment [`MethodUnit`] slice.
+/// * `comp` - `Factory` vs `Object` compartment.
+/// * `cls_strong` - Enclosing `STRONG` `TYPEDEF` canonical names.
+/// * `env_triple` - `(is_pre_2014_std, interner, sink)` tuple.
+/// * `out_maps` - Mutable `(methods, method_overloads)` pair.
+fn record_compartment_method_sigs(
+    method_units: &[MethodUnit],
+    comp: HirOoCompartment,
+    cls_strong: &BTreeSet<String>,
+    env_triple: (bool, &SymbolInterner, &mut DiagnosticSink),
+    out_maps: OoMethodSigMaps<'_>,
+) {
+    let (is_pre_2014_std, interner, sink) = env_triple;
+    let (methods, method_overloads) = out_maps;
+    for m in method_units {
+        let (mname, sig) = extract_method_sig(m, comp, cls_strong, interner);
+        let sig_tag = crate::cobol2014::encode_oo_param_sig_tag(&sig, interner);
+        let list = method_overloads.entry((comp, mname.clone())).or_default();
+        crate::cobol2014::validate_and_record_oo_overload(
+            list,
+            &mname,
+            &sig_tag,
+            sig.clone(),
+            m.method_id.span,
+            (is_pre_2014_std, sink),
+        );
+        methods.entry((comp, mname)).or_insert(sig);
     }
 }
 
@@ -521,8 +760,15 @@ fn extract_class_type_info(cls: &ClassUnit, interner: &SymbolInterner) -> OoType
 /// # Arguments
 ///
 /// * `iface` - Parsed [`InterfaceUnit`].
+/// * `is_pre_2014_std` - Whether active dialect forbids ISO-2014 method overloading.
 /// * `interner` - Symbol interner.
-fn extract_interface_type_info(iface: &InterfaceUnit, interner: &SymbolInterner) -> OoTypeInfo {
+/// * `sink` - Diagnostic sink.
+fn extract_interface_type_info(
+    iface: &InterfaceUnit,
+    is_pre_2014_std: bool,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> OoTypeInfo {
     let source_name = sym_orig(iface.interface_id.name, interner);
     let ext_sym = iface
         .interface_id
@@ -542,16 +788,38 @@ fn extract_interface_type_info(iface: &InterfaceUnit, interner: &SymbolInterner)
                 .unwrap_or_else(|| sym_orig(p, interner))
         })
         .collect();
+    let empty_strong = BTreeSet::new();
     let mut methods = BTreeMap::new();
+    let mut method_overloads = BTreeMap::new();
     for m in &iface.methods {
-        let (mname, sig) = extract_method_sig(m, HirOoCompartment::Object, interner);
-        methods.insert((HirOoCompartment::Object, mname), sig);
+        let (mname, sig) = extract_method_sig(m, HirOoCompartment::Object, &empty_strong, interner);
+        let sig_tag = crate::cobol2014::encode_oo_param_sig_tag(&sig, interner);
+        let list = method_overloads
+            .entry((HirOoCompartment::Object, mname.clone()))
+            .or_default();
+        crate::cobol2014::validate_and_record_oo_overload(
+            list,
+            &mname,
+            &sig_tag,
+            sig.clone(),
+            m.method_id.span,
+            (is_pre_2014_std, sink),
+        );
+        methods
+            .entry((HirOoCompartment::Object, mname))
+            .or_insert(sig);
     }
     OoTypeInfo {
         source_name,
         external_name,
         parent_names,
+        factory_implements: Vec::new(),
+        object_implements: Vec::new(),
+        properties: BTreeMap::new(),
+        is_final: false,
+        is_abstract: false,
         methods,
+        method_overloads,
         object_ws_entries: Vec::new(),
     }
 }
@@ -562,10 +830,12 @@ fn extract_interface_type_info(iface: &InterfaceUnit, interner: &SymbolInterner)
 ///
 /// * `m` - Parsed [`MethodUnit`].
 /// * `compartment` - Owning `Factory` or `Object` compartment.
+/// * `inherited_strong` - Enclosing compartment `STRONG` `TYPEDEF` canonical names.
 /// * `interner` - Symbol interner.
 fn extract_method_sig(
     m: &MethodUnit,
     compartment: HirOoCompartment,
+    inherited_strong: &BTreeSet<String>,
     interner: &SymbolInterner,
 ) -> (String, OoMethodSig) {
     let ext_sym = m.method_id.external_alias.unwrap_or(m.method_id.name);
@@ -581,12 +851,46 @@ fn extract_method_sig(
         .iter()
         .map(|p| p.optionality == ParamOptionality::Optional)
         .collect();
-    let (has_returning, return_cat, return_ty) = match m.procedure.header.returning {
-        Some(rsym) => {
-            let (cat, ty) = infer_linkage_item_type(&m.data, rsym, interner);
-            (true, cat, ty)
-        }
-        None => (
+    let (param_strong_types, return_strong_type) = crate::typecheck::collect_unit_formal_strong_sig(
+        &m.data,
+        &m.procedure.header,
+        inherited_strong,
+        interner,
+    );
+    let lookup_oo = |sym: SymbolId| {
+        m.data
+            .linkage
+            .iter()
+            .find(|e| e.name == DataEntryName::Named(sym))
+            .and_then(|e| match e.usage {
+                Some(coblang_syntax::ast::UsageKind::ObjectReference(cls)) => {
+                    Some((cls, e.flags.obj_ref_modifiers))
+                }
+                _ => None,
+            })
+    };
+    let param_oo_refs = m
+        .procedure
+        .header
+        .using_params
+        .iter()
+        .map(|p| lookup_oo(p.name))
+        .collect();
+    let return_oo_modifiers = m
+        .procedure
+        .header
+        .returning
+        .and_then(lookup_oo)
+        .map_or_else(Default::default, |(_, mods)| mods);
+    let param_types = m
+        .procedure
+        .header
+        .using_params
+        .iter()
+        .map(|p| infer_linkage_item_type(&m.data, p.name, interner).1)
+        .collect();
+    let (has_returning, return_cat, return_ty) = m.procedure.header.returning.map_or(
+        (
             false,
             DataCategory::Alphanumeric,
             HirType::Alphanumeric {
@@ -594,15 +898,24 @@ fn extract_method_sig(
                 justified: JustifiedSpec::Left,
             },
         ),
-    };
+        |rsym| {
+            let (cat, ty) = infer_linkage_item_type(&m.data, rsym, interner);
+            (true, cat, ty)
+        },
+    );
     (
         mname,
         OoMethodSig {
             compartment,
             param_optional,
+            param_types,
+            param_strong_types,
+            param_oo_refs,
             has_returning,
             return_cat,
             return_ty,
+            return_strong_type,
+            return_oo_modifiers,
         },
     )
 }
@@ -620,50 +933,10 @@ fn infer_linkage_item_type(
     interner: &SymbolInterner,
 ) -> (DataCategory, HirType) {
     for entry in &data.linkage {
-        if matches!(entry.name, DataEntryName::Named(s) if s == rsym) {
-            if let Some(coblang_syntax::ast::UsageKind::ObjectReference(cls)) = entry.usage {
-                return (
-                    DataCategory::ObjectReference,
-                    HirType::ObjectRef { class_sym: cls },
-                );
-            }
-            if let Some((pic_sym, pic_span)) = entry.picture {
-                let raw_pic = sym_orig(pic_sym, interner);
-                let clauses = crate::ElementaryClauses {
-                    raw_pic: Some((&raw_pic, pic_span)),
-                    entry_span: entry.span,
-                    pic_ctx: PictureContext::default(),
-                    usage: entry.usage.as_ref(),
-                    sign_clause: entry.sign,
-                    justified: entry.justified,
-                    blank_zero: entry.blank_when_zero,
-                };
-                let mut dummy_sink = DiagnosticSink::new(WarningPolicy::default(), 16);
-                let ty = crate::compile_elementary_type(
-                    &clauses,
-                    &DialectConfig::for_dialect(Dialect::Cobol2023),
-                    &mut dummy_sink,
-                );
-                return (ty.category(), ty);
-            }
-            if entry.usage.is_some() {
-                let clauses = crate::ElementaryClauses {
-                    raw_pic: None,
-                    entry_span: entry.span,
-                    pic_ctx: PictureContext::default(),
-                    usage: entry.usage.as_ref(),
-                    sign_clause: entry.sign,
-                    justified: entry.justified,
-                    blank_zero: entry.blank_when_zero,
-                };
-                let mut dummy_sink = DiagnosticSink::new(WarningPolicy::default(), 16);
-                let ty = crate::compile_elementary_type(
-                    &clauses,
-                    &DialectConfig::for_dialect(Dialect::Cobol2023),
-                    &mut dummy_sink,
-                );
-                return (ty.category(), ty);
-            }
+        if matches!(entry.name, DataEntryName::Named(s) if s == rsym)
+            && let Some(res) = try_compile_ast_entry_type(entry, data, interner)
+        {
+            return res;
         }
     }
     (
@@ -678,6 +951,90 @@ fn infer_linkage_item_type(
             trunc: coblang_hir::TruncationPolicy::FullBinaryRange,
         },
     )
+}
+
+/// Resolves `(DataCategory, HirType)` for a single `LINKAGE` or `TYPEDEF` [`DataEntry`].
+///
+/// # Arguments
+///
+/// * `entry` - Candidate [`DataEntry`].
+/// * `data` - Enclosing [`DataDivision`] containing any referenced `TYPEDEF` definitions.
+/// * `interner` - Symbol interner.
+fn try_compile_ast_entry_type(
+    entry: &DataEntry,
+    data: &DataDivision,
+    interner: &SymbolInterner,
+) -> Option<(DataCategory, HirType)> {
+    if let coblang_syntax::ast::TypeRole::TypeInstance { type_sym, .. } = entry.flags.type_role {
+        let target_canon = sym_canon(type_sym, interner);
+        for td in data.working_storage.iter().chain(&data.linkage) {
+            if matches!(
+                td.flags.type_role,
+                coblang_syntax::ast::TypeRole::Typedef { .. }
+            ) && matches!(td.name, DataEntryName::Named(s) if sym_canon(s, interner) == target_canon)
+                && let Some(res) = try_compile_direct_entry_type(td, interner)
+            {
+                return Some(res);
+            }
+        }
+    }
+    try_compile_direct_entry_type(entry, interner)
+}
+
+/// Compiles `(DataCategory, HirType)` from a direct `PICTURE` or `USAGE` clause on `entry`.
+///
+/// # Arguments
+///
+/// * `entry` - Elementary [`DataEntry`].
+/// * `interner` - Symbol interner.
+fn try_compile_direct_entry_type(
+    entry: &DataEntry,
+    interner: &SymbolInterner,
+) -> Option<(DataCategory, HirType)> {
+    if let Some(coblang_syntax::ast::UsageKind::ObjectReference(cls)) = entry.usage {
+        return Some((
+            DataCategory::ObjectReference,
+            HirType::ObjectRef { class_sym: cls },
+        ));
+    }
+    if let Some((pic_sym, pic_span)) = entry.picture {
+        let raw_pic = sym_orig(pic_sym, interner);
+        let clauses = crate::ElementaryClauses {
+            raw_pic: Some((&raw_pic, pic_span)),
+            entry_span: entry.span,
+            pic_ctx: PictureContext::default(),
+            usage: entry.usage.as_ref(),
+            sign_clause: entry.sign,
+            justified: entry.justified,
+            blank_zero: entry.blank_when_zero,
+        };
+        let mut dummy_sink = DiagnosticSink::new(WarningPolicy::default(), 16);
+        let ty = crate::compile_elementary_type(
+            &clauses,
+            &DialectConfig::for_dialect(Dialect::Cobol2023),
+            &mut dummy_sink,
+        );
+        return Some((ty.category(), ty));
+    }
+    if entry.usage.is_some() {
+        let clauses = crate::ElementaryClauses {
+            raw_pic: None,
+            entry_span: entry.span,
+            pic_ctx: PictureContext::default(),
+            usage: entry.usage.as_ref(),
+            sign_clause: entry.sign,
+            justified: entry.justified,
+            blank_zero: entry.blank_when_zero,
+        };
+        let mut dummy_sink = DiagnosticSink::new(WarningPolicy::default(), 16);
+        let ty = crate::compile_elementary_type(
+            &clauses,
+            &DialectConfig::for_dialect(Dialect::Cobol2023),
+            &mut dummy_sink,
+        );
+        return Some((ty.category(), ty));
+    }
+    None
 }
 
 /// Maps canonical internal `REPOSITORY` class/interface names to external names.
@@ -739,6 +1096,18 @@ fn validate_inherits_clause(
             Some(OoRepoTarget::Class(e) | OoRepoTarget::Interface(e)) => e.as_str(),
             _ => p_orig.as_str(),
         };
+        if kind_kw == "CLASS"
+            && catalog
+                .classes_by_ext
+                .get(&parent_ext.to_ascii_uppercase())
+                .is_some_and(|c| c.is_final)
+        {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                sp,
+                format!("cannot inherit from FINAL CLASS '{p_orig}'"),
+            ));
+        }
         if p_canon == self_canon || has_inheritance_cycle(&self_canon, parent_ext, catalog) {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
@@ -842,6 +1211,18 @@ pub(crate) fn lower_class_unit(
             },
         )
         .collect();
+    let implemented_ifaces = if oo_enabled {
+        crate::oo_iso2002::validate_class_implements_conformance(
+            cls,
+            &external_name,
+            &repo,
+            &env.oo_catalog,
+            env.interner,
+            env.sink,
+        )
+    } else {
+        Vec::new()
+    };
 
     let all_obj_ws = if oo_enabled {
         env.oo_catalog.collect_object_ws_hierarchy(&external_name)
@@ -860,6 +1241,15 @@ pub(crate) fn lower_class_unit(
         env,
     );
     let (methods, method_specs) = comp_res?;
+    let mut runtime_parents = parent_externals;
+    for iface_ext in implemented_ifaces {
+        if !runtime_parents
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&iface_ext))
+        {
+            runtime_parents.push(iface_ext);
+        }
+    }
 
     module.classes.push(HirClass {
         name: cls.class_id.name,
@@ -867,7 +1257,7 @@ pub(crate) fn lower_class_unit(
         methods,
         oo_spec: oo_enabled.then_some(HirOoClassSpec {
             external_name,
-            parent_externals,
+            parent_externals: runtime_parents,
             instance_byte_size,
             instance_template_items,
             method_specs,
@@ -904,8 +1294,15 @@ fn lower_class_compartments(
     let source_class_name = sym_orig(cls.class_id.name, env.interner);
     let mut methods = Vec::new();
     let mut method_specs = Vec::new();
+    let mut seen_base = BTreeSet::new();
+    let mut cls_strong = BTreeSet::new();
 
     if let Some(fac) = &cls.factory {
+        cls_strong = crate::typecheck::collect_data_division_strong_typedefs(
+            &fac.data,
+            &cls_strong,
+            env.interner,
+        );
         for m in &fac.methods {
             let m_env = OoActiveMethodEnv {
                 source_class_name: source_class_name.clone(),
@@ -926,17 +1323,25 @@ fn lower_class_compartments(
             let mut prog = m_res?;
             let idx = methods.len();
             let ret_len = promote_oo_method_returning(&mut prog, oo_enabled);
-            method_specs.push(HirOoMethodSpec {
-                compartment: HirOoCompartment::Factory,
-                method_name: resolve_method_ext_name(m, env.interner),
-                method_index: idx,
-                return_byte_len: ret_len,
-            });
+            push_oo_method_overload_specs(
+                m,
+                HirOoCompartment::Factory,
+                &cls_strong,
+                (idx, ret_len),
+                &mut seen_base,
+                &mut method_specs,
+                env.interner,
+            );
             methods.push(prog);
         }
     }
 
     if let Some(obj) = &cls.object {
+        cls_strong = crate::typecheck::collect_data_division_strong_typedefs(
+            &obj.data,
+            &cls_strong,
+            env.interner,
+        );
         for m in &obj.methods {
             let m_env = OoActiveMethodEnv {
                 source_class_name: source_class_name.clone(),
@@ -957,16 +1362,60 @@ fn lower_class_compartments(
             let mut prog = m_res?;
             let idx = methods.len();
             let ret_len = promote_oo_method_returning(&mut prog, oo_enabled);
-            method_specs.push(HirOoMethodSpec {
-                compartment: HirOoCompartment::Object,
-                method_name: resolve_method_ext_name(m, env.interner),
-                method_index: idx,
-                return_byte_len: ret_len,
-            });
+            push_oo_method_overload_specs(
+                m,
+                HirOoCompartment::Object,
+                &cls_strong,
+                (idx, ret_len),
+                &mut seen_base,
+                &mut method_specs,
+                env.interner,
+            );
             methods.push(prog);
         }
     }
     Ok((methods, method_specs))
+}
+
+/// Appends both the overload-mangled `__OVL__` vtable spec and (for the primary overload) the plain method name spec.
+///
+/// # Arguments
+///
+/// * `m` - Lowered [`MethodUnit`].
+/// * `comp` - `Factory` vs `Object` compartment.
+/// * `cls_strong` - Enclosing compartment `STRONG` `TYPEDEF` canonical names.
+/// * `idx_and_ret` - `(method_index, return_byte_len)` tuple.
+/// * `seen_base` - Already-registered `(compartment, UPPER_METHOD_NAME)` set.
+/// * `method_specs` - Output [`HirOoMethodSpec`] vector.
+/// * `interner` - Shared [`SymbolInterner`].
+fn push_oo_method_overload_specs(
+    m: &MethodUnit,
+    comp: HirOoCompartment,
+    cls_strong: &BTreeSet<String>,
+    idx_and_ret: (usize, u32),
+    seen_base: &mut BTreeSet<(HirOoCompartment, String)>,
+    method_specs: &mut Vec<HirOoMethodSpec>,
+    interner: &SymbolInterner,
+) {
+    let (idx, ret_len) = idx_and_ret;
+    let base_ext = resolve_method_ext_name(m, interner);
+    let (m_canon, sig) = extract_method_sig(m, comp, cls_strong, interner);
+    let sig_tag = crate::cobol2014::encode_oo_param_sig_tag(&sig, interner);
+    let ovl_name = format!("{m_canon}__OVL__{sig_tag}");
+    method_specs.push(HirOoMethodSpec {
+        compartment: comp,
+        method_name: ovl_name,
+        method_index: idx,
+        return_byte_len: ret_len,
+    });
+    if seen_base.insert((comp, m_canon)) {
+        method_specs.push(HirOoMethodSpec {
+            compartment: comp,
+            method_name: base_ext,
+            method_index: idx,
+            return_byte_len: ret_len,
+        });
+    }
 }
 
 /// Lowers an OO `INTERFACE-ID` unit into `module.classes` (`Milestone M20`).
@@ -1068,6 +1517,7 @@ fn solve_instance_template(
             prototype: PrototypeKind::Concrete,
         },
         default_rounded: None,
+        arithmetic_mode: None,
         env: &empty_env,
         data: &dd,
         proc_div: &empty_proc,
@@ -1096,7 +1546,37 @@ fn wrap_entries_under_group(
     entries: &[DataEntry],
     span: SourceSpan,
 ) -> Vec<DataEntry> {
+    let mut typedefs = Vec::new();
+    let mut storage_entries = Vec::with_capacity(entries.len());
+    let mut idx = 0_usize;
+    while let Some(e) = entries.get(idx) {
+        if matches!(
+            e.flags.type_role,
+            coblang_syntax::ast::TypeRole::Typedef { .. }
+        ) {
+            let root_lvl = e.level.as_u8();
+            typedefs.push(e.clone());
+            idx += 1;
+            while let Some(sub) = entries.get(idx) {
+                match sub.level {
+                    LevelNumber::Condition88 | LevelNumber::Constant78 => {
+                        typedefs.push(sub.clone());
+                        idx += 1;
+                    }
+                    LevelNumber::Hierarchy(l) if root_lvl == 1 && l > root_lvl => {
+                        typedefs.push(sub.clone());
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+        } else {
+            storage_entries.push(e);
+            idx += 1;
+        }
+    }
     let mut out = Vec::with_capacity(entries.len() + 1);
+    out.extend(typedefs);
     out.push(DataEntry {
         level: LevelNumber::Hierarchy(1),
         name: DataEntryName::Named(group_sym),
@@ -1111,19 +1591,13 @@ fn wrap_entries_under_group(
         blank_when_zero: BlankWhenZeroMode::Normal,
         value: None,
         flags: StorageLinkageFlags {
-            external: ExternalLinkage::Internal,
-            global: coblang_syntax::ast::GlobalVisibility::Local,
             residency,
-            length_mode: coblang_syntax::ast::LengthVariability::Fixed,
-            type_role: coblang_syntax::ast::TypeRole::DataInstance,
-            special_names_role: None,
-            validation: None,
-            pic_depending_on: None,
+            ..StorageLinkageFlags::default()
         },
         clause_counts: DataClauseCounts::default(),
         span,
     });
-    for e in entries {
+    for e in storage_entries {
         let mut cloned = e.clone();
         let raw_lvl = e.level.as_u8();
         if raw_lvl == 77 || raw_lvl == 1 {
@@ -1170,6 +1644,10 @@ fn lower_one_oo_method(
         for item in fws {
             let mut cloned = item.clone();
             if matches!(item.level.as_u8(), 1 | 77)
+                && !matches!(
+                    item.flags.type_role,
+                    coblang_syntax::ast::TypeRole::Typedef { .. }
+                )
                 && let DataEntryName::Named(nm) = item.name
             {
                 let ext_tag = format!(
@@ -1203,7 +1681,7 @@ fn lower_one_oo_method(
         let m_repo =
             validate_and_bind_repository(&m.environment, &env.oo_catalog, env.interner, env.sink);
         for (k, v) in m_repo.by_internal {
-            let _ = effective_repo.by_internal.insert(k, v);
+            let _ignored = effective_repo.by_internal.insert(k, v);
         }
     }
 
@@ -1226,6 +1704,7 @@ fn lower_one_oo_method(
             prototype: PrototypeKind::Concrete,
         },
         default_rounded: None,
+        arithmetic_mode: None,
         env: &merged_env,
         data: &merged_data,
         proc_div: &m.procedure,
@@ -1349,19 +1828,16 @@ pub(crate) fn try_lower_self_or_super_data(
     {
         return None;
     }
-    let word = ctx.interner.resolve_canonical(dref.name.base).ok()?;
+    let word = ctx.interner.resolve_canonical(dref.name.base).unwrap_or("");
     if word != "SELF" && word != "SUPER" {
         return None;
     }
-    if let Some(menv) = ctx.oo_method {
-        if word == "SUPER" && menv.parent_count > 1 {
-            ctx.sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::CallParams,
+    if ctx.oo_method.is_some() {
+        if word == "SUPER" {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
                 Some(dref.span),
-                String::from(
-                    "use of SUPER in CLASS or INTERFACE with multiple inheritance may be ambiguous",
-                ),
+                String::from("SUPER may only be used as the receiver of an INVOKE statement"),
             ));
         }
     } else {
@@ -1383,11 +1859,10 @@ pub(crate) fn try_lower_self_or_super_data(
 /// * `op` - Displayed AST [`Expr`].
 /// * `ctx` - Unit lowering context.
 pub(crate) fn emit_invalid_display_object_ref(op: &Expr, ctx: &mut UnitLowerCtx<'_>) {
-    let label = if let Some(menv) = ctx.oo_method {
-        menv.source_class_name.clone()
-    } else {
-        String::from("OBJECT REFERENCE")
-    };
+    let label = ctx.oo_method.map_or_else(
+        || String::from("OBJECT REFERENCE"),
+        |menv| menv.source_class_name.clone(),
+    );
     ctx.sink.emit(Diagnostic::error(
         DiagnosticCode::E0008TypeMismatch,
         Some(op.span()),
@@ -1415,34 +1890,85 @@ pub(crate) fn lower_invoke_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let Some((hir_recv, target_class, pref_comp)) = resolve_oo_receiver(receiver, ctx) else {
-        let _ = lower_expr_with_cat(method, ctx);
+        let _ignored = lower_expr_with_cat(method, ctx);
         for a in args {
             if let CallArg::Value { expr, .. } = a {
-                let _ = lower_expr_with_cat(expr, ctx);
+                let _ignored = lower_expr_with_cat(expr, ctx);
             }
         }
         if let Some(r) = returning {
-            let _ = resolve_place(r, ctx);
+            let _ignored = resolve_place(r, ctx);
         }
         return;
     };
 
-    let (m_hir, _) = lower_expr_with_cat(method, ctx);
-    let lowered_args = lower_oo_call_args(args, ctx);
+    let (mut m_hir, _) = lower_expr_with_cat(method, ctx);
+    let mut lowered_args = lower_oo_call_args(args, ctx);
     let ret_place = returning.and_then(|r| resolve_place(r, ctx));
 
+    let mut eff_m_canon = extract_literal_method_canon(method, ctx.interner);
+    rewrite_invoke_property_setter(
+        &mut eff_m_canon,
+        &mut m_hir,
+        target_class.as_deref(),
+        pref_comp,
+        span,
+        ctx,
+    );
+
     if let Some(cls_ext) = &target_class
-        && let Some(m_canon) = extract_literal_method_canon(method, ctx.interner)
-        && let Some(sig) = ctx.oo_catalog.lookup_method(cls_ext, &m_canon, pref_comp)
+        && let Some(m_canon) = eff_m_canon
     {
-        validate_oo_call_args(sig, args, span, ctx.sink);
-        if sig.has_returning && returning.is_none() {
-            ctx.sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::CallParams,
+        if m_canon == "NEW"
+            && ctx
+                .oo_catalog
+                .classes_by_ext
+                .get(&cls_ext.to_ascii_uppercase())
+                .is_some_and(|c| c.is_abstract)
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
                 Some(span),
-                String::from("expecting a RETURNING item, but none provided"),
+                format!("cannot instantiate ABSTRACT CLASS '{cls_ext}'"),
             ));
+        }
+        if let Some((dispatch_name, sig)) = crate::cobol2014::resolve_best_oo_method_overload(
+            (cls_ext, &m_canon),
+            pref_comp,
+            args,
+            &lowered_args,
+            span,
+            ctx,
+        ) {
+            m_hir = HirExpr::Const {
+                value: coblang_hir::HirConstValue::Bytes(dispatch_name.into_bytes()),
+                span,
+            };
+            validate_oo_call_args(sig, args, span, ctx.sink);
+            validate_oo_arg_and_return_types(
+                sig,
+                (cls_ext, &m_canon),
+                args,
+                &lowered_args,
+                (returning, ret_place.as_ref()),
+                span,
+                ctx,
+            );
+            coerce_oo_by_content_args_to_formal_types(
+                &sig.param_types,
+                &mut lowered_args,
+                span,
+                out,
+                ctx,
+            );
+            if sig.has_returning && returning.is_none() {
+                ctx.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::CallParams,
+                    Some(span),
+                    String::from("expecting a RETURNING item, but none provided"),
+                ));
+            }
         }
     }
 
@@ -1455,6 +1981,92 @@ pub(crate) fn lower_invoke_stmt(
             span,
         },
     )))));
+}
+
+/// Rewrites `__PROP_SET__:<PROP>` method markers into `__SET_<PROP>` while diagnosing `WITH NO SET` properties.
+///
+/// # Arguments
+///
+/// * `eff_m_canon` - Mutable canonical uppercase method name.
+/// * `m_hir` - Mutable lowered method-name [`HirExpr`].
+/// * `target_cls` - Optional static receiver class external name.
+/// * `pref_comp` - Preferred OO compartment.
+/// * `span` - Statement span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn rewrite_invoke_property_setter(
+    eff_m_canon: &mut Option<String>,
+    m_hir: &mut HirExpr,
+    target_cls: Option<&str>,
+    pref_comp: Option<HirOoCompartment>,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let Some(raw_mc) = eff_m_canon.clone() else {
+        return;
+    };
+    let Some(prop_canon) = raw_mc.strip_prefix("__PROP_SET__:") else {
+        return;
+    };
+    if let Some(cls_ext) = target_cls
+        && ctx
+            .oo_catalog
+            .lookup_property_access(cls_ext, prop_canon, pref_comp)
+            == Some(coblang_syntax::ast::DataPropertyAccess::GetOnly)
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!("property '{prop_canon}' specifies WITH NO SET"),
+        ));
+    }
+    let setter_name = format!("__SET_{prop_canon}");
+    *m_hir = HirExpr::Const {
+        value: coblang_hir::HirConstValue::Bytes(setter_name.clone().into_bytes()),
+        span,
+    };
+    *eff_m_canon = Some(setter_name);
+}
+
+/// Formats `BY CONTENT` `INVOKE` arguments (including `MOVE val TO obj::prop`) into temporary formal-typed places.
+///
+/// # Arguments
+///
+/// * `param_types` - Target method's formal `USING` [`HirType`] slice.
+/// * `lowered_args` - Lowered [`HirCallArg`] vector updated in place.
+/// * `span` - Invocation span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn coerce_oo_by_content_args_to_formal_types(
+    param_types: &[HirType],
+    lowered_args: &mut [HirCallArg],
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    for (idx, arg) in lowered_args.iter_mut().enumerate() {
+        let HirCallArg::ByContent(src_expr) = arg else {
+            continue;
+        };
+        let Some(formal_ty) = param_types.get(idx) else {
+            continue;
+        };
+        let tmp_pl = crate::m8_flow::alloc_temp_place(formal_ty.clone(), span, ctx);
+        let src_taken = src_expr.clone();
+        if matches!(formal_ty, HirType::ObjectRef { .. }) {
+            out.push(HirStmt::M20(Box::new(HirM20Stmt::OoSetRef(Box::new((
+                tmp_pl.clone(),
+                src_taken,
+                span,
+            ))))));
+        } else {
+            out.push(HirStmt::Move {
+                src: src_taken,
+                dst: tmp_pl.clone(),
+                span,
+            });
+        }
+        *arg = HirCallArg::ByReference(tmp_pl);
+    }
 }
 
 /// Lowers `Expr::InlineInvoke` (`receiver :: "method" (args...)`) into [`HirExpr::M20`].
@@ -1481,7 +2093,7 @@ pub(crate) fn lower_inline_invoke_expr(
         trunc: coblang_hir::TruncationPolicy::FullBinaryRange,
     };
     let Some((hir_recv, target_class, pref_comp)) = resolve_oo_receiver(receiver, ctx) else {
-        let _ = lower_oo_call_args(args, ctx);
+        let _ignored = lower_oo_call_args(args, ctx);
         return (
             HirExpr::M20(Box::new(HirM20Expr::OoSelf { span })),
             DataCategory::Numeric,
@@ -1489,32 +2101,68 @@ pub(crate) fn lower_inline_invoke_expr(
     };
 
     let lowered_args = lower_oo_call_args(args, ctx);
-    let m_orig = sym_orig(method, ctx.interner);
-    let m_canon = m_orig.to_ascii_uppercase();
-    let method_name = HirExpr::Const {
-        value: coblang_hir::HirConstValue::Bytes(m_orig.into_bytes()),
+    let (m_canon, mut emit_name) = resolve_inline_method_or_property_getter(
+        method,
+        args.is_empty(),
+        target_class.as_deref(),
+        pref_comp,
         span,
-    };
+        ctx,
+    );
 
     let mut ret_cat = DataCategory::Numeric;
     let mut ret_ty = default_ty;
-    if let Some(cls_ext) = &target_class
-        && let Some(sig) = ctx.oo_catalog.lookup_method(cls_ext, &m_canon, pref_comp)
-    {
-        validate_oo_call_args(sig, args, span, ctx.sink);
-        if sig.has_returning {
-            ret_cat = sig.return_cat;
-            ret_ty = sig.return_ty.clone();
-        } else {
-            ctx.sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::CallParams,
+    if let Some(cls_ext) = &target_class {
+        if m_canon == "NEW"
+            && ctx
+                .oo_catalog
+                .classes_by_ext
+                .get(&cls_ext.to_ascii_uppercase())
+                .is_some_and(|c| c.is_abstract)
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
                 Some(span),
-                String::from("invalid inline invocation of a method with no RETURNING"),
+                format!("cannot instantiate ABSTRACT CLASS '{cls_ext}'"),
             ));
+        }
+        if let Some((dispatch_name, sig)) = resolve_inline_overload_or_getter(
+            (cls_ext, &m_canon, &emit_name),
+            pref_comp,
+            args,
+            &lowered_args,
+            span,
+            ctx,
+        ) {
+            emit_name = dispatch_name;
+            validate_oo_call_args(sig, args, span, ctx.sink);
+            validate_oo_arg_and_return_types(
+                sig,
+                (cls_ext, &m_canon),
+                args,
+                &lowered_args,
+                (None, None),
+                span,
+                ctx,
+            );
+            if sig.has_returning {
+                ret_cat = sig.return_cat;
+                ret_ty = sig.return_ty.clone();
+            } else {
+                ctx.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::CallParams,
+                    Some(span),
+                    String::from("invalid inline invocation of a method with no RETURNING"),
+                ));
+            }
         }
     }
 
+    let method_name = HirExpr::Const {
+        value: coblang_hir::HirConstValue::Bytes(emit_name.into_bytes()),
+        span,
+    };
     (
         HirExpr::M20(Box::new(HirM20Expr::OoInlineInvoke(Box::new(
             HirOoInlineInvokeExpr {
@@ -1527,6 +2175,87 @@ pub(crate) fn lower_inline_invoke_expr(
         )))),
         ret_cat,
     )
+}
+
+/// Resolves the best-matching overload or `__GET_<PROP>` getter signature for an inline `obj::name(...)` invocation.
+///
+/// # Arguments
+///
+/// * `names` - `(cls_ext, m_canon, emit_name)` triple.
+/// * `pref_comp` - Preferred OO compartment.
+/// * `args` - AST [`CallArg`] slice.
+/// * `lowered_args` - Lowered [`HirCallArg`] slice.
+/// * `span` - Expression span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn resolve_inline_overload_or_getter<'a>(
+    names: (&str, &str, &str),
+    pref_comp: Option<HirOoCompartment>,
+    args: &[CallArg],
+    lowered_args: &[HirCallArg],
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'a>,
+) -> Option<(String, &'a OoMethodSig)> {
+    let (cls_ext, _m_canon, emit_name) = names;
+    let emit_upper = emit_name.to_ascii_uppercase();
+    crate::cobol2014::resolve_best_oo_method_overload(
+        (cls_ext, &emit_upper),
+        pref_comp,
+        args,
+        lowered_args,
+        span,
+        ctx,
+    )
+}
+
+/// Resolves an inline `obj::name` selector to either a regular method or a `__GET_<NAME>` property accessor.
+///
+/// # Arguments
+///
+/// * `method` - Selector [`SymbolId`].
+/// * `no_args` - `true` when zero arguments were supplied.
+/// * `target_cls` - Optional static receiver class external name.
+/// * `pref_comp` - Preferred OO compartment.
+/// * `span` - Expression span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn resolve_inline_method_or_property_getter(
+    method: SymbolId,
+    no_args: bool,
+    target_cls: Option<&str>,
+    pref_comp: Option<HirOoCompartment>,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> (String, String) {
+    let m_orig = sym_orig(method, ctx.interner);
+    let mut m_canon = m_orig.to_ascii_uppercase();
+    let mut emit_name = m_orig;
+    if no_args
+        && let Some(cls_ext) = target_cls
+        && ctx
+            .oo_catalog
+            .lookup_method(cls_ext, &m_canon, pref_comp)
+            .is_none()
+    {
+        let getter = format!("__GET_{m_canon}");
+        if ctx
+            .oo_catalog
+            .lookup_method(cls_ext, &getter, pref_comp)
+            .is_some()
+        {
+            emit_name.clone_from(&getter);
+            m_canon = getter;
+        } else if ctx
+            .oo_catalog
+            .lookup_property_access(cls_ext, &m_canon, pref_comp)
+            == Some(coblang_syntax::ast::DataPropertyAccess::SetOnly)
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(span),
+                format!("property '{m_canon}' specifies WITH NO GET"),
+            ));
+        }
+    }
+    (m_canon, emit_name)
 }
 
 /// Resolved `(HirOoReceiver, optional_ext_class, optional_compartment)` triple.
@@ -1647,33 +2376,40 @@ fn resolve_oo_receiver(receiver: &Expr, ctx: &mut UnitLowerCtx<'_>) -> Option<Re
 
     let (r_hir, _) = lower_expr_with_cat(receiver, ctx);
     let mut target_cls = None;
-    if let HirExpr::Place(pl) = &r_hir
-        && let HirType::ObjectRef {
+    let mut pref_comp = None;
+    if let HirExpr::Place(pl) = &r_hir {
+        if ctx.layout.obj_ref_modifiers.get(&pl.item).is_some_and(|m| {
+            m.compartment == coblang_syntax::ast::ObjectRefTargetCompartment::FactoryOf
+        }) {
+            pref_comp = Some(HirOoCompartment::Factory);
+        }
+        if let HirType::ObjectRef {
             class_sym: Some(csym),
         } = pl.effective_ty
-    {
-        let c_canon = sym_canon(csym, ctx.interner);
-        if c_canon == "ACTIVE-CLASS" {
-            target_cls = ctx.oo_method.map(|m| m.external_class_name.clone());
-        } else if let Some(target) = ctx.oo_repo.by_internal.get(&c_canon) {
-            match target {
-                OoRepoTarget::WrongFunction(fn_orig) => {
-                    ctx.sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0008TypeMismatch,
-                        Some(receiver.span()),
-                        format!("CLASS or INTERFACE expected (got FUNCTION '{fn_orig}')"),
-                    ));
-                    return None;
+        {
+            let c_canon = sym_canon(csym, ctx.interner);
+            if c_canon == "ACTIVE-CLASS" {
+                target_cls = ctx.oo_method.map(|m| m.external_class_name.clone());
+            } else if let Some(target) = ctx.oo_repo.by_internal.get(&c_canon) {
+                match target {
+                    OoRepoTarget::WrongFunction(fn_orig) => {
+                        ctx.sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0008TypeMismatch,
+                            Some(receiver.span()),
+                            format!("CLASS or INTERFACE expected (got FUNCTION '{fn_orig}')"),
+                        ));
+                        return None;
+                    }
+                    OoRepoTarget::Class(ext) | OoRepoTarget::Interface(ext) => {
+                        target_cls = Some(ext.clone());
+                    }
                 }
-                OoRepoTarget::Class(ext) | OoRepoTarget::Interface(ext) => {
-                    target_cls = Some(ext.clone());
-                }
+            } else {
+                target_cls = Some(sym_orig(csym, ctx.interner));
             }
-        } else {
-            target_cls = Some(sym_orig(csym, ctx.interner));
         }
     }
-    Some((HirOoReceiver::ObjectExpr(r_hir), target_cls, None))
+    Some((HirOoReceiver::ObjectExpr(r_hir), target_cls, pref_comp))
 }
 
 /// Validates OO call arguments against [`OoMethodSig`].
@@ -1721,6 +2457,109 @@ fn validate_oo_call_args(
             ),
         ));
     }
+}
+
+/// Validates nominal `STRONG` `TYPEDEF`s and `OBJECT REFERENCE` modifiers on `INVOKE` `USING` and `RETURNING` items.
+///
+/// # Arguments
+///
+/// * `sig` - Target [`OoMethodSig`].
+/// * `cls_and_meth` - `(receiver_class_ext, method_canon)` pair.
+/// * `ast_args` - AST [`CallArg`] slice.
+/// * `hir_args` - Lowered [`HirCallArg`] slice.
+/// * `ret_pair` - `(ast_ret_dref, hir_ret_place)` pair.
+/// * `span` - Statement/expression span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn validate_oo_arg_and_return_types(
+    sig: &OoMethodSig,
+    cls_and_meth: (&str, &str),
+    ast_args: &[CallArg],
+    hir_args: &[HirCallArg],
+    ret_pair: (Option<&DataRef>, Option<&coblang_hir::HirPlace>),
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let (cls_ext, m_canon) = cls_and_meth;
+    for (idx, (ast_a, hir_a)) in ast_args.iter().zip(hir_args).enumerate() {
+        let (expr, arg_hir) = match (ast_a, hir_a) {
+            (CallArg::Value { expr, .. }, HirCallArg::ByReference(pl)) => {
+                (expr, HirExpr::Place(pl.clone()))
+            }
+            (CallArg::Value { expr, .. }, HirCallArg::ByContent(e) | HirCallArg::ByValue(e)) => {
+                (expr, e.clone())
+            }
+            _ => continue,
+        };
+        if idx < sig.param_strong_types.len() {
+            let formal_strong = sig.param_strong_types.get(idx).and_then(Option::as_deref);
+            let actual_strong = crate::typecheck::resolve_hir_expr_strong_type(
+                &arg_hir,
+                &ctx.layout.items,
+                ctx.udf_sigs,
+                ctx.interner,
+            );
+            crate::typecheck::validate_strong_typedef_pair(
+                actual_strong.as_deref(),
+                formal_strong,
+                "INVOKE",
+                expr.span(),
+                ctx.sink,
+            );
+        }
+        if let Some(Some((p_csym, p_mods))) = sig.param_oo_refs.get(idx)
+            && let Some(src_oo) = crate::oo_iso2002::infer_hir_expr_oo_ref_type(&arg_hir, ctx)
+        {
+            let dst_oo = crate::oo_iso2002::OoRefStaticType {
+                class_ext: p_csym.and_then(|cs| crate::oo_iso2002::resolve_class_sym_ext(cs, ctx)),
+                modifiers: *p_mods,
+                is_null: false,
+            };
+            crate::oo_iso2002::validate_oo_ref_compatibility(
+                &dst_oo,
+                &src_oo,
+                "INVOKE USING",
+                expr.span(),
+                ctx,
+            );
+        }
+    }
+
+    if let (Some(ret_dref), Some(ret_pl)) = ret_pair {
+        let actual_ret_strong = crate::typecheck::resolve_item_strong_type(
+            ret_pl.item,
+            &ctx.layout.items,
+            ctx.interner,
+        );
+        crate::typecheck::validate_strong_typedef_pair(
+            sig.return_strong_type.as_deref(),
+            actual_ret_strong.as_deref(),
+            "INVOKE RETURNING",
+            ret_dref.span,
+            ctx.sink,
+        );
+        if let Some(dst_oo) = crate::oo_iso2002::resolve_item_oo_ref_type(ret_pl.item, ctx)
+            && let HirType::ObjectRef { class_sym } = sig.return_ty
+        {
+            let ret_cls = if m_canon == "NEW" || m_canon == "FACTORY-OBJECT" {
+                Some(cls_ext.to_ascii_uppercase())
+            } else {
+                class_sym.and_then(|cs| crate::oo_iso2002::resolve_class_sym_ext(cs, ctx))
+            };
+            let src_oo = crate::oo_iso2002::OoRefStaticType {
+                class_ext: ret_cls,
+                modifiers: sig.return_oo_modifiers,
+                is_null: false,
+            };
+            crate::oo_iso2002::validate_oo_ref_compatibility(
+                &dst_oo,
+                &src_oo,
+                "INVOKE RETURNING",
+                ret_dref.span,
+                ctx,
+            );
+        }
+    }
+    let _ignored = core::hint::black_box(&(span));
 }
 
 /// Lowers `CallArg` slice into `Vec<HirCallArg>`.
@@ -1821,7 +2660,7 @@ pub(crate) fn lower_xml_generate_stmt(
     let src_root = src_opt.as_ref().map(|p| p.item);
     let cnt_opt = parts.count_in.and_then(|c| resolve_place(c, ctx));
     if let Some(enc) = parts.encoding {
-        let _ = lower_expr_with_cat(enc, ctx);
+        let _ignored = lower_expr_with_cat(enc, ctx);
     }
     let ns_hir = parts.namespace.map(|e| lower_expr_with_cat(e, ctx).0);
     let pfx_hir = parts
@@ -2296,10 +3135,7 @@ fn lower_json_parse_bools(
 ///
 /// * `cond_sym` - Optional level-`88` condition name or truth literal [`SymbolId`].
 /// * `ctx` - Unit lowering context.
-fn resolve_bool_truth_lit(
-    cond_sym: Option<SymbolId>,
-    ctx: &mut UnitLowerCtx<'_>,
-) -> (String, String) {
+fn resolve_bool_truth_lit(cond_sym: Option<SymbolId>, ctx: &UnitLowerCtx<'_>) -> (String, String) {
     if let Some(sym) = cond_sym {
         let resolved_c88 = ctx
             .symtab
@@ -2424,6 +3260,7 @@ fn validate_xml_generate_semantics(
                 HirType::Alphanumeric { .. }
                     | HirType::National { .. }
                     | HirType::Utf8 { .. }
+                    | HirType::Utf8Chars { .. }
                     | HirType::Group { .. }
             ) {
                 ctx.sink.emit(Diagnostic::error(
@@ -2741,6 +3578,7 @@ fn validate_xml_namespace_clauses(parts: &XmlGenParts<'_>, ctx: &mut UnitLowerCt
                         HirType::Alphanumeric { .. }
                             | HirType::National { .. }
                             | HirType::Utf8 { .. }
+                            | HirType::Utf8Chars { .. }
                             | HirType::Group { .. }
                     )
                 {
@@ -2887,6 +3725,7 @@ fn validate_suppress_when_type(
             | HirType::National { .. }
             | HirType::NationalEdited { .. }
             | HirType::Utf8 { .. }
+            | HirType::Utf8Chars { .. }
             | HirType::Group { .. }
     );
     if conds.contains(&MarkupSuppressCond::Space) && !is_display_or_nat {
@@ -3062,7 +3901,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Compiles `src` under `dcfg`, returning diagnostic messages and optional lowered [`ResolvedHirModule`].
@@ -3199,7 +4038,7 @@ WORKING-STORAGE SECTION.
 01 X PIC X(4) VALUE "ABCD".
 01 R PIC X(4).
 PROCEDURE DIVISION.
-    IF SUPER = SELF
+    IF SELF = SELF
         CONTINUE
     END-IF
     INVOKE SUPER "BASEM" USING BY CONTENT X OMITTED RETURNING R
@@ -3256,7 +4095,7 @@ WORKING-STORAGE SECTION.
 01 X PIC X(4) VALUE "ABCD".
 01 OBJ-OUT USAGE OBJECT REFERENCE.
 PROCEDURE DIVISION.
-    IF SUPER = SELF
+    IF SELF = SELF
         CONTINUE
     END-IF
     INVOKE SUPER "BASEM" USING BY CONTENT X X RETURNING X
@@ -3348,6 +4187,9 @@ LINKAGE SECTION.
 01 A1 PIC X(4).
 PROCEDURE DIVISION USING A1.
     INVOKE ACTIVE-CLASS "NEW" RETURNING OBJ-OUT
+    IF SUPER = SELF
+        CONTINUE
+    END-IF
     MOVE SELF::"VOIDM"(A1) TO A1
     GOBACK.
 END METHOD VOIDM.
@@ -3482,13 +4324,15 @@ END CLASS CYCB.
     #[test]
     fn oo_modifiers_inheritance_cycles_properties_and_invoke_diagnostics() {
         let mut d_rule = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = d_rule
-            .feature_rules
-            .insert(String::from("oo-cobol"), FeatureDisposition::Ok);
+        let _ignored = d_rule.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::OoCobol,
+            FeatureDisposition::Ok,
+        );
         must(oo_supported_in_dialect(&d_rule));
-        let _ = d_rule
-            .feature_rules
-            .insert(String::from("oo-cobol"), FeatureDisposition::Unconformable);
+        let _ignored = d_rule.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::OoCobol,
+            FeatureDisposition::Unconformable,
+        );
         must(!oo_supported_in_dialect(&d_rule));
 
         let (gnu_msgs, _) =
@@ -3800,13 +4644,13 @@ PROCEDURE DIVISION.
         };
         must(extract_literal_method_canon(&id_expr, &interner).as_deref() == Some("42"));
 
-        let _ = hir_opt
+        let _ignored = hir_opt
             .into_iter()
             .flat_map(|h| h.0.programs)
             .next()
             .map(|mut prog| {
                 must(prog.data_items.iter().any(is_xml_ignored_item));
-                let _ = prog
+                let _ignored = prog
                     .data_items
                     .iter()
                     .find(|it| !is_xml_ignored_item(it))
@@ -3818,15 +4662,15 @@ PROCEDURE DIVISION.
                         sample.level = LevelNumber::Renames66;
                         must(is_xml_ignored_item(&sample));
                     });
-                let _ = is_strict_descendant(
+                let _ignored = is_strict_descendant(
                     DataItemId::new(9999),
                     DataItemId::new(0),
                     &prog.data_items,
                 );
                 prog.returning_item = Some(DataItemId::new(0));
-                let _ = promote_oo_method_returning(&mut prog, false);
+                let _ignored = promote_oo_method_returning(&mut prog, false);
                 prog.returning_item = Some(DataItemId::new(0));
-                let _ = promote_oo_method_returning(&mut prog, true);
+                let _ignored = promote_oo_method_returning(&mut prog, true);
                 prog.returning_item = Some(DataItemId::new(9999));
                 must(promote_oo_method_returning(&mut prog, true) == 0);
             });
@@ -3843,7 +4687,13 @@ PROCEDURE DIVISION.
                     source_name: String::from(k),
                     external_name: String::from(k),
                     parent_names: vec![String::from(p)],
+                    factory_implements: Vec::new(),
+                    object_implements: Vec::new(),
+                    properties: BTreeMap::new(),
+                    is_final: false,
+                    is_abstract: false,
                     methods: BTreeMap::new(),
+                    method_overloads: BTreeMap::new(),
                     object_ws_entries: Vec::new(),
                 },
             );
@@ -3856,9 +4706,14 @@ PROCEDURE DIVISION.
             OoMethodSig {
                 compartment: HirOoCompartment::Object,
                 param_optional: Vec::new(),
+                param_types: Vec::new(),
+                param_strong_types: Vec::new(),
+                param_oo_refs: Vec::new(),
                 has_returning: false,
                 return_cat: DataCategory::Pointer,
                 return_ty: HirType::Pointer,
+                return_strong_type: None,
+                return_oo_modifiers: coblang_syntax::ast::ObjectRefModifiers::default(),
             },
         );
         cyc_cat.classes_by_ext.insert(
@@ -3867,11 +4722,195 @@ PROCEDURE DIVISION.
                 source_name: String::from("CB"),
                 external_name: String::from("CB"),
                 parent_names: Vec::new(),
+                factory_implements: Vec::new(),
+                object_implements: Vec::new(),
+                properties: BTreeMap::new(),
+                is_final: false,
+                is_abstract: false,
                 methods: base_methods,
+                method_overloads: BTreeMap::new(),
                 object_ws_entries: Vec::new(),
             },
         );
         must(cyc_cat.lookup_method("CA", "M", None).is_some());
         must(cyc_cat.collect_object_ws_hierarchy("CA").is_empty());
+        let mk_sp = |len: u32| {
+            SourceSpan::new(
+                coblang_common::FileId::new(0),
+                coblang_common::ByteOffset::ZERO,
+                coblang_common::ByteLength::new(len),
+                coblang_common::ExpansionId::ROOT,
+            )
+        };
+        must(
+            crate::lower_hir::unpack_bit_literal_chars(
+                &[],
+                coblang_syntax::StringPrefix::BitB,
+                mk_sp(0),
+            ) == vec![b'0'],
+        );
+        must(
+            crate::lower_hir::unpack_bit_literal_chars(
+                &[0x01],
+                coblang_syntax::StringPrefix::BitB,
+                mk_sp(4),
+            ) == vec![b'1'],
+        );
+        must(
+            crate::lower_hir::unpack_bit_literal_chars(
+                &[0x00],
+                coblang_syntax::StringPrefix::BitHexBX,
+                mk_sp(5),
+            )
+            .len()
+                == 4,
+        );
+        must(
+            crate::lower_hir::unpack_bit_literal_chars(
+                &[0x80],
+                coblang_syntax::StringPrefix::BitB,
+                mk_sp(0),
+            )
+            .len()
+                == 8,
+        );
+    }
+
+    /// COBOL fixture for `ABSTRACT` instantiation, `FACTORY` `TYPEDEF`, `FACTORY OF` receiver, and duplicate `IMPLEMENTS`.
+    const OO_UNIT_EDGES_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+INTERFACE-ID. IF-DUP.
+PROCEDURE DIVISION.
+METHOD-ID. IM.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 IF-WS PIC 9(4).
+PROCEDURE DIVISION.
+    GOBACK.
+END METHOD IM.
+END INTERFACE IF-DUP.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. ABS-U IS ABSTRACT.
+FACTORY.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 T-FAC IS TYPEDEF PIC 9(4).
+01 F-VAR PIC 9(4).
+PROCEDURE DIVISION.
+METHOD-ID. NEW.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R USAGE OBJECT REFERENCE.
+PROCEDURE DIVISION RETURNING R.
+    GOBACK.
+END METHOD NEW.
+END FACTORY.
+OBJECT.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 O-VAR PIC 9(4).
+PROCEDURE DIVISION.
+METHOD-ID. IM.
+PROCEDURE DIVISION.
+    GOBACK.
+END METHOD IM.
+END OBJECT.
+END CLASS ABS-U.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. CONC-U.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    INTERFACE IF-DUP.
+FACTORY.
+PROCEDURE DIVISION.
+METHOD-ID. NEW.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R USAGE OBJECT REFERENCE.
+PROCEDURE DIVISION RETURNING R.
+    GOBACK.
+END METHOD NEW.
+END FACTORY.
+OBJECT.
+IMPLEMENTS IF-DUP, IF-DUP.
+PROCEDURE DIVISION.
+METHOD-ID. IM.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    INTERFACE IF-DUP.
+PROCEDURE DIVISION.
+    GOBACK.
+END METHOD IM.
+END OBJECT.
+END CLASS CONC-U.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CALL-U.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    CLASS ABS-U
+    CLASS CONC-U.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 H USAGE OBJECT REFERENCE.
+01 HF USAGE OBJECT REFERENCE FACTORY OF CONC-U.
+PROCEDURE DIVISION.
+    INVOKE ABS-U "NEW" RETURNING H
+    SET H TO ABS-U::"NEW"()
+    SET H TO CONC-U::"NEW"()
+    INVOKE HF "NEW" RETURNING H
+    STOP RUN.
+"#;
+
+    /// Exercises `ABSTRACT` `NEW`, `FACTORY` `TYPEDEF`, `FACTORY OF`, duplicate `IMPLEMENTS`, and interner capacity errors.
+    #[test]
+    fn oo_unit_abstract_typedef_and_interner_caps() {
+        let d2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let (msgs, _) = compile_with_cfg(OO_UNIT_EDGES_SRC, &d2023);
+        must(msgs.iter().any(|m| m.contains("ABSTRACT CLASS")));
+
+        let resolver = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &d2023,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut sm = SourceMap::new();
+        let mut probe_sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let mut probe_int = SymbolInterner::new();
+        let _ignored = preprocess_source_file(
+            "cap.cob",
+            Path::new("cap.cob"),
+            OO_UNIT_EDGES_SRC,
+            &pp_cfg,
+            &mut sm,
+            &mut probe_sink,
+        )
+        .ok()
+        .and_then(|pp| {
+            parse_preprocessed_unit(&pp, &d2023, &mut probe_int, &mut probe_sink)
+                .ok()
+                .inspect(|g| {
+                    let base = u32::try_from(probe_int.len()).unwrap_or(0);
+                    let _low =
+                        crate::lower_compilation_group(g, &d2023, &mut probe_int, &mut probe_sink);
+                    let top = u32::try_from(probe_int.len()).unwrap_or(base);
+                    for cap in base..=top {
+                        let mut capped = SymbolInterner::with_limit(cap);
+                        let mut csink = DiagnosticSink::new(WarningPolicy::new(), 200);
+                        let _r = parse_preprocessed_unit(&pp, &d2023, &mut capped, &mut csink)
+                            .and_then(|cg| {
+                                crate::lower_compilation_group(&cg, &d2023, &mut capped, &mut csink)
+                            });
+                    }
+                })
+        });
     }
 }

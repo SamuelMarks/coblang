@@ -34,7 +34,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Returns a synthetic [`SourceSpan`] for semantic unit tests.
-fn span() -> SourceSpan {
+const fn span() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::ZERO,
@@ -89,7 +89,7 @@ fn compile_cobol(
 /// * `id_raw` - Raw data item index.
 /// * `ty` - Resolved HIR type.
 /// * `dimensions` - Table dimensions.
-fn make_item(id_raw: u32, ty: HirType, dimensions: Vec<HirOccursDim>) -> HirDataItem {
+const fn make_item(id_raw: u32, ty: HirType, dimensions: Vec<HirOccursDim>) -> HirDataItem {
     let total_byte_size = ty.static_byte_size();
     HirDataItem {
         id: DataItemId::new(id_raw),
@@ -104,6 +104,7 @@ fn make_item(id_raw: u32, ty: HirType, dimensions: Vec<HirOccursDim>) -> HirData
         total_byte_size,
         dimensions,
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: span(),
     }
@@ -117,7 +118,7 @@ fn make_item(id_raw: u32, ty: HirType, dimensions: Vec<HirOccursDim>) -> HirData
 /// * `subscripts` - Subscript items.
 /// * `refmod` - Optional reference-modification slice.
 /// * `modifier` - Normal vs `ADDRESS OF`.
-fn make_dref(
+const fn make_dref(
     base: SymbolId,
     subscripts: Vec<SubscriptItem>,
     refmod: Option<RefModSpec>,
@@ -141,6 +142,10 @@ fn make_dref(
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning or special-register injection fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbol_table_scopes_qualifiers_and_global_resolution() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -246,6 +251,10 @@ fn symbol_table_scopes_qualifiers_and_global_resolution() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbol_table_ambiguity_and_bogus_symbol_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -330,6 +339,10 @@ fn symbol_table_ambiguity_and_bogus_symbol_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbol_table_procedure_resolution_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -407,6 +420,10 @@ fn symbol_table_procedure_resolution_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn subscript_arity_and_fixed_bounds_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -449,11 +466,12 @@ fn subscript_arity_and_fixed_bounds_branches() -> Result<()> {
         DataRefModifier::Plain,
     );
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-    let _ = validate_subscripts_and_refmod(&wildcard_dref, &scalar, &interner, &mut sink);
+    let _ignored = validate_subscripts_and_refmod(&wildcard_dref, &scalar, &interner, &mut sink);
     assert!(sink.has_errors());
 
     let mut ok_sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = validate_subscripts_and_refmod(&wildcard_dref, &table_fixed, &interner, &mut ok_sink);
+    let _ignored =
+        validate_subscripts_and_refmod(&wildcard_dref, &table_fixed, &interner, &mut ok_sink);
     assert!(!ok_sink.has_errors());
 
     for sub_expr in [
@@ -465,7 +483,7 @@ fn subscript_arity_and_fixed_bounds_branches() -> Result<()> {
             span: span(),
         },
     ] {
-        let _ = validate_subscripts_and_refmod(
+        let _ignored = validate_subscripts_and_refmod(
             &make_dref(
                 base,
                 vec![SubscriptItem::Expr(sub_expr)],
@@ -486,6 +504,10 @@ fn subscript_arity_and_fixed_bounds_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -525,7 +547,7 @@ fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
 
     let plain_dref = |subs| make_dref(base, subs, None, DataRefModifier::Plain);
     let mut ok_sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = validate_subscripts_and_refmod(
+    let _ignored = validate_subscripts_and_refmod(
         &plain_dref(vec![
             SubscriptItem::Expr(mk_int(s_two)),
             SubscriptItem::Expr(mk_int(s_two)),
@@ -537,7 +559,7 @@ fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
     assert!(!ok_sink.has_errors());
 
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-    let _ = validate_subscripts_and_refmod(
+    let _ignored = validate_subscripts_and_refmod(
         &plain_dref(vec![SubscriptItem::Expr(mk_int(s_two))]),
         &table_unbounded,
         &interner,
@@ -554,7 +576,7 @@ fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
         operand: Box::new(mk_int(s_two)),
         span: span(),
     };
-    let _ = validate_subscripts_and_refmod(
+    let _ignored = validate_subscripts_and_refmod(
         &plain_dref(vec![
             SubscriptItem::Expr(plus_six),
             SubscriptItem::Expr(minus_two),
@@ -628,7 +650,7 @@ fn refmod_bounds_and_slice_types() -> Result<()> {
             span: span(),
         };
         for item in [&alpha, &nat, &nat_ed] {
-            let _ = validate_subscripts_and_refmod(
+            let _ignored = validate_subscripts_and_refmod(
                 &make_dref(base, Vec::new(), Some(rm.clone()), DataRefModifier::Plain),
                 item,
                 &interner,
@@ -645,6 +667,10 @@ fn refmod_bounds_and_slice_types() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn refmod_rejects_computational_and_handle_types() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -692,7 +718,7 @@ fn refmod_rejects_computational_and_handle_types() -> Result<()> {
     for ty in forbidden_types {
         let item = make_item(0, ty, Vec::new());
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 10);
-        let _ = validate_subscripts_and_refmod(
+        let _ignored = validate_subscripts_and_refmod(
             &make_dref(base, Vec::new(), Some(rm.clone()), DataRefModifier::Plain),
             &item,
             &interner,
@@ -713,7 +739,7 @@ fn refmod_rejects_computational_and_handle_types() -> Result<()> {
         Vec::new(),
     );
     let mut ok_sink = DiagnosticSink::new(WarningPolicy::new(), 10);
-    let _ = validate_subscripts_and_refmod(
+    let _ignored = validate_subscripts_and_refmod(
         &make_dref(base, Vec::new(), Some(rm), DataRefModifier::Plain),
         &zoned,
         &interner,
@@ -729,6 +755,10 @@ fn refmod_rejects_computational_and_handle_types() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_corresponding_group_and_handle_category_matrix() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -798,6 +828,10 @@ fn move_corresponding_group_and_handle_category_matrix() -> Result<()> {
 }
 
 /// Tests `validate_move_compatibility` across figurative constants (`SPACE`, `ZERO`, `NULL`, and `HIGH-VALUE`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_figurative_category_matrix() {
     let fig_expr = |f: FigurativeValue| Expr::Literal {
@@ -867,6 +901,10 @@ fn move_figurative_category_matrix() {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_elementary_and_arith_category_matrix() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1028,6 +1066,10 @@ fn set_action_validation_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn intrinsic_function_arity_catalog() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1079,6 +1121,10 @@ fn intrinsic_function_arity_catalog() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails fatally.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn end_to_end_file_control_and_fd_diagnostics() -> Result<()> {
     let valid_files = r#"IDENTIFICATION DIVISION.
@@ -1153,6 +1199,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn check_and_resolve_files_out_of_range_status_id() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1225,6 +1275,10 @@ fn check_and_resolve_files_out_of_range_status_id() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails fatally.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn end_to_end_nested_programs_and_procedure_typechecking() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -1279,6 +1333,10 @@ END PROGRAM OUTER-PROG.
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails fatally.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_overlap_static_if_folding_and_refmod_bounds_coverage() -> Result<()> {
     let overlap_src = r#"IDENTIFICATION DIVISION.

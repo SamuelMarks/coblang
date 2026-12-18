@@ -47,6 +47,7 @@ use crate::m8_flow::{const_int_expr, resolve_perform_proc_bounds};
 use crate::symbols::{ResolvedSymbol, SymbolCandidate, SymbolTable};
 
 /// Shared environment arguments for resolving `FILE-CONTROL` and `FD`/`SD` entries.
+#[derive(Debug)]
 pub struct FileResolveEnv<'a> {
     /// Owning compilation unit handle.
     pub unit_id: ProgramUnitId,
@@ -66,37 +67,46 @@ pub struct FileResolveEnv<'a> {
     pub interner: &'a SymbolInterner,
 }
 
+/// Parsed divisions and unit scope passed to [`synthesize_implicit_file_vars`].
+#[derive(Debug, Clone, Copy)]
+pub struct ImplicitFileVarUnit<'a> {
+    /// Parsed `ENVIRONMENT DIVISION`.
+    pub env_div: &'a EnvironmentDivision,
+    /// Parsed `DATA DIVISION`.
+    pub data_div: &'a DataDivision,
+    /// Optional `PROCEDURE DIVISION` header span (`cobc` location for implicit defines).
+    pub proc_div_span: Option<SourceSpan>,
+    /// Unit lexical [`ScopeId`].
+    pub scope: ScopeId,
+}
+
 /// Synthesizes implicit `WORKING-STORAGE` variables for undeclared dynamic `ASSIGN` and `VALUE OF FILE-ID` targets.
 ///
 /// # Arguments
 ///
-/// * `env_div` - Parsed `ENVIRONMENT DIVISION`.
-/// * `data_div` - Parsed `DATA DIVISION`.
-/// * `proc_div_span` - Optional `PROCEDURE DIVISION` header span (`cobc` location for implicit defines).
-/// * `scope` - Unit lexical [`ScopeId`].
+/// * `unit` - [`ImplicitFileVarUnit`] containing parsed `ENVIRONMENT`/`DATA` divisions, optional `PROCEDURE` span, and unit scope.
 /// * `dialect` - Active [`DialectConfig`].
 /// * `items` - Mutable [`HirDataItem`] arena.
 /// * `symtab` - Mutable [`SymbolTable`].
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Cross-checks SELECT ASSIGN and FD VALUE OF clauses against solved Data Division symbols."
-)]
 pub fn synthesize_implicit_file_vars(
-    env_div: &EnvironmentDivision,
-    data_div: &DataDivision,
-    proc_div_span: Option<SourceSpan>,
-    scope: ScopeId,
+    unit: ImplicitFileVarUnit<'_>,
     dialect: &DialectConfig,
     items: &mut Vec<HirDataItem>,
     symtab: &mut SymbolTable,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
+    let ImplicitFileVarUnit {
+        env_div,
+        data_div,
+        proc_div_span,
+        scope,
+    } = unit;
     let imp_disp = dialect
         .feature_rules
-        .get("implicit-assign-dynamic-var")
+        .get(&coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar)
         .copied()
         .unwrap_or(FeatureDisposition::Warning);
     let allow_implicit = !matches!(
@@ -149,12 +159,7 @@ pub fn synthesize_implicit_file_vars(
 
     for fd in &data_div.file_section {
         for &(opt_var, vo_sp) in &fd.syntax_meta.value_of_clauses {
-            sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0002Obsolete,
-                WarningGroup::Obsolete,
-                Some(vo_sp),
-                String::from("VALUE OF is obsolete in GnuCOBOL"),
-            ));
+            emit_pre85_or_obsolete_file_clause("VALUE OF", vo_sp, dialect, sink);
             if let Some(var_sym) = opt_var
                 && symtab.resolve_symbol_silent(scope, var_sym, &[]).is_none()
             {
@@ -222,6 +227,7 @@ fn push_implicit_assign_item(
         total_byte_size: byte_len,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: Some(HirConstValue::Bytes(init_bytes)),
         span: synth_span,
     });
@@ -283,6 +289,7 @@ fn push_implicit_relative_key_item(
         total_byte_size: 9,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: Some(HirConstValue::Bytes(b"000000001".to_vec())),
         span: synth_span,
     });
@@ -342,12 +349,7 @@ pub fn resolve_unit_file_connectors(
     }
 
     for &(obs_lbl, obs_sp) in &env_div.input_output.io_control.obsolete_clauses {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0002Obsolete,
-            WarningGroup::Obsolete,
-            Some(obs_sp),
-            format!("{obs_lbl} is obsolete in GnuCOBOL"),
-        ));
+        emit_pre85_or_obsolete_file_clause(obs_lbl, obs_sp, fenv.dialect, sink);
     }
 
     let mut seen_fds = BTreeSet::new();
@@ -367,6 +369,22 @@ pub fn resolve_unit_file_connectors(
             ));
         }
         emit_fd_obsolete_clause_warnings(fd, fenv.dialect, sink);
+        if fd.kind == FdOrSd::Fd
+            && fd.label_records_span.is_none()
+            && fd.reports.is_empty()
+            && fenv.dialect.is_strict_standard_cobol()
+            && !fenv.dialect.is_cobc_flavor()
+            && fenv.dialect.base_dialect.is_pre_cobol85()
+        {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(fd.span),
+                format!(
+                    "FD `{lbl}` requires a `LABEL RECORDS` clause in {}",
+                    fenv.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
         if !seen_selects.contains(&fd.file_name) {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0004UndefinedSymbol,
@@ -408,7 +426,7 @@ fn emit_fd_obsolete_clause_warnings(
     dialect: &DialectConfig,
     sink: &mut DiagnosticSink,
 ) {
-    if dialect.base_dialect == Dialect::Cobol2002 {
+    if dialect.is_cobc_flavor() && dialect.base_dialect == Dialect::Cobol2002 {
         return;
     }
     let default_disp = if matches!(
@@ -428,7 +446,7 @@ fn emit_fd_obsolete_clause_warnings(
     if let Some(sp) = fd.label_records_span {
         let disp = dialect
             .feature_rules
-            .get("label-records-clause")
+            .get(&coblang_diag::FeatureRuleKey::LabelRecordsClause)
             .copied()
             .unwrap_or(default_disp);
         if disp == FeatureDisposition::Obsolete {
@@ -438,12 +456,21 @@ fn emit_fd_obsolete_clause_warnings(
                 Some(sp),
                 format!("LABEL RECORDS is obsolete in {dialect_lbl}"),
             ));
+        } else if matches!(
+            disp,
+            FeatureDisposition::Unconformable | FeatureDisposition::Error
+        ) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(sp),
+                format!("LABEL RECORDS does not conform to {dialect_lbl}"),
+            ));
         }
     }
     if let Some(sp) = fd.data_records_span {
         let disp = dialect
             .feature_rules
-            .get("data-records-clause")
+            .get(&coblang_diag::FeatureRuleKey::DataRecordsClause)
             .copied()
             .unwrap_or(default_disp);
         if disp == FeatureDisposition::Obsolete {
@@ -452,6 +479,15 @@ fn emit_fd_obsolete_clause_warnings(
                 WarningGroup::Obsolete,
                 Some(sp),
                 format!("DATA RECORDS is obsolete in {dialect_lbl}"),
+            ));
+        } else if matches!(
+            disp,
+            FeatureDisposition::Unconformable | FeatureDisposition::Error
+        ) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(sp),
+                format!("DATA RECORDS does not conform to {dialect_lbl}"),
             ));
         }
     }
@@ -506,13 +542,6 @@ fn validate_apply_commit_clauses(
                     .get(did.as_u32() as usize)
                     .into_iter()
                     .for_each(|item| {
-                        let lbl = fenv.interner.resolve_original(sym).unwrap_or("item");
-                        sink.emit(Diagnostic::warning(
-                            DiagnosticCode::W0006GeneralWarning,
-                            WarningGroup::Unfinished,
-                            Some(item.span),
-                            format!("`APPLY COMMIT` on data item `{lbl}` is ignored"),
-                        ));
                         if item.redefines.is_some() {
                             sink.emit(Diagnostic::error(
                                 DiagnosticCode::E0007InvalidLayout,
@@ -527,12 +556,34 @@ fn validate_apply_commit_clauses(
                                 Some(sp),
                                 String::from("`APPLY COMMIT` data item must be level `01` or `77`"),
                             ));
+                        } else if fenv.dialect.is_strict_standard_cobol()
+                            && item.section != HirStorageSection::WorkingStorage
+                        {
+                            sink.emit(Diagnostic::error(
+                                DiagnosticCode::E0007InvalidLayout,
+                                Some(sp),
+                                String::from(
+                                    "`APPLY COMMIT` data item must reside in `WORKING-STORAGE SECTION`",
+                                ),
+                            ));
                         }
                     });
             }
             _ => {}
         }
     }
+}
+
+/// Resolved primary and alternate key metadata for an `INDEXED` (or unbound) connector.
+struct ResolvedIndexedKeys {
+    /// Optional split-key symbol name for the primary `RECORD KEY`.
+    primary_split_name: Option<SymbolId>,
+    /// Primary `RECORD KEY` [`DataItemId`]s.
+    primary_key_items: Vec<DataItemId>,
+    /// Primary `RECORD KEY` byte-offset/length [`HirKeySegment`]s.
+    primary_key_segments: Vec<HirKeySegment>,
+    /// Resolved `ALTERNATE RECORD KEY` specifications.
+    alternate_keys: Vec<HirAltKeySpec>,
 }
 
 /// Resolves a single `SELECT` entry alongside its matching `FD`/`SD` entry.
@@ -545,10 +596,6 @@ fn validate_apply_commit_clauses(
 /// * `seen_selects` - Duplicate `SELECT` tracker.
 /// * `fenv` - Shared file resolution lookup context.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Resolves SELECT/FD/SD pairing, organization, keys, status, and dialect checks together."
-)]
 fn resolve_single_connector(
     sel: &FileControlEntry,
     data_div: &DataDivision,
@@ -578,6 +625,124 @@ fn resolve_single_connector(
         resolve_select_fd_binding(sel, is_dup_select, fallback_idx, fenv, sink)
     };
 
+    let sharing = emit_select_meta_and_sharing_diags(sel, ast_fd, fc_id, fenv, sink);
+    let (assign, is_printer_assign) = resolve_assign_spec(sel, fenv, sink);
+    let has_reports = ast_fd.is_some_and(|fd| !fd.reports.is_empty());
+    let (organization, record_format, min_record_bytes, max_record_bytes, depending_on_item) =
+        resolve_connector_framing_and_org(sel, ast_fd, &records, max_rec_from_01, fenv, sink);
+    emit_fd_recording_and_org_diags(sel, ast_fd, fc_id, organization, fenv, sink);
+
+    let (status_item, secondary_status_item) = if data_div.span.is_some() {
+        resolve_status_items(sel, fenv, sink)
+    } else {
+        (None, None)
+    };
+    let relative_key_item = resolve_and_validate_relative_key(sel, fc_id, fenv, sink)
+        .or_else(|| resolve_and_validate_actual_key(sel, fc_id, fenv, sink));
+
+    let keys = resolve_connector_indexed_keys(sel, ast_fd, fc_id, &records, fenv, sink);
+    validate_indexed_key_bounds_and_collation(
+        sel,
+        organization,
+        ast_fd
+            .and_then(|fd| fd.record_size.as_ref())
+            .map(|_| min_record_bytes),
+        &keys,
+        fenv,
+        sink,
+    );
+    let linage = ast_fd
+        .and_then(|fd| fd.linage.as_ref())
+        .and_then(|lin| resolve_linage_clause(fc_id, lin, fenv, sink));
+
+    let (print_mode, file_format_override) = resolve_connector_print_and_format(
+        is_printer_assign || linage.is_some() || has_reports,
+        fenv,
+    );
+    let padding_byte = resolve_padding_byte(sel.padding_char, fenv.interner);
+    let collating_alphabet =
+        resolve_collation_index(sel.collating_sequence, kind, organization, fenv);
+    let primary_collating_override =
+        resolve_key_collation_override(keys.primary_split_name, &keys.primary_key_items, sel, fenv);
+
+    let (lock_mode, sharing_mode) = map_lock_and_sharing_modes(sel);
+
+    HirFileConnector {
+        id: fc_id,
+        name: sel.file_name,
+        kind,
+        sharing,
+        record_area_group: fc_id,
+        organization,
+        access_mode: map_access_mode(sel.access_mode),
+        optionality: match sel.optionality {
+            SelectOptionality::Required => HirFileOptionality::Required,
+            SelectOptionality::Optional => HirFileOptionality::Optional,
+        },
+        assign,
+        record_format,
+        min_record_bytes,
+        max_record_bytes,
+        depending_on_item,
+        records,
+        status_item,
+        secondary_status_item,
+        relative_key_item,
+        primary_split_name: keys.primary_split_name,
+        primary_key_items: keys.primary_key_items,
+        primary_key_segments: keys.primary_key_segments,
+        alternate_keys: keys.alternate_keys,
+        lock_mode,
+        lock_batch_hint: sel.lock_batch_hint,
+        sharing_mode,
+        padding_byte,
+        print_mode,
+        linage,
+        collating_alphabet,
+        primary_collating_override,
+        file_format_override,
+        span: sel.span,
+    }
+}
+
+/// Maps `SELECT` `LOCK MODE` and `SHARING` AST specifications into HIR enums.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+fn map_lock_and_sharing_modes(
+    sel: &FileControlEntry,
+) -> (HirFileLockMode, Option<HirFileSharingMode>) {
+    let lock_mode = match sel.lock_mode {
+        None => HirFileLockMode::Default,
+        Some(LockModeSpec::Manual) => HirFileLockMode::Manual,
+        Some(LockModeSpec::Automatic) => HirFileLockMode::Automatic,
+        Some(LockModeSpec::Exclusive) => HirFileLockMode::Exclusive,
+    };
+    let sharing_mode = sel.sharing_mode.map(|s| match s {
+        SharingModeSpec::AllOther => HirFileSharingMode::AllOther,
+        SharingModeSpec::NoOther => HirFileSharingMode::NoOther,
+        SharingModeSpec::ReadOnly => HirFileSharingMode::ReadOnly,
+    });
+    (lock_mode, sharing_mode)
+}
+
+/// Emits unimplemented/obsolete `SELECT` clause diagnostics, resolves sharing, and validates `EXTERNAL` `PASSWORD` items.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `ast_fd` - Matching AST `FD`/`SD` entry, if present.
+/// * `fc_id` - Assigned [`FileConnectorId`].
+/// * `fenv` - Shared file resolution lookup context.
+/// * `sink` - Diagnostic sink.
+fn emit_select_meta_and_sharing_diags(
+    sel: &FileControlEntry,
+    ast_fd: Option<&FdSdEntry>,
+    fc_id: FileConnectorId,
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) -> HirConnectorSharing {
     for &(unimp_lbl, unimp_sp) in &sel.syntax_meta.unimplemented_clauses {
         sink.emit(Diagnostic::warning(
             DiagnosticCode::W0006GeneralWarning,
@@ -595,12 +760,7 @@ fn resolve_single_connector(
         ));
     }
     for &(obs_lbl, obs_sp) in &sel.syntax_meta.obsolete_clauses {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0002Obsolete,
-            WarningGroup::Obsolete,
-            Some(obs_sp),
-            format!("{obs_lbl} is obsolete in GnuCOBOL"),
-        ));
+        emit_select_era_or_obsolete_clause(obs_lbl, obs_sp, fenv.dialect, sink);
     }
 
     let sharing = resolve_connector_sharing(sel.file_name, fc_id, ast_fd, fenv);
@@ -631,13 +791,44 @@ fn resolve_single_connector(
             }
         }
     }
-    let (assign, is_printer_assign) = resolve_assign_spec(sel, fenv, sink);
+    sharing
+}
+
+/// Resolves record framing, effective [`HirFileOrganization`], delimiter rules, and `REPORT IS` framing overrides.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `ast_fd` - Matching AST `FD`/`SD` entry, if present.
+/// * `records` - `01` record [`DataItemId`]s owned by the connector.
+/// * `max_rec_from_01` - Maximum `01` record byte size.
+/// * `fenv` - Shared file resolution lookup context.
+/// * `sink` - Diagnostic sink.
+fn resolve_connector_framing_and_org(
+    sel: &FileControlEntry,
+    ast_fd: Option<&FdSdEntry>,
+    records: &[DataItemId],
+    max_rec_from_01: u32,
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) -> (
+    HirFileOrganization,
+    HirRecordFormat,
+    u32,
+    u32,
+    Option<DataItemId>,
+) {
     let has_reports = ast_fd.is_some_and(|fd| !fd.reports.is_empty());
     let is_pure_report_fd = has_reports && records.is_empty();
     let (mut record_format, mut min_record_bytes, mut max_record_bytes, depending_on_item) =
-        resolve_record_framing(ast_fd, &records, max_rec_from_01, sel.span, fenv, sink);
+        resolve_record_framing(ast_fd, records, max_rec_from_01, sel.span, fenv, sink);
     let mut organization = if is_pure_report_fd {
         HirFileOrganization::LineSequential
+    } else if sel.syntax_meta.organization_span.is_none()
+        && sel.syntax_meta.actual_key.is_some()
+        && matches!(sel.access_mode, AccessMode::Random | AccessMode::Dynamic)
+    {
+        HirFileOrganization::Relative
     } else {
         map_organization(sel.organization)
     };
@@ -647,7 +838,33 @@ fn resolve_single_connector(
         min_record_bytes = 0;
         max_record_bytes = max_record_bytes.max(4096);
     }
+    (
+        organization,
+        record_format,
+        min_record_bytes,
+        max_record_bytes,
+        depending_on_item,
+    )
+}
 
+/// Emits `RECORDING MODE`, unsupported `ORGANIZATION INDEXED`, `CODE-SET`, and `NATIONAL COLLATING` diagnostics.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `ast_fd` - Matching AST `FD`/`SD` entry, if present.
+/// * `fc_id` - Assigned [`FileConnectorId`].
+/// * `organization` - Effective [`HirFileOrganization`].
+/// * `fenv` - Shared file resolution lookup context.
+/// * `sink` - Diagnostic sink.
+fn emit_fd_recording_and_org_diags(
+    sel: &FileControlEntry,
+    ast_fd: Option<&FdSdEntry>,
+    fc_id: FileConnectorId,
+    organization: HirFileOrganization,
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) {
     if let Some((rm_sym, rm_sp)) = ast_fd.and_then(|fd| fd.syntax_meta.recording_mode)
         && matches!(fenv.interner.resolve_canonical(rm_sym), Ok("U" | "S"))
         && organization != HirFileOrganization::Sequential
@@ -662,9 +879,12 @@ fn resolve_single_connector(
     if organization == HirFileOrganization::Indexed
         && fenv
             .dialect
-            .feature_rules
-            .contains_key("__wunsupported_explicit")
-        && !fenv.dialect.feature_rules.contains_key("__has_callfh")
+            .driver_flags
+            .contains(coblang_diag::DriverDialectFlag::ExplicitWarnUnsupported)
+        && !fenv
+            .dialect
+            .driver_flags
+            .contains(coblang_diag::DriverDialectFlag::HasCallfh)
     {
         let file_lbl = fenv
             .interner
@@ -687,94 +907,44 @@ fn resolve_single_connector(
             String::from("NATIONAL COLLATING SEQUENCE is not implemented"),
         ));
     }
-    let (status_item, secondary_status_item) = if data_div.span.is_some() {
-        resolve_status_items(sel, fenv, sink)
-    } else {
-        (None, None)
-    };
-    let relative_key_item = resolve_and_validate_relative_key(sel, fc_id, fenv, sink);
+}
 
+/// Resolves primary and alternate `RECORD KEY` items for `sel` unless relaxed syntax omits the `FD`.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `ast_fd` - Matching AST `FD`/`SD` entry, if present.
+/// * `fc_id` - Assigned [`FileConnectorId`].
+/// * `records` - `01` record [`DataItemId`]s owned by the connector.
+/// * `fenv` - Shared file resolution lookup context.
+/// * `sink` - Diagnostic sink.
+fn resolve_connector_indexed_keys(
+    sel: &FileControlEntry,
+    ast_fd: Option<&FdSdEntry>,
+    fc_id: FileConnectorId,
+    records: &[DataItemId],
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) -> ResolvedIndexedKeys {
     let skip_relaxed_unbound_keys = ast_fd.is_none()
         && fenv.dialect.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let (primary_split_name, primary_key_items, primary_key_segments) = if skip_relaxed_unbound_keys
     {
         (None, Vec::new(), Vec::new())
     } else {
-        resolve_primary_key(sel, fc_id, &records, fenv, sink)
+        resolve_primary_key(sel, fc_id, records, fenv, sink)
     };
     let alternate_keys = if skip_relaxed_unbound_keys {
         Vec::new()
     } else {
-        resolve_alternate_keys(sel, fc_id, &records, fenv, sink)
+        resolve_alternate_keys(sel, fc_id, records, fenv, sink)
     };
-    validate_indexed_key_bounds_and_collation(
-        sel,
-        organization,
-        ast_fd
-            .and_then(|fd| fd.record_size.as_ref())
-            .map(|_| min_record_bytes),
-        &primary_key_items,
-        &primary_key_segments,
-        &alternate_keys,
-        fenv,
-        sink,
-    );
-    let linage = ast_fd
-        .and_then(|fd| fd.linage.as_ref())
-        .and_then(|lin| resolve_linage_clause(fc_id, lin, fenv, sink));
-
-    let (print_mode, file_format_override) =
-        resolve_connector_print_and_format(is_printer_assign, linage.is_some(), has_reports, fenv);
-    let padding_byte = resolve_padding_byte(sel.padding_char, fenv.interner);
-    let collating_alphabet =
-        resolve_collation_index(sel.collating_sequence, kind, organization, fenv);
-    let primary_collating_override =
-        resolve_key_collation_override(primary_split_name, &primary_key_items, sel, fenv);
-
-    HirFileConnector {
-        id: fc_id,
-        name: sel.file_name,
-        kind,
-        sharing,
-        record_area_group: fc_id,
-        organization,
-        access_mode: map_access_mode(sel.access_mode),
-        optionality: match sel.optionality {
-            SelectOptionality::Required => HirFileOptionality::Required,
-            SelectOptionality::Optional => HirFileOptionality::Optional,
-        },
-        assign,
-        record_format,
-        min_record_bytes,
-        max_record_bytes,
-        depending_on_item,
-        records,
-        status_item,
-        secondary_status_item,
-        relative_key_item,
+    ResolvedIndexedKeys {
         primary_split_name,
         primary_key_items,
         primary_key_segments,
         alternate_keys,
-        lock_mode: match sel.lock_mode {
-            None => HirFileLockMode::Default,
-            Some(LockModeSpec::Manual) => HirFileLockMode::Manual,
-            Some(LockModeSpec::Automatic) => HirFileLockMode::Automatic,
-            Some(LockModeSpec::Exclusive) => HirFileLockMode::Exclusive,
-        },
-        lock_batch_hint: sel.lock_batch_hint,
-        sharing_mode: sel.sharing_mode.map(|s| match s {
-            SharingModeSpec::AllOther => HirFileSharingMode::AllOther,
-            SharingModeSpec::NoOther => HirFileSharingMode::NoOther,
-            SharingModeSpec::ReadOnly => HirFileSharingMode::ReadOnly,
-        }),
-        padding_byte,
-        print_mode,
-        linage,
-        collating_alphabet,
-        primary_collating_override,
-        file_format_override,
-        span: sel.span,
     }
 }
 
@@ -782,27 +952,29 @@ fn resolve_single_connector(
 ///
 /// # Arguments
 ///
-/// * `is_printer_assign` - Whether `ASSIGN` targeted a `PRINTER` device.
-/// * `has_linage` - Whether `FD` declared a `LINAGE` clause.
-/// * `has_reports` - Whether `FD` declared a `REPORT IS` clause.
+/// * `needs_line_advancing` - `true` when `ASSIGN` targeted `PRINTER`, or `FD` declared `LINAGE` or `REPORT IS`.
 /// * `fenv` - Shared file resolution lookup context.
-fn resolve_connector_print_and_format(
-    is_printer_assign: bool,
-    has_linage: bool,
-    has_reports: bool,
+const fn resolve_connector_print_and_format(
+    needs_line_advancing: bool,
     fenv: &FileResolveEnv<'_>,
 ) -> (HirPrintAdvancingMode, coblang_hir::HirFileFormatOverride) {
-    let print_mode = if is_printer_assign || has_linage || has_reports {
+    let print_mode = if needs_line_advancing {
         HirPrintAdvancingMode::LineAdvancing
     } else {
         HirPrintAdvancingMode::RawBinary
     };
-    let file_format_override = if fenv.dialect.feature_rules.contains_key("__file-format-mf") {
-        coblang_hir::HirFileFormatOverride::MicroFocus
-    } else if fenv.dialect.feature_rules.contains_key("__file-format-gc") {
-        coblang_hir::HirFileFormatOverride::GcIsam
-    } else {
-        coblang_hir::HirFileFormatOverride::DefaultDialect
+    let file_format_override = match fenv.dialect.file_format_profile {
+        coblang_diag::FileFormatProfile::MicroFocus => {
+            coblang_hir::HirFileFormatOverride::MicroFocus
+        }
+        coblang_diag::FileFormatProfile::GcIsam => coblang_hir::HirFileFormatOverride::GcIsam,
+        coblang_diag::FileFormatProfile::DefaultDialect => {
+            if matches!(fenv.dialect.base_dialect, Dialect::Cobol74) {
+                coblang_hir::HirFileFormatOverride::Cobol74
+            } else {
+                coblang_hir::HirFileFormatOverride::DefaultDialect
+            }
+        }
     };
     (print_mode, file_format_override)
 }
@@ -939,10 +1111,13 @@ fn validate_select_entry_rules(
             String::from("`SELECT` entry requires an `ASSIGN TO` clause"),
         ));
     }
+    let is_actual_key_mass_storage =
+        sel.syntax_meta.organization_span.is_none() && sel.syntax_meta.actual_key.is_some();
     if matches!(
         sel.organization,
         FileOrganization::Sequential | FileOrganization::LineSequential
-    ) && matches!(sel.access_mode, AccessMode::Random | AccessMode::Dynamic)
+    ) && !is_actual_key_mass_storage
+        && matches!(sel.access_mode, AccessMode::Random | AccessMode::Dynamic)
     {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
@@ -1123,23 +1298,31 @@ fn validate_primary_status_path(
             return None;
         }
     };
-    let status_item_def = fenv.layout.items.get(st_id.as_u32() as usize)?;
-    if matches!(status_item_def.section, HirStorageSection::FileSection(_)) {
-        sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(span),
-            format!("FILE STATUS '{lbl}' must be in WORKING-STORAGE, LOCAL-STORAGE or LINKAGE"),
-        ));
-    }
-    if is_variably_located_after_odo(st_id, &fenv.layout.items) {
-        sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(span),
-            format!("FILE STATUS '{lbl}' may not be located after an OCCURS DEPENDING field"),
-        ));
-    }
-    validate_status_item_type(status_item_def, lbl, span, sink);
-    Some(st_id)
+    fenv.layout
+        .items
+        .get(st_id.as_u32() as usize)
+        .map(|status_item_def| {
+            if matches!(status_item_def.section, HirStorageSection::FileSection(_)) {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(span),
+                    format!(
+                        "FILE STATUS '{lbl}' must be in WORKING-STORAGE, LOCAL-STORAGE or LINKAGE"
+                    ),
+                ));
+            }
+            if is_variably_located_after_odo(st_id, &fenv.layout.items) {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(span),
+                    format!(
+                        "FILE STATUS '{lbl}' may not be located after an OCCURS DEPENDING field"
+                    ),
+                ));
+            }
+            validate_status_item_type(status_item_def, lbl, span, sink);
+            st_id
+        })
 }
 
 /// Validates the [`HirType`] and 2-character requirement of a `FILE STATUS` data item.
@@ -1237,17 +1420,15 @@ fn emit_vsam_status_diagnostic(
     let disp = fenv
         .dialect
         .feature_rules
-        .get("vsam-status")
+        .get(&coblang_diag::FeatureRuleKey::VsamStatus)
         .copied()
-        .unwrap_or(match fenv.dialect.base_dialect {
+        .unwrap_or_else(|| match fenv.dialect.base_dialect {
             Dialect::Ibm => FeatureDisposition::Ignore,
             d if d.is_standard_cobol() => FeatureDisposition::Unconformable,
             _ => FeatureDisposition::Warning,
         });
-    let sp = sel
-        .syntax_meta
-        .secondary_status_span
-        .unwrap_or(end_token_span(sel.span));
+    let end_sp = end_token_span(sel.span);
+    let sp = sel.syntax_meta.secondary_status_span.unwrap_or(end_sp);
     match disp {
         FeatureDisposition::Ok | FeatureDisposition::Ignore => {}
         FeatureDisposition::Error | FeatureDisposition::Unconformable => {
@@ -1351,19 +1532,20 @@ fn resolve_external_assign_name(
     fenv: &FileResolveEnv<'_>,
     sink: &mut DiagnosticSink,
 ) -> String {
-    if let Some(stripped) = strip_external_assign_prefix(orig) {
-        if fenv.dialect.base_dialect != Dialect::Ibm {
-            sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::Unfinished,
-                Some(span),
-                format!("ASSIGN {orig} interpreted as '{stripped}'"),
-            ));
-        }
-        String::from(stripped)
-    } else {
-        String::from(orig)
-    }
+    strip_external_assign_prefix(orig).map_or_else(
+        || String::from(orig),
+        |stripped| {
+            if fenv.dialect.base_dialect != Dialect::Ibm {
+                sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::Unfinished,
+                    Some(span),
+                    format!("ASSIGN {orig} interpreted as '{stripped}'"),
+                ));
+            }
+            String::from(stripped)
+        },
+    )
 }
 
 /// Emits `-fassign-*` feature disposition diagnostics when configured via CLI or `.conf`.
@@ -1376,13 +1558,13 @@ fn resolve_external_assign_name(
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
 fn emit_assign_feature_rule(
-    rule_key: &str,
+    rule_key: coblang_diag::FeatureRuleKey,
     msg: &str,
     span: SourceSpan,
     fenv: &FileResolveEnv<'_>,
     sink: &mut DiagnosticSink,
 ) {
-    let Some(&disp) = fenv.dialect.feature_rules.get(rule_key) else {
+    let Some(&disp) = fenv.dialect.feature_rules.get(&rule_key) else {
         return;
     };
     match disp {
@@ -1414,10 +1596,6 @@ fn emit_assign_feature_rule(
 /// * `sel` - AST `SELECT` entry.
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Handles literal, EXTERNAL, DYNAMIC, DISPLAY, KEYBOARD, and multi-target ASSIGN forms."
-)]
 fn resolve_assign_spec(
     sel: &FileControlEntry,
     fenv: &FileResolveEnv<'_>,
@@ -1485,68 +1663,95 @@ fn resolve_assign_spec(
                     resolve_explicit_dynamic_assign(*sym, orig, diag_sp, fenv, sink)
                 }
                 AssignModifier::Printer | AssignModifier::Unspecified | AssignModifier::Disk => {
-                    match fenv.symtab.resolve_symbol_silent(fenv.scope, *sym, &[]) {
-                        Some(ResolvedSymbol::DataItem(did))
-                            if matches!(
-                                fenv.dialect.assign_clause,
-                                AssignClauseDefault::Dynamic | AssignClauseDefault::MicroFocus
-                            ) =>
-                        {
-                            let is_synth = fenv
-                                .layout
-                                .items
-                                .get(did.as_u32() as usize)
-                                .is_some_and(|it| it.span.len == ByteLength::ZERO);
-                            if is_synth {
-                                (
-                                    HirAssignSpec::Literal(format!("\x00UNSET_IMPLICIT:{orig}")),
-                                    is_printer,
-                                )
-                            } else {
-                                emit_assign_feature_rule(
-                                    "assign-variable",
-                                    "ASSIGN variable used",
-                                    diag_sp,
-                                    fenv,
-                                    sink,
-                                );
-                                (HirAssignSpec::DynamicItem(did), is_printer)
-                            }
-                        }
-                        Some(ResolvedSymbol::Constant(HirConstValue::Bytes(bytes)))
-                            if matches!(
-                                fenv.dialect.assign_clause,
-                                AssignClauseDefault::Dynamic | AssignClauseDefault::MicroFocus
-                            ) =>
-                        {
-                            (
-                                HirAssignSpec::Literal(
-                                    String::from_utf8_lossy(&bytes).into_owned(),
-                                ),
-                                is_printer,
-                            )
-                        }
-                        _ if fenv.dialect.assign_clause == AssignClauseDefault::External => {
-                            let ext = resolve_external_assign_name(orig, sel.span, fenv, sink);
-                            (HirAssignSpec::ExternalEnv(ext), is_printer)
-                        }
-                        _ if fenv.dialect.assign_clause == AssignClauseDefault::Dynamic
-                            && !orig.starts_with("S-")
-                            && !orig.starts_with("s-")
-                            && strip_external_assign_prefix(orig).is_none() =>
-                        {
-                            (
-                                HirAssignSpec::Literal(format!("\x00UNSET_IMPLICIT:{orig}")),
-                                is_printer,
-                            )
-                        }
-                        _ => {
-                            let ext = resolve_external_assign_name(orig, sel.span, fenv, sink);
-                            (HirAssignSpec::EnvOrLiteral(ext), is_printer)
-                        }
-                    }
+                    resolve_default_modifier_assign(
+                        *sym,
+                        orig,
+                        is_printer,
+                        (sel.span, diag_sp),
+                        fenv,
+                        sink,
+                    )
                 }
             }
+        }
+    }
+}
+
+/// Resolves an unqualified, `DISK`, or `PRINTER` `ASSIGN TO <name>` target under active `assign-clause` dialect rules.
+///
+/// # Arguments
+///
+/// * `sym` - Target variable or external-name symbol.
+/// * `orig` - Original spelling of `sym`.
+/// * `is_printer` - Whether `AssignModifier::Printer` was specified.
+/// * `spans` - `(select_span, assign_diag_span)` pair.
+/// * `fenv` - Shared file resolution context.
+/// * `sink` - Diagnostic sink.
+fn resolve_default_modifier_assign(
+    sym: SymbolId,
+    orig: &str,
+    is_printer: bool,
+    spans: (SourceSpan, SourceSpan),
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) -> (HirAssignSpec, bool) {
+    let (sel_span, diag_sp) = spans;
+    match fenv.symtab.resolve_symbol_silent(fenv.scope, sym, &[]) {
+        Some(ResolvedSymbol::DataItem(did))
+            if matches!(
+                fenv.dialect.assign_clause,
+                AssignClauseDefault::Dynamic | AssignClauseDefault::MicroFocus
+            ) =>
+        {
+            let is_synth = fenv
+                .layout
+                .items
+                .get(did.as_u32() as usize)
+                .is_some_and(|it| it.span.len == ByteLength::ZERO);
+            if is_synth {
+                (
+                    HirAssignSpec::Literal(format!("\x00UNSET_IMPLICIT:{orig}")),
+                    is_printer,
+                )
+            } else {
+                emit_assign_feature_rule(
+                    coblang_diag::FeatureRuleKey::AssignVariable,
+                    "ASSIGN variable used",
+                    diag_sp,
+                    fenv,
+                    sink,
+                );
+                (HirAssignSpec::DynamicItem(did), is_printer)
+            }
+        }
+        Some(ResolvedSymbol::Constant(HirConstValue::Bytes(bytes)))
+            if matches!(
+                fenv.dialect.assign_clause,
+                AssignClauseDefault::Dynamic | AssignClauseDefault::MicroFocus
+            ) =>
+        {
+            (
+                HirAssignSpec::Literal(String::from_utf8_lossy(&bytes).into_owned()),
+                is_printer,
+            )
+        }
+        _ if fenv.dialect.assign_clause == AssignClauseDefault::External => {
+            let ext = resolve_external_assign_name(orig, sel_span, fenv, sink);
+            (HirAssignSpec::ExternalEnv(ext), is_printer)
+        }
+        _ if fenv.dialect.assign_clause == AssignClauseDefault::Dynamic
+            && !orig.starts_with("S-")
+            && !orig.starts_with("s-")
+            && strip_external_assign_prefix(orig).is_none() =>
+        {
+            (
+                HirAssignSpec::Literal(format!("\x00UNSET_IMPLICIT:{orig}")),
+                is_printer,
+            )
+        }
+        _ => {
+            let ext = resolve_external_assign_name(orig, sel_span, fenv, sink);
+            (HirAssignSpec::EnvOrLiteral(ext), is_printer)
         }
     }
 }
@@ -1588,12 +1793,12 @@ fn resolve_explicit_dynamic_assign(
     let disp = fenv
         .dialect
         .feature_rules
-        .get("implicit-assign-dynamic-var")
+        .get(&coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar)
         .copied()
         .unwrap_or(FeatureDisposition::Warning);
     match disp {
         FeatureDisposition::Error | FeatureDisposition::Unconformable => {
-            let _ = resolve_path_item(&[sym], span, fenv, sink);
+            let _ignored = resolve_path_item(&[sym], span, fenv, sink);
             (HirAssignSpec::EnvOrLiteral(String::from(orig)), false)
         }
         FeatureDisposition::Warning
@@ -1716,7 +1921,7 @@ fn validate_record_delimiters(
         && let Some(fd) = ast_fd
     {
         emit_assign_feature_rule(
-            "record-delim-with-fixed-recs",
+            coblang_diag::FeatureRuleKey::RecordDelimWithFixedRecs,
             "RECORD DELIMITER clause on file with fixed-length records used",
             fd.span,
             fenv,
@@ -1900,7 +2105,7 @@ fn resolve_varying_record_clause(
     }
     if let Some(cd_sp) = fd.syntax_meta.contains_depending_span {
         emit_assign_feature_rule(
-            "record-contains-depending-clause",
+            coblang_diag::FeatureRuleKey::RecordContainsDependingClause,
             "RECORD CONTAINS DEPENDING used",
             cd_sp,
             fenv,
@@ -2277,10 +2482,8 @@ fn resolve_and_validate_relative_key(
     sink: &mut DiagnosticSink,
 ) -> Option<DataItemId> {
     let rk_path = sel.relative_key.as_ref()?;
-    let sp = sel
-        .syntax_meta
-        .secondary_status_span
-        .unwrap_or(end_token_span(sel.span));
+    let end_sp = end_token_span(sel.span);
+    let sp = sel.syntax_meta.secondary_status_span.unwrap_or(end_sp);
     let kid = resolve_path_item(rk_path, sp, fenv, sink)?;
     fenv.layout
         .items
@@ -2572,26 +2775,14 @@ fn resolve_key_collation_override(
 /// * `sel` - AST `SELECT` entry.
 /// * `organization` - Resolved [`HirFileOrganization`].
 /// * `explicit_min_record_bytes` - Explicit `RECORD` clause minimum byte length, if declared.
-/// * `primary_key_items` - Primary key [`DataItemId`]s.
-/// * `primary_key_segments` - Primary key [`HirKeySegment`]s.
-/// * `alternate_keys` - Resolved [`HirAltKeySpec`]s.
+/// * `keys` - Resolved [`ResolvedIndexedKeys`] containing primary and alternate keys.
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Validates primary and alternate keys against record bounds and collation."
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Checks primary and alternate key bounds, duplicates, and collating sequence diagnostics."
-)]
 fn validate_indexed_key_bounds_and_collation(
     sel: &FileControlEntry,
     organization: HirFileOrganization,
     explicit_min_record_bytes: Option<u32>,
-    primary_key_items: &[DataItemId],
-    primary_key_segments: &[HirKeySegment],
-    alternate_keys: &[HirAltKeySpec],
+    keys: &ResolvedIndexedKeys,
     fenv: &FileResolveEnv<'_>,
     sink: &mut DiagnosticSink,
 ) {
@@ -2599,110 +2790,18 @@ fn validate_indexed_key_bounds_and_collation(
         return;
     }
     if let Some(cs_sym) = sel.collating_sequence {
-        let col_span = sel
-            .syntax_meta
-            .collating_span
-            .unwrap_or(end_token_span(sel.span));
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::Unfinished,
-            Some(col_span),
-            String::from(
-                "handling of FILE COLLATING SEQUENCE is unfinished; implementation is likely to be changed",
-            ),
-        ));
-        let cs_lbl = fenv.interner.resolve_original(cs_sym).unwrap_or("EBCDIC");
-        let check_single_keys = sel
-            .record_key
-            .as_ref()
-            .filter(|rk| rk.split_name.is_none())
-            .into_iter()
-            .flat_map(|_| primary_key_items.iter())
-            .chain(
-                alternate_keys
-                    .iter()
-                    .filter(|ak| ak.split_name.is_none())
-                    .flat_map(|ak| ak.key_items.iter()),
-            );
-        for kit in check_single_keys.filter_map(|&kid| fenv.layout.items.get(kid.as_u32() as usize))
-        {
-            let overridden = kit.name.is_some_and(|nm| {
-                sel.syntax_meta
-                    .key_collating_clauses
-                    .iter()
-                    .any(|&(k, ..)| k == nm)
-            });
-            if !overridden
-                && !matches!(
-                    kit.ty.category(),
-                    DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
-                )
-            {
-                let key_lbl = kit
-                    .name
-                    .and_then(|s| fenv.interner.resolve_original(s).ok())
-                    .unwrap_or("key");
-                sink.emit(Diagnostic::warning(
-                    DiagnosticCode::W0006GeneralWarning,
-                    WarningGroup::Unfinished,
-                    Some(kit.span),
-                    format!(
-                        "FILE COLLATING SEQUENCE '{cs_lbl}' is ignored for non-alphanumeric key '{key_lbl}'"
-                    ),
-                ));
-            }
-        }
+        validate_file_collating_sequence_keys(sel, cs_sym, keys, fenv, sink);
     }
-    for &(key_sym, alpha_sym, kcol_sp) in &sel.syntax_meta.key_collating_clauses {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::Unfinished,
-            Some(kcol_sp),
-            String::from(
-                "handling of KEY COLLATING SEQUENCE is unfinished; implementation is likely to be changed",
-            ),
-        ));
-        let is_split = sel
-            .record_key
-            .as_ref()
-            .is_some_and(|rk| rk.split_name == Some(key_sym))
-            || alternate_keys
-                .iter()
-                .any(|ak| ak.split_name == Some(key_sym));
-        if !is_split
-            && let Some(kit) = primary_key_items
-                .iter()
-                .chain(alternate_keys.iter().flat_map(|ak| ak.key_items.iter()))
-                .filter_map(|&kid| fenv.layout.items.get(kid.as_u32() as usize))
-                .find(|it| it.name == Some(key_sym))
-            && !matches!(
-                kit.ty.category(),
-                DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
-            )
-        {
-            let alpha_lbl = fenv
-                .interner
-                .resolve_original(alpha_sym)
-                .unwrap_or("EBCDIC");
-            let key_lbl = fenv.interner.resolve_original(key_sym).unwrap_or("key");
-            sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::Unfinished,
-                Some(kcol_sp),
-                format!(
-                    "KEY COLLATING SEQUENCE '{alpha_lbl}' is ignored for non-alphanumeric key '{key_lbl}'"
-                ),
-            ));
-        }
-    }
+    validate_per_key_collating_clauses(sel, keys, fenv, sink);
     let Some(min_record_bytes) = explicit_min_record_bytes else {
         return;
     };
-    for (&kid, seg) in primary_key_items
+    for (&kid, seg) in keys
+        .primary_key_items
         .iter()
-        .zip(primary_key_segments.iter())
+        .zip(keys.primary_key_segments.iter())
         .chain(
-            alternate_keys
+            keys.alternate_keys
                 .iter()
                 .flat_map(|ak| ak.key_items.iter().zip(ak.segments.iter())),
         )
@@ -2730,6 +2829,138 @@ fn validate_indexed_key_bounds_and_collation(
     }
 }
 
+/// Emits `FILE COLLATING SEQUENCE` unfinished and non-alphanumeric key warnings on `INDEXED` keys.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `cs_sym` - File-level collating sequence alphabet [`SymbolId`].
+/// * `keys` - Resolved [`ResolvedIndexedKeys`].
+/// * `fenv` - Shared file resolution context.
+/// * `sink` - Diagnostic sink.
+fn validate_file_collating_sequence_keys(
+    sel: &FileControlEntry,
+    cs_sym: SymbolId,
+    keys: &ResolvedIndexedKeys,
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let end_sp = end_token_span(sel.span);
+    let col_span = sel.syntax_meta.collating_span.unwrap_or(end_sp);
+    sink.emit(Diagnostic::warning(
+        DiagnosticCode::W0006GeneralWarning,
+        WarningGroup::Unfinished,
+        Some(col_span),
+        String::from(
+            "handling of FILE COLLATING SEQUENCE is unfinished; implementation is likely to be changed",
+        ),
+    ));
+    let cs_lbl = fenv.interner.resolve_original(cs_sym).unwrap_or("EBCDIC");
+    let check_single_keys = sel
+        .record_key
+        .as_ref()
+        .filter(|rk| rk.split_name.is_none())
+        .into_iter()
+        .flat_map(|_| keys.primary_key_items.iter())
+        .chain(
+            keys.alternate_keys
+                .iter()
+                .filter(|ak| ak.split_name.is_none())
+                .flat_map(|ak| ak.key_items.iter()),
+        );
+    for kit in check_single_keys.filter_map(|&kid| fenv.layout.items.get(kid.as_u32() as usize)) {
+        let overridden = kit.name.is_some_and(|nm| {
+            sel.syntax_meta
+                .key_collating_clauses
+                .iter()
+                .any(|&(k, ..)| k == nm)
+        });
+        if !overridden
+            && !matches!(
+                kit.ty.category(),
+                DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
+            )
+        {
+            let key_lbl = kit
+                .name
+                .and_then(|s| fenv.interner.resolve_original(s).ok())
+                .unwrap_or("key");
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Unfinished,
+                Some(kit.span),
+                format!(
+                    "FILE COLLATING SEQUENCE '{cs_lbl}' is ignored for non-alphanumeric key '{key_lbl}'"
+                ),
+            ));
+        }
+    }
+}
+
+/// Emits per-key `COLLATING SEQUENCE OF <key>` unfinished and non-alphanumeric key warnings.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `keys` - Resolved [`ResolvedIndexedKeys`].
+/// * `fenv` - Shared file resolution context.
+/// * `sink` - Diagnostic sink.
+fn validate_per_key_collating_clauses(
+    sel: &FileControlEntry,
+    keys: &ResolvedIndexedKeys,
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    for &(key_sym, alpha_sym, kcol_sp) in &sel.syntax_meta.key_collating_clauses {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Unfinished,
+            Some(kcol_sp),
+            String::from(
+                "handling of KEY COLLATING SEQUENCE is unfinished; implementation is likely to be changed",
+            ),
+        ));
+        let is_split = sel
+            .record_key
+            .as_ref()
+            .is_some_and(|rk| rk.split_name == Some(key_sym))
+            || keys
+                .alternate_keys
+                .iter()
+                .any(|ak| ak.split_name == Some(key_sym));
+        if !is_split
+            && let Some(kit) = keys
+                .primary_key_items
+                .iter()
+                .chain(
+                    keys.alternate_keys
+                        .iter()
+                        .flat_map(|ak| ak.key_items.iter()),
+                )
+                .filter_map(|&kid| fenv.layout.items.get(kid.as_u32() as usize))
+                .find(|it| it.name == Some(key_sym))
+            && !matches!(
+                kit.ty.category(),
+                DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
+            )
+        {
+            let alpha_lbl = fenv
+                .interner
+                .resolve_original(alpha_sym)
+                .unwrap_or("EBCDIC");
+            let key_lbl = fenv.interner.resolve_original(key_sym).unwrap_or("key");
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Unfinished,
+                Some(kcol_sp),
+                format!(
+                    "KEY COLLATING SEQUENCE '{alpha_lbl}' is ignored for non-alphanumeric key '{key_lbl}'"
+                ),
+            ));
+        }
+    }
+}
+
 /// Resolves `SUPPRESS WHEN [ALL] lit` into [`HirAltKeySuppression`].
 ///
 /// # Arguments
@@ -2749,18 +2980,19 @@ fn resolve_suppression(
         }
         AltKeySuppression::WhenLiteral(sym) => {
             let canon = interner.resolve_canonical(sym).unwrap_or("");
-            if let Some(fig_b) = figurative_fill_byte(canon) {
-                HirAltKeySuppression::WhenAllByte(fig_b)
-            } else {
-                let raw = interner.resolve_original(sym).unwrap_or("");
-                let prefix: Vec<u8> = raw
-                    .as_bytes()
-                    .iter()
-                    .copied()
-                    .take(key_len as usize)
-                    .collect();
-                HirAltKeySuppression::WhenExactBytes(prefix)
-            }
+            figurative_fill_byte(canon).map_or_else(
+                || {
+                    let raw = interner.resolve_original(sym).unwrap_or("");
+                    let prefix: Vec<u8> = raw
+                        .as_bytes()
+                        .iter()
+                        .copied()
+                        .take(key_len as usize)
+                        .collect();
+                    HirAltKeySuppression::WhenExactBytes(prefix)
+                },
+                HirAltKeySuppression::WhenAllByte,
+            )
         }
     }
 }
@@ -2941,6 +3173,7 @@ fn resolve_path_item(
 }
 
 /// Resolves a file or `SD` `COLLATING SEQUENCE` symbol to a `HirProgram::alphabets` index
+///
 /// (falling back to `prog_collating_seq` only for `SD` connectors, or `-fdefault-file-colseq=EBCDIC`
 /// for `INDEXED` files using `usize::MAX - 1` as a sentinel for built-in `EBCDIC`).
 ///
@@ -3105,7 +3338,10 @@ pub fn build_unit_declarative_rules(
         let mut fkeys = Vec::new();
         for &tsym in targets {
             let canon = interner.resolve_canonical(tsym).unwrap_or("");
-            if parse_open_mode_word(canon).is_some() || canon.starts_with("EC-") {
+            if parse_open_mode_word(canon).is_some()
+                || canon.starts_with("EC-")
+                || canon.starts_with("__OO_EXC_OBJ__:")
+            {
                 continue;
             }
             if let Some(fc) = symtab
@@ -3595,12 +3831,12 @@ pub(crate) fn lower_read_stmt(
     let retry = lower_file_retry_phrase(parts.retry, ctx);
     let Some(fc_id) = resolve_file_sym(parts.file, parts.span, ctx) else {
         if let Some(k_ref) = parts.key {
-            let _ = resolve_place(k_ref, ctx);
+            let _ignored = resolve_place(k_ref, ctx);
         }
         if let Some(i_ref) = parts.into {
-            let _ = resolve_place(i_ref, ctx);
+            let _ignored = resolve_place(i_ref, ctx);
         }
-        let _ = lower_event_handlers(parts.handlers, ctx);
+        let _ignored = lower_event_handlers(parts.handlers, ctx);
         return;
     };
     let acc_mode =
@@ -3710,16 +3946,17 @@ fn match_split_key_alias(
     if !kref.subscripts.is_empty() || kref.refmod.is_some() {
         return None;
     }
-    let fc = find_connector(ctx.files, fc_id)?;
-    if fc.primary_split_name == Some(kref.name.base) {
-        return Some(0);
-    }
-    for (idx, ak) in fc.alternate_keys.iter().enumerate() {
-        if ak.split_name == Some(kref.name.base) {
-            return u16::try_from(idx.saturating_add(1)).ok();
+    find_connector(ctx.files, fc_id).and_then(|fc| {
+        if fc.primary_split_name == Some(kref.name.base) {
+            return Some(0);
         }
-    }
-    None
+        for (idx, ak) in fc.alternate_keys.iter().enumerate() {
+            if ak.split_name == Some(kref.name.base) {
+                return u16::try_from(idx.saturating_add(1)).ok();
+            }
+        }
+        None
+    })
 }
 
 /// Matches a key [`HirPlace`] to primary key (`0`) or 1-based alternate key (`1..=k`) by item ID or byte offset.
@@ -3820,9 +4057,9 @@ pub(crate) fn lower_write_stmt(
         ctx,
     ) else {
         if let Some(fexpr) = parts.from {
-            let _ = lower_expr_with_cat(fexpr, ctx);
+            let _ignored = lower_expr_with_cat(fexpr, ctx);
         }
-        let _ = lower_event_handlers(parts.handlers, ctx);
+        let _ignored = lower_event_handlers(parts.handlers, ctx);
         return;
     };
 
@@ -3833,7 +4070,7 @@ pub(crate) fn lower_write_stmt(
         build_from_moves(parts.from, rec_dref_opt, fc_id, &rec_place, parts.span, ctx);
 
     let advancing = if let Some((side, adv_expr)) = parts.advancing {
-        let _ = find_connector_mut(ctx.files, fc_id)
+        let _ignored = find_connector_mut(ctx.files, fc_id)
             .map(|fc| fc.print_mode = HirPrintAdvancingMode::LineAdvancing);
         lower_write_advancing(*side, adv_expr, ctx)
     } else {
@@ -3947,9 +4184,9 @@ pub(crate) fn lower_rewrite_stmt(
         resolve_write_target(record, target_mode, Some("REWRITE"), span, ctx)
     else {
         if let Some(fexpr) = from {
-            let _ = lower_expr_with_cat(fexpr, ctx);
+            let _ignored = lower_expr_with_cat(fexpr, ctx);
         }
-        let _ = lower_event_handlers(handlers, ctx);
+        let _ignored = lower_event_handlers(handlers, ctx);
         return;
     };
 
@@ -4026,7 +4263,7 @@ pub(crate) fn lower_delete_stmt(
 
     match kind {
         DeleteKind::Record => {
-            let _ = files.first().map(|&fsym| {
+            let _ignored = files.first().map(|&fsym| {
                 let Some(fc_id) = resolve_file_sym(fsym, span, ctx) else {
                     return;
                 };
@@ -4118,9 +4355,9 @@ pub(crate) fn lower_start_stmt(
 ) {
     let Some(fc_id) = resolve_file_sym(parts.file, parts.span, ctx) else {
         if let Some(kl) = parts.key_length {
-            let _ = lower_expr_with_cat(kl, ctx);
+            let _ignored = lower_expr_with_cat(kl, ctx);
         }
-        let _ = lower_event_handlers(parts.handlers, ctx);
+        let _ignored = lower_event_handlers(parts.handlers, ctx);
         return;
     };
     if find_connector(ctx.files, fc_id).is_some_and(|fc| {
@@ -4158,16 +4395,16 @@ pub(crate) fn lower_start_stmt(
                         HirStartRelation::Equal
                     }
                 };
-                let (key_index, kplace) =
-                    if let Some(split_slot) = match_split_key_alias(fc_id, kref, ctx) {
-                        (split_slot, None)
-                    } else {
+                let (key_index, kplace) = match_split_key_alias(fc_id, kref, ctx).map_or_else(
+                    || {
                         let kp = resolve_place(kref, ctx);
                         let ki = kp
                             .as_ref()
                             .map_or(0, |pl| match_indexed_key_slot(fc_id, pl, ctx));
                         (ki, kp)
-                    };
+                    },
+                    |split_slot| (split_slot, None),
+                );
                 HirStartMode::Relation {
                     relation,
                     key_index,
@@ -4396,7 +4633,7 @@ pub(crate) fn lower_release_stmt(
         resolve_write_target(record, WriteTargetMode::RecordName, None, span, ctx)
     else {
         if let Some(fexpr) = from {
-            let _ = lower_expr_with_cat(fexpr, ctx);
+            let _ignored = lower_expr_with_cat(fexpr, ctx);
         }
         return;
     };
@@ -4439,8 +4676,8 @@ pub(crate) fn lower_return_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let Some(sd_id) = resolve_sd_file_sym_with_spans(sd_file, span, header_end_span, ctx) else {
-        let _ = lower_stmt_slice_to_vec(&handlers.on_event, ctx);
-        let _ = lower_stmt_slice_to_vec(&handlers.not_on_event, ctx);
+        let _ignored = lower_stmt_slice_to_vec(&handlers.on_event, ctx);
+        let _ignored = lower_stmt_slice_to_vec(&handlers.not_on_event, ctx);
         return;
     };
     let into_moves = build_into_moves(sd_id, into, span, ctx);
@@ -4641,68 +4878,49 @@ fn resolve_write_target<'a>(
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<(FileConnectorId, HirPlace, Option<&'a DataRef>)> {
     if mode == WriteTargetMode::FileName {
-        let fc_id = resolve_file_sym(target.name.base, span, ctx)?;
-        let fc = find_connector(ctx.files, fc_id)?;
-        let (fc_name, recs_len, max_rec, first_rec_id) = (
-            fc.name,
-            fc.records.len(),
-            fc.max_record_bytes,
-            fc.records.first().copied(),
-        );
-        let verb = forbid_report_verb.unwrap_or("WRITE");
-        if ctx.report_catalog.report_file_syms.contains(&fc_name) {
-            ctx.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
-                Some(span),
-                format!("{verb} not allowed on REPORT files"),
-            ));
-            return None;
-        }
-        let mut pl = first_rec_id
-            .and_then(|r0| ctx.layout.items.get(r0.as_u32() as usize))
-            .map(|it| simple_place_for_item(it, span))?;
-        if recs_len > 1 {
-            pl.effective_ty = HirType::Group {
-                static_byte_len: max_rec,
-                odo_presence: DynamicOdoPresence::StaticSize,
-            };
-        }
-        return Some((fc_id, pl, None));
+        return resolve_write_file_name_target(target, forbid_report_verb, span, ctx);
     }
 
     let verb_lbl = forbid_report_verb.unwrap_or("RELEASE");
-    match ctx
-        .symtab
-        .resolve_symbol_silent(ctx.scope, target.name.base, &target.name.qualifiers)
+    if let Some(ResolvedSymbol::Condition88(_)) =
+        ctx.symtab
+            .resolve_symbol_silent(ctx.scope, target.name.base, &target.name.qualifiers)
     {
-        Some(ResolvedSymbol::Condition88(_)) => {
-            let lbl = ctx
-                .interner
-                .resolve_original(target.name.base)
-                .unwrap_or("item");
-            ctx.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0008TypeMismatch,
-                Some(span),
-                format!("condition-name not allowed here: '{lbl}'"),
-            ));
-            return None;
-        }
-        Some(ResolvedSymbol::File(_)) => {
-            ctx.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0008TypeMismatch,
-                Some(span),
-                format!("{verb_lbl} requires a record name as subject"),
-            ));
-            return None;
-        }
-        _ => {}
+        let lbl = ctx
+            .interner
+            .resolve_original(target.name.base)
+            .unwrap_or("item");
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!("condition-name not allowed here: '{lbl}'"),
+        ));
+        return None;
+    }
+    if matches!(
+        ctx.symtab
+            .resolve_symbol_silent(ctx.scope, target.name.base, &target.name.qualifiers),
+        Some(ResolvedSymbol::File(_))
+    ) {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!("{verb_lbl} requires a record name as subject"),
+        ));
+        return None;
     }
 
     let (pl, pl_level, root_id, root_sec) = resolve_place(target, ctx).and_then(|pl| {
-        let pl_it = ctx.layout.items.get(pl.item.as_u32() as usize)?;
-        let rid = find_root_item(pl.item, &ctx.layout.items);
-        let rit = ctx.layout.items.get(rid.as_u32() as usize)?;
-        Some((pl, pl_it.level, rid, rit.section))
+        ctx.layout
+            .items
+            .get(pl.item.as_u32() as usize)
+            .and_then(|pl_it| {
+                let rid = find_root_item(pl.item, &ctx.layout.items);
+                ctx.layout
+                    .items
+                    .get(rid.as_u32() as usize)
+                    .map(|rit| (pl, pl_it.level, rid, rit.section))
+            })
     })?;
     let fc_id = match root_sec {
         HirStorageSection::FileSection(fid) => find_connector(ctx.files, fid).map(|_| fid)?,
@@ -4738,6 +4956,50 @@ fn resolve_write_target<'a>(
         ));
     }
     Some((fc_id, pl, Some(target)))
+}
+
+/// Resolves a `WRITE FILE <file-name>` target connector and synthesized record-buffer [`HirPlace`].
+///
+/// # Arguments
+///
+/// * `target` - AST file reference.
+/// * `forbid_report_verb` - Optional verb label (`Some("WRITE")`) rejecting `REPORT` files.
+/// * `span` - Diagnostic span.
+/// * `ctx` - Unit lowering context.
+fn resolve_write_file_name_target<'a>(
+    target: &'a DataRef,
+    forbid_report_verb: Option<&str>,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<(FileConnectorId, HirPlace, Option<&'a DataRef>)> {
+    let fc_id = resolve_file_sym(target.name.base, span, ctx)?;
+    find_connector(ctx.files, fc_id).and_then(|fc| {
+        let (fc_name, recs_len, max_rec, first_rec_id) = (
+            fc.name,
+            fc.records.len(),
+            fc.max_record_bytes,
+            fc.records.first().copied(),
+        );
+        let verb = forbid_report_verb.unwrap_or("WRITE");
+        if ctx.report_catalog.report_file_syms.contains(&fc_name) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                format!("{verb} not allowed on REPORT files"),
+            ));
+            return None;
+        }
+        let mut pl = first_rec_id
+            .and_then(|r0| ctx.layout.items.get(r0.as_u32() as usize))
+            .map(|it| simple_place_for_item(it, span))?;
+        if recs_len > 1 {
+            pl.effective_ty = HirType::Group {
+                static_byte_len: max_rec,
+                odo_presence: DynamicOdoPresence::StaticSize,
+            };
+        }
+        Some((fc_id, pl, None))
+    })
 }
 
 /// Walks `parent` links to find the root `01`/`77` [`DataItemId`].
@@ -4859,8 +5121,10 @@ fn build_into_moves(
     let Some((recs_len, max_rec, first_rec_item)) =
         find_connector(ctx.files, fc_id).and_then(|fc| {
             let &r0 = fc.records.first()?;
-            let it = ctx.layout.items.get(r0.as_u32() as usize)?;
-            Some((fc.records.len(), fc.max_record_bytes, it))
+            ctx.layout
+                .items
+                .get(r0.as_u32() as usize)
+                .map(|it| (fc.records.len(), fc.max_record_bytes, it))
         })
     else {
         return moves;
@@ -4926,11 +5190,9 @@ fn resolve_sort_keys(
 /// * `col_sym` - Optional explicit alphabet symbol.
 /// * `ctx` - Unit lowering context.
 fn resolve_stmt_collation(col_sym: Option<SymbolId>, ctx: &UnitLowerCtx<'_>) -> Option<usize> {
-    if let Some(sym) = col_sym {
+    col_sym.map_or(ctx.prog_collating_seq, |sym| {
         ctx.alphabets.iter().position(|a| a.name == sym)
-    } else {
-        ctx.prog_collating_seq
-    }
+    })
 }
 
 /// Resolves `SORT` `USING` files or `INPUT PROCEDURE` into [`HirSortInput`].
@@ -5035,6 +5297,225 @@ fn lower_stmt_slice_to_vec(stmts: &[Stmt], ctx: &mut UnitLowerCtx<'_>) -> Vec<Hi
     v
 }
 
+/// Emits era-aware diagnostics on `VALUE OF` and `I-O-CONTROL` (`MULTIPLE FILE TAPE`, `RERUN`) clauses,
+/// suppressing spurious `"is obsolete in GnuCOBOL"` warnings in `COBOL-60`..=`COBOL-74`.
+///
+/// # Arguments
+///
+/// * `clause_lbl` - Canonical clause label (`"VALUE OF"`, `"MULTIPLE FILE TAPE"`, `"RERUN"`).
+/// * `span` - Clause source span.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `sink` - [`DiagnosticSink`].
+fn emit_pre85_or_obsolete_file_clause(
+    clause_lbl: &str,
+    span: SourceSpan,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    if dialect.base_dialect.is_pre_cobol85() {
+        return;
+    }
+    let rule_key = if clause_lbl == "VALUE OF" {
+        coblang_diag::FeatureRuleKey::ValueOfClause
+    } else {
+        coblang_diag::FeatureRuleKey::MultipleFileTapeClause
+    };
+    let disp = dialect
+        .feature_rules
+        .get(&rule_key)
+        .copied()
+        .unwrap_or(FeatureDisposition::Obsolete);
+    let disp_lbl = if matches!(dialect.base_dialect, Dialect::Gnu | Dialect::Default) {
+        "GnuCOBOL"
+    } else {
+        dialect.base_dialect.display_label()
+    };
+    if matches!(
+        disp,
+        FeatureDisposition::Unconformable | FeatureDisposition::Error
+    ) && !(dialect.is_cobc_flavor() && dialect.base_dialect == Dialect::Cobol2002)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!("{clause_lbl} does not conform to {disp_lbl}"),
+        ));
+    } else if disp == FeatureDisposition::Obsolete {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0002Obsolete,
+            WarningGroup::Obsolete,
+            Some(span),
+            format!("{clause_lbl} is obsolete in {disp_lbl}"),
+        ));
+    }
+}
+
+/// Emits era-aware diagnostics on `SELECT` clauses (`FILE-LIMIT`, `ACTUAL KEY`, `TRACK-AREA`, `TRACK-LIMIT`),
+/// allowing `FILE-LIMIT` without warnings in `COBOL-60`..=`COBOL-68` and `ACTUAL KEY` in `COBOL-65`..=`COBOL-68`.
+///
+/// # Arguments
+///
+/// * `clause_lbl` - Canonical `SELECT` clause label.
+/// * `span` - Clause source span.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `sink` - [`DiagnosticSink`].
+fn emit_select_era_or_obsolete_clause(
+    clause_lbl: &str,
+    span: SourceSpan,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    if clause_lbl == "FILE-LIMIT"
+        && matches!(
+            dialect.base_dialect,
+            Dialect::Cobol60
+                | Dialect::Cobol61
+                | Dialect::Cobol61Extended
+                | Dialect::Cobol65
+                | Dialect::Cobol68
+        )
+    {
+        return;
+    }
+    if clause_lbl == "ACTUAL KEY" {
+        if matches!(dialect.base_dialect, Dialect::Cobol65 | Dialect::Cobol68) {
+            return;
+        }
+        if dialect.is_strict_standard_cobol() && !dialect.is_cobc_flavor() {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    "ACTUAL KEY clause does not conform to {}",
+                    dialect.base_dialect.display_label()
+                ),
+            ));
+            return;
+        }
+    }
+    if clause_lbl == "FILE-LIMIT" && dialect.is_strict_standard_cobol() && !dialect.is_cobc_flavor()
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!(
+                "FILE-LIMIT clause does not conform to {}",
+                dialect.base_dialect.display_label()
+            ),
+        ));
+        return;
+    }
+    let disp_lbl = if matches!(dialect.base_dialect, Dialect::Gnu | Dialect::Default) {
+        "GnuCOBOL"
+    } else {
+        dialect.base_dialect.display_label()
+    };
+    sink.emit(Diagnostic::warning(
+        DiagnosticCode::W0002Obsolete,
+        WarningGroup::Obsolete,
+        Some(span),
+        format!("{clause_lbl} is obsolete in {disp_lbl}"),
+    ));
+}
+
+/// Resolves and validates a CODASYL `COBOL-65`/`COBOL-68` `SELECT ... ACTUAL KEY IS data-name` target
+/// as a 1-based relative/direct mass-storage key item.
+///
+/// # Arguments
+///
+/// * `sel` - AST `SELECT` entry.
+/// * `fc_id` - Target [`FileConnectorId`].
+/// * `fenv` - Shared file resolution context.
+/// * `sink` - Diagnostic sink.
+fn resolve_and_validate_actual_key(
+    sel: &FileControlEntry,
+    fc_id: FileConnectorId,
+    fenv: &FileResolveEnv<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<DataItemId> {
+    let (ak_path, ak_sp) = sel.syntax_meta.actual_key.as_ref()?;
+    if !matches!(
+        fenv.dialect.base_dialect,
+        Dialect::Cobol65 | Dialect::Cobol68
+    ) && fenv
+        .symtab
+        .resolve_symbol_silent(
+            fenv.scope,
+            *ak_path.first()?,
+            ak_path.get(1..).unwrap_or(&[]),
+        )
+        .is_none()
+    {
+        return None;
+    }
+    let kid = resolve_path_item(ak_path, *ak_sp, fenv, sink)?;
+    for kit in fenv.layout.items.iter().skip(kid.as_u32() as usize).take(1) {
+        let file_lbl = fenv
+            .interner
+            .resolve_original(sel.file_name)
+            .unwrap_or("file");
+        let key_lbl = kit
+            .name
+            .and_then(|s| fenv.interner.resolve_original(s).ok())
+            .unwrap_or("key");
+        if kit.section == HirStorageSection::FileSection(fc_id) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(*ak_sp),
+                format!("ACTUAL KEY {key_lbl} cannot be in file record belonging to {file_lbl}"),
+            ));
+        }
+        if kit.ty.category() != DataCategory::Numeric || !is_integer_numeric_type(&kit.ty) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(*ak_sp),
+                format!("file {file_lbl}: ACTUAL KEY {key_lbl} must be an integer numeric item"),
+            ));
+        }
+    }
+    Some(kid)
+}
+
+/// Validates and lowers CODASYL `COBOL-61`..=`COBOL-68` `SEEK file-name [RECORD]`.
+///
+/// # Arguments
+///
+/// * `file` - Target file connector symbol.
+/// * `span` - Statement span.
+/// * `ctx` - Unit lowering context.
+pub(crate) fn lower_seek_stmt(file: SymbolId, span: SourceSpan, ctx: &mut UnitLowerCtx<'_>) {
+    if ctx.interner.resolve_original(file).ok() == Some("__MISSING_SEEK") {
+        return;
+    }
+    let Some(resolved) =
+        ctx.symtab
+            .resolve_symbol(ctx.scope, file, &[], span, ctx.interner, ctx.sink)
+    else {
+        return;
+    };
+    let ResolvedSymbol::File(fc_id) = resolved else {
+        let lbl = ctx.interner.resolve_original(file).unwrap_or("file");
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!("`SEEK` target `{lbl}` is not a file connector"),
+        ));
+        return;
+    };
+    let _ignored = find_connector(ctx.files, fc_id).map(|fc| {
+        if fc.kind == HirConnectorKind::Sd {
+            let lbl = ctx.interner.resolve_original(file).unwrap_or("file");
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(span),
+                format!("`SEEK` cannot be used on sort-merge (`SD`) file `{lbl}`"),
+            ));
+        } else if let Some(rk_id) = fc.relative_key_item {
+            ctx.referenced_items.insert(rk_id);
+        }
+    });
+}
+
 /// Unit tests for Milestone 14 `FILE-CONTROL`, `FD`/`SD`, and file verb diagnostics.
 #[cfg(test)]
 mod tests {
@@ -5060,7 +5541,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Compiles free-form COBOL `src` through preprocessing, parsing, and HIR lowering.
@@ -5082,11 +5563,11 @@ mod tests {
         let mut sm = SourceMap::new();
         let mut pol = WarningPolicy::new();
         for &fl in wflags {
-            let _ = pol.apply_cli_flag(fl);
+            let _ignored = pol.apply_cli_flag(fl);
         }
         let mut sink = DiagnosticSink::new(pol, 200);
         let mut interner = SymbolInterner::new();
-        let _ = preprocess_source_file(
+        let _ignored = preprocess_source_file(
             "prog.cob",
             Path::new("prog.cob"),
             src,
@@ -5097,7 +5578,7 @@ mod tests {
         .ok()
         .and_then(|pp| parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink).ok())
         .map(|grp| {
-            let _ = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
+            let _ignored = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
         });
         sink.diagnostics()
             .iter()
@@ -5329,13 +5810,14 @@ PROCEDURE DIVISION.
             Dialect::Ibm,
         ] {
             let sdcfg = DialectConfig::for_dialect(std_d);
-            let _ = check_cobol(T3_SRC, &sdcfg, &[]);
+            let _ignored = check_cobol(T3_SRC, &sdcfg, &[]);
         }
         let mut mf_err = DialectConfig::for_dialect(Dialect::MicroFocus);
-        let _ = mf_err
-            .feature_rules
-            .insert(String::from("vsam-status"), FeatureDisposition::Error);
-        let _ = check_cobol(T3_SRC, &mf_err, &[]);
+        let _ignored = mf_err.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::VsamStatus,
+            FeatureDisposition::Error,
+        );
+        let _ignored = check_cobol(T3_SRC, &mf_err, &[]);
     }
 
     /// COBOL fixture exercising valid Phase-2 file verbs, split keys, `EBCDIC`, and `GLOBAL` files.
@@ -5776,6 +6258,7 @@ PROCEDURE DIVISION.
 ";
 
     /// Exercises Phase-2 file verbs (`OPEN`, `CLOSE`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`,
+    ///
     /// `UNLOCK`, `SORT`, `MERGE`, `RELEASE`), split keys, `EBCDIC` collation, `GLOBAL` connector
     /// remapping, ODO `FILE STATUS` checks, `REPORT` file verb rejection, and `MicroFocus` / `IBM` rules.
     #[test]
@@ -5804,16 +6287,16 @@ PROCEDURE DIVISION.
         .and_then(|pp| parse_preprocessed_unit(&pp, &d_gnu, &mut interner, &mut sink).ok())
         .and_then(|grp| lower_compilation_group(&grp, &d_gnu, &mut interner, &mut sink).ok());
         must(hir_opt.is_some());
-        let _ = hir_opt.map(|hir| {
+        let _ignored = hir_opt.map(|hir| {
             for p0 in &hir.0.programs {
                 for fc in &p0.files {
                     let refs = collect_connector_referenced_items(fc);
                     let mut full_map = BTreeMap::new();
                     for &id in &refs {
-                        let _ = full_map.insert(id, id);
+                        let _ignored = full_map.insert(id, id);
                     }
-                    let _ = remap_inherited_file_connector(fc, fc.id, &full_map);
-                    let _ = remap_inherited_file_connector(fc, fc.id, &BTreeMap::new());
+                    let _ignored = remap_inherited_file_connector(fc, fc.id, &full_map);
+                    let _ignored = remap_inherited_file_connector(fc, fc.id, &BTreeMap::new());
                 }
             }
         });
@@ -5831,12 +6314,12 @@ PROCEDURE DIVISION.
             FeatureDisposition::Ok,
         ] {
             let mut neg_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-            let _ = neg_cfg
+            let _ignored = neg_cfg
                 .feature_rules
-                .insert(String::from("assign-ext-dyn"), disp);
-            let _ = neg_cfg
+                .insert(coblang_diag::FeatureRuleKey::AssignExtDyn, disp);
+            let _ignored = neg_cfg
                 .feature_rules
-                .insert(String::from("implicit-assign-dynamic-var"), disp);
+                .insert(coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar, disp);
             let neg_msgs = check_cobol(FULL_M14_NEG_SRC, &neg_cfg, &["-Wall"]);
             must(!neg_msgs.is_empty());
         }
@@ -5860,21 +6343,22 @@ PROCEDURE DIVISION.
         ] {
             let mut dc = DialectConfig::for_dialect(Dialect::Ibm);
             dc.assign_clause = AssignClauseDefault::External;
-            let _ = dc
+            let _ignored = dc
                 .feature_rules
-                .insert(String::from("assign-variable"), disp);
-            let _ = dc
+                .insert(coblang_diag::FeatureRuleKey::AssignVariable, disp);
+            let _ignored = dc
                 .feature_rules
-                .insert(String::from("implicit-assign-dynamic-var"), disp);
-            let _ = check_cobol(ODO_AND_KEYS_SRC, &dc, &["-Wall"]);
+                .insert(coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar, disp);
+            let _ignored = check_cobol(ODO_AND_KEYS_SRC, &dc, &["-Wall"]);
         }
         let mut dc_dyn = DialectConfig::for_dialect(Dialect::Gnu);
         dc_dyn.assign_clause = AssignClauseDefault::Dynamic;
-        let _ = dc_dyn
-            .feature_rules
-            .insert(String::from("assign-variable"), FeatureDisposition::Warning);
-        let _ = dc_dyn.feature_rules.insert(
-            String::from("implicit-assign-dynamic-var"),
+        let _ignored = dc_dyn.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::AssignVariable,
+            FeatureDisposition::Warning,
+        );
+        let _ignored = dc_dyn.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar,
             FeatureDisposition::Warning,
         );
         let dyn_msgs = check_cobol(ODO_AND_KEYS_SRC, &dc_dyn, &["-Wall"]);
@@ -6144,14 +6628,14 @@ END PROGRAM M14SRFILE.
         );
 
         let mut d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall"]);
-        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall", "-Werror"]);
+        let _ignored = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall"]);
+        let _ignored = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall", "-Werror"]);
         d_gnu.assign_clause = AssignClauseDefault::Dynamic;
-        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall"]);
+        let _ignored = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall"]);
 
         let mut d_mf_strict = DialectConfig::for_dialect(Dialect::MicroFocus);
         d_mf_strict.explicit_relax_syntax = ExplicitSyntaxRelaxation::DefaultStandard;
-        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_mf_strict, &[]);
+        let _ignored = check_cobol(EDGE_BRANCHES_SRC, &d_mf_strict, &[]);
         exercise_ast_device_targets();
     }
 
@@ -6207,24 +6691,24 @@ PROCEDURE DIVISION.
         .ok()
         .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok());
         must(grp_opt.is_some());
-        let _ = grp_opt.map(|mut grp| {
+        let _ignored = grp_opt.map(|mut grp| {
             grp.units.iter_mut().for_each(|u| {
                 if let coblang_syntax::ast::CompilationUnit::Program(p) = u {
                     for (idx, dev_sym) in [(0_usize, s_syserr), (1, s_printer), (2, s_tape)] {
-                        let _ = p
-                            .environment
-                            .input_output
-                            .file_control
-                            .get_mut(idx)
-                            .map(|fc| {
-                                fc.assign_targets = vec![AssignTarget::Device(dev_sym)];
-                            });
+                        let _ignored =
+                            p.environment
+                                .input_output
+                                .file_control
+                                .get_mut(idx)
+                                .map(|fc| {
+                                    fc.assign_targets = vec![AssignTarget::Device(dev_sym)];
+                                });
                     }
                 }
             });
             let hir_res = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink).ok();
             must(hir_res.is_some());
-            let _ = hir_res
+            let _ignored = hir_res
                 .into_iter()
                 .flat_map(|h| h.0.programs)
                 .flat_map(|p| p.files)
@@ -6466,7 +6950,7 @@ PROCEDURE DIVISION.
             syntax_meta: coblang_syntax::ast::SelectSyntaxMeta::default(),
             span: sp,
         };
-        let _ = validate_select_entry_rules(
+        let _ignored = validate_select_entry_rules(
             &sel_syn,
             HirConnectorKind::Fd,
             None,
@@ -6478,5 +6962,38 @@ PROCEDURE DIVISION.
             resolve_linage_clause(FileConnectorId::new(99), &lin_spec, &fenv, &mut sink).is_none(),
         );
         must(lookup_sort_return_in_symtab(&symtab, ScopeId::new(0), &interner).is_none());
+        exercise_synthetic_m14_path_guards(&sel_syn, &fenv, sp, &mut sink);
+    }
+
+    /// Exercises empty/unresolved path guards and `ACTUAL KEY` mass-storage `SELECT` rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `base_sel` - Template [`FileControlEntry`].
+    /// * `fenv` - Shared [`FileResolveEnv`].
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `sink` - Mutable [`DiagnosticSink`].
+    fn exercise_synthetic_m14_path_guards(
+        base_sel: &FileControlEntry,
+        fenv: &FileResolveEnv<'_>,
+        sp: SourceSpan,
+        sink: &mut DiagnosticSink,
+    ) {
+        must(validate_primary_status_path(&[], sp, fenv, sink).is_none());
+        must(validate_primary_status_path(&[SymbolId::new(0)], sp, fenv, sink).is_none());
+        must(resolve_and_validate_record_depending(&[], sp, fenv, sink).is_none());
+        must(resolve_and_validate_record_depending(&[SymbolId::new(0)], sp, fenv, sink).is_none());
+        let mut ak_sel = base_sel.clone();
+        ak_sel.access_mode = AccessMode::Random;
+        ak_sel.syntax_meta.organization_span = None;
+        ak_sel.syntax_meta.actual_key = Some((vec![SymbolId::new(0)], sp));
+        let _ignored = validate_select_entry_rules(
+            &ak_sel,
+            HirConnectorKind::Fd,
+            None,
+            &mut BTreeSet::new(),
+            fenv,
+            sink,
+        );
     }
 }

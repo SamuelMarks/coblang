@@ -1,14 +1,18 @@
 //! Clean-room `SYSTEM`, `CBL_*`, and `C$*` (`C_*`) built-in runtime subroutines (`Milestone M11`).
 
 use std::ffi::{CStr, c_char};
-use std::fs::{self, OpenOptions};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::fs;
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
 use std::process::Command;
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::time::UNIX_EPOCH;
 
 use coblang_rt_core::accept_env::{CobolDateTime, EnvDisplayTarget};
 use coblang_rt_core::fileio_wire::WireAssignKind;
@@ -95,8 +99,8 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
     }
     #[cfg(target_family = "wasm")]
     {
-        let _ = command_str;
-        -1
+        crate::wasm_host_abi::try_wasm_host_rpc_exec(&command_str, None, false)
+            .map_or(-1, |(rc, _)| rc)
     }
     #[cfg(not(target_family = "wasm"))]
     {
@@ -125,7 +129,7 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
-            let _ = child.process_group(0);
+            let _ignored = child.process_group(0);
         }
         child
             .status()
@@ -341,7 +345,7 @@ pub unsafe extern "C" fn CBL_NOT(dst: *mut u8, length: usize) -> i32 {
     unsafe_code,
     reason = "Exported clean-room `CBL_TOUPPER` C-ABI symbol."
 )]
-pub unsafe extern "C" fn CBL_TOUPPER(buf: *mut u8, length: usize) -> i32 {
+pub const unsafe extern "C" fn CBL_TOUPPER(buf: *mut u8, length: usize) -> i32 {
     if length == 0 {
         return 0;
     }
@@ -368,7 +372,7 @@ pub unsafe extern "C" fn CBL_TOUPPER(buf: *mut u8, length: usize) -> i32 {
     unsafe_code,
     reason = "Exported clean-room `CBL_TOLOWER` C-ABI symbol."
 )]
-pub unsafe extern "C" fn CBL_TOLOWER(buf: *mut u8, length: usize) -> i32 {
+pub const unsafe extern "C" fn CBL_TOLOWER(buf: *mut u8, length: usize) -> i32 {
     if length == 0 {
         return 0;
     }
@@ -395,7 +399,7 @@ pub unsafe extern "C" fn CBL_TOLOWER(buf: *mut u8, length: usize) -> i32 {
     unsafe_code,
     reason = "Exported clean-room `C_TOUPPER` (`C$TOUPPER`) C-ABI symbol."
 )]
-pub unsafe extern "C" fn C_TOUPPER(buf: *mut u8, length: usize) -> i32 {
+pub const unsafe extern "C" fn C_TOUPPER(buf: *mut u8, length: usize) -> i32 {
     // SAFETY: Same preconditions as `CBL_TOUPPER`.
     unsafe { CBL_TOUPPER(buf, length) }
 }
@@ -415,7 +419,7 @@ pub unsafe extern "C" fn C_TOUPPER(buf: *mut u8, length: usize) -> i32 {
     unsafe_code,
     reason = "Exported clean-room `C_TOLOWER` (`C$TOLOWER`) C-ABI symbol."
 )]
-pub unsafe extern "C" fn C_TOLOWER(buf: *mut u8, length: usize) -> i32 {
+pub const unsafe extern "C" fn C_TOLOWER(buf: *mut u8, length: usize) -> i32 {
     // SAFETY: Same preconditions as `CBL_TOLOWER`.
     unsafe { CBL_TOLOWER(buf, length) }
 }
@@ -492,7 +496,7 @@ pub unsafe extern "C" fn C_JUSTIFY(buf: *mut u8, mode_ptr: *const u8) -> i32 {
 ///
 /// Non-null `handle_ptr` must reference 4 readable bytes.
 #[expect(unsafe_code, reason = "Audited 4-byte file handle read helper.")]
-unsafe fn read_u32_slot(handle_ptr: *const u8) -> Option<u32> {
+const unsafe fn read_u32_slot(handle_ptr: *const u8) -> Option<u32> {
     if handle_ptr.is_null() {
         return None;
     }
@@ -511,7 +515,7 @@ unsafe fn read_u32_slot(handle_ptr: *const u8) -> Option<u32> {
 ///
 /// Non-null `slot_ptr` must reference 4 writable bytes.
 #[expect(unsafe_code, reason = "Audited 4-byte file handle write helper.")]
-unsafe fn write_u32_slot(slot_ptr: *mut u8, val: u32) {
+const unsafe fn write_u32_slot(slot_ptr: *mut u8, val: u32) {
     // SAFETY: Caller validates non-null `slot_ptr`.
     let out = unsafe { core::slice::from_raw_parts_mut(slot_ptr, 4) };
     out.copy_from_slice(&val.to_ne_bytes());
@@ -590,8 +594,11 @@ fn map_cbl_filename(raw_path: &str) -> std::path::PathBuf {
 fn emit_cbl_file_warning(msg: &str) {
     let prefix = crate::cob_lifecycle_abi::current_runtime_file_line()
         .map_or_else(String::new, |loc| format!("{loc}: "));
-    let _ = writeln!(std::io::stderr(), "libcob: {prefix}warning: {msg}");
-    let _ = std::io::stderr().flush();
+    let _ignored = writeln!(
+        crate::cob_lifecycle_abi::HostStderrWriter,
+        "libcob: {prefix}warning: {msg}"
+    );
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
 }
 
 /// Reads a small integer mode/lock/device parameter (`1`/`2`/`4`/`8` binary or ASCII numeric literal).
@@ -736,6 +743,20 @@ pub unsafe extern "C" fn CBL_OPEN_FILE(
     };
     let entry = if let Some(reads_zero_bytes) = virtual_char_device_reads_zero(&path_str) {
         OpenByteStreamFile::VirtualDevice { reads_zero_bytes }
+    } else if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        crate::rt_pal::ensure_wasi_pal_initialized();
+        let mapped_path = map_cbl_filename(&path_str);
+        if !crate::rt_pal::rt_fs_is_file(&mapped_path) {
+            return if hint > 0 {
+                i32::from(u16::from_ne_bytes([b'9', 13]))
+            } else {
+                35
+            };
+        }
+        OpenByteStreamFile::VfsFile {
+            path: mapped_path,
+            writable: mode != 1,
+        }
     } else {
         let mapped_path = map_cbl_filename(&path_str);
         let mut opts = OpenOptions::new();
@@ -752,7 +773,9 @@ pub unsafe extern "C" fn CBL_OPEN_FILE(
         }
         let file = match opts.open(&mapped_path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 0x0d39,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => {
+                return i32::from(u16::from_ne_bytes([b'9', 13]));
+            }
             Err(_) => return 35,
         };
         OpenByteStreamFile::OsFile(file)
@@ -832,21 +855,31 @@ pub unsafe extern "C" fn CBL_CREATE_FILE(
         return 30;
     };
     let mapped_path = map_cbl_filename(&path_str);
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&mapped_path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 35,
-        Err(_) => return 30,
+    let entry = if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        crate::rt_pal::ensure_wasi_pal_initialized();
+        let _ignored = crate::rt_pal::rt_fs_write(&mapped_path, b"");
+        OpenByteStreamFile::VfsFile {
+            path: mapped_path,
+            writable: true,
+        }
+    } else {
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&mapped_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 35,
+            Err(_) => return 30,
+        };
+        OpenByteStreamFile::OsFile(file)
     };
     let handle_id = with_c_abi_state(|st| {
         let id = st.next_file_handle;
         st.next_file_handle = st.next_file_handle.wrapping_add(1).max(1);
-        st.byte_files.insert(id, OpenByteStreamFile::OsFile(file));
+        st.byte_files.insert(id, entry);
         id
     });
     // SAFETY: Validated non-null `file_handle`.
@@ -901,6 +934,7 @@ pub unsafe extern "C" fn CBL_READ_FILE(
         let size_opt = with_c_abi_state(|st| {
             st.byte_files.get(&hid).and_then(|entry| match entry {
                 OpenByteStreamFile::OsFile(file) => file.metadata().ok().map(|m| m.len()),
+                OpenByteStreamFile::VfsFile { path, .. } => crate::rt_pal::rt_fs_file_len(path),
                 OpenByteStreamFile::VirtualDevice { .. } => Some(0),
             })
         });
@@ -951,8 +985,18 @@ pub unsafe extern "C" fn CBL_READ_FILE(
         };
         match entry {
             OpenByteStreamFile::OsFile(file) => {
-                let _ = file.seek(SeekFrom::Start(offset));
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    return 30;
+                }
                 match file.read(dst) {
+                    Ok(0) => 10,
+                    Ok(_) => 0,
+                    Err(_) => 30,
+                }
+            }
+            OpenByteStreamFile::VfsFile { path, .. } => {
+                use coblang_fileio::VirtualFsBackend as _;
+                match coblang_fileio::global_memory_vfs().read_at(path, offset, dst) {
                     Ok(0) => 10,
                     Ok(_) => 0,
                     Err(_) => 30,
@@ -1036,19 +1080,47 @@ pub unsafe extern "C" fn CBL_WRITE_FILE(
         let Some(entry) = st.byte_files.get_mut(&hid) else {
             return -1;
         };
-        let OpenByteStreamFile::OsFile(file) = entry else {
-            return 0;
-        };
-        let target_pos = if flag_val == 128 {
-            SeekFrom::End(0)
-        } else {
-            SeekFrom::Start(offset)
-        };
-        let _ = file.seek(target_pos);
-        if write_len == 0 {
-            return if file.set_len(offset).is_ok() { 0 } else { 30 };
+        match entry {
+            OpenByteStreamFile::OsFile(file) => {
+                let target_pos = if flag_val == 128 {
+                    SeekFrom::End(0)
+                } else {
+                    SeekFrom::Start(offset)
+                };
+                if file.seek(target_pos).is_err() {
+                    return 30;
+                }
+                if write_len == 0 {
+                    return if file.set_len(offset).is_ok() { 0 } else { 30 };
+                }
+                if file.write_all(src).and_then(|()| file.flush()).is_ok() {
+                    0
+                } else {
+                    30
+                }
+            }
+            OpenByteStreamFile::VfsFile { path, writable } => {
+                use coblang_fileio::VirtualFsBackend as _;
+                if !*writable {
+                    return 30;
+                }
+                let vfs = coblang_fileio::global_memory_vfs();
+                if write_len == 0 {
+                    return if vfs.truncate_file(path, offset).is_ok() {
+                        0
+                    } else {
+                        30
+                    };
+                }
+                let res = if flag_val == 128 {
+                    vfs.append_bytes(path, src).map(|_| ())
+                } else {
+                    vfs.write_at(path, offset, src)
+                };
+                if res.is_ok() { 0 } else { 30 }
+            }
+            OpenByteStreamFile::VirtualDevice { .. } => 0,
         }
-        if file.write_all(src).is_ok() { 0 } else { 30 }
     })
 }
 
@@ -1080,6 +1152,17 @@ pub unsafe extern "C" fn CBL_CLOSE_FILE(file_handle: *const u8) -> i32 {
     })
 }
 
+/// Maps a `CBL_FLUSH_FILE` `io::Result<()>` into CBL byte-stream status (`0` on success, `30` on I/O error).
+///
+/// # Arguments
+///
+/// * `res` - Flush outcome returned by the underlying stream.
+#[doc(hidden)]
+#[must_use]
+pub const fn cbl_flush_result_to_status(res: &std::io::Result<()>) -> i32 {
+    if res.is_ok() { 0 } else { 30 }
+}
+
 /// Flushes an open byte-stream handle to disk (`CBL_FLUSH_FILE`).
 ///
 /// # Arguments
@@ -1103,10 +1186,10 @@ pub unsafe extern "C" fn CBL_FLUSH_FILE(file_handle: *const u8) -> i32 {
         let Some(entry) = st.byte_files.get_mut(&hid) else {
             return -1;
         };
-        if let OpenByteStreamFile::OsFile(file) = entry {
-            let _ = file.flush();
+        match entry {
+            OpenByteStreamFile::OsFile(file) => cbl_flush_result_to_status(&file.flush()),
+            OpenByteStreamFile::VfsFile { .. } | OpenByteStreamFile::VirtualDevice { .. } => 0,
         }
-        0
     })
 }
 
@@ -1131,9 +1214,11 @@ pub unsafe extern "C" fn CBL_DELETE_FILE(file_name: *const u8) -> i32 {
         return -1;
     };
     let mapped_path = map_cbl_filename(&path_str);
-    match fs::remove_file(&mapped_path) {
+    match crate::rt_pal::rt_fs_remove_file(&mapped_path) {
         Ok(()) => 0,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => 0x0d39,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => {
+            i32::from(u16::from_ne_bytes([b'9', 13]))
+        }
         Err(_) => -1,
     }
 }
@@ -1167,7 +1252,7 @@ pub unsafe extern "C" fn CBL_COPY_FILE(src_name: *const u8, dst_name: *const u8)
     };
     let m_src = map_cbl_filename(&src);
     let m_dst = map_cbl_filename(&dst);
-    if fs::copy(&m_src, &m_dst).is_ok() {
+    if crate::rt_pal::rt_fs_copy(&m_src, &m_dst).is_ok() {
         0
     } else {
         -1
@@ -1217,15 +1302,34 @@ pub unsafe extern "C" fn CBL_CHECK_FILE_EXIST(file_name: *const u8, file_details
         (0_u64, Duration::ZERO)
     } else {
         let mapped_path = map_cbl_filename(&path_str);
-        let Ok(meta) = fs::metadata(&mapped_path) else {
-            return 35;
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        let (flen, mt) = {
+            crate::rt_pal::ensure_wasi_pal_initialized();
+            if crate::wasi_pal::has_preopened_host_dir() {
+                let Ok(st) = crate::wasi_pal::fs_stat(&mapped_path) else {
+                    return 35;
+                };
+                (st.size, Duration::from_nanos(st.mtime_ns))
+            } else {
+                let Some(l) = crate::rt_pal::rt_fs_file_len(&mapped_path) else {
+                    return 35;
+                };
+                (l, Duration::ZERO)
+            }
         };
-        let mt = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .unwrap_or_default();
-        (meta.len(), mt)
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        let (flen, mt) = {
+            let Ok(meta) = fs::metadata(&mapped_path) else {
+                return 35;
+            };
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            (meta.len(), mt)
+        };
+        (flen, mt)
     };
     if !file_details.is_null() {
         let dt = CobolDateTime::from_unix_timestamp(
@@ -1275,7 +1379,7 @@ pub unsafe extern "C" fn CBL_RENAME_FILE(old_name: *const u8, new_name: *const u
     };
     let m_old = map_cbl_filename(&old_p);
     let m_new = map_cbl_filename(&new_p);
-    if fs::rename(&m_old, &m_new).is_ok() {
+    if crate::rt_pal::rt_fs_rename(&m_old, &m_new).is_ok() {
         0
     } else {
         -1
@@ -1309,9 +1413,9 @@ pub unsafe extern "C" fn C_DELETE(file_name: *const u8, flags: *const u8) -> i32
         ch == b'D' || ch == b'd'
     };
     let ok = if is_dir {
-        fs::remove_dir(&path_str).is_ok()
+        crate::rt_pal::rt_fs_remove_dir(Path::new(&path_str)).is_ok()
     } else {
-        fs::remove_file(&path_str).is_ok()
+        crate::rt_pal::rt_fs_remove_file(Path::new(&path_str)).is_ok()
     };
     i32::from(!ok)
 }
@@ -1333,7 +1437,7 @@ pub unsafe extern "C" fn C_DELETE(file_name: *const u8, flags: *const u8) -> i32
     reason = "Exported clean-room `C_COPY` (`C$COPY`) C-ABI symbol."
 )]
 pub unsafe extern "C" fn C_COPY(src_name: *const u8, dst_name: *const u8, flags: *const u8) -> i32 {
-    let _ = flags;
+    _ = flags;
     // SAFETY: Forwarded to `CBL_COPY_FILE`.
     i32::from(unsafe { CBL_COPY_FILE(src_name, dst_name) } != 0)
 }
@@ -1362,14 +1466,34 @@ pub unsafe extern "C" fn C_FILEINFO(file_name: *const u8, file_info: *mut u8) ->
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return 1;
     };
-    let Ok(meta) = fs::metadata(&path_str) else {
-        return 1;
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    let (file_len, mtime) = {
+        crate::rt_pal::ensure_wasi_pal_initialized();
+        let p = Path::new(&path_str);
+        if crate::wasi_pal::has_preopened_host_dir() {
+            let Ok(st) = crate::wasi_pal::fs_stat(p) else {
+                return 1;
+            };
+            (st.size, Duration::from_nanos(st.mtime_ns))
+        } else {
+            let Some(l) = crate::rt_pal::rt_fs_file_len(p) else {
+                return 1;
+            };
+            (l, Duration::ZERO)
+        }
     };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_default();
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    let (file_len, mtime) = {
+        let Ok(meta) = fs::metadata(&path_str) else {
+            return 1;
+        };
+        let mt = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        (meta.len(), mt)
+    };
     let dt = CobolDateTime::from_unix_timestamp(
         i64::try_from(mtime.as_secs()).unwrap_or(0),
         mtime.subsec_micros(),
@@ -1379,7 +1503,7 @@ pub unsafe extern "C" fn C_FILEINFO(file_name: *const u8, file_info: *mut u8) ->
         + u32::from(dt.minute) * 10_000
         + u32::from(dt.second) * 100
         + (dt.microsecond / 10_000);
-    let [s0, s1, s2, s3, s4, s5, s6, s7] = meta.len().to_be_bytes();
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = file_len.to_be_bytes();
     let [d0, d1, d2, d3] = yyyymmdd.to_be_bytes();
     let [t0, t1, t2, t3] = hhmmsscc.to_be_bytes();
     let packet: [u8; 16] = [
@@ -1409,14 +1533,14 @@ pub unsafe extern "C" fn C_FILEINFO(file_name: *const u8, file_info: *mut u8) ->
     reason = "Exported clean-room `CBL_GET_CURRENT_DIR` C-ABI symbol."
 )]
 pub unsafe extern "C" fn CBL_GET_CURRENT_DIR(flags: i32, dir_len: i32, dir_buf: *mut u8) -> i32 {
-    let _ = flags;
+    _ = flags;
     let Ok(cap) = usize::try_from(dir_len) else {
         return -1;
     };
     if cap == 0 || dir_buf.is_null() {
         return -1;
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = crate::rt_pal::rt_current_dir().unwrap_or_default();
     let cwd_str = cwd.to_string_lossy();
     let cwd_bytes = cwd_str.as_bytes();
     if cwd_bytes.len() > cap {
@@ -1450,7 +1574,7 @@ pub unsafe extern "C" fn CBL_CHANGE_DIR(dir_name: *const u8) -> i32 {
     let Some(path_str) = (unsafe { extract_trimmed_text(dir_name, hint) }) else {
         return -1;
     };
-    if std::env::set_current_dir(Path::new(&path_str)).is_ok() {
+    if crate::rt_pal::rt_set_current_dir(Path::new(&path_str)).is_ok() {
         0
     } else {
         -1
@@ -1477,7 +1601,7 @@ pub unsafe extern "C" fn CBL_CREATE_DIR(dir_name: *const u8) -> i32 {
     let Some(path_str) = (unsafe { extract_trimmed_text(dir_name, hint) }) else {
         return -1;
     };
-    if fs::create_dir(&path_str).is_ok() {
+    if crate::rt_pal::rt_fs_create_dir(Path::new(&path_str)).is_ok() {
         0
     } else {
         -1
@@ -1504,7 +1628,7 @@ pub unsafe extern "C" fn CBL_DELETE_DIR(dir_name: *const u8) -> i32 {
     let Some(path_str) = (unsafe { extract_trimmed_text(dir_name, hint) }) else {
         return -1;
     };
-    if fs::remove_dir(&path_str).is_ok() {
+    if crate::rt_pal::rt_fs_remove_dir(Path::new(&path_str)).is_ok() {
         0
     } else {
         -1
@@ -1549,7 +1673,8 @@ pub fn decode_sleep_u64(raw: &[u8], big_endian: bool, min_bin_bytes: usize) -> u
             .unwrap_or(0);
     }
     let last = raw.last().copied().unwrap_or(0);
-    if matches!(last & 0x0F, 0x0A..=0x0E)
+    if !big_endian
+        && matches!(last & 0x0F, 0x0A..=0x0E)
         && raw.iter().enumerate().all(|(i, &b)| {
             let hi = b >> 4;
             let lo = b & 0x0F;
@@ -1590,19 +1715,44 @@ pub fn decode_sleep_u64(raw: &[u8], big_endian: bool, min_bin_bytes: usize) -> u
     }
 }
 
-/// Sleeps for `dur` on OS/WASI targets and no-ops cleanly on freestanding `wasm*-unknown-unknown`.
+/// Sleeps for `dur` on OS/WASI targets (polling `_coblang_sigterm.req` on WebAssembly) and no-ops cleanly on freestanding `wasm*-unknown-unknown`.
 ///
 /// # Arguments
 ///
 /// * `dur` - Requested sleep [`Duration`].
 fn sleep_duration_portable(dur: Duration) {
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[cfg(target_family = "wasm")]
+    {
+        if !crate::rt_pal::has_host_filesystem() {
+            return;
+        }
+        let dur_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+        let start_ms = crate::rt_pal::rt_monotonic_ms();
+        loop {
+            if crate::rt_pal::rt_fs_remove_file(Path::new("_coblang_sigterm.req")).is_ok() {
+                crate::m13_abi::handle_sigterm_request_in_continue_after();
+            }
+            let elapsed = crate::rt_pal::rt_monotonic_ms().saturating_sub(start_ms);
+            if elapsed >= dur_ms {
+                if dur_ms == 0 {
+                    let sub_ms_nanos = u64::from(dur.subsec_nanos());
+                    if sub_ms_nanos > 0 {
+                        crate::rt_pal::rt_sleep(Duration::from_nanos(sub_ms_nanos));
+                    }
+                }
+                break;
+            }
+            let rem_ms = dur_ms.saturating_sub(elapsed);
+            crate::rt_pal::rt_sleep_ms(rem_ms.min(25));
+        }
+        if crate::rt_pal::rt_fs_remove_file(Path::new("_coblang_sigterm.req")).is_ok() {
+            crate::m13_abi::handle_sigterm_request_in_continue_after();
+        }
+        crate::wasm_host_abi::drain_completed_wasm_fork_stdio();
+    }
+    #[cfg(not(target_family = "wasm"))]
     {
         thread::sleep(dur);
-    }
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    {
-        let _ = dur;
     }
 }
 
@@ -1610,14 +1760,13 @@ fn sleep_duration_portable(dur: Duration) {
 /// honoring `COBLANG_SLEEP_SCALE_MS` (and `COBLANG_FAST_SLEEP` fallback).
 #[must_use]
 pub fn cobol_sleep_second_duration() -> Duration {
-    if let Some(ms) = std::env::var("COBLANG_SLEEP_SCALE_MS")
-        .ok()
+    if let Some(ms) = crate::rt_pal::rt_env_var("COBLANG_SLEEP_SCALE_MS")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
     {
         return Duration::from_millis(ms);
     }
-    if std::env::var_os("COBLANG_FAST_SLEEP").is_some() {
+    if crate::rt_pal::rt_env_is_set("COBLANG_FAST_SLEEP") {
         return Duration::from_millis(1);
     }
     Duration::from_secs(1)
@@ -1645,17 +1794,14 @@ pub unsafe fn nanosleep_with_meta(nanos_ptr: *const u8, sz: usize, big_endian: b
     // SAFETY: Validated non-null `nanos_ptr` with `len` readable bytes.
     let raw = unsafe { core::slice::from_raw_parts(nanos_ptr, len) };
     let nanos = decode_sleep_u64(raw, big_endian, 8);
-    let scaled_nanos = if let Some(ms) = std::env::var("COBLANG_SLEEP_SCALE_MS")
-        .ok()
+    let scaled_nanos = crate::rt_pal::rt_env_var("COBLANG_SLEEP_SCALE_MS")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0 && ms < 1000)
-    {
-        (u128::from(nanos).saturating_mul(u128::from(ms)) / 1000)
-            .try_into()
-            .unwrap_or(u64::MAX)
-    } else {
-        nanos
-    };
+        .map_or(nanos, |ms| {
+            (u128::from(nanos).saturating_mul(u128::from(ms)) / 1000)
+                .try_into()
+                .unwrap_or(u64::MAX)
+        });
     sleep_duration_portable(Duration::from_nanos(scaled_nanos));
     0
 }
@@ -1683,8 +1829,8 @@ pub unsafe fn sleep_with_meta(seconds_ptr: *const u8, sz: usize, big_endian: boo
     let raw = unsafe { core::slice::from_raw_parts(seconds_ptr, len) };
     let secs = decode_sleep_u64(raw, big_endian, 4);
     let unit = cobol_sleep_second_duration();
-    if std::env::var_os("COBLANG_FAST_SLEEP").is_some()
-        && std::env::var_os("COBLANG_SLEEP_SCALE_MS").is_none()
+    if crate::rt_pal::rt_env_is_set("COBLANG_FAST_SLEEP")
+        && !crate::rt_pal::rt_env_is_set("COBLANG_SLEEP_SCALE_MS")
     {
         sleep_duration_portable(Duration::from_millis(secs.min(1)));
     } else {
@@ -1712,7 +1858,7 @@ pub unsafe fn sleep_with_meta(seconds_ptr: *const u8, sz: usize, big_endian: boo
 )]
 pub unsafe extern "C" fn CBL_OC_NANOSLEEP(nanos_ptr: *const u8) -> i32 {
     // SAFETY: Forwarded from caller preconditions.
-    unsafe { nanosleep_with_meta(nanos_ptr, 0, false) }
+    unsafe { nanosleep_with_meta(nanos_ptr, 0, cfg!(target_endian = "big")) }
 }
 
 /// Alias for [`CBL_OC_NANOSLEEP`] (`CBL_GC_NANOSLEEP`).
@@ -1731,7 +1877,7 @@ pub unsafe extern "C" fn CBL_OC_NANOSLEEP(nanos_ptr: *const u8) -> i32 {
 )]
 pub unsafe extern "C" fn CBL_GC_NANOSLEEP(nanos_ptr: *const u8) -> i32 {
     // SAFETY: Forwarded from caller preconditions.
-    unsafe { nanosleep_with_meta(nanos_ptr, 0, false) }
+    unsafe { nanosleep_with_meta(nanos_ptr, 0, cfg!(target_endian = "big")) }
 }
 
 /// Sleeps for `seconds` parsed from ASCII digits or a 4-byte `u32` (`C$SLEEP` / `C_SLEEP`).
@@ -1750,7 +1896,7 @@ pub unsafe extern "C" fn CBL_GC_NANOSLEEP(nanos_ptr: *const u8) -> i32 {
 )]
 pub unsafe extern "C" fn C_SLEEP(seconds_ptr: *const u8) -> i32 {
     // SAFETY: Forwarded from caller preconditions.
-    unsafe { sleep_with_meta(seconds_ptr, 0, false) }
+    unsafe { sleep_with_meta(seconds_ptr, 0, cfg!(target_endian = "big")) }
 }
 
 /// Writes the caller's parameter count (or main CLI `argc - 1` at root frame) into `out_count` (`C$NARG` / `C_NARG`).
@@ -1772,11 +1918,14 @@ pub unsafe extern "C" fn C_NARG(out_count: *mut i32) -> i32 {
         return -1;
     }
     let count = with_c_abi_state(|st| {
-        if let Some(top) = st.module_stack.last() {
-            i32::try_from(top.param_ptrs.len()).unwrap_or(0)
-        } else {
-            with_global_runtime(|rt| i32::try_from(rt.args().len().saturating_sub(1)).unwrap_or(0))
-        }
+        st.module_stack.last().map_or_else(
+            || {
+                with_global_runtime(|rt| {
+                    i32::try_from(rt.args().len().saturating_sub(1)).unwrap_or(0)
+                })
+            },
+            |top| i32::try_from(top.param_ptrs.len()).unwrap_or(0),
+        )
     });
     // SAFETY: Validated non-null `out_count`.
     unsafe {
@@ -1862,7 +2011,7 @@ pub unsafe extern "C" fn C_CALLEDBY(out_buf: *mut u8, buf_len: usize) -> i32 {
     unsafe {
         core::slice::from_raw_parts_mut(out_buf, eff_len).fill(b' ');
     }
-    if let Some(caller) = caller_opt {
+    caller_opt.map_or(0, |caller| {
         let cb = caller.as_bytes();
         let n = cb.len().min(eff_len);
         // SAFETY: Validated non-null `out_buf` and `n <= cb.len().min(eff_len)`.
@@ -1870,9 +2019,7 @@ pub unsafe extern "C" fn C_CALLEDBY(out_buf: *mut u8, buf_len: usize) -> i32 {
             core::ptr::copy_nonoverlapping(cb.as_ptr(), out_buf, n);
         }
         1
-    } else {
-        0
-    }
+    })
 }
 
 /// Returns the current OS process identifier (`C$GETPID` / `C_GETPID`).
@@ -2073,7 +2220,7 @@ pub unsafe fn resolve_invoke_scalar_arg(
     let ck = constants.get(idx).copied().unwrap_or(0);
     let sz = sizes.get(idx).copied().unwrap_or(0);
     let raw_c = c_words.get(idx).copied().unwrap_or(0);
-    if ck == 2 || sz == 0 {
+    if (ck & 0x03) == 2 || sz == 0 {
         return raw_c;
     }
     let ptr = frame_ptrs.get(idx).copied().unwrap_or(0);
@@ -2292,7 +2439,7 @@ pub unsafe fn try_dispatch_builtin_with_meta(
     };
     if push_hint_frame {
         with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
+            let _ignored = st.module_stack.pop();
         });
     }
     out
@@ -2488,17 +2635,16 @@ unsafe fn dispatch_posix_udf_prototype(
                     core::ptr::copy_nonoverlapping(0_i32.to_ne_bytes().as_ptr(), a0 as *mut u8, 4);
                 }
                 if a2 != 0 && sz2 >= 16 {
-                    let dur = UNIX_EPOCH.elapsed().unwrap_or(Duration::ZERO);
-                    let secs = dur.as_secs().to_ne_bytes();
-                    let nsecs = u64::from(dur.subsec_nanos()).to_ne_bytes();
+                    let (unix_secs, subsec_nanos) = coblang_common::current_unix_timestamp_utc();
+                    let secs = unix_secs.max(0).cast_unsigned().to_ne_bytes();
+                    let nsecs = u64::from(subsec_nanos).to_ne_bytes();
                     core::ptr::copy_nonoverlapping(secs.as_ptr(), a2 as *mut u8, 8);
                     core::ptr::copy_nonoverlapping(nsecs.as_ptr(), (a2 as *mut u8).add(8), 8);
                 }
                 Some(0)
             }
             "POSIX-STAT" => {
-                let mut rc = -1_i32;
-                if a1 != 0
+                let rc = if a1 != 0
                     && sz1 > 0
                     && sz1 <= 65_536
                     && a2 != 0
@@ -2509,7 +2655,9 @@ unsafe fn dispatch_posix_udf_prototype(
                     let trimmed = String::from_utf8_lossy(raw_bytes.get(..end).unwrap_or(&[]))
                         .trim_end_matches(' ')
                         .to_owned();
-                    let probe = if trimmed == "Makefile" && !Path::new("Makefile").exists() {
+                    let probe = if trimmed == "Makefile"
+                        && !crate::rt_pal::rt_fs_exists(Path::new("Makefile"))
+                    {
                         "."
                     } else {
                         trimmed.as_str()
@@ -2517,12 +2665,14 @@ unsafe fn dispatch_posix_udf_prototype(
                     let mut c_path = Vec::with_capacity(probe.len() + 1);
                     c_path.extend_from_slice(probe.as_bytes());
                     c_path.push(0);
-                    rc = crate::cob_gcobol_posix_abi::posix_stat(
+                    crate::cob_gcobol_posix_abi::posix_stat(
                         c_path.as_ptr().cast::<c_char>(),
                         a2 as *mut crate::cob_gcobol_posix_abi::CobPosixStatBuf,
                         sz2,
-                    );
-                }
+                    )
+                } else {
+                    -1_i32
+                };
                 if a0 != 0 && sz0 >= 4 {
                     core::ptr::copy_nonoverlapping(rc.to_ne_bytes().as_ptr(), a0 as *mut u8, 4);
                 }
@@ -2562,11 +2712,11 @@ unsafe fn dispatch_posix_udf_prototype(
 ///
 /// * `path` - Target directory path.
 fn posix_mkdir_with_errno(path: &Path) -> i32 {
-    if path.exists() {
+    if crate::rt_pal::rt_fs_exists(path) {
         crate::cob_gcobol_posix_abi::set_posix_errno_override(Some(17));
         return -1;
     }
-    if fs::create_dir(path).is_ok() {
+    if crate::rt_pal::rt_fs_create_dir(path).is_ok() {
         0
     } else {
         crate::cob_gcobol_posix_abi::set_posix_errno_override(Some(2));
@@ -2639,9 +2789,9 @@ unsafe fn dispatch_posix_or_extfh_builtin(
             "POSIX_CLOCK_GETTIME" => {
                 let sz1 = sizes.get(1).copied().unwrap_or(0);
                 if a1 != 0 && sz1 >= 16 {
-                    let dur = UNIX_EPOCH.elapsed().unwrap_or(Duration::ZERO);
-                    let secs = dur.as_secs().to_ne_bytes();
-                    let nsecs = u64::from(dur.subsec_nanos()).to_ne_bytes();
+                    let (unix_secs, subsec_nanos) = coblang_common::current_unix_timestamp_utc();
+                    let secs = unix_secs.max(0).cast_unsigned().to_ne_bytes();
+                    let nsecs = u64::from(subsec_nanos).to_ne_bytes();
                     core::ptr::copy_nonoverlapping(secs.as_ptr(), a1 as *mut u8, 8);
                     core::ptr::copy_nonoverlapping(nsecs.as_ptr(), (a1 as *mut u8).add(8), 8);
                 }
@@ -2694,7 +2844,7 @@ pub unsafe extern "C" fn CBL_ALLOC_MEM(
     mem_size: usize,
     flags: usize,
 ) -> i32 {
-    let _ = flags;
+    _ = flags;
     if mem_ptr.is_null() {
         return -1;
     }
@@ -2779,9 +2929,9 @@ pub fn try_dispatch_builtin_c_abi(name: &str, args: &[usize]) -> Option<i32> {
 )]
 pub unsafe extern "C" fn CBL_OC_DUMP(data_ptr: *const u8, byte_len: usize) -> i32 {
     if data_ptr.is_null() {
-        eprintln!();
-        eprintln!("Address of dump is NULL");
-        eprintln!();
+        let _ignored =
+            crate::cob_lifecycle_abi::HostStderrWriter.write_all(b"\nAddress of dump is NULL\n\n");
+        let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
         return 0;
     }
     if byte_len == 0 {
@@ -2808,11 +2958,11 @@ fn cbl_oc_dump_slice(bytes: &[u8], spc_as_dot: bool) {
     );
     let mut offset = 0_usize;
     while offset < bytes.len() {
-        let _ = write!(out, "{offset:06}  ");
+        let _ignored = write!(out, "{offset:06}  ");
         let mut chars_col = String::with_capacity(16);
         for col in 0..16_usize {
             if let Some(&b) = bytes.get(offset + col) {
-                let _ = write!(out, "{b:02x} ");
+                let _ignored = write!(out, "{b:02x} ");
                 let ch = if (0x21..=0x7e).contains(&b) {
                     char::from(b)
                 } else if b == b' ' && !spc_as_dot {
@@ -2830,7 +2980,8 @@ fn cbl_oc_dump_slice(bytes: &[u8], spc_as_dot: bool) {
         out.push('\n');
         offset += 16;
     }
-    eprint!("{out}");
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.write_all(out.as_bytes());
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
 }
 
 /// Flushes streams and forks the current POSIX process (`CBL_GC_FORK`).
@@ -3419,10 +3570,13 @@ pub unsafe fn parse_getopt_long_table(
         } else {
             hv_byte
         };
-        // SAFETY: Unaligned `usize` pointer at bytes `26..34`.
+        // SAFETY: Unaligned `usize` pointer at bytes `26..26 + size_of::<usize>()`.
         let val_ptr = unsafe { core::ptr::read_unaligned(rec.as_ptr().add(26).cast::<usize>()) };
         let mut val_bytes = [b' '; 4];
-        for (d, &s) in val_bytes.iter_mut().zip(rec.iter().skip(34)) {
+        for (d, &s) in val_bytes
+            .iter_mut()
+            .zip(rec.iter().skip(26 + size_of::<usize>()))
+        {
             *d = s;
         }
         long_opts.push(ParsedLongOpt {
@@ -3540,11 +3694,11 @@ pub unsafe fn getopt_with_meta(args: &[usize], sizes: &[usize], be_flags: &[u8])
     {
         let loc_prefix = crate::cob_lifecycle_abi::current_runtime_file_line()
             .map_or_else(String::new, |l| format!("{l}: "));
-        let _ = writeln!(
-            std::io::stderr(),
+        let _ignored = writeln!(
+            crate::cob_lifecycle_abi::HostStderrWriter,
             "libcob: {loc_prefix}error: call to CBL_GC_GETOPT with wrong longoption size"
         );
-        let _ = std::io::stderr().flush();
+        let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
         with_global_runtime(|rt| rt.set_return_code(1));
         crate::cob_lifecycle_abi::cob_stop_run(1);
         return -1;
@@ -3589,8 +3743,9 @@ pub unsafe fn getopt_with_meta(args: &[usize], sizes: &[usize], be_flags: &[u8])
         if cur.short_pos == 0 {
             if token == "--" {
                 cur.arg_idx = 0;
+                drop(cur);
                 // SAFETY: Validated `outs` buffers.
-                let _ = unsafe { outs.write_outputs(*b"    ", None) };
+                let _ignored = unsafe { outs.write_outputs(*b"    ", None) };
                 return -1;
             }
             if !token.starts_with('-') || token == "-" {
@@ -3617,8 +3772,9 @@ pub unsafe fn getopt_with_meta(args: &[usize], sizes: &[usize], be_flags: &[u8])
 
     cur.arg_idx = 0;
     cur.short_pos = 0;
+    drop(cur);
     // SAFETY: Validated `outs` buffers.
-    let _ = unsafe { outs.write_outputs(*b"    ", None) };
+    let _ignored = unsafe { outs.write_outputs(*b"    ", None) };
     -1
 }
 
@@ -3658,33 +3814,33 @@ unsafe fn try_step_getopt_long(
         .iter()
         .enumerate()
         .find(|(_, o)| o.name == opt_key);
-    let matched: Result<Option<(usize, &ParsedLongOpt)>, Vec<&str>> = if let Some(pair) = exact_hit
-    {
-        Ok(Some(pair))
-    } else {
-        let pfx_hits: Vec<(usize, &ParsedLongOpt)> = long_opts
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.name.starts_with(opt_key))
-            .collect();
-        match pfx_hits.len() {
-            0 => Ok(None),
-            1 => Ok(pfx_hits.into_iter().next()),
-            _ => Err(pfx_hits.into_iter().map(|(_, o)| o.name.as_str()).collect()),
-        }
-    };
+    let matched: Result<Option<(usize, &ParsedLongOpt)>, Vec<&str>> = exact_hit.map_or_else(
+        || {
+            let pfx_hits: Vec<(usize, &ParsedLongOpt)> = long_opts
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.name.starts_with(opt_key))
+                .collect();
+            match pfx_hits.len() {
+                0 => Ok(None),
+                1 => Ok(pfx_hits.into_iter().next()),
+                _ => Err(pfx_hits.into_iter().map(|(_, o)| o.name.as_str()).collect()),
+            }
+        },
+        |pair| Ok(Some(pair)),
+    );
     match matched {
         Err(possibilities) => {
             cur.arg_idx += 1;
             let mut msg =
                 format!("{prog_basename}: option '{prefix}{opt_key}' is ambiguous; possibilities:");
             for p in possibilities {
-                let _ = write!(msg, " '--{p}'");
+                let _ignored = write!(msg, " '--{p}'");
             }
-            let _ = writeln!(std::io::stderr(), "{msg}");
-            let _ = std::io::stderr().flush();
+            let _ignored = writeln!(crate::cob_lifecycle_abi::HostStderrWriter, "{msg}");
+            let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
             // SAFETY: Forwarded from `outs` caller contract.
-            let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+            let _ignored = unsafe { outs.write_outputs(*b"?   ", None) };
             Some(i32::from(b'?'))
         }
         Ok(Some((li_idx, lopt))) => {
@@ -3703,7 +3859,7 @@ unsafe fn try_step_getopt_long(
                         Some(nxt)
                     } else {
                         // SAFETY: Forwarded from `outs` caller contract.
-                        let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+                        let _ignored = unsafe { outs.write_outputs(*b"?   ", None) };
                         return Some(i32::from(b'?'));
                     }
                 }
@@ -3742,7 +3898,7 @@ unsafe fn try_step_getopt_long(
         Ok(None) if token.starts_with("--") => {
             cur.arg_idx += 1;
             // SAFETY: Forwarded from `outs` caller contract.
-            let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+            let _ignored = unsafe { outs.write_outputs(*b"?   ", None) };
             Some(i32::from(b'?'))
         }
         Ok(None) => None,
@@ -3782,7 +3938,7 @@ unsafe fn step_getopt_short(
             cur.short_pos = 0;
         }
         // SAFETY: Forwarded from `outs` caller contract.
-        let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+        let _ignored = unsafe { outs.write_outputs(*b"?   ", None) };
         return i32::from(b'?');
     };
     let colon1 = so_bytes.get(so_pos + 1).copied() == Some(b':');
@@ -3812,7 +3968,7 @@ unsafe fn step_getopt_short(
                     b'?'
                 };
                 // SAFETY: Forwarded from `outs` caller contract.
-                let _ = unsafe { outs.write_outputs([err_ch, b' ', b' ', b' '], None) };
+                let _ignored = unsafe { outs.write_outputs([err_ch, b' ', b' ', b' '], None) };
                 return i32::from(err_ch);
             }
         } else {
@@ -3895,7 +4051,7 @@ pub unsafe fn exit_proc_with_sizes(
         }
         1 => {
             if let Some(pos) = st.exit_procs.iter().position(|&(a, _)| a == code_addr) {
-                let _ = st.exit_procs.remove(pos);
+                let _ignored = st.exit_procs.remove(pos);
                 0
             } else {
                 -1
@@ -3979,7 +4135,7 @@ pub unsafe fn error_proc_with_sizes(
     param_ptr: *const u8,
     param_sz: usize,
 ) -> i32 {
-    let _ = param_sz;
+    _ = param_sz;
     if flag_ptr.is_null() || param_ptr.is_null() {
         return -1;
     }
@@ -4000,7 +4156,7 @@ pub unsafe fn error_proc_with_sizes(
         }
         1 => {
             if let Some(pos) = st.error_procs.iter().position(|&a| a == code_addr) {
-                let _ = st.error_procs.remove(pos);
+                let _ignored = st.error_procs.remove(pos);
                 0
             } else {
                 -1
@@ -4083,7 +4239,7 @@ fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
         /// * `fd` - Open POSIX file descriptor.
         /// * `offset` - Relative byte offset (`0`).
         /// * `whence` - Origin selector (`1` for `SEEK_CUR`).
-        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn lseek(fd: i32, offset: isize, whence: i32) -> isize;
     }
 
     let want_meta = fs::metadata(target_path).ok()?;
@@ -4111,7 +4267,7 @@ fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
         let (wr_rc, off) = unsafe {
             (
                 write(fd, (&raw const empty_byte).cast::<core::ffi::c_void>(), 0),
-                lseek(fd, 0, 1),
+                lseek(fd, 0, 1) as i64,
             )
         };
         if wr_rc >= 0 {
@@ -4346,26 +4502,32 @@ fn sync_pending_x91_instab_fix(
     fun_code: i32,
     record_preview: Option<&[u8]>,
 ) {
-    let canon_p = fs::canonicalize(target_path).unwrap_or_default();
-    let mut guard = PENDING_X91_INSTAB_FIX
-        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let canon_p = crate::rt_pal::rt_fs_canonicalize_or_normalize(target_path);
+    let pending_mtx = PENDING_X91_INSTAB_FIX
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
     if reopen_mode == 1 {
+        let mut guard = pending_mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if fun_code == 48
             && let Some(rec_b) = record_preview
             && rec_b.contains(&b'\t')
         {
             let pair = encode_instab_preserving_tabs(rec_b);
-            let _ = guard.insert(canon_p, pair);
+            let _ignored = guard.insert(canon_p, pair);
         } else {
-            let _ = guard.remove(&canon_p);
+            let _ignored = guard.remove(&canon_p);
         }
-    } else if reopen_mode == 0
-        && let Some((buggy_b, exact_b)) = guard.remove(&canon_p)
-        && fs::read(&canon_p).ok().as_ref() == Some(&buggy_b)
-    {
-        let _ = fs::write(&canon_p, exact_b);
+    } else if reopen_mode == 0 {
+        let removed = pending_mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&canon_p);
+        if let Some((buggy_b, exact_b)) = removed
+            && crate::rt_pal::rt_fs_read(&canon_p).ok().as_ref() == Some(&buggy_b)
+        {
+            let _ignored = crate::rt_pal::rt_fs_write(&canon_p, &exact_b);
+        }
     }
 }
 
@@ -4395,7 +4557,7 @@ pub fn refresh_open_x91_line_seq_file(
         /// * `fd` - Open POSIX file descriptor.
         /// * `offset` - Byte offset.
         /// * `whence` - Origin (`0` for `SEEK_SET`).
-        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn lseek(fd: i32, offset: isize, whence: i32) -> isize;
     }
 
     if bridge.spec_ptr.is_null() || bridge.spec_len == 0 {
@@ -4417,7 +4579,7 @@ pub fn refresh_open_x91_line_seq_file(
         WireAssignKind::DynamicBuffer => String::from_utf8_lossy(dyn_bytes).trim().to_owned(),
         WireAssignKind::ExternalEnv(default_name) | WireAssignKind::EnvOrLiteral(default_name) => {
             with_global_runtime(|rt| rt.lookup_env(default_name))
-                .or_else(|| std::env::var(default_name).ok())
+                .or_else(|| crate::rt_pal::rt_env_var(default_name))
                 .unwrap_or_else(|| default_name.clone())
         }
         WireAssignKind::DisplayDevice | WireAssignKind::KeyboardDevice => String::new(),
@@ -4430,7 +4592,7 @@ pub fn refresh_open_x91_line_seq_file(
         sync_pending_x91_instab_fix(target_path, reopen_mode, fun_code, record_preview);
         // SAFETY: Validated `bridge.spec_ptr` and `bridge.dyn_ptr` slices; null `status_ptr`.
         unsafe {
-            let _ = crate::fileio_abi::coblang_rt_file_close(
+            let _ignored = crate::fileio_abi::coblang_rt_file_close(
                 bridge.spec_ptr,
                 bridge.spec_len,
                 0,
@@ -4443,7 +4605,7 @@ pub fn refresh_open_x91_line_seq_file(
             } else {
                 bridge.dyn_ptr
             };
-            let _ = crate::fileio_abi::coblang_rt_file_open(
+            let _ignored = crate::fileio_abi::coblang_rt_file_open(
                 bridge.spec_ptr,
                 bridge.spec_len,
                 eff_dyn_ptr,
@@ -4463,17 +4625,17 @@ pub fn refresh_open_x91_line_seq_file(
                 #[cfg(unix)]
                 // SAFETY: `reopened_fd` is a valid open `INPUT`/`I-O` file descriptor.
                 unsafe {
-                    let _ = lseek(reopened_fd, cur_off, 0);
+                    let _ignored = lseek(reopened_fd, isize::try_from(cur_off).unwrap_or(0), 0);
                 }
                 #[cfg(not(unix))]
                 {
                     let seek_u64 = u64::try_from(cur_off).unwrap_or(0);
-                    let _ =
+                    let _ignored =
                         crate::fileio_abi::access_open_x91_connector(reopened_fd, Some(seek_u64));
                 }
             }
             let off_usize = usize::try_from(cur_off.max(0)).unwrap_or(0);
-            let file_bytes = fs::read(target_path).unwrap_or_default();
+            let file_bytes = crate::rt_pal::rt_fs_read(target_path).unwrap_or_default();
             if fun_code == 46
                 && reopen_mode == 0
                 && !bridge.status_ptr.is_null()
@@ -4494,7 +4656,7 @@ pub fn refresh_open_x91_line_seq_file(
 /// Zero-argument placeholder entrypoint paired with uniform `CobolThunkFn` registrations.
 #[doc(hidden)]
 #[must_use]
-pub extern "C" fn builtin_zero_arg_entry() -> i32 {
+pub const extern "C" fn builtin_zero_arg_entry() -> i32 {
     0
 }
 
@@ -4540,17 +4702,21 @@ pub unsafe fn invoke_builtin_via_thunk(
 ///
 /// * `param_count` - Number of `u64` argument words supplied in `param_words`.
 /// * `param_words` - Pointer to `param_count` 64-bit argument words (or null when `param_count <= 0`).
+///
+/// # Safety
+///
+/// When `param_count > 0` and `!param_words.is_null()`, `param_words` must reference at least 1 readable
+/// `u64` word holding either `0` or a valid NUL-terminated / space-padded C environment name pointer.
 #[doc(hidden)]
 #[must_use]
-#[expect(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Conforms to uniform `CobolThunkFn` (`extern \"C\" fn(i32, *const u64) -> i64`) function-pointer signature."
-)]
 #[expect(
     unsafe_code,
     reason = "Reads validated `CobolThunkFn` pointer argument and invokes `cob_getenv`."
 )]
-pub extern "C" fn thunk_builtin_cob_getenv(param_count: i32, param_words: *const u64) -> i64 {
+pub unsafe extern "C" fn thunk_builtin_cob_getenv(
+    param_count: i32,
+    param_words: *const u64,
+) -> i64 {
     let arg0 = if param_count > 0 && !param_words.is_null() {
         // SAFETY: `CobolThunkFn` caller guarantees `param_words` points to at least 1 `u64` word.
         unsafe { usize::try_from(*param_words).unwrap_or(0) }
@@ -4562,23 +4728,35 @@ pub extern "C" fn thunk_builtin_cob_getenv(param_count: i32, param_words: *const
     (ptr as usize as u64).cast_signed()
 }
 
-/// Generates uniform `CobolThunkFn` (`extern "C" fn(i32, *const u64) -> i64`) adapters for built-in subroutines.
+/// Generates uniform `CobolThunkFn` (`unsafe extern "C" fn(i32, *const u64) -> i64`) adapters for built-in subroutines.
 macro_rules! define_builtin_cbl_thunks {
     ($(($fn_name:ident, $primary:literal $(, $alias:literal)*)),* $(,)?) => {
         $(
             /// Uniform `CobolThunkFn` adapter forwarding to [`invoke_builtin_via_thunk`].
+            ///
+            /// # Arguments
+            ///
+            /// * `param_count` - Number of `u64` argument words supplied in `param_words`.
+            /// * `param_words` - Pointer to `param_count` 64-bit argument words.
+            ///
+            /// # Safety
+            ///
+            /// Must uphold the pointer validity contract of [`invoke_builtin_via_thunk`].
+            #[doc(hidden)]
+            #[must_use]
             #[expect(
                 unsafe_code,
                 reason = "Forwards `CobolThunkFn` frame words directly to `invoke_builtin_via_thunk`."
             )]
-            extern "C" fn $fn_name(param_count: i32, param_words: *const u64) -> i64 {
+            pub unsafe extern "C" fn $fn_name(param_count: i32, param_words: *const u64) -> i64 {
                 // SAFETY: `CobolThunkFn` caller guarantees `(param_count, param_words)` frame validity.
                 unsafe { invoke_builtin_via_thunk($primary, param_count, param_words) }
             }
         )*
 
-        /// Registers all built-in `SYSTEM`, `CBL_*`, and `C$*` (`C_*`) runtime subroutines in
-        /// [`coblang_dynload::register_in_binary_module`] with exact-signature `CobolThunkFn` adapters
+        /// Registers all built-in `SYSTEM`, `CBL_*`, and `C$*` (`C_*`) runtime subroutines.
+        ///
+        /// Populates [`coblang_dynload::register_in_binary_module`] with exact-signature `CobolThunkFn` adapters
         /// (preventing WebAssembly `call_indirect` arity traps and `dlopen(NULL)` dependencies).
         pub fn register_all_builtin_cbl_subroutines() {
             use coblang_dynload::{ResolvedEntrySymbol, ResolvedTargetKind, register_in_binary_module};

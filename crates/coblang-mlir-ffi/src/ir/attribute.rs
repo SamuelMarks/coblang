@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use coblang_common::{CoblangError, Result};
 
 use crate::context::Context;
-use crate::ir::r#type::Type;
+use crate::ir::r#type::{RankedTensorType, Type};
 use crate::mlir_c::{
     MlirAttribute, MlirStringRef, mlirAttributeEqual, mlirAttributeGetType,
     mlirAttributeIsADenseI32Array, mlirAttributeIsAInteger, mlirAttributeIsAString,
@@ -277,7 +277,7 @@ impl<'c> TryFrom<Attribute<'c>> for IntegerAttribute<'c> {
             Ok(Self { attr })
         } else {
             Err(CoblangError::MlirIrBuild {
-                construct: "IntegerAttribute::try_from",
+                construct: coblang_common::MlirBuildConstruct::IntegerAttributeTryFrom,
                 message: format!("attribute `{attr}` is not an IntegerAttr"),
             })
         }
@@ -356,7 +356,7 @@ impl<'c> TryFrom<Attribute<'c>> for StringAttribute<'c> {
             Ok(Self { attr })
         } else {
             Err(CoblangError::MlirIrBuild {
-                construct: "StringAttribute::try_from",
+                construct: coblang_common::MlirBuildConstruct::StringAttributeTryFrom,
                 message: format!("attribute `{attr}` is not a StringAttr"),
             })
         }
@@ -487,7 +487,7 @@ impl<'c> DenseI32ArrayAttribute<'c> {
     pub fn element(&self, index: usize) -> Result<i32> {
         if index >= self.len() {
             return Err(CoblangError::MlirIrBuild {
-                construct: "DenseI32ArrayAttribute::element",
+                construct: coblang_common::MlirBuildConstruct::DenseI32ArrayAttributeElement,
                 message: format!("index {index} out of bounds for length {}", self.len()),
             });
         }
@@ -536,7 +536,7 @@ impl<'c> TryFrom<Attribute<'c>> for DenseI32ArrayAttribute<'c> {
             Ok(Self { attr })
         } else {
             Err(CoblangError::MlirIrBuild {
-                construct: "DenseI32ArrayAttribute::try_from",
+                construct: coblang_common::MlirBuildConstruct::DenseI32ArrayAttributeTryFrom,
                 message: format!("attribute `{attr}` is not a DenseI32ArrayAttr"),
             })
         }
@@ -570,7 +570,7 @@ impl<'c> DenseElementsAttribute<'c> {
         let is_shaped = unsafe { mlirTypeIsAShaped(shaped_type.to_raw()) };
         if !is_shaped {
             return Err(CoblangError::MlirIrBuild {
-                construct: "DenseElementsAttribute::new",
+                construct: coblang_common::MlirBuildConstruct::DenseElementsAttributeNew,
                 message: format!("type `{shaped_type}` is not a ShapedType"),
             });
         }
@@ -589,6 +589,35 @@ impl<'c> DenseElementsAttribute<'c> {
             ))
         };
         Ok(Self { attr })
+    }
+
+    /// Creates a [`DenseElementsAttribute`] directly from a statically-shaped [`RankedTensorType`].
+    ///
+    /// # Arguments
+    ///
+    /// * `tensor_type` - Shaped [`RankedTensorType`] describing tensor rank and element type.
+    /// * `elements` - Element [`Attribute`] slice matching `tensor_type` capacity (or 1 splat element).
+    #[must_use]
+    pub fn from_ranked_tensor(
+        tensor_type: RankedTensorType<'c>,
+        elements: &[Attribute<'c>],
+    ) -> Self {
+        let shaped_type: Type<'c> = tensor_type.into();
+        let raw_elems: Vec<MlirAttribute> = elements.iter().map(|a| a.to_raw()).collect();
+        let count = isize::try_from(raw_elems.len()).unwrap_or(isize::MAX);
+        #[expect(
+            unsafe_code,
+            reason = "Creates `DenseElementsAttr` from a statically-verified `RankedTensorType`."
+        )]
+        // SAFETY: `RankedTensorType` is always a valid `ShapedType` and `raw_elems` outlives the call.
+        let attr = unsafe {
+            Attribute::from_raw(mlirDenseElementsAttrGet(
+                shaped_type.to_raw(),
+                count,
+                raw_elems.as_ptr(),
+            ))
+        };
+        Self { attr }
     }
 }
 

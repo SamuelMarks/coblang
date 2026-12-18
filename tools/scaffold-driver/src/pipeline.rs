@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use coblang_codegen::{
     CodegenEmissionOptions, DebugInfoEmissionConfig, HostWasmFsProbe, LinkArtifactKind,
-    WasmLinkerSpec, build_dwarf_compile_unit_spec, collect_llvm_module_wasm_exports,
-    discover_wasm_ld, discover_wasm_sysroot, emit_debug_info_for_format, emit_llvm_ir_text,
-    emit_target_assembly, emit_target_object_with_options, format_combined_command_error,
-    host_default_target_triple, invoke_wasm_linker, locate_runtime_lib_dir, maybe_run_wasm_opt,
-    resolve_output_path, translate_to_llvm_module,
+    WasmLinkerSpec, WasmOptRunRequest, build_dwarf_compile_unit_spec,
+    collect_llvm_module_wasm_exports, discover_wasm_ld, discover_wasm_sysroot,
+    emit_debug_info_for_format, emit_llvm_ir_text, emit_target_assembly,
+    emit_target_object_with_options, format_combined_command_error, host_default_target_triple,
+    invoke_wasm_linker, locate_runtime_lib_dir, maybe_run_wasm_opt, resolve_output_path,
+    translate_to_llvm_module,
 };
 #[cfg(not(windows))]
 use coblang_codegen::{LinkerInvocationSpec, UnixLinkerSpec, invoke_unix_linker};
@@ -33,7 +34,7 @@ use coblang_mlir::{
 use coblang_pp::{
     CdfValue, DebugLinePolicy, FilesystemCopybookResolver, HeaderVisibility, ListingOptions,
     ListingSymbols, ListingWidth, MessageVisibility, PreprocessConfig, PreprocessLimits,
-    emit_preprocessed_source, preprocess_source_file_with_env,
+    PreprocessSourceInput, emit_preprocessed_source, preprocess_source_file_with_env,
     render_compiler_listing_with_sources,
 };
 use coblang_sema::lower_compilation_group;
@@ -49,8 +50,9 @@ use crate::runtime_conf::{
     prevalidate_compiler_conf, write_runtime_conf_report,
 };
 use crate::wasm_runtime::{
-    WasmtimeInvocationPlan, emit_wasm_interface_sidecars_if_requested, execute_wasm_via_wasmtime,
-    find_wasm_module_for_cobcrun, has_wasm_magic_header, maybe_package_wasm_component,
+    WasmtimeInvocationPlan, emit_wasm_interface_sidecars_if_requested,
+    execute_wasm_command_inherited, execute_wasm_via_wasmtime, find_wasm_module_for_cobcrun,
+    has_wasm_magic_header, maybe_package_wasm_component,
 };
 use crate::{
     DependencyEmissionMode, DependencyOutputSpec, EXIT_CLI_USAGE, EXIT_INPUT_ERROR, JobRunSpec,
@@ -129,6 +131,9 @@ pub fn execute_compiler_driver_typed_with_stdin(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<CobolExitCode> {
+    if args.first().map(String::as_str) == Some("--wasm-shell-wrapper") {
+        return execute_wasm_shell_cobc_wrapper(args, env_vars, cwd, stdin, stdout, stderr);
+    }
     let label = flavor_label(flavor);
     let mut parsed = parse_driver_args(flavor, args)?;
 
@@ -176,7 +181,7 @@ pub fn execute_compiler_driver_typed_with_stdin(
         return Ok(CobolExitCode::new(code));
     }
 
-    if parsed.emit_c_intermediate {
+    if parsed.emit_c_intermediate.is_enabled() {
         let code = run_emit_c_intermediate_mode(
             &parsed,
             &configs,
@@ -297,7 +302,7 @@ fn validate_and_read_inputs(
     let cli_lbl = effective_cli_label(parsed, label);
     let stdin_count = parsed.inputs.iter().filter(|s| s.as_str() == "-").count();
     if stdin_count > 1 {
-        let _ = write!(stderr, "{cli_lbl}: only one stdin input allowed{LF}");
+        let _ignored = write!(stderr, "{cli_lbl}: only one stdin input allowed{LF}");
         return Ok(ValidatedInputOutcome::ValidationFailed);
     }
 
@@ -306,13 +311,13 @@ fn validate_and_read_inputs(
         if input == "-" {
             let mut buf = Vec::new();
             let limit = u64::from(MAX_DRIVER_SOURCE_BYTES).saturating_add(1);
-            let _ = stdin.take(limit).read_to_end(&mut buf)?;
+            let _ignored = stdin.take(limit).read_to_end(&mut buf)?;
             stdin_bytes = Some(buf);
             continue;
         }
         for bad_ch in ['*', '?', '"', SQ] {
             if input.contains(bad_ch) {
-                let _ = write!(
+                let _ignored = write!(
                     stderr,
                     "{cli_lbl}: file name may not contain '{bad_ch}'{LF}"
                 );
@@ -326,9 +331,9 @@ fn validate_and_read_inputs(
         };
         if !candidate.exists() {
             if parsed.flavor == DriverFlavor::Cobc {
-                let _ = write!(stderr, "cobc: {input}: No such file or directory{LF}");
+                let _ignored = write!(stderr, "cobc: {input}: No such file or directory{LF}");
             } else {
-                let _ = write!(
+                let _ignored = write!(
                     stderr,
                     "{label}: error: {input}: No such file or directory{LF}"
                 );
@@ -336,7 +341,7 @@ fn validate_and_read_inputs(
             return Ok(ValidatedInputOutcome::ValidationFailed);
         }
         if input == "_driver_stub.cob" {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{label}: error: {input}: external shell driver test stub requires host shell{LF}"
             );
@@ -392,7 +397,15 @@ pub fn execute_compiler_driver_with_stdin(
     stderr: &mut dyn Write,
 ) -> u8 {
     let label = flavor_label(flavor);
-    if let Err(err) = parse_driver_args(flavor, args) {
+    let first_arg = args.first().map(String::as_str);
+    if first_arg == Some("--wasm-shell-wrapper") {
+        let user_args = args.get(4..).unwrap_or(&[]);
+        if let Err(err) = parse_driver_args(flavor, user_args) {
+            return format_top_level_cli_error(flavor, label, &err, stderr);
+        }
+    } else if first_arg != Some("--wasm-run-cmd")
+        && let Err(err) = parse_driver_args(flavor, args)
+    {
         return format_top_level_cli_error(flavor, label, &err, stderr);
     }
     match execute_compiler_driver_typed_with_stdin(
@@ -422,13 +435,13 @@ fn format_top_level_cli_error(
         let raw = err.to_string();
         let clean = raw.strip_prefix("invalid CLI usage: ").unwrap_or(&raw);
         if clean == "no input files supplied" {
-            let _ = write!(stderr, "cobc: no input files{LF}");
+            let _ignored = write!(stderr, "cobc: no input files{LF}");
         } else {
-            let _ = write!(stderr, "cobc: {clean}{LF}");
+            let _ignored = write!(stderr, "cobc: {clean}{LF}");
         }
         EXIT_INPUT_ERROR
     } else {
-        let _ = write!(stderr, "{label}: error: {err}{LF}");
+        let _ignored = write!(stderr, "{label}: error: {err}{LF}");
         EXIT_CLI_USAGE
     }
 }
@@ -450,8 +463,7 @@ fn format_top_level_pipeline_error(
 ) -> u8 {
     match err {
         CoblangError::InvalidCli { message } if flavor == DriverFlavor::Cobc => {
-            let _ = write!(stderr, "cobc: {message}{LF}");
-            EXIT_INPUT_ERROR
+            let _ignored = write!(stderr, "cobc: {message}{LF}");
         }
         CoblangError::ConfigLoad {
             path,
@@ -459,20 +471,19 @@ fn format_top_level_pipeline_error(
             message,
         } => {
             if path == "<cli>" {
-                let _ = write!(stderr, "configuration error:{LF}{message}{LF}");
+                let _ignored = write!(stderr, "configuration error:{LF}{message}{LF}");
             } else {
-                let _ = write!(
+                let _ignored = write!(
                     stderr,
                     "configuration error:{LF}{path}:{line}: {message}{LF}"
                 );
             }
-            EXIT_INPUT_ERROR
         }
         _ => {
-            let _ = write!(stderr, "{label}: error: {err}{LF}");
-            EXIT_INPUT_ERROR
+            let _ignored = write!(stderr, "{label}: error: {err}{LF}");
         }
     }
+    EXIT_INPUT_ERROR
 }
 
 /// Active `-t` / `-T` listing file destination and options.
@@ -510,11 +521,11 @@ struct ResolvedDriverConfigs {
 /// * `stderr` - Diagnostic error writer.
 fn warn_invalid_temp_env(env_vars: &[(String, String)], cwd: &Path, stderr: &mut dyn Write) {
     for key in ["TMPDIR", "TMP", "TEMP"] {
-        if let Some((_, v)) = env_vars.iter().rfind(|(k, _)| k == key)
+        if let Some((_, v)) = env_vars.iter().rfind(|(k, _)| k.eq_ignore_ascii_case(key))
             && !v.is_empty()
         {
             if !cwd.join(v).is_dir() {
-                let _ = write!(
+                let _ignored = write!(
                     stderr,
                     "libcob: warning: Temporary directory {key} is invalid, adjust TMPDIR!{LF}"
                 );
@@ -571,11 +582,11 @@ fn build_driver_configs(
 ) -> Result<Option<ResolvedDriverConfigs>> {
     let mut dialect_cfg = DialectConfig::for_dialect(parsed.dialect);
     if parsed.flavor == DriverFlavor::Gcobol {
-        dialect_cfg.pretty_display = coblang_diag::DisplayFormatMode::IsoStandard;
-        let _ = dialect_cfg.feature_rules.insert(
-            String::from("__gcobol_flavor"),
-            coblang_diag::FeatureDisposition::Ok,
-        );
+        dialect_cfg.enable_gcobol_flavor();
+    } else if parsed.flavor == DriverFlavor::Cobc {
+        dialect_cfg
+            .driver_flags
+            .set(coblang_diag::DriverDialectFlag::CobcFlavor, true);
     }
     apply_invocation_encoding(&mut dialect_cfg, &parsed.encoding)?;
     let mut warning_policy = WarningPolicy::new();
@@ -665,78 +676,72 @@ struct DriverFlagAccum<'a> {
     cics_backend: &'a mut coblang_pp::exec_block::ExecCicsBackend,
 }
 
-/// Applies one extra `-W*`, `-D*`, `-f*`, `-t*`, `--copy=`, or `-cb_conf=` flag to `accum`.
+/// Applies a `-w` or `-W...` warning CLI switch to `accum.dialect_cfg` and `accum.warning_policy`.
 ///
 /// # Arguments
 ///
-/// * `flag` - Raw CLI flag string.
-/// * `parsed` - Parsed driver CLI options.
-/// * `cwd` - Working directory.
-/// * `label` - Driver binary label.
-/// * `stderr` - Diagnostic error writer.
+/// * `flag` - Raw warning CLI flag (`-w` or `-W...`).
+/// * `flavor` - Active [`DriverFlavor`] governing error wording on unknown flags.
 /// * `accum` - Mutable configuration accumulators.
 ///
 /// # Errors
 ///
-/// Propagates dialect configuration validation or I/O errors.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Centralized left-to-right CLI option dispatcher for driver/warning/dialect switches."
-)]
-fn apply_single_extra_driver_flag(
+/// Returns [`CoblangError::InvalidCli`] when `flag` names an unrecognized warning option.
+fn apply_warning_cli_driver_flag(
     flag: &str,
-    parsed: &ParsedDriverInvocation,
-    cwd: &Path,
-    label: &str,
-    stderr: &mut dyn Write,
+    flavor: DriverFlavor,
     accum: &mut DriverFlagAccum<'_>,
-) -> Result<bool> {
-    if let Some(kv) = flag.strip_prefix("-cb_conf=")
-        && let Some((k, v)) = kv.split_once(':').or_else(|| kv.split_once('='))
-    {
-        accum
-            .dialect_cfg
-            .apply_conf_key_value(k.trim(), v.trim(), "<cli>", 1)?;
-    } else if flag == "-w" || flag.starts_with("-W") {
-        if flag == "-Wno-dialect" || flag == "-w" || flag == "-Wno-all" {
-            accum.dialect_cfg.feature_rules.insert(
-                String::from("__wno_dialect"),
-                coblang_diag::FeatureDisposition::Ignore,
-            );
-        } else if matches!(flag, "-Wdialect" | "-Wall" | "-Wextra" | "-W") {
-            let _ = accum.dialect_cfg.feature_rules.remove("__wno_dialect");
-        }
-        if matches!(flag, "-Wunsupported" | "-Werror=unsupported") {
-            accum.dialect_cfg.feature_rules.insert(
-                String::from("__wunsupported_explicit"),
-                coblang_diag::FeatureDisposition::Error,
-            );
-        } else if flag == "-Wno-unsupported" {
-            let _ = accum
-                .dialect_cfg
-                .feature_rules
-                .remove("__wunsupported_explicit");
-        }
-        accum.warning_policy.apply_cli_flag(flag).map_err(|err| {
-            if parsed.flavor == DriverFlavor::Cobc {
-                CoblangError::InvalidCli {
-                    message: format!("unrecognized option '{flag}'"),
-                }
-            } else {
-                err
+) -> Result<()> {
+    if flag == "-Wno-dialect" || flag == "-w" || flag == "-Wno-all" {
+        accum.dialect_cfg.driver_flags.set(
+            coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+            true,
+        );
+    } else if matches!(flag, "-Wdialect" | "-Wall" | "-Wextra" | "-W") {
+        accum.dialect_cfg.driver_flags.set(
+            coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+            false,
+        );
+    }
+    if matches!(flag, "-Wunsupported" | "-Werror=unsupported") {
+        accum.dialect_cfg.driver_flags.set(
+            coblang_diag::DriverDialectFlag::ExplicitWarnUnsupported,
+            true,
+        );
+    } else if flag == "-Wno-unsupported" {
+        accum.dialect_cfg.driver_flags.set(
+            coblang_diag::DriverDialectFlag::ExplicitWarnUnsupported,
+            false,
+        );
+    }
+    accum.warning_policy.apply_cli_flag(flag).map_err(|err| {
+        if flavor == DriverFlavor::Cobc {
+            CoblangError::InvalidCli {
+                message: format!("unrecognized option '{flag}'"),
             }
-        })?;
-    } else if let Some(def) = flag.strip_prefix("-D") {
-        accum.defines.push(parse_cli_define(def));
-    } else if flag == "-fdebugging-line" {
+        } else {
+            err
+        }
+    })
+}
+
+/// Applies infallible debugging, `-fec=`, `-fodoslide`, `-frelax-syntax-checks`, `-fdiagnostics-show-option`,
+/// and `--copy=` flags to `accum`, returning `true` when `flag` was handled.
+///
+/// # Arguments
+///
+/// * `flag` - Raw CLI flag string.
+/// * `accum` - Mutable configuration accumulators.
+fn try_apply_ec_or_debug_driver_flag(flag: &str, accum: &mut DriverFlagAccum<'_>) -> bool {
+    if flag == "-fdebugging-line" {
         *accum.debug_policy = DebugLinePolicy::CompileDebugLines;
     } else if flag == "-debug" || flag == "-d" || flag == "--debug" {
         accum
             .dialect_cfg
             .bounds_checks
             .apply_ec_cli_flag(coblang_diag::BoundCheckToggle::EnabledFatal, "bound");
-        let _ = accum.dialect_cfg.feature_rules.insert(
-            String::from("stack-check"),
+        let _ignored = accum.dialect_cfg.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::StackCheck,
             coblang_diag::FeatureDisposition::Ok,
         );
     } else if let Some(ec_spec) = flag.strip_prefix("-fec=") {
@@ -760,13 +765,72 @@ fn apply_single_extra_driver_flag(
             coblang_diag::FeatureDisposition::Ignore,
         );
     } else if flag == "-fodoslide" {
-        accum
+        let _ignored = accum
             .dialect_cfg
-            .apply_conf_key_value("odoslide", "yes", "<cli>", 1)?;
+            .apply_conf_key_value("odoslide", "yes", "<cli>", 1);
     } else if flag == "-fno-odoslide" {
+        let _ignored = accum
+            .dialect_cfg
+            .apply_conf_key_value("odoslide", "no", "<cli>", 1);
+    } else if flag == "-frelax-syntax-checks" {
+        let _ignored =
+            accum
+                .dialect_cfg
+                .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1);
+    } else if flag == "-fdiagnostics-show-option" {
         accum
             .dialect_cfg
-            .apply_conf_key_value("odoslide", "no", "<cli>", 1)?;
+            .driver_flags
+            .set(coblang_diag::DriverDialectFlag::DiagShowOption, true);
+        let _ignored = accum
+            .warning_policy
+            .apply_cli_flag("-Wconstant-numlit-expression");
+        let _ignored = accum.warning_policy.apply_cli_flag("-Wadditional");
+    } else if let Some(book) = flag.strip_prefix("--copy=") {
+        accum
+            .dialect_cfg
+            .pre_copybooks
+            .push(String::from(book.trim()));
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Applies one extra `-W*`, `-D*`, `-f*`, `-t*`, `--copy=`, or `-cb_conf=` flag to `accum`.
+///
+/// # Arguments
+///
+/// * `flag` - Raw CLI flag string.
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+/// * `label` - Driver binary label.
+/// * `stderr` - Diagnostic error writer.
+/// * `accum` - Mutable configuration accumulators.
+///
+/// # Errors
+///
+/// Propagates dialect configuration validation or I/O errors.
+fn apply_single_extra_driver_flag(
+    flag: &str,
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    label: &str,
+    stderr: &mut dyn Write,
+    accum: &mut DriverFlagAccum<'_>,
+) -> Result<bool> {
+    if let Some(kv) = flag.strip_prefix("-cb_conf=")
+        && let Some((k, v)) = kv.split_once(':').or_else(|| kv.split_once('='))
+    {
+        accum
+            .dialect_cfg
+            .apply_conf_key_value(k.trim(), v.trim(), "<cli>", 1)?;
+    } else if flag == "-w" || flag.starts_with("-W") {
+        apply_warning_cli_driver_flag(flag, parsed.flavor, accum)?;
+    } else if let Some(def) = flag.strip_prefix("-D") {
+        accum.defines.push(parse_cli_define(def));
+    } else if try_apply_ec_or_debug_driver_flag(flag, accum) {
+        // Handled debugging, exception-checking, or pre-copybook flag.
     } else if let Some(cs_val) = flag.strip_prefix("-fdefault-colseq=") {
         accum
             .dialect_cfg
@@ -778,24 +842,6 @@ fn apply_single_extra_driver_flag(
             "<cli>",
             1,
         )?;
-    } else if flag == "-frelax-syntax-checks" {
-        accum
-            .dialect_cfg
-            .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1)?;
-    } else if flag == "-fdiagnostics-show-option" {
-        let _ = accum.dialect_cfg.feature_rules.insert(
-            String::from("__diag_show_option"),
-            coblang_diag::FeatureDisposition::Ok,
-        );
-        let _ = accum
-            .warning_policy
-            .apply_cli_flag("-Wconstant-numlit-expression");
-        let _ = accum.warning_policy.apply_cli_flag("-Wadditional");
-    } else if let Some(book) = flag.strip_prefix("--copy=") {
-        accum
-            .dialect_cfg
-            .pre_copybooks
-            .push(String::from(book.trim()));
     } else if apply_listing_flag(
         flag,
         parsed,
@@ -843,11 +889,11 @@ fn try_apply_wasm_or_codegen_extra_flag(
         return Ok(true);
     }
     if let Some(raw_prof) = flag.strip_prefix("-mwasm-profile=") {
-        let _ = WasmFeatureProfile::parse_cli_value(raw_prof)?;
+        let _ignored = WasmFeatureProfile::parse_cli_value(raw_prof)?;
         return Ok(true);
     }
     if flag.starts_with("--wasm-stack-size=") {
-        let _ = parsed.resolve_wasm_stack_reserve()?;
+        let _ignored = parsed.resolve_wasm_stack_reserve()?;
         return Ok(true);
     }
     if flag.starts_with("--wasm-initial-memory=") || flag.starts_with("--wasm-max-memory=") {
@@ -855,11 +901,11 @@ fn try_apply_wasm_or_codegen_extra_flag(
             .target_triple_override()
             .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
             .is_some_and(WasmTargetTripleKind::is_memory64);
-        let _ = parsed.resolve_wasm_memory_pages(is_mem64)?;
+        let _ignored = parsed.resolve_wasm_memory_pages(is_mem64)?;
         return Ok(true);
     }
     if flag.starts_with("-fsanitize=") || flag.starts_with("-fno-sanitize=") {
-        let _ = parsed.resolve_sanitizers()?;
+        let _ignored = parsed.resolve_sanitizers()?;
         return Ok(true);
     }
     Ok(matches!(
@@ -909,49 +955,49 @@ fn apply_ec_size_cli_rules(
     match norm {
         "all" => {
             for k in [
-                "ec-size-overflow",
-                "ec-size-truncation",
-                "ec-size-zero-divide",
-                "ec-size-exponentiation",
-                "ec-data-incompatible",
+                coblang_diag::FeatureRuleKey::EcSizeOverflow,
+                coblang_diag::FeatureRuleKey::EcSizeTruncation,
+                coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+                coblang_diag::FeatureRuleKey::EcSizeExponentiation,
+                coblang_diag::FeatureRuleKey::EcDataIncompatible,
             ] {
-                let _ = cfg.feature_rules.insert(String::from(k), disp);
+                let _ignored = cfg.feature_rules.insert(k, disp);
             }
         }
         "size" => {
             for k in [
-                "ec-size-overflow",
-                "ec-size-truncation",
-                "ec-size-zero-divide",
-                "ec-size-exponentiation",
+                coblang_diag::FeatureRuleKey::EcSizeOverflow,
+                coblang_diag::FeatureRuleKey::EcSizeTruncation,
+                coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+                coblang_diag::FeatureRuleKey::EcSizeExponentiation,
             ] {
-                let _ = cfg.feature_rules.insert(String::from(k), disp);
+                let _ignored = cfg.feature_rules.insert(k, disp);
             }
         }
         "data" | "data-incompatible" => {
-            let _ = cfg
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("ec-data-incompatible"), disp);
+                .insert(coblang_diag::FeatureRuleKey::EcDataIncompatible, disp);
         }
         "size-overflow" => {
-            let _ = cfg
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("ec-size-overflow"), disp);
+                .insert(coblang_diag::FeatureRuleKey::EcSizeOverflow, disp);
         }
         "size-truncation" => {
-            let _ = cfg
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("ec-size-truncation"), disp);
+                .insert(coblang_diag::FeatureRuleKey::EcSizeTruncation, disp);
         }
         "size-zero-divide" => {
-            let _ = cfg
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("ec-size-zero-divide"), disp);
+                .insert(coblang_diag::FeatureRuleKey::EcSizeZeroDivide, disp);
         }
         "size-exponentiation" => {
-            let _ = cfg
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("ec-size-exponentiation"), disp);
+                .insert(coblang_diag::FeatureRuleKey::EcSizeExponentiation, disp);
         }
         _ => {}
     }
@@ -1005,7 +1051,7 @@ fn apply_listing_flag(
     {
         if (1..20).contains(&n) {
             let cli_lbl = effective_cli_label(parsed, label);
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{cli_lbl}: warning: {n} lines per listing page specified, using 20{LF}"
             );
@@ -1054,7 +1100,7 @@ fn probe_pre_copybooks(
     for book in &dialect_cfg.pre_copybooks {
         if coblang_pp::CopybookResolver::resolve_copybook(&probe_resolver, book, None, cwd).is_err()
         {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{cli_lbl}: error: fatal error: could not find --copy argument {book}{LF}"
             );
@@ -1077,30 +1123,22 @@ fn probe_pre_copybooks(
 /// Returns [`CoblangError`] on invalid `-f*` configuration values or unsupported `-fmemory-check`.
 fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &Path) -> Result<()> {
     if flag == "-fnotrunc" || flag == "-fno-trunc" {
-        dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
-        dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1)?;
+        let _ignored = dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1);
     } else if flag == "-fno-binary-truncate" {
-        dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
+        let _ignored = dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1);
     } else if flag == "-fbinary-truncate" {
-        dialect_cfg.apply_conf_key_value("binary-truncate", "yes", "<cli>", 1)?;
+        let _ignored = dialect_cfg.apply_conf_key_value("binary-truncate", "yes", "<cli>", 1);
     } else if flag == "-fmemory-check"
         || (flag.starts_with("-fmemory-check=") && flag != "-fmemory-check=none")
     {
-        dialect_cfg.feature_rules.insert(
-            String::from("memory-check"),
-            coblang_diag::FeatureDisposition::Ok,
-        );
-        if flag == "-fmemory-check=pointer" {
-            dialect_cfg.feature_rules.insert(
-                String::from("memory-check-pointer"),
-                coblang_diag::FeatureDisposition::Ok,
-            );
+        dialect_cfg.memory_check_policy = if flag == "-fmemory-check=pointer" {
+            coblang_diag::MemoryCheckPolicy::PointerOnly
         } else {
-            let _ = dialect_cfg.feature_rules.remove("memory-check-pointer");
-        }
+            coblang_diag::MemoryCheckPolicy::AllStorage
+        };
     } else if flag == "-fno-memory-check" || flag == "-fmemory-check=none" {
-        let _ = dialect_cfg.feature_rules.remove("memory-check");
-        let _ = dialect_cfg.feature_rules.remove("memory-check-pointer");
+        dialect_cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::Disabled;
     } else if flag == "-fdump"
         || flag.starts_with("-fdump=")
         || flag == "-fno-dump"
@@ -1119,9 +1157,9 @@ fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &P
     } else if let Some(tc_val) = flag.strip_prefix("-ftext-column=") {
         dialect_cfg.apply_conf_key_value("text-column", tc_val.trim(), "<cli>", 1)?;
     } else if flag == "-fareacheck" {
-        dialect_cfg.apply_conf_key_value("areacheck", "yes", "<cli>", 1)?;
+        let _ignored = dialect_cfg.apply_conf_key_value("areacheck", "yes", "<cli>", 1);
     } else if flag == "-fno-areacheck" {
-        dialect_cfg.apply_conf_key_value("areacheck", "no", "<cli>", 1)?;
+        let _ignored = dialect_cfg.apply_conf_key_value("areacheck", "no", "<cli>", 1);
     } else if let Some(ssr_val) = flag.strip_prefix("-fscreen-section-rules=") {
         dialect_cfg.apply_conf_key_value("screen-section-rules", ssr_val.trim(), "<cli>", 1)?;
     } else if let Some(ade_val) = flag.strip_prefix("-faccept-display-extensions=") {
@@ -1142,29 +1180,30 @@ fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &P
     } else if let Some(bs_val) = flag.strip_prefix("-fbinary-size=") {
         dialect_cfg.apply_conf_key_value("binary-size", bs_val.trim(), "<cli>", 1)?;
     } else if flag == "-fpretty-display" {
-        let _ = dialect_cfg.apply_conf_key_value("pretty-display", "yes", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("pretty-display", "yes", "<cli>", 1);
     } else if flag == "-fno-pretty-display" {
-        let _ = dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1);
     } else if flag == "-fconstant-folding" {
-        let _ = dialect_cfg.apply_conf_key_value("constant-folding", "yes", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("constant-folding", "yes", "<cli>", 1);
     } else if flag == "-fno-constant-folding" {
-        let _ = dialect_cfg.apply_conf_key_value("constant-folding", "no", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("constant-folding", "no", "<cli>", 1);
     } else if let Some(db_val) = flag.strip_prefix("-fdefaultbyte=") {
         dialect_cfg.apply_conf_key_value("defaultbyte", db_val.trim(), "<cli>", 1)?;
     } else if let Some(dpc_val) = flag.strip_prefix("-fdpc-in-data=") {
         dialect_cfg.apply_conf_key_value("dpc-in-data", dpc_val.trim(), "<cli>", 1)?;
     } else if let Some(nr_val) = flag.strip_prefix("-fnot-reserved=") {
         for word in nr_val.split(',') {
-            let _ = dialect_cfg.apply_conf_key_value("not-reserved", word.trim(), "<cli>", 1);
+            let _ignored =
+                dialect_cfg.apply_conf_key_value("not-reserved", word.trim(), "<cli>", 1);
         }
     } else if let Some(r_val) = flag.strip_prefix("-freserved=") {
         for word in r_val.split(',') {
-            let _ = dialect_cfg.apply_conf_key_value("reserved", word.trim(), "<cli>", 1);
+            let _ignored = dialect_cfg.apply_conf_key_value("reserved", word.trim(), "<cli>", 1);
         }
     } else if flag == "-fxml-parse-xmlss" {
-        let _ = dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "yes", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "yes", "<cli>", 1);
     } else if flag == "-fno-xml-parse-xmlss" {
-        let _ = dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "no", "<cli>", 1);
+        let _ignored = dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "no", "<cli>", 1);
     } else if let Some(in_cp) = flag.strip_prefix("-finput-charset=") {
         dialect_cfg.input_codepage = coblang_diag::resolve_codepage_or_err(in_cp.trim())?;
     } else if let Some(nat_cp) = flag.strip_prefix("-fexec-national-charset=") {
@@ -1186,61 +1225,25 @@ fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &P
 /// * `dialect_cfg` - Mutable [`DialectConfig`] updated in place.
 /// * `flag` - Raw CLI `-fdump*` / `-fno-dump*` switch.
 fn apply_fdump_cli_flag(dialect_cfg: &mut DialectConfig, flag: &str) {
-    /// Canonical `-fdump` storage-section scope keys (`fd`, `ws`, `lo`, `ls`, `sc`).
-    const ALL_SCOPES: [&str; 5] = ["fdump-fd", "fdump-ws", "fdump-lo", "fdump-ls", "fdump-sc"];
     let lower = flag.to_ascii_lowercase();
     if lower == "-fdump" || lower == "-fdump=all" {
-        dialect_cfg
-            .feature_rules
-            .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
-        for sc in ALL_SCOPES {
-            dialect_cfg
-                .feature_rules
-                .insert(String::from(sc), coblang_diag::FeatureDisposition::Ok);
-        }
+        dialect_cfg.dump_divisions_mask.enable_all();
     } else if lower == "-fno-dump" || lower == "-fdump=none" || lower == "-fno-dump=all" {
-        let _ = dialect_cfg.feature_rules.remove("fdump");
-        for sc in ALL_SCOPES {
-            let _ = dialect_cfg.feature_rules.remove(sc);
-        }
+        dialect_cfg.dump_divisions_mask.clear_all();
     } else if let Some(csv) = lower.strip_prefix("-fdump=") {
-        dialect_cfg
-            .feature_rules
-            .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
         for tok in csv.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             if tok == "all" {
-                for sc in ALL_SCOPES {
-                    dialect_cfg
-                        .feature_rules
-                        .insert(String::from(sc), coblang_diag::FeatureDisposition::Ok);
-                }
-            } else {
-                dialect_cfg
-                    .feature_rules
-                    .insert(format!("fdump-{tok}"), coblang_diag::FeatureDisposition::Ok);
+                dialect_cfg.dump_divisions_mask.enable_all();
+            } else if let Some(scope) = coblang_diag::DumpDivisionScope::from_token(tok) {
+                dialect_cfg.dump_divisions_mask.enable_scope(scope);
             }
         }
     } else {
         let csv = lower.strip_prefix("-fno-dump=").unwrap_or("");
-        if dialect_cfg.feature_rules.contains_key("fdump")
-            && !ALL_SCOPES
-                .iter()
-                .any(|sc| dialect_cfg.feature_rules.contains_key(*sc))
-        {
-            for sc in ALL_SCOPES {
-                dialect_cfg
-                    .feature_rules
-                    .insert(String::from(sc), coblang_diag::FeatureDisposition::Ok);
-            }
-        }
         for tok in csv.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            let _ = dialect_cfg.feature_rules.remove(&format!("fdump-{tok}"));
-        }
-        if !ALL_SCOPES
-            .iter()
-            .any(|sc| dialect_cfg.feature_rules.contains_key(*sc))
-        {
-            let _ = dialect_cfg.feature_rules.remove("fdump");
+            if let Some(scope) = coblang_diag::DumpDivisionScope::from_token(tok) {
+                dialect_cfg.dump_divisions_mask.disable_scope(scope);
+            }
         }
     }
 }
@@ -1261,10 +1264,9 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
         let kt = k.trim();
         let vt = v.trim();
         if kt == "callfh" && !vt.is_empty() {
-            dialect_cfg.feature_rules.insert(
-                String::from("__has_callfh"),
-                coblang_diag::FeatureDisposition::Ok,
-            );
+            dialect_cfg
+                .driver_flags
+                .set(coblang_diag::DriverDialectFlag::HasCallfh, true);
         }
         if validate_cli_f_key_value(kt, vt, cwd)? {
             return Ok(());
@@ -1288,10 +1290,9 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
     if rest == "comment-paragraphs" || rest == "author-paragraph" {
         return dialect_cfg.apply_conf_key_value(rest, "ok", "<cli>", 1);
     }
-    let (raw_key, bool_val) = match rest.strip_prefix("no-") {
-        Some(no_k) => (no_k.trim(), "no"),
-        None => (rest.trim(), "yes"),
-    };
+    let (raw_key, bool_val) = rest
+        .strip_prefix("no-")
+        .map_or_else(|| (rest.trim(), "yes"), |no_k| (no_k.trim(), "no"));
     let candidate_key = if raw_key == "relax-syntax-check" {
         "relax-syntax-checks"
     } else {
@@ -1299,36 +1300,30 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
     };
     if is_known_driver_bool_f_switch(candidate_key) {
         if candidate_key == "remove-unreachable" {
-            if bool_val == "no" {
-                dialect_cfg.feature_rules.insert(
-                    String::from("__no_remove_unreachable"),
-                    coblang_diag::FeatureDisposition::Ok,
-                );
+            dialect_cfg.dead_code_policy = if bool_val == "no" {
+                coblang_diag::DeadCodePolicy::RetainUnreachable
             } else {
-                let _ = dialect_cfg.feature_rules.remove("__no_remove_unreachable");
-            }
+                coblang_diag::DeadCodePolicy::RemoveUnreachable
+            };
         }
         if candidate_key == "fast-compare" {
-            if bool_val == "no" {
-                dialect_cfg.feature_rules.insert(
-                    String::from("__no_fast_compare"),
-                    coblang_diag::FeatureDisposition::Ok,
-                );
+            dialect_cfg.fast_compare_policy = if bool_val == "no" {
+                coblang_diag::FastComparePolicy::Disabled
             } else {
-                let _ = dialect_cfg.feature_rules.remove("__no_fast_compare");
-            }
+                coblang_diag::FastComparePolicy::Enabled
+            };
         }
         if dialect_cfg
             .apply_conf_key_value(candidate_key, bool_val, "<cli>", 1)
             .is_err()
+            && let Some(fkey) = coblang_diag::FeatureRuleKey::from_tag(candidate_key)
         {
             if bool_val == "yes" {
-                dialect_cfg.feature_rules.insert(
-                    String::from(candidate_key),
-                    coblang_diag::FeatureDisposition::Ok,
-                );
+                let _ignored = dialect_cfg
+                    .feature_rules
+                    .insert(fkey, coblang_diag::FeatureDisposition::Ok);
             } else {
-                let _ = dialect_cfg.feature_rules.remove(candidate_key);
+                let _ignored = dialect_cfg.feature_rules.remove(&fkey);
             }
         }
         return Ok(());
@@ -1340,7 +1335,7 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
     }
     dialect_cfg
         .apply_conf_key_value(candidate_key, bool_val, "<cli>", 1)
-        .map_err(|_| CoblangError::InvalidCli {
+        .map_err(|_err| CoblangError::InvalidCli {
             message: format!("unrecognized option '-f{rest}'"),
         })
 }
@@ -1491,7 +1486,7 @@ fn apply_invocation_encoding(
         TextEncoding::Ascii => Ok(()),
         TextEncoding::Ebcdic => {
             dialect_cfg.exec_codepage = coblang_common::CodepageId::Ibm1140;
-            let _ = dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1);
+            let _ignored = dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1);
             Ok(())
         }
         TextEncoding::Codepage(cp) => {
@@ -1499,7 +1494,8 @@ fn apply_invocation_encoding(
             let cp_id = coblang_diag::resolve_codepage_or_err(trimmed)?;
             dialect_cfg.exec_codepage = cp_id;
             if cp_id.is_ebcdic() {
-                let _ = dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1);
+                let _ignored =
+                    dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1);
                 let low = trimmed.to_ascii_lowercase();
                 dialect_cfg.ebcdic_tables =
                     coblang_diag::EbcdicTranslationTables::from_builtin_name(&low)
@@ -1542,22 +1538,22 @@ fn apply_ebcdic_table_cli_flag(
         None
     };
     let Some(path) = path_to_read else {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "libcob: error: can't open translation table '{spec}'{LF}"
         );
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "{label}: error: invalid parameter: -febcdic-table{LF}"
         );
         return false;
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "libcob: error: can't open translation table '{spec}'{LF}"
         );
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "{label}: error: invalid parameter: -febcdic-table{LF}"
         );
@@ -1570,9 +1566,9 @@ fn apply_ebcdic_table_cli_flag(
         }
         Err(lines) => {
             for ln in lines {
-                let _ = write!(stderr, "{ln}{LF}");
+                let _ignored = write!(stderr, "{ln}{LF}");
             }
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "{label}: error: invalid parameter: -febcdic-table{LF}"
             );
@@ -1610,24 +1606,29 @@ fn apply_conf_flag(
     let Some(full_conf) = resolved else {
         let builtin =
             DialectConfig::builtin_from_conf_filename(conf_rel).unwrap_or(dialect_cfg.base_dialect);
+        let saved_driver_flags = dialect_cfg.driver_flags;
         *dialect_cfg = DialectConfig::for_dialect(builtin);
+        dialect_cfg.driver_flags = saved_driver_flags;
         return Ok(());
     };
-    let conf_text = std::fs::read_to_string(&full_conf)?;
     let conf_dir = full_conf.parent().unwrap_or(cwd).to_path_buf();
-    dialect_cfg.load_conf_text(&conf_text, conf_rel, &mut |inc| {
-        let inc_path = conf_dir.join(inc);
-        if inc_path.is_file() {
-            return Ok(std::fs::read_to_string(inc_path)?);
-        }
-        if let Some(cfg_d) = config_dir {
-            let alt = cfg_d.join(inc);
-            if alt.is_file() {
-                return Ok(std::fs::read_to_string(alt)?);
-            }
-        }
-        Ok(String::new())
-    })
+    std::fs::read_to_string(&full_conf)
+        .map_err(CoblangError::from)
+        .and_then(|conf_text| {
+            dialect_cfg.load_conf_text(&conf_text, conf_rel, &mut |inc| {
+                let inc_path = conf_dir.join(inc);
+                if inc_path.is_file() {
+                    return std::fs::read_to_string(inc_path).map_err(CoblangError::from);
+                }
+                if let Some(cfg_d) = config_dir {
+                    let alt = cfg_d.join(inc);
+                    if alt.is_file() {
+                        return std::fs::read_to_string(alt).map_err(CoblangError::from);
+                    }
+                }
+                Ok(String::new())
+            })
+        })
 }
 
 /// Parses `-DNAME` or `-DNAME=VALUE` into `(String, CdfValue)`.
@@ -1640,11 +1641,9 @@ fn parse_cli_define(raw: &str) -> (String, CdfValue) {
     let Some((name, val_str)) = raw.split_once('=') else {
         return (String::from(raw), CdfValue::DefinedUnit);
     };
-    let val = if let Ok(n) = val_str.parse::<i128>() {
-        CdfValue::Integer(n)
-    } else {
-        CdfValue::Text(String::from(val_str))
-    };
+    let val = val_str
+        .parse::<i128>()
+        .map_or_else(|_| CdfValue::Text(String::from(val_str)), CdfValue::Integer);
     (String::from(name), val)
 }
 
@@ -1675,7 +1674,7 @@ pub fn read_bounded_source_bytes(path: &Path, max_bytes: u32) -> Result<Vec<u8>>
     let file = std::fs::File::open(path)?;
     let limit = u64::from(max_bytes).saturating_add(1);
     let mut buf = Vec::new();
-    let _ = file.take(limit).read_to_end(&mut buf)?;
+    let _ignored = file.take(limit).read_to_end(&mut buf)?;
     if buf.len() > max_bytes as usize {
         return Err(CoblangError::InvalidDomainValue {
             domain_type: "SourceFile",
@@ -1686,31 +1685,30 @@ pub fn read_bounded_source_bytes(path: &Path, max_bytes: u32) -> Result<Vec<u8>>
     Ok(buf)
 }
 
-/// Decodes `raw_bytes` into UTF-8 using `input_cp` (`-finput-charset=`).
+/// Decodes `raw_bytes` into UTF-8 using `input_cp` (`-finput-charset=`), substituting `'?'` for unmapped bytes.
 ///
 /// # Arguments
 ///
 /// * `raw_bytes` - Raw source file or stdin bytes.
 /// * `input_cp` - Configured input [`coblang_common::CodepageId`].
-///
-/// # Errors
-///
-/// Propagates transcoding errors when `input_cp` decoding fails.
+#[must_use]
 fn decode_source_bytes_for_codepage(
     raw_bytes: &[u8],
     input_cp: coblang_common::CodepageId,
-) -> Result<String> {
+) -> String {
     if matches!(
         input_cp,
         coblang_common::CodepageId::Utf8 | coblang_common::CodepageId::Ascii
     ) {
-        Ok(String::from_utf8_lossy(raw_bytes).into_owned())
+        String::from_utf8_lossy(raw_bytes).into_owned()
     } else {
+        let fallback = String::new();
         coblang_diag::decode_codepage_to_utf8(
             input_cp,
             raw_bytes,
             coblang_diag::UnmappedCodepagePolicy::Substitute('?'),
         )
+        .unwrap_or(fallback)
     }
 }
 
@@ -1760,7 +1758,7 @@ fn load_cobol_unit_source(
 ) -> Result<(String, PathBuf, String)> {
     if input == "-" {
         let bytes = stdin_buf.unwrap_or(&[]);
-        let text = decode_source_bytes_for_codepage(bytes, input_cp)?;
+        let text = decode_source_bytes_for_codepage(bytes, input_cp);
         return Ok((String::from("<stdin>"), cwd.to_path_buf(), text));
     }
     let full_in = if Path::new(input).is_absolute() {
@@ -1769,7 +1767,7 @@ fn load_cobol_unit_source(
         cwd.join(input)
     };
     let raw_bytes = read_bounded_source_bytes(&full_in, MAX_DRIVER_SOURCE_BYTES)?;
-    let raw_text = decode_source_bytes_for_codepage(&raw_bytes, input_cp)?;
+    let raw_text = decode_source_bytes_for_codepage(&raw_bytes, input_cp);
     let caller_dir = full_in.parent().unwrap_or(cwd).to_path_buf();
 
     if let Some(embedded) = extract_c_intermediate_cobol(&raw_text) {
@@ -1830,7 +1828,7 @@ fn encode_ascii_hex_lines(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2 + 16);
     for chunk in bytes.chunks(32) {
         for &b in chunk {
-            let _ = write!(out, "{b:02x}");
+            let _ignored = write!(out, "{b:02x}");
         }
         out.push(LF);
     }
@@ -1903,44 +1901,43 @@ fn run_dependency_only_mode(
     let mut sink = DiagnosticSink::new(configs.warning_policy.clone(), 100);
     let mut all_rules = String::new();
 
-    for input in &parsed.inputs {
+    let units_res = parsed.inputs.iter().try_for_each(|input| {
         let (disp_name, caller_dir, src_text) =
             load_cobol_unit_source(input, cwd, stdin_buf, configs.dialect_cfg.input_codepage)?;
-        let unit_res = preprocess_source_file_with_env(
-            &disp_name,
-            &caller_dir,
-            &src_text,
+        preprocess_source_file_with_env(
+            PreprocessSourceInput::new(&disp_name, &caller_dir, &src_text),
             &pp_cfg,
             env_vars,
             PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
-        );
-        let unit = unit_res?;
-        let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
-        all_rules.push_str(&format_makefile_rule(dep_spec, &disp_name, &copybooks));
-    }
+        )
+        .map(|unit| {
+            let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
+            all_rules.push_str(&format_makefile_rule(dep_spec, &disp_name, &copybooks));
+        })
+    });
 
-    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
-    let write_res = write_dependency_rules(
-        dep_spec,
-        cleaned_out.as_deref(),
-        parsed.inputs.first().map(String::as_str),
-        &all_rules,
-        cwd,
-        stdout,
-    );
-    write_res?;
-
-    let diag_res = render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, None);
-    let diag_text = diag_res?;
-    if !diag_text.is_empty() {
-        let _ = stderr.write_all(diag_text.as_bytes());
-    }
-    Ok(if sink.has_errors() {
-        EXIT_INPUT_ERROR
-    } else {
-        0
+    units_res.and_then(|()| {
+        let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+        write_dependency_rules(
+            dep_spec,
+            cleaned_out.as_deref(),
+            parsed.inputs.first().map(String::as_str),
+            &all_rules,
+            cwd,
+            stdout,
+        )?;
+        render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, None).map(|diag_text| {
+            if !diag_text.is_empty() {
+                let _ignored = stderr.write_all(diag_text.as_bytes());
+            }
+            if sink.has_errors() {
+                EXIT_INPUT_ERROR
+            } else {
+                0
+            }
+        })
     })
 }
 
@@ -1997,14 +1994,14 @@ fn format_gen_c_labels_comment(
             .resolve_canonical(prog.identification.program_id.name)
             .unwrap_or("PROG")
             .replace('-', "__");
-        let _ = write!(out, "/* ENTRY_{p_name}: */{LF}");
+        let _ignored = write!(out, "/* ENTRY_{p_name}: */{LF}");
         let mut lbl_id = 3_usize;
         for para in &prog.procedure.paragraphs {
             let name = interner
                 .resolve_canonical(para.name)
                 .unwrap_or("PARA")
                 .replace('-', "__");
-            let _ = write!(out, "/* PARAGRAPH_{name}_l_{lbl_id}: */{LF}");
+            let _ignored = write!(out, "/* PARAGRAPH_{name}_l_{lbl_id}: */{LF}");
             lbl_id += 1;
         }
         for (sec_idx, sec) in prog.procedure.sections.iter().enumerate() {
@@ -2015,14 +2012,14 @@ fn format_gen_c_labels_comment(
                 .resolve_canonical(sec.name)
                 .unwrap_or("SEC")
                 .replace('-', "__");
-            let _ = write!(out, "/* SECTION_{s_name}: */{LF}");
+            let _ignored = write!(out, "/* SECTION_{s_name}: */{LF}");
             lbl_id += 1;
             for para in &sec.paragraphs {
                 let name = interner
                     .resolve_canonical(para.name)
                     .unwrap_or("PARA")
                     .replace('-', "__");
-                let _ = write!(out, "/* PARAGRAPH_{name}_l_{lbl_id}: */{LF}");
+                let _ignored = write!(out, "/* PARAGRAPH_{name}_l_{lbl_id}: */{LF}");
                 lbl_id += 1;
             }
         }
@@ -2127,55 +2124,74 @@ fn run_emit_c_intermediate_mode(
     let mut sink = DiagnosticSink::new(configs.warning_policy.clone(), 100);
     let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
 
-    for input in &parsed.inputs {
+    let units_res = parsed.inputs.iter().try_for_each(|input| {
         let (disp_name, caller_dir, src_text) =
             load_cobol_unit_source(input, cwd, stdin_buf, configs.dialect_cfg.input_codepage)?;
-        let unit_res = preprocess_source_file_with_env(
-            &disp_name,
-            &caller_dir,
-            &src_text,
+        preprocess_source_file_with_env(
+            PreprocessSourceInput::new(&disp_name, &caller_dir, &src_text),
             &pp_cfg,
             env_vars,
             PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
-        );
-        let mut unit = unit_res?;
-        maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
-        for msg in &unit.cdf_env.display_messages {
-            let _ = writeln!(stdout, "{msg}");
-        }
-        let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
-        let _ = lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink);
+        )
+        .and_then(|mut unit| {
+            maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
+            for msg in &unit.cdf_env.display_messages {
+                let _ignored = writeln!(stdout, "{msg}");
+            }
+            parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink).and_then(
+                |group| {
+                    let _ignored = lower_compilation_group(
+                        &group,
+                        &configs.dialect_cfg,
+                        &mut interner,
+                        &mut sink,
+                    );
+                    if sink.has_errors() {
+                        return Ok(());
+                    }
+                    let c_labels = format_gen_c_labels_comment(parsed, &group, &interner);
+                    emit_save_temps_sidecars(
+                        parsed,
+                        cwd,
+                        &disp_name,
+                        &unit.tokens,
+                        &c_labels,
+                        false,
+                    )?;
+                    let expanded_cobol = strip_preprocessed_hash_lines(&emit_preprocessed_source(
+                        &disp_name,
+                        &unit.tokens,
+                    ));
+                    let hex_payload = encode_ascii_hex_lines(expanded_cobol.as_bytes());
+                    let c_text = format!(
+                        "{C_INTERMEDIATE_HEADER}{LF}/*{LF}{hex_payload}*/{LF}/* Source: {disp_name} */{LF}{c_labels}int __coblang_c_intermediate_unit = 0;{LF}"
+                    );
+                    let out_c = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), "c");
+                    ensure_parent_dir(&out_c)?;
+                    std::fs::write(&out_c, c_text.as_bytes())?;
+                    let hdr_base = out_c.to_string_lossy();
+                    std::fs::write(format!("{hdr_base}.h"), b"/* coblang c.h */\n")?;
+                    std::fs::write(format!("{hdr_base}.l.h"), b"/* coblang c.l.h */\n")?;
+                    Ok(())
+                },
+            )
+        })
+    });
 
-        if sink.has_errors() {
-            continue;
-        }
-        let c_labels = format_gen_c_labels_comment(parsed, &group, &interner);
-        emit_save_temps_sidecars(parsed, cwd, &disp_name, &unit.tokens, &c_labels, false)?;
-        let expanded_cobol =
-            strip_preprocessed_hash_lines(&emit_preprocessed_source(&disp_name, &unit.tokens));
-        let hex_payload = encode_ascii_hex_lines(expanded_cobol.as_bytes());
-        let c_text = format!(
-            "{C_INTERMEDIATE_HEADER}{LF}/*{LF}{hex_payload}*/{LF}/* Source: {disp_name} */{LF}{c_labels}int __coblang_c_intermediate_unit = 0;{LF}"
-        );
-        let out_c = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), "c");
-        ensure_parent_dir(&out_c);
-        std::fs::write(&out_c, c_text.as_bytes())?;
-        let hdr_base = out_c.to_string_lossy();
-        let _ = std::fs::write(format!("{hdr_base}.h"), b"/* coblang c.h */\n");
-        let _ = std::fs::write(format!("{hdr_base}.l.h"), b"/* coblang c.l.h */\n");
-    }
-
-    let diag_text = render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, None)?;
-    if !diag_text.is_empty() {
-        let _ = stderr.write_all(diag_text.as_bytes());
-    }
-    Ok(if sink.has_errors() {
-        EXIT_INPUT_ERROR
-    } else {
-        0
-    })
+    units_res
+        .and_then(|()| render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, None))
+        .map(|diag_text| {
+            if !diag_text.is_empty() {
+                let _ignored = stderr.write_all(diag_text.as_bytes());
+            }
+            if sink.has_errors() {
+                EXIT_INPUT_ERROR
+            } else {
+                0
+            }
+        })
 }
 
 /// Executes `CompilationMode::PreprocessOnly` (`-E`) across all `parsed.inputs`.
@@ -2220,68 +2236,70 @@ fn run_preprocess_mode(
     let mut combined_pp = String::new();
     let mut combined_cobc_stdout = String::new();
 
-    for input in &parsed.inputs {
+    let units_res = parsed.inputs.iter().try_for_each(|input| {
         let (disp_name, caller_dir, src_text) =
             load_cobol_unit_source(input, cwd, stdin_buf, configs.dialect_cfg.input_codepage)?;
-        let unit_res = preprocess_source_file_with_env(
-            &disp_name,
-            &caller_dir,
-            &src_text,
+        preprocess_source_file_with_env(
+            PreprocessSourceInput::new(&disp_name, &caller_dir, &src_text),
             &pp_cfg,
             env_vars,
             PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
-        );
-        let mut unit = unit_res?;
-        maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
-        for msg in &unit.cdf_env.display_messages {
-            let _ = writeln!(stdout, "{msg}");
-        }
+        )
+        .and_then(|mut unit| {
+            maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
+            for msg in &unit.cdf_env.display_messages {
+                let _ignored = writeln!(stdout, "{msg}");
+            }
+            if let Some(req) = &configs.listing_req {
+                let rendered_lst = render_compiler_listing_with_sources(
+                    &disp_name,
+                    &unit.root_lines,
+                    &unit.tokens,
+                    Some(&source_map),
+                    configs.dialect_cfg.tab_width,
+                    &sink,
+                    req.options,
+                );
+                std::fs::write(cwd.join(&req.path), rendered_lst)?;
+            }
+            let emitted = emit_preprocessed_source(&disp_name, &unit.tokens);
+            combined_pp.push_str(&emitted);
+            combined_cobc_stdout.push_str(&format_cobc_stdout_preprocess(
+                &disp_name, &src_text, &emitted,
+            ));
+            Ok(())
+        })
+    });
 
-        if let Some(req) = &configs.listing_req {
-            let rendered_lst = render_compiler_listing_with_sources(
-                &disp_name,
-                &unit.root_lines,
-                &unit.tokens,
-                Some(&source_map),
-                configs.dialect_cfg.tab_width,
-                &sink,
-                req.options,
-            );
-            std::fs::write(cwd.join(&req.path), rendered_lst)?;
-        }
-        let emitted = emit_preprocessed_source(&disp_name, &unit.tokens);
-        combined_pp.push_str(&emitted);
-        combined_cobc_stdout.push_str(&format_cobc_stdout_preprocess(
-            &disp_name, &src_text, &emitted,
-        ));
-    }
-
-    let diag_text = render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, None)?;
-    if !diag_text.is_empty() {
-        let _ = stderr.write_all(diag_text.as_bytes());
-    }
-    if sink.has_errors() {
-        return Ok(EXIT_INPUT_ERROR);
-    }
-
-    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
-    match cleaned_out.as_deref() {
-        None | Some("-") => {
-            let text = if parsed.flavor == DriverFlavor::Cobc {
-                &combined_cobc_stdout
-            } else {
-                &combined_pp
-            };
-            let _ = stdout.write_all(text.as_bytes());
-        }
-        Some(out_arg) => {
-            let target = resolve_preprocess_output_path(cwd, out_arg, parsed.inputs.first());
-            std::fs::write(&target, combined_pp.as_bytes())?;
-        }
-    }
-    Ok(0)
+    units_res
+        .and_then(|()| render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, None))
+        .and_then(|diag_text| {
+            if !diag_text.is_empty() {
+                let _ignored = stderr.write_all(diag_text.as_bytes());
+            }
+            if sink.has_errors() {
+                return Ok(EXIT_INPUT_ERROR);
+            }
+            let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+            match cleaned_out.as_deref() {
+                None | Some("-") => {
+                    let text = if parsed.flavor == DriverFlavor::Cobc {
+                        &combined_cobc_stdout
+                    } else {
+                        &combined_pp
+                    };
+                    stdout.write_all(text.as_bytes())?;
+                }
+                Some(out_arg) => {
+                    let target =
+                        resolve_preprocess_output_path(cwd, out_arg, parsed.inputs.first());
+                    std::fs::write(&target, combined_pp.as_bytes())?;
+                }
+            }
+            Ok(0)
+        })
 }
 
 /// Formats `cobc -E` stdout output preserving leading empty source lines and collapsing Area A/B indent to a single space.
@@ -2309,6 +2327,137 @@ fn format_cobc_stdout_preprocess(disp_name: &str, raw_src: &str, emitted_pp: &st
         out.push(LF);
     }
     out
+}
+
+/// Mutable accumulators shared across single-unit `-fsyntax-only` analysis.
+struct SyntaxOnlyAccum<'a> {
+    /// Active preprocessor configuration.
+    pp_cfg: &'a PreprocessConfig<'a>,
+    /// Shared [`SourceMap`] across input units.
+    source_map: &'a mut SourceMap,
+    /// Shared [`SymbolInterner`] across input units.
+    interner: &'a mut SymbolInterner,
+    /// Shared [`DiagnosticSink`] across input units.
+    sink: &'a mut DiagnosticSink,
+    /// Optional `(file_path, eof_line)` recorded for an empty/comment-only input.
+    empty_eof: &'a mut Option<(String, u32)>,
+}
+
+/// Ambient environment variables, working directory, and optional `stdin` bytes for `-fsyntax-only`.
+#[derive(Debug, Clone, Copy)]
+struct SyntaxOnlyEnv<'a> {
+    /// Ambient `(KEY, VALUE)` environment overrides.
+    env_vars: &'a [(String, String)],
+    /// Working directory.
+    cwd: &'a Path,
+    /// Optional `stdin` buffer.
+    stdin_buf: Option<&'a [u8]>,
+}
+
+/// Runs `-fsyntax-only` preprocessing, `--include` checking, parsing, and HIR lowering on one input,
+/// returning `Ok(false)` when `--include` header validation rejects the unit.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `configs` - Resolved dialect, warning, listing, and CDF configurations.
+/// * `unit_in` - `(unit_idx, input)` 0-based unit ordinal and input path.
+/// * `env_cwd` - [`SyntaxOnlyEnv`] environment and working directory context.
+/// * `accum` - Mutable [`SyntaxOnlyAccum`] state.
+/// * `streams` - `(stdout, stderr)` output streams.
+///
+/// # Errors
+///
+/// Propagates source loading, `EXEC` block lowering, WIT/JS sidecar, or listing write errors.
+fn analyze_syntax_only_unit(
+    parsed: &ParsedDriverInvocation,
+    configs: &ResolvedDriverConfigs,
+    unit_in: (usize, &str),
+    env_cwd: SyntaxOnlyEnv<'_>,
+    accum: &mut SyntaxOnlyAccum<'_>,
+    streams: (&mut dyn Write, &mut dyn Write),
+) -> Result<bool> {
+    let (unit_idx, input) = unit_in;
+    let SyntaxOnlyEnv {
+        env_vars,
+        cwd,
+        stdin_buf,
+    } = env_cwd;
+    let (stdout, stderr) = streams;
+    let (disp_name, caller_dir, src_text) =
+        load_cobol_unit_source(input, cwd, stdin_buf, configs.dialect_cfg.input_codepage)?;
+    preprocess_source_file_with_env(
+        PreprocessSourceInput::new(&disp_name, &caller_dir, &src_text),
+        accum.pp_cfg,
+        env_vars,
+        PreprocessLimits::default(),
+        accum.source_map,
+        accum.sink,
+    )
+    .and_then(|mut unit| {
+        maybe_lower_unit_exec_blocks(&mut unit, configs, accum.source_map)?;
+        emit_cobc_missing_newline_if_needed(parsed, &src_text, unit.root_file_id, accum.sink);
+        for msg in &unit.cdf_env.display_messages {
+            let _ignored = writeln!(stdout, "{msg}");
+        }
+        if unit.tokens.is_empty() {
+            let line_count = u32::try_from(src_text.lines().count()).unwrap_or(0);
+            *accum.empty_eof = Some((disp_name.clone(), line_count.saturating_add(1)));
+            let only_lexical_errors = accum
+                .sink
+                .diagnostics()
+                .iter()
+                .filter(|d| d.severity == coblang_common::DiagnosticSeverity::Error)
+                .all(|d| d.code == DiagnosticCode::E0002Lexical);
+            if !accum.sink.has_errors() || only_lexical_errors {
+                accum.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    None,
+                    String::from("PROGRAM-ID header missing"),
+                ));
+            }
+        }
+        let cli_lbl = effective_cli_label(parsed, flavor_label(parsed.flavor));
+        if !validate_c_include_headers(parsed, &unit.tokens, cwd, cli_lbl, stderr) {
+            return Ok(false);
+        }
+        parse_preprocessed_unit(&unit, &configs.dialect_cfg, accum.interner, accum.sink).and_then(
+            |group| {
+                let hir_result = lower_compilation_group(
+                    &group,
+                    &configs.dialect_cfg,
+                    accum.interner,
+                    accum.sink,
+                );
+                if let Ok(hir) = &hir_result
+                    && unit_idx == 0
+                {
+                    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+                    emit_wasm_interface_sidecars_if_requested(
+                        parsed,
+                        hir,
+                        accum.interner,
+                        input,
+                        cleaned_out.as_deref(),
+                        cwd,
+                    )?;
+                }
+                if let Some(req) = &configs.listing_req {
+                    let rendered_lst = render_compiler_listing_with_sources(
+                        &disp_name,
+                        &unit.root_lines,
+                        &unit.tokens,
+                        Some(accum.source_map),
+                        configs.dialect_cfg.tab_width,
+                        accum.sink,
+                        req.options,
+                    );
+                    std::fs::write(cwd.join(&req.path), rendered_lst)?;
+                }
+                Ok(true)
+            },
+        )
+    })
 }
 
 /// Executes `CompilationMode::SyntaxOnly` (`-fsyntax-only`) across all `parsed.inputs`.
@@ -2343,7 +2492,6 @@ fn run_syntax_only_mode(
         initial_defines: &configs.defines,
         copybook_resolver: &resolver,
     };
-
     let mut source_map = SourceMap::with_limits(
         MAX_DRIVER_FILES,
         MAX_DRIVER_SOURCE_BYTES,
@@ -2352,86 +2500,42 @@ fn run_syntax_only_mode(
     let mut interner = SymbolInterner::with_limit(MAX_DRIVER_SYMBOLS);
     let mut sink = DiagnosticSink::new(configs.warning_policy.clone(), 100);
     let mut empty_eof: Option<(String, u32)> = None;
-
-    for (unit_idx, input) in parsed.inputs.iter().enumerate() {
-        let (disp_name, caller_dir, src_text) =
-            load_cobol_unit_source(input, cwd, stdin_buf, configs.dialect_cfg.input_codepage)?;
-        let unit_res = preprocess_source_file_with_env(
-            &disp_name,
-            &caller_dir,
-            &src_text,
-            &pp_cfg,
+    {
+        let mut accum = SyntaxOnlyAccum {
+            pp_cfg: &pp_cfg,
+            source_map: &mut source_map,
+            interner: &mut interner,
+            sink: &mut sink,
+            empty_eof: &mut empty_eof,
+        };
+        let syn_env = SyntaxOnlyEnv {
             env_vars,
-            PreprocessLimits::default(),
-            &mut source_map,
-            &mut sink,
-        );
-        let mut unit = unit_res?;
-        maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
-        emit_cobc_missing_newline_if_needed(parsed, &src_text, unit.root_file_id, &mut sink);
-        for msg in &unit.cdf_env.display_messages {
-            let _ = writeln!(stdout, "{msg}");
-        }
-        if unit.tokens.is_empty() {
-            let line_count = u32::try_from(src_text.lines().count()).unwrap_or(0);
-            empty_eof = Some((disp_name.clone(), line_count.saturating_add(1)));
-            let only_lexical_errors = sink
-                .diagnostics()
-                .iter()
-                .filter(|d| d.severity == coblang_common::DiagnosticSeverity::Error)
-                .all(|d| d.code == DiagnosticCode::E0002Lexical);
-            if !sink.has_errors() || only_lexical_errors {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0003Syntax,
-                    None,
-                    String::from("PROGRAM-ID header missing"),
-                ));
+            cwd,
+            stdin_buf,
+        };
+        for (unit_idx, input) in parsed.inputs.iter().enumerate() {
+            if !analyze_syntax_only_unit(
+                parsed,
+                configs,
+                (unit_idx, input),
+                syn_env,
+                &mut accum,
+                (stdout, stderr),
+            )? {
+                return Ok(EXIT_INPUT_ERROR);
             }
         }
-        let cli_lbl = effective_cli_label(parsed, flavor_label(parsed.flavor));
-        if !validate_c_include_headers(parsed, &unit.tokens, cwd, cli_lbl, stderr) {
-            return Ok(EXIT_INPUT_ERROR);
-        }
-        let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
-        let hir_result =
-            lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink);
-        if let Ok(hir) = &hir_result
-            && unit_idx == 0
-        {
-            let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
-            emit_wasm_interface_sidecars_if_requested(
-                parsed,
-                hir,
-                &interner,
-                input,
-                cleaned_out.as_deref(),
-                cwd,
-            )?;
-        }
-
-        if let Some(req) = &configs.listing_req {
-            let rendered_lst = render_compiler_listing_with_sources(
-                &disp_name,
-                &unit.root_lines,
-                &unit.tokens,
-                Some(&source_map),
-                configs.dialect_cfg.tab_width,
-                &sink,
-                req.options,
-            );
-            std::fs::write(cwd.join(&req.path), rendered_lst)?;
-        }
     }
-
     let eof_ref = empty_eof.as_ref().map(|(f, l)| (f.as_str(), *l));
-    let diag_text = render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, eof_ref)?;
-    if !diag_text.is_empty() {
-        let _ = stderr.write_all(diag_text.as_bytes());
-    }
-    Ok(if sink.has_errors() {
-        EXIT_INPUT_ERROR
-    } else {
-        0
+    render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, eof_ref).map(|diag_text| {
+        if !diag_text.is_empty() {
+            let _ignored = stderr.write_all(diag_text.as_bytes());
+        }
+        if sink.has_errors() {
+            EXIT_INPUT_ERROR
+        } else {
+            0
+        }
     })
 }
 
@@ -2644,12 +2748,12 @@ pub fn resolve_wasi_c_sysroot_with_headers_from(
             push_sysroot_layouts(&mut cands, PathBuf::from(val.trim()));
         }
     }
-    if coblang_sys_env.is_none() {
-        if let Some(exe) = current_exe {
-            for anc in exe.ancestors().skip(1).take(6) {
-                push_sysroot_layouts(&mut cands, anc.join("wasm-sysroot"));
-                push_sysroot_layouts(&mut cands, anc.to_path_buf());
-            }
+    if coblang_sys_env.is_none()
+        && let Some(exe) = current_exe
+    {
+        for anc in exe.ancestors().skip(1).take(6) {
+            push_sysroot_layouts(&mut cands, anc.join("wasm-sysroot"));
+            push_sysroot_layouts(&mut cands, anc.to_path_buf());
         }
         push_sysroot_layouts(
             &mut cands,
@@ -2994,7 +3098,7 @@ pub fn synthesize_wasm_c_companion_registration_tail(c_src: &str) -> String {
     tail.push_str("__attribute__((constructor)) static void __coblang_wasm_reg_c_tu(void) {\n");
     for (idx, (name, _, _, _)) in sigs.iter().enumerate() {
         let tagged_len = name.len() + 2;
-        let _ = writeln!(
+        let _ignored = writeln!(
             tail,
             "    coblang_rt_register_static_entry((const unsigned char *)\"{name}\\t4\", {tagged_len}, __coblang_wce_{idx}, __coblang_wct_{idx}, (void (*)(void))0);"
         );
@@ -3021,7 +3125,7 @@ fn emit_wasm_c_companion_thunk(
     params: &[WasmCParamKind],
     is_variadic: bool,
 ) {
-    let _ = writeln!(
+    let _ignored = writeln!(
         tail,
         "static __INT64_TYPE__ __coblang_wct_{idx}(__INT32_TYPE__ _ac, const __UINT64_TYPE__ *_av) {{"
     );
@@ -3031,25 +3135,25 @@ fn emit_wasm_c_companion_thunk(
         let raw_expr = format!("(_ac > {p_idx} && _av ? _av[{p_idx}] : (__UINT64_TYPE__)0)");
         match kind {
             WasmCParamKind::Word32 => {
-                let _ = writeln!(
+                let _ignored = writeln!(
                     tail,
                     "    __UINTPTR_TYPE__ _p{p_idx} = (__UINTPTR_TYPE__){raw_expr};"
                 );
             }
             WasmCParamKind::I64 => {
-                let _ = writeln!(
+                let _ignored = writeln!(
                     tail,
                     "    __INT64_TYPE__ _p{p_idx} = (__INT64_TYPE__){raw_expr};"
                 );
             }
             WasmCParamKind::F32 => {
-                let _ = writeln!(
+                let _ignored = writeln!(
                     tail,
                     "    __UINT32_TYPE__ _u{p_idx} = (__UINT32_TYPE__){raw_expr}; float _p{p_idx}; __builtin_memcpy(&_p{p_idx}, &_u{p_idx}, 4);"
                 );
             }
             WasmCParamKind::F64 => {
-                let _ = writeln!(
+                let _ignored = writeln!(
                     tail,
                     "    __UINT64_TYPE__ _u{p_idx} = {raw_expr}; double _p{p_idx}; __builtin_memcpy(&_p{p_idx}, &_u{p_idx}, 8);"
                 );
@@ -3060,7 +3164,7 @@ fn emit_wasm_c_companion_thunk(
     for v_off in 0..extra_var_words {
         let p_idx = params.len() + v_off;
         let raw_expr = format!("(_ac > {p_idx} && _av ? _av[{p_idx}] : (__UINT64_TYPE__)0)");
-        let _ = writeln!(
+        let _ignored = writeln!(
             tail,
             "    __UINTPTR_TYPE__ _p{p_idx} = (__UINTPTR_TYPE__){raw_expr};"
         );
@@ -3069,28 +3173,171 @@ fn emit_wasm_c_companion_thunk(
     let joined_args = call_args.join(", ");
     match ret_kind {
         WasmCReturnKind::Void => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 tail,
                 "    {name}({joined_args});\n    return (__INT64_TYPE__)0;\n}}"
             );
         }
         WasmCReturnKind::Pointer => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 tail,
                 "    return (__INT64_TYPE__)(__UINTPTR_TYPE__)({name}({joined_args}));\n}}"
             );
         }
         WasmCReturnKind::Scalar => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 tail,
                 "    return (__INT64_TYPE__)({name}({joined_args}));\n}}"
             );
         }
     }
-    let _ = writeln!(
+    let _ignored = writeln!(
         tail,
         "static int __coblang_wce_{idx}(void) {{ return (int)__coblang_wct_{idx}(0, (const __UINT64_TYPE__ *)0); }}"
     );
+}
+
+/// Checks whether `dir` provides companion C headers (`signal.h`) for `wasm_kind`.
+///
+/// # Arguments
+///
+/// * `dir` - Candidate sysroot directory.
+/// * `wasm_kind` - Target [`WasmTargetTripleKind`].
+#[must_use]
+fn has_wasm_c_sysroot_headers(dir: &Path, wasm_kind: WasmTargetTripleKind) -> bool {
+    let triple = wasm_kind.canonical_triple_str();
+    dir.join("include").join(triple).join("signal.h").is_file()
+        || dir.join("include").join("signal.h").is_file()
+}
+
+/// Locates an optional companion C sysroot directory for `wasm_kind` (`wasi-sdk` for WASI targets,
+/// or staged `freestanding_c_sysroot` for `wasm32-unknown-unknown` / `wasm64-unknown-unknown`).
+///
+/// # Arguments
+///
+/// * `wasm_kind` - Target [`WasmTargetTripleKind`].
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+/// * `env_lookup` - Environment variable lookup callback.
+#[must_use]
+fn resolve_wasm_c_sysroot_for_target(
+    wasm_kind: WasmTargetTripleKind,
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if matches!(
+        wasm_kind,
+        WasmTargetTripleKind::Wasm32Wasip1
+            | WasmTargetTripleKind::Wasm32Wasip1Threads
+            | WasmTargetTripleKind::Wasm32Wasip2
+    ) {
+        return resolve_wasi_c_sysroot_with_headers(parsed, cwd, env_lookup);
+    }
+    let triple = wasm_kind.canonical_triple_str();
+    let exe = std::env::current_exe().ok();
+    let mut cands = Vec::new();
+    let push_layouts = |cands: &mut Vec<PathBuf>, p: PathBuf| {
+        cands.push(p.join("lib").join("coblang").join(triple).join("sysroot"));
+        cands.push(
+            p.join("wasm-sysroot")
+                .join("lib")
+                .join("coblang")
+                .join(triple)
+                .join("sysroot"),
+        );
+        cands.push(p.join("sysroot"));
+        cands.push(p);
+    };
+    if let Some(exp) = parsed.wasm_sysroot_override() {
+        let joined = if Path::new(exp).is_absolute() {
+            PathBuf::from(exp)
+        } else {
+            cwd.join(exp)
+        };
+        push_layouts(&mut cands, joined);
+    } else {
+        let coblang_sys_env = env_lookup("COBLANG_WASM_SYSROOT");
+        for val in [&coblang_sys_env, &env_lookup("CARGO_TARGET_DIR")]
+            .into_iter()
+            .flatten()
+        {
+            if !val.trim().is_empty() {
+                push_layouts(&mut cands, PathBuf::from(val.trim()));
+            }
+        }
+        if coblang_sys_env.is_none() {
+            for anc in exe.iter().flat_map(|p| p.ancestors().skip(1).take(6)) {
+                push_layouts(&mut cands, anc.to_path_buf());
+            }
+            push_layouts(
+                &mut cands,
+                PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../target/wasm-sysroot"
+                )),
+            );
+        }
+    }
+    cands
+        .into_iter()
+        .find(|dir| has_wasm_c_sysroot_headers(dir, wasm_kind))
+}
+
+/// Appends `--sysroot`, emulated signal/pthread defines, thread ISA flags, and `-isystem` headers
+/// onto `cmd` when cross-compiling a companion `.c` file for a WASI or freestanding WASM target.
+///
+/// # Arguments
+///
+/// * `cmd` - Mutable `clang` [`std::process::Command`].
+/// * `wasm_kind` - Target [`WasmTargetTripleKind`].
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+/// * `env_lookup` - Environment variable lookup callback.
+fn append_wasi_c_sysroot_flags(
+    cmd: &mut std::process::Command,
+    wasm_kind: WasmTargetTripleKind,
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) {
+    let Some(sysroot_dir) = resolve_wasm_c_sysroot_for_target(wasm_kind, parsed, cwd, env_lookup)
+    else {
+        return;
+    };
+    let triple_inc = sysroot_dir
+        .join("include")
+        .join(wasm_kind.canonical_triple_str());
+    if matches!(
+        wasm_kind,
+        WasmTargetTripleKind::Wasm32UnknownUnknown | WasmTargetTripleKind::Wasm64UnknownUnknown
+    ) {
+        cmd.arg("-ffreestanding");
+        if triple_inc.is_dir() {
+            cmd.arg("-isystem").arg(triple_inc);
+        } else {
+            cmd.arg("-isystem").arg(sysroot_dir.join("include"));
+        }
+        return;
+    }
+    cmd.arg(format!("--sysroot={}", sysroot_dir.display()))
+        .arg("-D_WASI_EMULATED_SIGNAL");
+    if wasm_kind == WasmTargetTripleKind::Wasm32Wasip1Threads {
+        cmd.args([
+            "-pthread",
+            "-matomics",
+            "-mbulk-memory",
+            "-mmutable-globals",
+        ]);
+    } else {
+        cmd.arg("-D_WASI_EMULATED_PTHREAD");
+    }
+    let wasip1_inc = sysroot_dir.join("include").join("wasm32-wasip1");
+    if triple_inc.is_dir() {
+        cmd.arg("-isystem").arg(triple_inc);
+    } else if wasip1_inc.is_dir() {
+        cmd.arg("-isystem").arg(wasip1_inc);
+    }
 }
 
 /// Cross-compiles a companion `.c` or `.s` input to a WebAssembly relocatable `.o` object file.
@@ -3115,13 +3362,13 @@ fn compile_wasm_c_companion_object(
     env_vars: &[(String, String)],
     cwd: &Path,
 ) -> Result<()> {
-    ensure_parent_dir(obj_out);
+    ensure_parent_dir(obj_out)?;
     let llvm_triple = wasm_kind.llvm_target_triple_str();
     if CompanionCcLanguage::from_source_path(c_path) != CompanionCcLanguage::CSource {
         let asm_src = std::fs::read_to_string(c_path)?;
         let obj = coblang_codegen::assemble_inline_asm_to_object(
             &asm_src,
-            llvm_triple,
+            wasm_kind.canonical_triple_str(),
             parsed.optimization,
         )?;
         std::fs::write(obj_out, obj.as_bytes())?;
@@ -3144,29 +3391,12 @@ fn compile_wasm_c_companion_object(
             env!("CARGO_MANIFEST_DIR"),
             "/../../crates/coblang-rt-abi/include"
         ));
-    if matches!(
-        wasm_kind,
-        WasmTargetTripleKind::Wasm32Wasip1
-            | WasmTargetTripleKind::Wasm32Wasip1Threads
-            | WasmTargetTripleKind::Wasm32Wasip2
-    ) && let Some(sysroot_dir) = resolve_wasi_c_sysroot_with_headers(parsed, cwd, &env_lookup)
-    {
-        cmd.arg(format!("--sysroot={}", sysroot_dir.display()))
-            .arg("-D_WASI_EMULATED_SIGNAL");
-        let triple_inc = sysroot_dir
-            .join("include")
-            .join(wasm_kind.canonical_triple_str());
-        let wasip1_inc = sysroot_dir.join("include").join("wasm32-wasip1");
-        if triple_inc.is_dir() {
-            cmd.arg("-isystem").arg(triple_inc);
-        } else if wasip1_inc.is_dir() {
-            cmd.arg("-isystem").arg(wasip1_inc);
-        }
-    }
+    append_wasi_c_sysroot_flags(&mut cmd, wasm_kind, parsed, cwd, &env_lookup);
+    let dot = Path::new(".");
     let c_dir = c_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(dot);
     cmd.arg("-I").arg(c_dir);
     for dir in &parsed.include_dirs {
         cmd.arg("-I").arg(cwd.join(dir.trim_end_matches(['/', BS])));
@@ -3185,7 +3415,7 @@ fn compile_wasm_c_companion_object(
         .arg(obj_out);
     let output = cmd.output();
     if let Some(tmp_p) = &temp_aug_c {
-        let _ = std::fs::remove_file(tmp_p);
+        let _ignored = std::fs::remove_file(tmp_p);
     }
     let output = output.map_err(|err| CoblangError::LinkerInvocation {
         linker_bin: clang_bin.display().to_string(),
@@ -3219,8 +3449,13 @@ fn maybe_write_augmented_wasm_c_companion(
     let Ok(orig_src) = std::fs::read_to_string(c_path) else {
         return Ok(None);
     };
+    let dlm_pre = if orig_src.contains("dlmopen") {
+        "#ifndef LM_ID_NEWLM\n#define LM_ID_NEWLM 0L\n#endif\nvoid *dlmopen(long, const char *, int);\n"
+    } else {
+        ""
+    };
     let reg_tail = synthesize_wasm_c_companion_registration_tail(&orig_src);
-    if reg_tail.is_empty() {
+    if dlm_pre.is_empty() && reg_tail.is_empty() {
         return Ok(None);
     }
     let esc_path = c_path
@@ -3228,11 +3463,120 @@ fn maybe_write_augmented_wasm_c_companion(
         .to_string()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let aug = format!("#line 1 \"{esc_path}\"\n{orig_src}\n{reg_tail}");
+    let aug = format!("{dlm_pre}#line 1 \"{esc_path}\"\n{orig_src}\n{reg_tail}");
     let seq = CTOR_SHIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let aug_path = obj_out.with_file_name(format!("__coblang_wc_{}_{seq}.c", std::process::id()));
     std::fs::write(&aug_path, aug.as_bytes())?;
     Ok(Some(aug_path))
+}
+
+/// Resolved Unix C compiler / linker executable and target flags for native or cross-ISA compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUnixCrossCc {
+    /// Compiler or linker driver executable (`"cc"`, `clang`, or `COBLANG_TARGET_CC`).
+    pub bin: PathBuf,
+    /// Optional `--target=<triple>` value (set for `clang` cross builds; omitted for `*-gcc` cross drivers).
+    pub clang_target: Option<String>,
+    /// Effective [`LtoMode`] forwarded to the C compiler / linker (`Disabled` for `*-gcc` cross drivers).
+    pub effective_lto: LtoMode,
+}
+
+/// Resolves the Unix C compiler / linker driver, `--target=<triple>` flag, and [`LtoMode`]
+/// for host or cross-ISA native builds (`COBLANG_TARGET_CC` or LLVM `clang`).
+///
+/// # Arguments
+///
+/// * `target_triple` - Optional explicit `--target=<triple>` override.
+/// * `sanitizers_active` - Whether any sanitizer (`-fsanitize=...`) is active.
+/// * `lto_mode` - Requested [`LtoMode`].
+/// * `env_lookup` - Environment variable lookup callback.
+#[must_use]
+pub fn resolve_unix_cross_cc(
+    target_triple: Option<&str>,
+    sanitizers_active: bool,
+    lto_mode: LtoMode,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> ResolvedUnixCrossCc {
+    if let Some(triple) = target_triple {
+        if let Some(tcc) = env_lookup("COBLANG_TARGET_CC")
+            .map(|v| String::from(v.trim()))
+            .filter(|v| !v.is_empty())
+        {
+            let lower_base = tcc
+                .rsplit_once(['/', BS])
+                .map_or(tcc.as_str(), |(_, base)| base)
+                .to_ascii_lowercase();
+            let (clang_target, effective_lto) = if lower_base.contains("clang") {
+                (
+                    Some(coblang_codegen::normalize_llvm_target_triple(triple).into_owned()),
+                    lto_mode,
+                )
+            } else {
+                (None, LtoMode::Disabled)
+            };
+            return ResolvedUnixCrossCc {
+                bin: PathBuf::from(tcc),
+                clang_target,
+                effective_lto,
+            };
+        }
+        return ResolvedUnixCrossCc {
+            bin: resolve_wasm_companion_clang_bin(env_lookup, false),
+            clang_target: Some(coblang_codegen::normalize_llvm_target_triple(triple).into_owned()),
+            effective_lto: lto_mode,
+        };
+    }
+    let bin = if sanitizers_active || lto_mode != LtoMode::Disabled {
+        resolve_wasm_companion_clang_bin(env_lookup, false)
+    } else {
+        PathBuf::from("cc")
+    };
+    ResolvedUnixCrossCc {
+        bin,
+        clang_target: None,
+        effective_lto: lto_mode,
+    }
+}
+
+/// Prepends an optional whitespace-delimited `COBLANG_RUNNER_WRAPPER` command ahead of `(guest_bin, guest_args)`
+/// and extracts any `-L <sysroot>` `QEMU_LD_PREFIX` directory.
+///
+/// # Arguments
+///
+/// * `raw_wrapper` - Optional `COBLANG_RUNNER_WRAPPER` string (e.g. `"qemu-s390x -L /usr/s390x-linux-gnu"`).
+/// * `guest_bin` - Guest executable path.
+/// * `guest_args` - Arguments forwarded to `guest_bin`.
+#[must_use]
+pub fn wrap_command_with_runner_wrapper(
+    raw_wrapper: Option<&str>,
+    guest_bin: &Path,
+    guest_args: &[String],
+) -> (PathBuf, Vec<String>, Option<String>) {
+    let mut parts = raw_wrapper.unwrap_or("").split_whitespace();
+    let Some(first) = parts.next() else {
+        return (guest_bin.to_path_buf(), guest_args.to_vec(), None);
+    };
+    let prefix: Vec<String> = parts.map(String::from).collect();
+    let mut ld_prefix = None;
+    let mut i = 0_usize;
+    while let Some(tok) = prefix.get(i) {
+        if tok == "-L" {
+            if let Some(dir) = prefix.get(i + 1) {
+                ld_prefix = Some(dir.clone());
+            }
+            i += 2;
+        } else {
+            if let Some(rest) = tok.strip_prefix("-L").filter(|s| !s.is_empty()) {
+                ld_prefix = Some(String::from(rest));
+            }
+            i += 1;
+        }
+    }
+    let mut full_args = Vec::with_capacity(prefix.len() + 1 + guest_args.len());
+    full_args.extend(prefix);
+    full_args.push(guest_bin.display().to_string());
+    full_args.extend(guest_args.iter().cloned());
+    (PathBuf::from(first), full_args, ld_prefix)
 }
 
 /// Compiles a companion `.c`, `.s`, `.S`, or `.asm` source file into a native PIC `.o` object file using `cc`.
@@ -3262,12 +3606,10 @@ fn compile_c_companion_object(
     {
         return compile_wasm_c_companion_object(c_path, obj_out, wasm_kind, parsed, env_vars, cwd);
     }
-    ensure_parent_dir(obj_out);
-    let sanitizers = parsed.resolve_sanitizers()?;
-    let lto_mode = parsed.resolve_lto_mode();
-    let use_llvm_clang = !sanitizers.is_empty()
-        || lto_mode != LtoMode::Disabled
-        || parsed.target_triple_override().is_some();
+    ensure_parent_dir(obj_out)?;
+    let sanitizers = parsed
+        .resolve_sanitizers()
+        .unwrap_or(coblang_common::SanitizerSet::NONE);
     let env_lookup = |k: &str| {
         env_vars
             .iter()
@@ -3275,19 +3617,21 @@ fn compile_c_companion_object(
             .map(|(_, ev)| ev.clone())
             .or_else(|| std::env::var(k).ok())
     };
-    let cc_bin = if use_llvm_clang {
-        resolve_wasm_companion_clang_bin(&env_lookup, false)
-    } else {
-        PathBuf::from("cc")
-    };
-    let mut cmd = std::process::Command::new(&cc_bin);
-    if let Some(triple) = parsed.target_triple_override() {
+    let resolved_cc = resolve_unix_cross_cc(
+        parsed.target_triple_override(),
+        !sanitizers.is_empty(),
+        parsed.resolve_lto_mode(),
+        &env_lookup,
+    );
+    let mut cmd = std::process::Command::new(&resolved_cc.bin);
+    coblang_codegen::ensure_valid_child_temp_env_with(&mut cmd, cwd, &env_lookup);
+    if let Some(triple) = &resolved_cc.clang_target {
         cmd.arg(format!("--target={triple}"));
     }
     if let Some(sysroot) = parsed.sysroot_override() {
         cmd.arg(format!("--sysroot={sysroot}"));
     }
-    match lto_mode {
+    match resolved_cc.effective_lto {
         LtoMode::Disabled => {}
         LtoMode::Thin => {
             cmd.arg("-flto=thin");
@@ -3386,7 +3730,7 @@ fn compile_c_companion_object(
     {
         return compile_wasm_c_companion_object(c_path, obj_out, wasm_kind, parsed, env_vars, cwd);
     }
-    ensure_parent_dir(obj_out);
+    ensure_parent_dir(obj_out)?;
     let triple = parsed
         .target_triple_override()
         .map_or_else(host_default_target_triple, String::from);
@@ -3404,9 +3748,16 @@ fn compile_c_companion_object(
         &HostMsvcFsProbe::default(),
     )?;
     let args = build_msvc_cl_companion_args(c_path, obj_out, parsed, cwd, &msvc.include_dirs);
-    let output = std::process::Command::new(&msvc.c_compiler_path)
-        .args(&args)
-        .output()?;
+    let mut cmd = std::process::Command::new(&msvc.c_compiler_path);
+    cmd.args(&args);
+    coblang_codegen::ensure_valid_child_temp_env_with(&mut cmd, cwd, &|k| {
+        env_vars
+            .iter()
+            .rfind(|(ek, _)| ek.eq_ignore_ascii_case(k))
+            .map(|(_, ev)| ev.clone())
+            .or_else(|| std::env::var(k).ok())
+    });
+    let output = cmd.output()?;
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
             linker_bin: msvc.c_compiler_path.display().to_string(),
@@ -3687,14 +4038,16 @@ const SIGTERM_SHIM_C_PREFIX: &str = include_str!("sigterm_shim_prefix.c");
 /// C implementation of async-signal-safe `SIGTERM` handler and `coblang_rt_m13_debug_prepare` frame tracker.
 const SIGTERM_SHIM_C_CORE: &str = include_str!("sigterm_shim_core.c");
 
-/// Resolves the default [`coblang_common::SourceFormat`] for `parsed`, defaulting `cobc` to `Fixed`.
+/// Resolves the default [`coblang_common::SourceFormat`] for `parsed`, defaulting `cobc` and pre-2002 standards to `Fixed`.
 ///
 /// # Arguments
 ///
 /// * `parsed` - Parsed driver CLI options.
 #[must_use]
 const fn effective_initial_format(parsed: &ParsedDriverInvocation) -> coblang_common::SourceFormat {
-    if matches!(parsed.flavor, DriverFlavor::Cobc)
+    if (matches!(parsed.flavor, DriverFlavor::Cobc)
+        || (matches!(parsed.flavor, DriverFlavor::Coblang)
+            && parsed.dialect.is_cobol85_or_earlier()))
         && matches!(parsed.format, coblang_common::SourceFormat::Auto)
     {
         coblang_common::SourceFormat::Fixed
@@ -3841,7 +4194,7 @@ fn stage_runtime_ctor_shim_if_needed(
         need_sigterm,
         continue_after_lines,
         custom_callfh,
-        implicit_init,
+        ImplicitInitRegistration::from_bool(implicit_init),
     );
 
     let pid = std::process::id();
@@ -3850,11 +4203,36 @@ fn stage_runtime_ctor_shim_if_needed(
     let tmp_o = cwd.join(format!("__coblang_ctor_{pid}_{seq}.o"));
     std::fs::write(&tmp_c, c_code.as_bytes())?;
     let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, env_vars, cwd);
-    let _ = std::fs::remove_file(&tmp_c);
+    let _ignored = std::fs::remove_file(&tmp_c);
     compile_res?;
     link_objects.push(tmp_o.clone());
     scratch_objects.push(tmp_o);
     Ok(())
+}
+
+/// Whether `-fimplicit-init` registration should be emitted into the portable constructor C shim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplicitInitRegistration {
+    /// Omit `coblang_rt_set_implicit_init(1)`.
+    Disabled,
+    /// Emit `coblang_rt_set_implicit_init(1)` in `__coblang_ctor_shim`.
+    Enabled,
+}
+
+impl ImplicitInitRegistration {
+    /// Classifies `-fimplicit-init` boolean flag into [`ImplicitInitRegistration`].
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - `true` when `-fimplicit-init` is active.
+    #[must_use]
+    pub const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
 }
 
 /// Renders portable C17 source registering `__coblang_ctor_shim` via `.CRT$XCU` on MSVC and `__attribute__((constructor))` on GCC/Clang.
@@ -3864,20 +4242,21 @@ fn stage_runtime_ctor_shim_if_needed(
 /// * `need_sigterm` - Whether to include the `SIGTERM` / `SetConsoleCtrlHandler` stacktrace shim.
 /// * `continue_after_lines` - `(file_basename, line)` pairs for `CONTINUE AFTER` statements.
 /// * `custom_callfh` - Optional validated `-fcallfh=<sym>` identifier.
-/// * `implicit_init` - Whether `-fimplicit-init` is active.
+/// * `implicit_init` - Whether `-fimplicit-init` constructor registration is active.
 #[must_use]
 pub fn format_portable_ctor_shim_c_source(
     need_sigterm: bool,
     continue_after_lines: &[(String, u32)],
     custom_callfh: Option<&str>,
-    implicit_init: bool,
+    implicit_init: ImplicitInitRegistration,
 ) -> String {
+    let is_implicit_init = implicit_init == ImplicitInitRegistration::Enabled;
     let mut c_code = String::new();
     if need_sigterm {
         c_code.push_str(SIGTERM_SHIM_C_PREFIX);
         for (file, line) in continue_after_lines {
             let esc = file.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(c_code, "    {{\"{esc}\", {line}}},");
+            let _ignored = writeln!(c_code, "    {{\"{esc}\", {line}}},");
         }
         c_code.push_str(SIGTERM_SHIM_C_CORE);
     }
@@ -3886,7 +4265,7 @@ pub fn format_portable_ctor_shim_c_source(
         c_code.push_str(fh);
         c_code.push_str("(unsigned char *, void *);\nextern void coblang_rt_register_callfh(int (*)(unsigned char *, void *));\n");
     }
-    if implicit_init {
+    if is_implicit_init {
         c_code.push_str("extern void coblang_rt_set_implicit_init(int);\n");
     }
     c_code.push_str("#ifdef _MSC_VER\nstatic void __cdecl __coblang_ctor_shim(void);\n#pragma section(\".CRT$XCU\", read)\n#ifdef _M_IX86\n__pragma(comment(linker, \"/include:___coblang_ctor_ptr\"))\n#else\n__pragma(comment(linker, \"/include:__coblang_ctor_ptr\"))\n#endif\n__declspec(allocate(\".CRT$XCU\")) void (__cdecl *__coblang_ctor_ptr)(void) = __coblang_ctor_shim;\nstatic void __cdecl __coblang_ctor_shim(void) {\n#else\n__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n#endif\n");
@@ -3898,7 +4277,7 @@ pub fn format_portable_ctor_shim_c_source(
         c_code.push_str(fh);
         c_code.push_str(");\n");
     }
-    if implicit_init {
+    if is_implicit_init {
         c_code.push_str("    coblang_rt_set_implicit_init(1);\n");
     }
     c_code.push_str("}\n");
@@ -3929,7 +4308,7 @@ fn resolve_stage_output_path(
         && out_s.ends_with(['/', BS])
     {
         let dir = cwd.join(out_s.trim_end_matches(['/', BS]));
-        let _ = std::fs::create_dir_all(&dir);
+        let _ignored = std::fs::create_dir_all(&dir);
     }
     resolve_output_path(cwd, stem_path, explicit_out, default_ext)
 }
@@ -3959,14 +4338,14 @@ fn write_textual_ir_output(
     let cleaned = output_arg.map(clean_test_output_arg);
     match cleaned.as_deref() {
         Some("-") => {
-            let _ = stdout.write_all(text.as_bytes());
+            stdout.write_all(text.as_bytes())?;
         }
         None if default_ext == "mlir" => {
-            let _ = stdout.write_all(text.as_bytes());
+            stdout.write_all(text.as_bytes())?;
         }
         other => {
             let out_path = resolve_stage_output_path(cwd, primary_input, other, default_ext);
-            ensure_parent_dir(&out_path);
+            ensure_parent_dir(&out_path)?;
             std::fs::write(out_path, text.as_bytes())?;
         }
     }
@@ -3987,144 +4366,208 @@ struct FrontendUnitBundle {
     continue_after_lines: Vec<(String, u32)>,
 }
 
+/// Shared driver, preprocessor, and ambient environment context for lowering a COBOL unit to HIR.
+#[derive(Clone, Copy)]
+struct FrontendLoweringEnv<'a> {
+    /// Parsed driver CLI options.
+    parsed: &'a ParsedDriverInvocation,
+    /// Preprocessor configuration.
+    pp_cfg: &'a PreprocessConfig<'a>,
+    /// Resolved driver configs.
+    configs: &'a ResolvedDriverConfigs,
+    /// Ambient `(KEY, VALUE)` environment variables for `>>DEFINE ... AS PARAMETER`.
+    env_vars: &'a [(String, String)],
+    /// Working directory.
+    cwd: &'a Path,
+    /// Optional `stdin` bytes.
+    stdin_buf: Option<&'a [u8]>,
+}
+
 /// Runs preprocessor, `--include` validation, parser, listing emission, and semantic HIR lowering.
 ///
 /// # Arguments
 ///
-/// * `parsed` - Parsed driver CLI options.
-/// * `input` - Source file path relative to `cwd` (or `"-"`).
+/// * `env` - Shared [`FrontendLoweringEnv`] driver, preprocessor, and ambient environment context.
+/// * `input` - Source file path relative to `env.cwd` (or `"-"`).
 /// * `is_primary_main` - Whether this unit is the primary executable entry point (`-x` first COBOL input).
-/// * `pp_cfg` - Preprocessor configuration.
-/// * `configs` - Resolved driver configs.
-/// * `env_vars` - Ambient `(KEY, VALUE)` environment variables for `>>DEFINE ... AS PARAMETER`.
-/// * `cwd` - Working directory.
-/// * `stdin_buf` - Optional `stdin` bytes.
 /// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Diagnostic output writer.
 ///
 /// # Errors
 ///
 /// Propagates source loading, preprocessing, parsing, HIR lowering, listing, or sidecar write errors.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Coordinates preprocessing, parsing, main-entry validation, HIR lowering, and listing emission."
-)]
 fn frontend_source_to_hir(
-    parsed: &ParsedDriverInvocation,
+    env: &FrontendLoweringEnv<'_>,
     input: &str,
     is_primary_main: bool,
-    pp_cfg: &PreprocessConfig<'_>,
-    configs: &ResolvedDriverConfigs,
-    env_vars: &[(String, String)],
-    cwd: &Path,
-    stdin_buf: Option<&[u8]>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Option<FrontendUnitBundle>> {
+    let FrontendLoweringEnv {
+        parsed,
+        pp_cfg,
+        configs,
+        env_vars,
+        cwd,
+        stdin_buf,
+    } = *env;
     let mut source_map = SourceMap::with_limits(
         MAX_DRIVER_FILES,
         MAX_DRIVER_SOURCE_BYTES,
         MAX_DRIVER_EXPANSIONS,
     );
-    let mut interner = SymbolInterner::with_limit(MAX_DRIVER_SYMBOLS);
+    let interner = SymbolInterner::with_limit(MAX_DRIVER_SYMBOLS);
     let mut sink = DiagnosticSink::new(configs.warning_policy.clone(), 100);
 
     let (disp_name, caller_dir, src_text) =
         load_cobol_unit_source(input, cwd, stdin_buf, configs.dialect_cfg.input_codepage)?;
-    let unit_res = preprocess_source_file_with_env(
-        &disp_name,
-        &caller_dir,
-        &src_text,
+    preprocess_source_file_with_env(
+        PreprocessSourceInput::new(&disp_name, &caller_dir, &src_text),
         pp_cfg,
         env_vars,
         PreprocessLimits::default(),
         &mut source_map,
         &mut sink,
-    );
-    let mut unit = unit_res?;
-    maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
-    emit_cobc_missing_newline_if_needed(parsed, &src_text, unit.root_file_id, &mut sink);
-    for msg in &unit.cdf_env.display_messages {
-        let _ = writeln!(stdout, "{msg}");
-    }
-    let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
-    let continue_after_lines = collect_continue_after_lines(&disp_name, &src_text);
-    let line_count = u32::try_from(src_text.lines().count()).unwrap_or(0);
-    let empty_eof = if unit.tokens.is_empty() {
-        let only_lexical_errors = sink
-            .diagnostics()
-            .iter()
-            .filter(|d| d.severity == coblang_common::DiagnosticSeverity::Error)
-            .all(|d| d.code == DiagnosticCode::E0002Lexical);
-        if !sink.has_errors() || only_lexical_errors {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0003Syntax,
-                None,
-                String::from("PROGRAM-ID header missing"),
-            ));
+    )
+    .and_then(|mut unit| {
+        maybe_lower_unit_exec_blocks(&mut unit, configs, &mut source_map)?;
+        emit_cobc_missing_newline_if_needed(parsed, &src_text, unit.root_file_id, &mut sink);
+        for msg in &unit.cdf_env.display_messages {
+            let _ignored = writeln!(stdout, "{msg}");
         }
-        Some((disp_name.as_str(), line_count.saturating_add(1)))
-    } else {
-        None
-    };
+        let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
+        let continue_after_lines = collect_continue_after_lines(&disp_name, &src_text);
+        let line_count = u32::try_from(src_text.lines().count()).unwrap_or(0);
+        let empty_eof = if unit.tokens.is_empty() {
+            let only_lexical_errors = sink
+                .diagnostics()
+                .iter()
+                .filter(|d| d.severity == coblang_common::DiagnosticSeverity::Error)
+                .all(|d| d.code == DiagnosticCode::E0002Lexical);
+            if !sink.has_errors() || only_lexical_errors {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    None,
+                    String::from("PROGRAM-ID header missing"),
+                ));
+            }
+            Some((disp_name.as_str(), line_count.saturating_add(1)))
+        } else {
+            None
+        };
 
-    let cli_lbl = effective_cli_label(parsed, flavor_label(parsed.flavor));
-    if !validate_c_include_headers(parsed, &unit.tokens, cwd, cli_lbl, stderr) {
-        return Ok(None);
-    }
+        let cli_lbl = effective_cli_label(parsed, flavor_label(parsed.flavor));
+        if !validate_c_include_headers(parsed, &unit.tokens, cwd, cli_lbl, stderr) {
+            return Ok(None);
+        }
 
-    let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
-    if is_primary_main
-        && let Some(coblang_syntax::ast::CompilationUnit::Program(prog)) = group.units.first()
-        && let Some(ret_sp) = prog.procedure.header.returning_omitted
-    {
-        coblang_sema::symbols::validate_main_program_returning_omitted(
-            coblang_sema::symbols::ProgramEntryRole::ExecutableMain,
-            coblang_sema::symbols::ReturningHeaderClause::Omitted,
-            ret_sp,
-            &mut sink,
-        );
-    }
-    let hir_res = if is_primary_main {
-        let mut main_dialect = configs.dialect_cfg.clone();
-        main_dialect.feature_rules.insert(
-            String::from("__executable_main"),
-            coblang_diag::FeatureDisposition::Ok,
-        );
-        lower_compilation_group(&group, &main_dialect, &mut interner, &mut sink)
-    } else {
-        lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink)
-    };
+        lower_parsed_frontend_unit(
+            parsed,
+            configs,
+            is_primary_main,
+            (&disp_name, empty_eof, &unit),
+            (source_map, interner, sink),
+            (copybooks, continue_after_lines),
+            (cwd, stderr),
+        )
+    })
+}
 
-    if let Some(req) = &configs.listing_req {
-        let rendered_lst = render_compiler_listing_with_sources(
-            &disp_name,
-            &unit.root_lines,
-            &unit.tokens,
-            Some(&source_map),
-            configs.dialect_cfg.tab_width,
-            &sink,
-            req.options,
-        );
-        std::fs::write(cwd.join(&req.path), rendered_lst)?;
-    }
+/// Parses and lowers a preprocessed unit to [`FrontendUnitBundle`], emitting listings and `-save-temps` sidecars.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `configs` - Resolved driver configs.
+/// * `is_primary_main` - Whether this unit is the primary executable entry point.
+/// * `unit_ctx` - `(disp_name, empty_eof, unit)` preprocessed unit metadata.
+/// * `frontend_maps` - `(source_map, interner, sink)` owned frontend tables.
+/// * `extra_meta` - `(copybooks, continue_after_lines)` collected preprocessor metadata.
+/// * `cwd_err` - `(cwd, stderr)` working directory and diagnostic stream.
+///
+/// # Errors
+///
+/// Propagates listing write, `-save-temps` sidecar write, or interner capacity errors.
+fn lower_parsed_frontend_unit(
+    parsed: &ParsedDriverInvocation,
+    configs: &ResolvedDriverConfigs,
+    is_primary_main: bool,
+    unit_ctx: (&str, Option<(&str, u32)>, &coblang_pp::PreprocessedUnit),
+    frontend_maps: (SourceMap, SymbolInterner, DiagnosticSink),
+    extra_meta: (Vec<String>, Vec<(String, u32)>),
+    cwd_err: (&Path, &mut dyn Write),
+) -> Result<Option<FrontendUnitBundle>> {
+    let (disp_name, empty_eof, unit) = unit_ctx;
+    let (source_map, mut interner, mut sink) = frontend_maps;
+    let (copybooks, continue_after_lines) = extra_meta;
+    let (cwd, stderr) = cwd_err;
+    parse_preprocessed_unit(unit, &configs.dialect_cfg, &mut interner, &mut sink).and_then(
+        |group| {
+            if is_primary_main
+                && let Some(coblang_syntax::ast::CompilationUnit::Program(prog)) =
+                    group.units.first()
+                && let Some(ret_sp) = prog.procedure.header.returning_omitted
+            {
+                coblang_sema::symbols::validate_main_program_returning_omitted(
+                    coblang_sema::symbols::ProgramEntryRole::ExecutableMain,
+                    coblang_sema::symbols::ReturningHeaderClause::Omitted,
+                    ret_sp,
+                    &mut sink,
+                );
+            }
+            let hir_res = if is_primary_main {
+                let mut main_dialect = configs.dialect_cfg.clone();
+                main_dialect
+                    .driver_flags
+                    .set(coblang_diag::DriverDialectFlag::ExecutableMain, true);
+                lower_compilation_group(&group, &main_dialect, &mut interner, &mut sink)
+            } else {
+                lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink)
+            };
 
-    let diag_text = render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, empty_eof)?;
-    if !diag_text.is_empty() {
-        let _ = stderr.write_all(diag_text.as_bytes());
-    }
-    if sink.has_errors() {
-        return Ok(None);
-    }
-    let c_labels = format_gen_c_labels_comment(parsed, &group, &interner);
-    emit_save_temps_sidecars(parsed, cwd, &disp_name, &unit.tokens, &c_labels, true)?;
-    Ok(Some(FrontendUnitBundle {
-        source_map,
-        interner,
-        resolved_hir: hir_res?,
-        copybooks,
-        continue_after_lines,
-    }))
+            if let Some(req) = &configs.listing_req {
+                let rendered_lst = render_compiler_listing_with_sources(
+                    disp_name,
+                    &unit.root_lines,
+                    &unit.tokens,
+                    Some(&source_map),
+                    configs.dialect_cfg.tab_width,
+                    &sink,
+                    req.options,
+                );
+                std::fs::write(cwd.join(&req.path), rendered_lst)?;
+            }
+
+            render_diagnostics_with_caret(parsed, &source_map, &sink, cwd, empty_eof).and_then(
+                |diag_text| {
+                    if !diag_text.is_empty() {
+                        let _ignored = stderr.write_all(diag_text.as_bytes());
+                    }
+                    if sink.has_errors() {
+                        return Ok(None);
+                    }
+                    let c_labels = format_gen_c_labels_comment(parsed, &group, &interner);
+                    emit_save_temps_sidecars(
+                        parsed,
+                        cwd,
+                        disp_name,
+                        &unit.tokens,
+                        &c_labels,
+                        true,
+                    )?;
+                    hir_res.map(|resolved_hir| {
+                        Some(FrontendUnitBundle {
+                            source_map,
+                            interner,
+                            resolved_hir,
+                            copybooks,
+                            continue_after_lines,
+                        })
+                    })
+                },
+            )
+        },
+    )
 }
 
 /// Disambiguates duplicate `PROGRAM-ID` entry symbols across multi-file compilations (`syn_misc/0163`).
@@ -4145,17 +4588,19 @@ fn disambiguate_multi_unit_entries(
     seen_entries: &mut BTreeSet<String>,
     unit_idx: usize,
 ) -> Result<()> {
-    for prog in &mut resolved_hir.0.programs {
+    resolved_hir.0.programs.iter_mut().try_for_each(|prog| {
         let upper = interner
             .resolve_canonical(prog.name)
             .unwrap_or("PROG")
             .to_ascii_uppercase();
-        if !seen_entries.insert(upper.clone()) {
-            let renamed = interner.intern(&format!("{upper}__UNIT{unit_idx}"))?;
-            prog.name = renamed;
+        if seen_entries.insert(upper.clone()) {
+            Ok(())
+        } else {
+            interner
+                .intern(&format!("{upper}__UNIT{unit_idx}"))
+                .map(|renamed| prog.name = renamed)
         }
-    }
-    Ok(())
+    })
 }
 
 /// Staged object files, temporary scratch `.o` paths, and exported WASM C-ABI symbols accumulated across [`run_codegen_mode`].
@@ -4167,6 +4612,112 @@ struct LinkStagingState {
     scratch_objects: Vec<PathBuf>,
     /// Defined user-facing C-ABI function symbols collected from translated LLVM modules for WASM reactor `--export`.
     wasm_c_exports: Vec<String>,
+    /// Whether targeting `wasm{32,64}-unknown-unknown` (without `--emit-js-glue`) with `crt1-command.o` staged.
+    has_freestanding_crt1_cmd: bool,
+}
+
+/// Probes whether `parsed` targets freestanding `wasm{32,64}-unknown-unknown` (without `--emit-js-glue`)
+/// and has `crt1-command.o` available in the discovered WebAssembly sysroot.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Working directory.
+#[must_use]
+fn probe_freestanding_crt1_command(
+    parsed: &ParsedDriverInvocation,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+) -> bool {
+    if parsed.emit_js_glue_request().is_some() {
+        return false;
+    }
+    let Some(wk) = parsed
+        .target_triple_override()
+        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+    else {
+        return false;
+    };
+    if !matches!(
+        wk,
+        WasmTargetTripleKind::Wasm32UnknownUnknown | WasmTargetTripleKind::Wasm64UnknownUnknown
+    ) {
+        return false;
+    }
+    let env_lookup = |key: &str| {
+        env_vars
+            .iter()
+            .rfind(|(ek, _)| ek == key)
+            .map(|(_, ev)| ev.clone())
+            .or_else(|| std::env::var(key).ok())
+    };
+    let explicit_sysroot = parsed.wasm_sysroot_override().map(|p| cwd.join(p));
+    let exe_path = std::env::current_exe().ok();
+    discover_wasm_sysroot(
+        wk,
+        parsed.resolve_lto_mode(),
+        explicit_sysroot.as_deref(),
+        exe_path.as_deref(),
+        &env_lookup,
+        &HostWasmFsProbe,
+    )
+    .is_ok_and(|sys| sys.crt1_command_obj.is_some())
+}
+
+/// Selects the effective [`WasmExecutionModel`] for `target_kind`, promoting freestanding `-x` / `--job`
+/// builds to [`WasmExecutionModel::WasiCommand`] when `crt1-command.o` is staged and `--emit-js-glue` is absent.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `target_kind` - Target [`WasmTargetTripleKind`].
+/// * `sysroot` - Discovered [`coblang_codegen::DiscoveredWasmSysroot`].
+#[must_use]
+fn resolve_effective_wasm_exec_model(
+    parsed: &ParsedDriverInvocation,
+    target_kind: WasmTargetTripleKind,
+    sysroot: &coblang_codegen::DiscoveredWasmSysroot,
+) -> WasmExecutionModel {
+    let has_freestanding_crt1_cmd = matches!(
+        target_kind,
+        WasmTargetTripleKind::Wasm32UnknownUnknown | WasmTargetTripleKind::Wasm64UnknownUnknown
+    ) && parsed.emit_js_glue_request().is_none()
+        && sysroot.crt1_command_obj.is_some();
+    let force_main = is_force_main_requested(parsed, has_freestanding_crt1_cmd);
+    let is_module = parsed.mode == CompilationMode::CompileModule && !force_main;
+    if has_freestanding_crt1_cmd && !is_module {
+        WasmExecutionModel::WasiCommand
+    } else {
+        WasmExecutionModel::default_for_target(target_kind, is_module)
+    }
+}
+
+/// Returns `true` when `-main` was explicitly passed or `--job` (`-j`) is executing on a command-capable WASM target.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `has_freestanding_crt1_cmd` - Whether freestanding `crt1-command.o` is staged.
+#[must_use]
+fn is_force_main_requested(
+    parsed: &ParsedDriverInvocation,
+    has_freestanding_crt1_cmd: bool,
+) -> bool {
+    parsed.extra_flags.iter().any(|f| f == "-main")
+        || (parsed.job_run.is_some()
+            && parsed
+                .target_triple_override()
+                .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+                .is_some_and(|wk| {
+                    has_freestanding_crt1_cmd
+                        || matches!(
+                            wk,
+                            WasmTargetTripleKind::Wasm32Wasip1
+                                | WasmTargetTripleKind::Wasm32Wasip1Threads
+                                | WasmTargetTripleKind::Wasm32Wasip2
+                        )
+                }))
 }
 
 /// Executes MLIR 20 -> LLVM 20 compilation and optional native linking (`-emit-llvm`, `-S`, `-c`, `-m`, `-x`).
@@ -4202,13 +4753,16 @@ fn run_codegen_mode(
         copybook_resolver: &resolver,
     };
 
-    let mut staging = LinkStagingState::default();
+    let mut staging = LinkStagingState {
+        has_freestanding_crt1_cmd: probe_freestanding_crt1_command(parsed, env_vars, cwd),
+        ..LinkStagingState::default()
+    };
     let mut continue_after_lines: Vec<(String, u32)> = Vec::new();
     let mut seen_entries: BTreeSet<String> = BTreeSet::new();
     let mut md_rules = String::new();
     let mut cobol_idx: usize = 0;
     let mut had_frontend_error = false;
-    let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
+    let force_main = is_force_main_requested(parsed, staging.has_freestanding_crt1_cmd);
     let has_c_main = !force_main && any_c_companion_defines_main(&parsed.inputs, cwd);
 
     for (input_idx, input) in parsed.inputs.iter().enumerate() {
@@ -4235,18 +4789,16 @@ fn run_codegen_mode(
         }
         let is_primary_main =
             cobol_idx == 0 && !has_c_main && parsed.mode == CompilationMode::BuildExecutable;
-        let Some(bundle) = frontend_source_to_hir(
+        let frontend_env = FrontendLoweringEnv {
             parsed,
-            input,
-            is_primary_main,
-            &pp_cfg,
+            pp_cfg: &pp_cfg,
             configs,
             env_vars,
             cwd,
             stdin_buf,
-            stdout,
-            stderr,
-        )?
+        };
+        let Some(bundle) =
+            frontend_source_to_hir(&frontend_env, input, is_primary_main, stdout, stderr)?
         else {
             had_frontend_error = true;
             cobol_idx = cobol_idx.saturating_add(1);
@@ -4276,7 +4828,7 @@ fn run_codegen_mode(
 
     if had_frontend_error {
         for tmp_o in &staging.scratch_objects {
-            let _ = std::fs::remove_file(tmp_o);
+            let _ignored = std::fs::remove_file(tmp_o);
         }
         return Ok(EXIT_INPUT_ERROR);
     }
@@ -4330,6 +4882,51 @@ fn emit_codegen_dependency_rules_if_needed(
     Ok(())
 }
 
+/// Selects [`MainEntryMode::EmitMain`] vs [`MainEntryMode::OmitMain`] for a lowered COBOL unit.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+/// * `has_freestanding_crt1_cmd` - Whether freestanding `crt1-command.o` is staged.
+/// * `cobol_idx` - 0-based COBOL unit index.
+#[must_use]
+fn select_unit_main_entry_mode(
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    has_freestanding_crt1_cmd: bool,
+    cobol_idx: usize,
+) -> MainEntryMode {
+    let force_main = is_force_main_requested(parsed, has_freestanding_crt1_cmd);
+    let has_c_main = !force_main && any_c_companion_defines_main(&parsed.inputs, cwd);
+    let is_module = parsed.mode == CompilationMode::CompileModule && !force_main;
+    let target_uses_c_main = parsed
+        .target_triple_override()
+        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+        .is_none_or(|wk| {
+            if matches!(
+                wk,
+                WasmTargetTripleKind::Wasm32UnknownUnknown
+                    | WasmTargetTripleKind::Wasm64UnknownUnknown
+            ) && has_freestanding_crt1_cmd
+            {
+                !is_module
+            } else {
+                WasmExecutionModel::default_for_target(wk, is_module).requires_command_main()
+            }
+        });
+    if ((parsed.mode == CompilationMode::BuildExecutable || parsed.executable_requested)
+        && target_uses_c_main
+        && !has_c_main
+        && cobol_idx == 0)
+        || (force_main && cobol_idx == 0)
+    {
+        MainEntryMode::EmitMain
+    } else {
+        MainEntryMode::OmitMain
+    }
+}
+
 /// Lowers one validated [`FrontendUnitBundle`] through MLIR/LLVM and returns `Ok(true)` if an
 /// `--emit-mlir*` textual IR dump short-circuited the compilation.
 ///
@@ -4358,104 +4955,85 @@ fn lower_and_stage_unit(
     let (stdout, staging) = stage_io;
     let emit_cobol_mlir = parsed.extra_flags.iter().any(|f| f == "--emit-mlir");
     let emit_llvm_mlir = parsed.extra_flags.iter().any(|f| f == "--emit-mlir-llvm");
-    let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
-    let has_c_main = !force_main && any_c_companion_defines_main(&parsed.inputs, cwd);
 
     let (hir, syms) = (&mut bundle.resolved_hir, &mut bundle.interner);
-    disambiguate_multi_unit_entries(hir, syms, seen_entries, *cobol_idx)?;
-    if *cobol_idx == 0 {
-        let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
-        emit_wasm_interface_sidecars_if_requested(
-            parsed,
+    let disambig_res = disambiguate_multi_unit_entries(hir, syms, seen_entries, *cobol_idx);
+    disambig_res.and_then(|()| {
+        if *cobol_idx == 0 {
+            let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+            emit_wasm_interface_sidecars_if_requested(
+                parsed,
+                &bundle.resolved_hir,
+                &bundle.interner,
+                input,
+                cleaned_out.as_deref(),
+                cwd,
+            )?;
+        }
+
+        let mlir_ctx = CobolMlirContext::new();
+        let decimal_policy = FastDecimalLoweringPolicy::for_opt_level(parsed.optimization);
+        lower_hir_to_cobol_mlir_with_policy(
+            &mlir_ctx,
             &bundle.resolved_hir,
+            &bundle.source_map,
             &bundle.interner,
-            input,
-            cleaned_out.as_deref(),
-            cwd,
-        )?;
-    }
-
-    let mlir_ctx = CobolMlirContext::new();
-    let decimal_policy = FastDecimalLoweringPolicy::for_opt_level(parsed.optimization);
-    let cobol_mlir_res = lower_hir_to_cobol_mlir_with_policy(
-        &mlir_ctx,
-        &bundle.resolved_hir,
-        &bundle.source_map,
-        &bundle.interner,
-        decimal_policy,
-    );
-    let verified_cobol = cobol_mlir_res?;
-
-    if emit_cobol_mlir {
-        let optimized_cobol = run_cobol_opt_passes(&mlir_ctx, verified_cobol, parsed.optimization)?;
-        let out_res = write_textual_ir_output(
-            cwd,
-            input,
-            parsed.output_path.as_deref(),
-            "mlir",
-            &optimized_cobol.to_mlir_text(),
-            stdout,
-        );
-        out_res?;
-        return Ok(true);
-    }
-
-    let target_uses_c_main = parsed
-        .target_triple_override()
-        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
-        .is_none_or(|wk| {
-            WasmExecutionModel::default_for_target(
-                wk,
-                parsed.mode == CompilationMode::CompileModule,
+            decimal_policy,
+        )
+        .and_then(|verified_cobol| {
+            if emit_cobol_mlir {
+                return run_cobol_opt_passes(&mlir_ctx, verified_cobol, parsed.optimization)
+                    .and_then(|optimized_cobol| {
+                        write_textual_ir_output(
+                            cwd,
+                            input,
+                            parsed.output_path.as_deref(),
+                            "mlir",
+                            &optimized_cobol.to_mlir_text(),
+                            stdout,
+                        )
+                        .map(|()| true)
+                    });
+            }
+            let main_mode = select_unit_main_entry_mode(
+                parsed,
+                cwd,
+                staging.has_freestanding_crt1_cmd,
+                *cobol_idx,
+            );
+            *cobol_idx = cobol_idx.saturating_add(1);
+            lower_cobol_to_llvm_mlir_for_target(
+                &mlir_ctx,
+                &verified_cobol,
+                parsed.optimization,
+                main_mode,
+                parsed.target_triple_override(),
             )
-            .requires_command_main()
-        });
-
-    let main_mode = if ((parsed.mode == CompilationMode::BuildExecutable
-        || parsed.executable_requested)
-        && target_uses_c_main
-        && !has_c_main
-        && *cobol_idx == 0)
-        || (force_main && *cobol_idx == 0)
-    {
-        MainEntryMode::EmitMain
-    } else {
-        MainEntryMode::OmitMain
-    };
-    *cobol_idx = cobol_idx.saturating_add(1);
-
-    let lowered_llvm = lower_cobol_to_llvm_mlir_for_target(
-        &mlir_ctx,
-        &verified_cobol,
-        parsed.optimization,
-        main_mode,
-        parsed.target_triple_override(),
-    )?;
-
-    if emit_llvm_mlir {
-        let out_res = write_textual_ir_output(
-            cwd,
-            input,
-            parsed.output_path.as_deref(),
-            "mlir",
-            &lowered_llvm.to_mlir_text(),
-            stdout,
-        );
-        out_res?;
-        return Ok(true);
-    }
-
-    let stage_res = translate_and_stage_llvm_unit(
-        &lowered_llvm,
-        (&bundle.resolved_hir.0, &bundle.source_map, &bundle.interner),
-        parsed,
-        cwd,
-        input,
-        *cobol_idx,
-        (stdout, staging),
-    );
-    stage_res?;
-    Ok(false)
+            .and_then(|lowered_llvm| {
+                if emit_llvm_mlir {
+                    return write_textual_ir_output(
+                        cwd,
+                        input,
+                        parsed.output_path.as_deref(),
+                        "mlir",
+                        &lowered_llvm.to_mlir_text(),
+                        stdout,
+                    )
+                    .map(|()| true);
+                }
+                translate_and_stage_llvm_unit(
+                    &lowered_llvm,
+                    (&bundle.resolved_hir.0, &bundle.source_map, &bundle.interner),
+                    parsed,
+                    cwd,
+                    input,
+                    *cobol_idx,
+                    (stdout, staging),
+                )
+                .map(|()| false)
+            })
+        })
+    })
 }
 
 /// Executes `-j` / `-jd` / `--job=<args>` immediately after compiling an executable or module.
@@ -4501,36 +5079,50 @@ fn run_compiled_job(
     }
 
     if parsed.mode == CompilationMode::BuildExecutable {
-        let mut cmd = std::process::Command::new(artifact_path);
-        cmd.current_dir(cwd).args(&split_args);
-        let rt_dir = resolve_runtime_lib_dir(env_vars)?;
-        let rt_s = rt_dir.to_string_lossy().into_owned();
-        cmd.env("DYLD_LIBRARY_PATH", &rt_s);
-        cmd.env("LD_LIBRARY_PATH", &rt_s);
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
-        #[cfg(windows)]
-        {
-            let cur_path = env_vars
-                .iter()
-                .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-                .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var("PATH").ok());
-            cmd.env(
-                "PATH",
-                prepend_dir_to_search_path(&rt_dir, cur_path.as_deref(), ';'),
-            );
-        }
-        let out = cmd.output()?;
-        let _ = stdout.write_all(&out.stdout);
-        let _ = stderr.write_all(&out.stderr);
-        let code = out
-            .status
-            .code()
-            .and_then(|c| u8::try_from(c & 0xFF).ok())
-            .unwrap_or(1);
-        return Ok(code);
+        return resolve_runtime_lib_dir(env_vars).and_then(|rt_dir| {
+            let env_lookup = |k: &str| {
+                env_vars
+                    .iter()
+                    .rfind(|(ek, _)| ek == k)
+                    .map(|(_, ev)| ev.clone())
+                    .or_else(|| std::env::var(k).ok())
+            };
+            let raw_wrap = env_lookup("COBLANG_RUNNER_WRAPPER");
+            let (prog, full_args, ld_pfx) =
+                wrap_command_with_runner_wrapper(raw_wrap.as_deref(), artifact_path, &split_args);
+            let mut cmd = std::process::Command::new(&prog);
+            cmd.current_dir(cwd).args(&full_args);
+            let rt_s = rt_dir.to_string_lossy().into_owned();
+            cmd.env("DYLD_LIBRARY_PATH", &rt_s);
+            cmd.env("LD_LIBRARY_PATH", &rt_s);
+            if let Some(pfx) = ld_pfx {
+                cmd.env("QEMU_LD_PREFIX", pfx);
+            }
+            for (k, v) in env_vars {
+                cmd.env(k, v);
+            }
+            #[cfg(windows)]
+            {
+                let cur_path = env_vars
+                    .iter()
+                    .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var("PATH").ok());
+                cmd.env(
+                    "PATH",
+                    prepend_dir_to_search_path(&rt_dir, cur_path.as_deref(), ';'),
+                );
+            }
+            let out = cmd.output()?;
+            let _ignored = stdout.write_all(&out.stdout);
+            let _ignored = stderr.write_all(&out.stderr);
+            let code = out
+                .status
+                .code()
+                .and_then(|c| u8::try_from(c & 0xFF).ok())
+                .unwrap_or(1);
+            Ok(code)
+        });
     }
 
     let mod_dir = artifact_path
@@ -4576,44 +5168,50 @@ fn translate_and_stage_llvm_unit(
 ) -> Result<()> {
     let (stdout, staging) = outputs;
     let (hir_mod, source_map, interner) = hir_meta;
-    let llvm_mod = translate_to_llvm_module(lowered_llvm)?;
-    staging
-        .wasm_c_exports
-        .extend(collect_llvm_module_wasm_exports(&llvm_mod));
     let triple = parsed
         .target_triple_override()
         .map_or_else(host_default_target_triple, String::from);
     let obj_fmt = TargetObjectFormat::from_target_triple(&triple);
     let dbg_fmt = parsed.resolve_debug_info_format(obj_fmt);
-    if dbg_fmt != DebugInfoFormat::None {
-        let src_path = cwd.join(input);
-        let cu_spec = build_dwarf_compile_unit_spec(
-            hir_mod,
-            source_map,
-            interner,
-            &src_path,
-            parsed.optimization,
-        );
-        emit_debug_info_for_format(
-            &llvm_mod,
-            &cu_spec,
-            &DebugInfoEmissionConfig {
-                format: dbg_fmt,
-                target_triple: triple.clone(),
-            },
-        )?;
-    }
-    emit_or_stage_llvm_artifact(
-        parsed,
-        cwd,
-        input,
-        cobol_idx,
-        &llvm_mod,
-        &triple,
-        stdout,
-        &mut staging.link_objects,
-        &mut staging.scratch_objects,
-    )
+    translate_to_llvm_module(lowered_llvm).and_then(|llvm_mod| {
+        staging
+            .wasm_c_exports
+            .extend(collect_llvm_module_wasm_exports(&llvm_mod));
+        let dbg_res = if dbg_fmt == DebugInfoFormat::None {
+            Ok(())
+        } else {
+            let src_path = cwd.join(input);
+            let cu_spec = build_dwarf_compile_unit_spec(
+                hir_mod,
+                source_map,
+                interner,
+                &src_path,
+                parsed.optimization,
+            );
+            emit_debug_info_for_format(
+                &llvm_mod,
+                &cu_spec,
+                &DebugInfoEmissionConfig {
+                    format: dbg_fmt,
+                    target_triple: triple.clone(),
+                },
+            )
+        };
+        dbg_res.and_then(|()| {
+            emit_or_stage_llvm_artifact(
+                parsed,
+                &LlvmArtifactUnitCtx {
+                    cwd,
+                    input,
+                    cobol_idx,
+                    triple: &triple,
+                },
+                &llvm_mod,
+                stdout,
+                staging,
+            )
+        })
+    })
 }
 
 /// Prepends `dir` ahead of `existing` using `sep` (`';'` on Windows, `':'` on Unix).
@@ -4625,10 +5223,10 @@ fn translate_and_stage_llvm_unit(
 /// * `sep` - Platform path-list delimiter (`';'` or `':'`).
 #[must_use]
 pub fn prepend_dir_to_search_path(dir: &Path, existing: Option<&str>, sep: char) -> String {
-    match existing.filter(|s| !s.is_empty()) {
-        Some(rest) => format!("{}{sep}{rest}", dir.display()),
-        None => dir.display().to_string(),
-    }
+    existing.filter(|s| !s.is_empty()).map_or_else(
+        || dir.display().to_string(),
+        |rest| format!("{}{sep}{rest}", dir.display()),
+    )
 }
 
 /// Resolves [`RuntimeLinkStrategy`] from `parsed` (`CrossLangThinLto` under `-flto=thin`, `StaticRuntime` under `-static`, else `DynamicRuntime`).
@@ -4672,24 +5270,25 @@ fn finalize_link_if_needed(
         CompilationMode::CompileModule | CompilationMode::BuildExecutable
     ) {
         let save_temps = extract_save_temps_dir(parsed, cwd).is_some();
-        let link_res = if let Some(wasm_kind) = parsed
+        let link_res = parsed
             .target_triple_override()
             .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
-        {
-            link_wasm_objects(
-                parsed,
-                wasm_kind,
-                env_vars,
-                cwd,
-                &staging.link_objects,
-                &staging.wasm_c_exports,
-            )
-        } else {
-            link_compiled_objects(parsed, env_vars, cwd, &staging.link_objects)
-        };
+            .map_or_else(
+                || link_compiled_objects(parsed, env_vars, cwd, &staging.link_objects),
+                |wasm_kind| {
+                    link_wasm_objects(
+                        parsed,
+                        wasm_kind,
+                        env_vars,
+                        cwd,
+                        &staging.link_objects,
+                        &staging.wasm_c_exports,
+                    )
+                },
+            );
         if !save_temps {
             for tmp_o in &staging.scratch_objects {
-                let _ = std::fs::remove_file(tmp_o);
+                let _ignored = std::fs::remove_file(tmp_o);
             }
         }
         return link_res.map(Some);
@@ -4697,38 +5296,47 @@ fn finalize_link_if_needed(
     Ok(None)
 }
 
+/// Per-unit working directory, source path, ordinal, and target triple context for [`emit_or_stage_llvm_artifact`].
+#[derive(Debug, Clone, Copy)]
+struct LlvmArtifactUnitCtx<'a> {
+    /// Working directory.
+    cwd: &'a Path,
+    /// Input file path.
+    input: &'a str,
+    /// 1-based COBOL unit ordinal.
+    cobol_idx: usize,
+    /// Target triple.
+    triple: &'a str,
+}
+
 /// Emits `.ll`, `.s`, `.o`, or stages a temporary `.o` for linking.
 ///
 /// # Arguments
 ///
 /// * `parsed` - Parsed driver CLI options.
-/// * `cwd` - Working directory.
-/// * `input` - Input file path.
-/// * `cobol_idx` - 1-based COBOL unit ordinal.
+/// * `unit_ctx` - Per-unit [`LlvmArtifactUnitCtx`] path, ordinal, and target triple.
 /// * `llvm_mod` - Translated LLVM module.
-/// * `triple` - Target triple.
 /// * `stdout` - Output stream.
-/// * `link_objects` - Accumulated linker object inputs.
-/// * `scratch_objects` - Accumulated temporary `.o` files to remove after linking.
+/// * `staging` - Mutable [`LinkStagingState`] accumulating staged and temporary `.o` files.
 ///
 /// # Errors
 ///
 /// Propagates assembly/object target codegen or disk write errors.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal codegen artifact dispatch helper."
-)]
 fn emit_or_stage_llvm_artifact(
     parsed: &ParsedDriverInvocation,
-    cwd: &Path,
-    input: &str,
-    cobol_idx: usize,
+    unit_ctx: &LlvmArtifactUnitCtx<'_>,
     llvm_mod: &coblang_codegen::OwnedLlvmModule,
-    triple: &str,
     stdout: &mut dyn Write,
-    link_objects: &mut Vec<PathBuf>,
-    scratch_objects: &mut Vec<PathBuf>,
+    staging: &mut LinkStagingState,
 ) -> Result<()> {
+    let LlvmArtifactUnitCtx {
+        cwd,
+        input,
+        cobol_idx,
+        triple,
+    } = *unit_ctx;
+    let link_objects = &mut staging.link_objects;
+    let scratch_objects = &mut staging.scratch_objects;
     let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
     match parsed.mode {
         CompilationMode::EmitLlvmIr => {
@@ -4746,7 +5354,7 @@ fn emit_or_stage_llvm_artifact(
         CompilationMode::EmitAssembly => {
             let asm_text = emit_target_assembly(llvm_mod, triple, parsed.optimization)?;
             let out_path = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), "s");
-            ensure_parent_dir(&out_path);
+            ensure_parent_dir(&out_path)?;
             std::fs::write(out_path, asm_text.as_bytes())?;
         }
         CompilationMode::CompileObject => {
@@ -4758,13 +5366,15 @@ fn emit_or_stage_llvm_artifact(
                 runtime_link: resolve_runtime_link_strategy(parsed),
                 lto_mode: parsed.resolve_lto_mode(),
                 wasm_features,
-                sanitizers: parsed.resolve_sanitizers()?,
+                sanitizers: parsed
+                    .resolve_sanitizers()
+                    .unwrap_or(coblang_common::SanitizerSet::NONE),
             };
             let obj =
                 emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
             let def_ext = default_object_extension(triple);
             let out_path = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), def_ext);
-            ensure_parent_dir(&out_path);
+            ensure_parent_dir(&out_path)?;
             std::fs::write(out_path, obj.as_bytes())?;
         }
         CompilationMode::CompileModule
@@ -4779,12 +5389,13 @@ fn emit_or_stage_llvm_artifact(
                 runtime_link: resolve_runtime_link_strategy(parsed),
                 lto_mode: parsed.resolve_lto_mode(),
                 wasm_features,
-                sanitizers: parsed.resolve_sanitizers()?,
+                sanitizers: parsed
+                    .resolve_sanitizers()
+                    .unwrap_or(coblang_common::SanitizerSet::NONE),
             };
             let obj =
                 emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
             if let Some(st_dir) = extract_save_temps_dir(parsed, cwd) {
-                std::fs::create_dir_all(&st_dir)?;
                 let stem = if input == "-" {
                     "a"
                 } else {
@@ -4795,7 +5406,8 @@ fn emit_or_stage_llvm_artifact(
                 };
                 let obj_ext = default_object_extension(triple);
                 let kept_obj = st_dir.join(format!("{stem}.{obj_ext}"));
-                std::fs::write(&kept_obj, obj.as_bytes())?;
+                std::fs::create_dir_all(&st_dir)
+                    .and_then(|()| std::fs::write(&kept_obj, obj.as_bytes()))?;
                 link_objects.push(kept_obj);
             } else {
                 let tmp_obj = cwd.join(format!(
@@ -4876,7 +5488,7 @@ fn link_compiled_objects(
         && out_s.ends_with(['/', BS])
     {
         let dir = cwd.join(out_s.trim_end_matches(['/', BS]));
-        let _ = std::fs::create_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
     }
     let mut output_path =
         if primary_in == "-" && cleaned_out.is_none() && kind == LinkArtifactKind::Executable {
@@ -4885,9 +5497,9 @@ fn link_compiled_objects(
             resolve_output_path(cwd, stem_path, cleaned_out.as_deref(), default_ext)
         };
     if kind == LinkArtifactKind::SharedModule && output_path.extension().is_none() {
-        let _ = output_path.set_extension("so");
+        let _ignored = output_path.set_extension("so");
     }
-    ensure_parent_dir(&output_path);
+    ensure_parent_dir(&output_path)?;
     let extra_lib_dirs = parsed
         .library_dirs
         .iter()
@@ -4905,8 +5517,9 @@ fn link_compiled_objects(
         }
     }
 
-    let sanitizers = parsed.resolve_sanitizers()?;
-    let lto_mode = parsed.resolve_lto_mode();
+    let sanitizers = parsed
+        .resolve_sanitizers()
+        .unwrap_or(coblang_common::SanitizerSet::NONE);
     let env_lookup = |k: &str| {
         env_vars
             .iter()
@@ -4914,18 +5527,14 @@ fn link_compiled_objects(
             .map(|(_, ev)| ev.clone())
             .or_else(|| std::env::var(k).ok())
     };
-    let linker_bin = if !sanitizers.is_empty()
-        || lto_mode != LtoMode::Disabled
-        || parsed.target_triple_override().is_some()
-    {
-        resolve_wasm_companion_clang_bin(&env_lookup, false)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        String::from("cc")
-    };
+    let resolved_cc = resolve_unix_cross_cc(
+        parsed.target_triple_override(),
+        !sanitizers.is_empty(),
+        parsed.resolve_lto_mode(),
+        &env_lookup,
+    );
     let spec = LinkerInvocationSpec {
-        linker_bin,
+        linker_bin: resolved_cc.bin.to_string_lossy().into_owned(),
         kind,
         object_inputs,
         output_path: output_path.clone(),
@@ -4935,17 +5544,17 @@ fn link_compiled_objects(
     };
     let unix_spec = UnixLinkerSpec {
         base: spec,
-        target_triple: parsed.target_triple_override().map(String::from),
+        target_triple: resolved_cc.clang_target,
         sysroot: parsed.sysroot_override().map(PathBuf::from),
         fuse_ld: parsed.fuse_ld_override().map(String::from),
         sanitizers,
-        lto_mode,
+        lto_mode: resolved_cc.effective_lto,
     };
     invoke_unix_linker(&unix_spec)?;
     if kind == LinkArtifactKind::Executable
         && output_path.extension().and_then(|e| e.to_str()) == Some("c")
     {
-        let _ = std::fs::copy(&output_path, output_path.with_extension(""));
+        let _copied_bytes: u64 = std::fs::copy(&output_path, output_path.with_extension(""))?;
     }
     Ok(output_path)
 }
@@ -4982,23 +5591,23 @@ fn link_compiled_objects(
         (LinkArtifactKind::Executable, "exe")
     };
     let primary_in = parsed.inputs.first().map_or("a", String::as_str);
-    let stem_path = if primary_in == "-" {
-        Path::new("a.cob")
+    let stem_path = Path::new(if primary_in == "-" {
+        "a.cob"
     } else {
-        Path::new(primary_in)
-    };
+        primary_in
+    });
     let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
     if let Some(out_s) = cleaned_out.as_deref()
         && out_s.ends_with(['/', BS])
     {
         let dir = cwd.join(out_s.trim_end_matches(['/', BS]));
-        let _ = std::fs::create_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
     }
     let mut output_path = resolve_output_path(cwd, stem_path, cleaned_out.as_deref(), default_ext);
     if output_path.extension().is_none() {
-        let _ = output_path.set_extension(default_ext);
+        let _ignored = output_path.set_extension(default_ext);
     }
-    ensure_parent_dir(&output_path);
+    ensure_parent_dir(&output_path)?;
 
     let triple = parsed
         .target_triple_override()
@@ -5045,17 +5654,18 @@ fn link_compiled_objects(
     invoke_msvc_linker(&spec)?;
     if kind == LinkArtifactKind::Executable {
         if primary_in == "-" && cleaned_out.is_none() {
-            let _ = std::fs::copy(&output_path, cwd.join("a.out"));
+            let _copied_bytes: u64 = std::fs::copy(&output_path, cwd.join("a.out"))?;
         } else if output_path.extension().and_then(|e| e.to_str()) == Some("c") {
-            let _ = std::fs::copy(&output_path, output_path.with_extension(""));
+            let _copied_bytes: u64 = std::fs::copy(&output_path, output_path.with_extension(""))?;
         }
     }
     Ok(output_path)
 }
 
-/// Builds the `wasm-ld` `--export=<sym>` symbol list for `parsed`, preserving explicit `-K` entries,
-/// auto-exporting compiled COBOL C-ABI wrapper symbols on reactor models (`WasiReactor`, `FreestandingReactor`),
-/// and appending `wizer.initialize` when `-fwasm-preinit` is active.
+/// Builds the `wasm-ld` `--export=<sym>` symbol list for `parsed`.
+///
+/// Preserves explicit `-K` entries, auto-exports compiled COBOL C-ABI wrapper symbols on reactor
+/// models (`WasiReactor`, `FreestandingReactor`), and appends `wizer.initialize` under `-fwasm-preinit`.
 ///
 /// # Arguments
 ///
@@ -5081,6 +5691,80 @@ pub fn build_wasm_exported_symbols(
         exported_symbols.push(String::from("wizer.initialize"));
     }
     exported_symbols
+}
+
+/// Resolves `-l<name>` library requests on WebAssembly targets, substituting staged `.wasm_objs/<name>.o`
+/// objects when no static `lib<name>.a` archive exists in `extra_lib_dirs` or `wasi_lib_dir`.
+///
+/// # Arguments
+///
+/// * `libraries` - Requested `-l<name>` stems from CLI.
+/// * `extra_lib_dirs` - `-L` search directories.
+/// * `wasi_lib_dir` - Optional `wasi-sdk` sysroot `lib` directory.
+/// * `cwd` - Sandbox working directory.
+/// * `object_inputs` - Mutable list of `.o` inputs passed to `wasm-ld`.
+#[must_use]
+fn resolve_wasm_extra_libs_and_objs(
+    libraries: &[String],
+    extra_lib_dirs: &[PathBuf],
+    wasi_lib_dir: Option<&Path>,
+    cwd: &Path,
+    object_inputs: &mut Vec<PathBuf>,
+) -> Vec<String> {
+    let mut kept_libs = Vec::with_capacity(libraries.len());
+    for lib in libraries {
+        let archive_name = format!("lib{lib}.a");
+        let has_archive = wasi_lib_dir.is_some_and(|d| d.join(&archive_name).is_file())
+            || extra_lib_dirs
+                .iter()
+                .any(|d| d.join(&archive_name).is_file());
+        if has_archive {
+            kept_libs.push(lib.clone());
+            continue;
+        }
+        let staged_obj = cwd.join(".wasm_objs").join(format!("{lib}.o"));
+        let has_wasm_dso = extra_lib_dirs.iter().any(|d| {
+            d.join(format!("lib{lib}.so")).is_file()
+                || d.join(format!("lib{lib}.wasm")).is_file()
+                || d.join(format!("{lib}.so")).is_file()
+                || d.join(format!("{lib}.wasm")).is_file()
+        });
+        if staged_obj.is_file() {
+            let already = object_inputs.iter().any(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(format!("{lib}.o")))
+            });
+            if !already {
+                object_inputs.push(staged_obj);
+            }
+        } else if !has_wasm_dso {
+            kept_libs.push(lib.clone());
+        }
+    }
+    kept_libs
+}
+
+/// Computes the destination `.wasm` (or `a.out` when reading stdin without `-o`) output path for [`link_wasm_objects`].
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+#[must_use]
+fn resolve_wasm_link_output_path(parsed: &ParsedDriverInvocation, cwd: &Path) -> PathBuf {
+    let primary_in = parsed.inputs.first().map_or("a", String::as_str);
+    let stem_path = Path::new(if primary_in == "-" {
+        "a.cob"
+    } else {
+        primary_in
+    });
+    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+    if primary_in == "-" && cleaned_out.is_none() && parsed.mode == CompilationMode::BuildExecutable
+    {
+        cwd.join("a.out")
+    } else {
+        resolve_output_path(cwd, stem_path, cleaned_out.as_deref(), "wasm")
+    }
 }
 
 /// Links WebAssembly relocatable `.o` / bitcode inputs into a `.wasm` binary via `wasm-ld` and optional `wasm-opt`.
@@ -5137,77 +5821,124 @@ fn link_wasm_objects(
         &fs_probe,
     )?;
 
-    let primary_in = parsed.inputs.first().map_or("a", String::as_str);
-    let stem_path = if primary_in == "-" {
-        Path::new("a.cob")
-    } else {
-        Path::new(primary_in)
-    };
-    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
-    let output_path = resolve_output_path(cwd, stem_path, cleaned_out.as_deref(), "wasm");
-    ensure_parent_dir(&output_path);
-
-    let extra_lib_dirs = parsed
+    let output_path = resolve_wasm_link_output_path(parsed, cwd);
+    ensure_parent_dir(&output_path)?;
+    let extra_lib_dirs: Vec<PathBuf> = parsed
         .library_dirs
         .iter()
         .map(|d| cwd.join(d.trim_end_matches(['/', '\\'])))
         .collect();
-    let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
-    let exec_model = WasmExecutionModel::default_for_target(
-        target_kind,
-        parsed.mode == CompilationMode::CompileModule && !force_main,
-    );
-    let memory_pages = parsed.resolve_wasm_memory_pages(target_kind.is_memory64())?;
+    let exec_model = resolve_effective_wasm_exec_model(parsed, target_kind, &sysroot);
     let preserve_debug_info =
         parsed.resolve_debug_info_format(TargetObjectFormat::Wasm) != DebugInfoFormat::None;
-    let stack_reserve = parsed.resolve_wasm_stack_reserve()?;
+    let stack_reserve = parsed
+        .resolve_wasm_stack_reserve()
+        .unwrap_or(coblang_common::StackReserveBytes::DEFAULT_8_MIB);
     let exported_symbols = build_wasm_exported_symbols(parsed, exec_model, wasm_c_exports);
+    let mut object_inputs = link_objects.to_vec();
+    let extra_libs = resolve_wasm_extra_libs_and_objs(
+        &parsed.libraries,
+        &extra_lib_dirs,
+        sysroot.wasi_lib_dir.as_deref(),
+        cwd,
+        &mut object_inputs,
+    );
+    parsed
+        .resolve_wasm_memory_pages(target_kind.is_memory64())
+        .and_then(|memory_pages| {
+            let spec = WasmLinkerSpec {
+                linker,
+                target_kind,
+                exec_model,
+                object_inputs,
+                output_path: output_path.clone(),
+                sysroot,
+                extra_lib_dirs,
+                extra_libs,
+                opt_level: parsed.optimization,
+                lto_mode,
+                preserve_debug_info,
+                stack_reserve,
+                memory_pages,
+                exported_symbols,
+            };
+            invoke_wasm_linker(&spec)?;
+            let sysroot_root = explicit_sysroot.or_else(|| {
+                spec.sysroot
+                    .runtime_archive
+                    .ancestors()
+                    .nth(4)
+                    .map(Path::to_path_buf)
+            });
+            postprocess_linked_wasm_output(
+                parsed,
+                target_kind,
+                &output_path,
+                preserve_debug_info,
+                exe_path.as_deref(),
+                sysroot_root.as_deref(),
+                &env_lookup,
+            )?;
+            Ok(output_path)
+        })
+}
 
-    let spec = WasmLinkerSpec {
-        linker,
-        target_kind,
-        exec_model,
-        object_inputs: link_objects.to_vec(),
-        output_path: output_path.clone(),
-        sysroot,
-        extra_lib_dirs,
-        extra_libs: parsed.libraries.clone(),
-        opt_level: parsed.optimization,
-        lto_mode,
-        preserve_debug_info,
-        stack_reserve,
-        memory_pages,
-        exported_symbols,
-    };
-    invoke_wasm_linker(&spec)?;
-
-    let wasm_features = parsed.resolve_wasm_features(target_kind)?;
-    let _ = maybe_run_wasm_opt(
-        parsed.resolve_wasm_opt_mode(),
-        &output_path,
-        parsed.optimization,
-        wasm_features,
-        preserve_debug_info,
-        exe_path.as_deref(),
-        host_os,
-        &env_lookup,
-        &fs_probe,
-    )?;
-    let sysroot_root = explicit_sysroot.or_else(|| {
-        spec.sysroot
-            .runtime_archive
-            .ancestors()
-            .nth(4)
-            .map(Path::to_path_buf)
-    });
-    maybe_package_wasm_component(
-        parsed,
-        target_kind,
-        &output_path,
-        sysroot_root.as_deref(),
-        &env_lookup,
-    )?;
-    Ok(output_path)
+/// Runs optional `wasm-opt`, WASI Preview 2 component packaging, and `-o prog.c` extensionless staging.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `target_kind` - Target [`WasmTargetTripleKind`].
+/// * `output_path` - Linked `.wasm` output path.
+/// * `preserve_debug_info` - Whether DWARF debug sections should be retained.
+/// * `exe_path` - Optional current compiler executable path.
+/// * `sysroot_root` - Optional root `wasm-sysroot` directory.
+/// * `env_lookup` - Environment variable lookup closure.
+///
+/// # Errors
+///
+/// Propagates `wasm-opt`, componentization, or filesystem copy errors.
+fn postprocess_linked_wasm_output(
+    parsed: &ParsedDriverInvocation,
+    target_kind: WasmTargetTripleKind,
+    output_path: &Path,
+    preserve_debug_info: bool,
+    exe_path: Option<&Path>,
+    sysroot_root: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let host_os = crate::runtime_conf::HOST_RUNTIME_OS_FAMILY;
+    let fs_probe = HostWasmFsProbe;
+    parsed
+        .resolve_wasm_features(target_kind)
+        .and_then(|wasm_features| {
+            let _ignored = maybe_run_wasm_opt(
+                &WasmOptRunRequest {
+                    mode: parsed.resolve_wasm_opt_mode(),
+                    wasm_path: output_path,
+                    opt_level: parsed.optimization,
+                    features: wasm_features,
+                    preserve_debug_info,
+                },
+                exe_path,
+                host_os,
+                env_lookup,
+                &fs_probe,
+            )?;
+            maybe_package_wasm_component(
+                parsed,
+                target_kind,
+                output_path,
+                sysroot_root,
+                env_lookup,
+            )?;
+            if parsed.mode == CompilationMode::BuildExecutable
+                && output_path.extension().is_some_and(|e| e == "c")
+            {
+                std::fs::copy(output_path, output_path.with_extension(""))?;
+            }
+            Ok(())
+        })
 }
 
 /// Returns the default relocatable object file extension (`"obj"` for COFF, `"o"` otherwise) for `triple`.
@@ -5401,22 +6132,22 @@ fn parse_cobcrun_options(
         match arg {
             "-q" | "--brief" | "-v" | "--verbose" => {}
             "--version" | "-V" => {
-                let _ = write!(stdout, "cobcrun (coblang) 0.0.2{LF}");
+                let _ignored = write!(stdout, "cobcrun (coblang) 0.0.2{LF}");
                 return CobcrunParseOutcome::ShortCircuit(0);
             }
             "--dumpversion" | "-dumpversion" => {
-                let _ = write!(stdout, "0.0.2{LF}");
+                let _ignored = write!(stdout, "0.0.2{LF}");
                 return CobcrunParseOutcome::ShortCircuit(0);
             }
             "--help" | "-h" => {
-                let _ = write!(
+                let _ignored = write!(
                     stdout,
                     "Usage: cobcrun [options] PROGRAM [parameter ...]{LF}  -c <file>, --config=<file>  set runtime configuration from <file>{LF}  -h, --help                  display this help and exit{LF}  -i, --info                  display build/environmentiliated information{LF}  -M <module>, --module=<module>  prepend <module> directory/preload{LF}  -q, --brief                 reduced displays{LF}  -r, --runtime-conf          display current runtime configuration{LF}  -V, --version               display cobcrun version and exit{LF}"
                 );
                 return CobcrunParseOutcome::ShortCircuit(0);
             }
             "--info" | "-i" => {
-                let _ = write!(
+                let _ignored = write!(
                     stdout,
                     "cobcrun (coblang) 0.0.2{LF}COB_MODULE_EXT : so{LF}COB_OBJECT_EXT : o{LF}dynamic loading : system{LF}"
                 );
@@ -5428,18 +6159,20 @@ fn parse_cobcrun_options(
             "-M" | "--module" => {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
-                    let _ = write!(stderr, "cobcrun: option requires an argument -- 'M'{LF}");
+                    let _ignored =
+                        write!(stderr, "cobcrun: option requires an argument -- 'M'{LF}");
                     return CobcrunParseOutcome::ShortCircuit(1);
                 };
                 if !apply_cobcrun_module_arg(val, cwd, &mut preloads, &mut search_dirs) {
-                    let _ = write!(stderr, "invalid module argument ''{LF}");
+                    let _ignored = write!(stderr, "invalid module argument ''{LF}");
                     return CobcrunParseOutcome::ShortCircuit(1);
                 }
             }
             "-c" | "--config" => {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
-                    let _ = write!(stderr, "cobcrun: option requires an argument -- 'c'{LF}");
+                    let _ignored =
+                        write!(stderr, "cobcrun: option requires an argument -- 'c'{LF}");
                     return CobcrunParseOutcome::ShortCircuit(1);
                 };
                 explicit_cfg = Some(val.clone());
@@ -5450,13 +6183,13 @@ fn parse_cobcrun_options(
                     .or_else(|| arg.strip_prefix("--module="))
                 {
                     if !apply_cobcrun_module_arg(val, cwd, &mut preloads, &mut search_dirs) {
-                        let _ = write!(stderr, "invalid module argument ''{LF}");
+                        let _ignored = write!(stderr, "invalid module argument ''{LF}");
                         return CobcrunParseOutcome::ShortCircuit(1);
                     }
                 } else if let Some(val) = arg.strip_prefix("--config=") {
                     explicit_cfg = Some(String::from(val));
                 } else if arg.starts_with('-') {
-                    let _ = write!(stderr, "cobcrun: unrecognized option '{arg}'{LF}");
+                    let _ignored = write!(stderr, "cobcrun: unrecognized option '{arg}'{LF}");
                     return CobcrunParseOutcome::ShortCircuit(1);
                 } else {
                     target = Some(String::from(arg));
@@ -5531,11 +6264,10 @@ fn normalize_cobcrun_positional_target(plan: &mut CobcrunReadyPlan, cwd: &Path) 
         if matches!(first.as_str(), "--runtime-conf" | "-r") {
             plan.show_runtime_conf = true;
             plan.target = None;
-            plan.trailing_args = rest.to_vec();
         } else {
             plan.target = Some(first.clone());
-            plan.trailing_args = rest.to_vec();
         }
+        plan.trailing_args = rest.to_vec();
     }
 }
 
@@ -5559,6 +6291,9 @@ pub fn execute_cobcrun_driver(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if args.first().map(String::as_str) == Some("--wasm-run-cmd") {
+        return execute_wasm_shell_run_cmd(args, env_vars, cwd, stderr);
+    }
     let mut plan = match parse_cobcrun_options(args, cwd, stdout, stderr) {
         CobcrunParseOutcome::ShortCircuit(code) => return code,
         CobcrunParseOutcome::Ready(ready) => ready,
@@ -5568,7 +6303,7 @@ pub fn execute_cobcrun_driver(
     let mut err_buf: Vec<u8> = Vec::new();
     let eval_opt =
         evaluate_runtime_config(plan.explicit_cfg.as_deref(), env_vars, cwd, &mut err_buf);
-    let _ = stderr.write_all(&err_buf);
+    let _ignored = stderr.write_all(&err_buf);
     let Some(eval_cfg) = eval_opt else {
         return 1;
     };
@@ -5581,12 +6316,12 @@ pub fn execute_cobcrun_driver(
     {
         let mut out_buf: Vec<u8> = Vec::new();
         write_runtime_conf_report(&eval_cfg, &mut out_buf);
-        let _ = stdout.write_all(&out_buf);
+        let _ignored = stdout.write_all(&out_buf);
         return 0;
     }
 
     let Some(mut target_name) = plan.target.take() else {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "cobcrun: missing PROGRAM name{LF}Try 'cobcrun --help' for more information.{LF}"
         );
@@ -5603,7 +6338,7 @@ pub fn execute_cobcrun_driver(
             target_name = next_target;
             plan.trailing_args = next_args;
         } else {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "libcob: error: {target_name}: PROGRAM name exceeds 31 characters{LF}"
             );
@@ -5619,51 +6354,800 @@ pub fn execute_cobcrun_driver(
         target_name.clone()
     };
 
-    if let Some(wasm_mod_path) = find_wasm_module_for_cobcrun(&exec_target, &plan.search_dirs, cwd)
-    {
-        let wasm_plan = WasmtimeInvocationPlan {
-            wasm_path: &wasm_mod_path,
-            argv0: Some(&target_name),
-            guest_args: &plan.trailing_args,
-            env_vars,
-            cwd,
-            invoke_export: None,
-        };
-        return match execute_wasm_via_wasmtime(&wasm_plan, Some(&target_name), stdout, stderr) {
-            Ok(code) => code,
-            Err(err) => {
-                let _ = write!(stderr, "libcob: error: {err}{LF}");
-                1
-            }
-        };
+    if let Some(code) = try_execute_wasm_cobcrun(
+        &target_name,
+        &exec_target,
+        &plan,
+        env_vars,
+        cwd,
+        stdout,
+        stderr,
+    ) {
+        return code;
     }
 
+    dispatch_native_cobcrun_session(
+        (&target_name, &exec_target),
+        &plan,
+        env_vars,
+        cwd,
+        (stdout, stderr),
+    )
+}
+
+/// Executes a native or cross-ISA `cobcrun` dynamic module session, delegating out-of-process to
+/// `COBLANG_TARGET_COBCRUN_SESSION` (under optional `COBLANG_RUNNER_WRAPPER`) when configured.
+///
+/// # Arguments
+///
+/// * `targets` - `(display_target, exec_target)` pair.
+/// * `plan` - Parsed [`CobcrunReadyPlan`].
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+/// * `io_streams` - `(stdout, stderr)` output streams.
+fn dispatch_native_cobcrun_session(
+    targets: (&str, &str),
+    plan: &CobcrunReadyPlan,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    io_streams: (&mut dyn Write, &mut dyn Write),
+) -> u8 {
+    let (target_name, exec_target) = targets;
+    let (stdout, stderr) = io_streams;
     let Ok(rt_dir) = resolve_runtime_lib_dir(env_vars) else {
-        let _ = write!(stderr, "libcob: error: runtime library not found{LF}");
+        let _ignored = write!(stderr, "libcob: error: runtime library not found{LF}");
         return 1;
     };
-
-    if let Ok((code, failed_preloads)) = execute_cobcrun_session(&CobcrunExecSpec {
+    let spec = CobcrunExecSpec {
         runtime_lib_dir: &rt_dir,
         preloads: &plan.preloads,
         search_dirs: &plan.search_dirs,
-        target: &exec_target,
+        target: exec_target,
         args: &plan.trailing_args,
-    }) {
+    };
+    let env_lookup = |k: &str| {
+        env_vars
+            .iter()
+            .rfind(|(ek, _)| ek == k)
+            .map(|(_, ev)| ev.clone())
+            .or_else(|| std::env::var(k).ok())
+    };
+    if let Some(session_bin) = env_lookup("COBLANG_TARGET_COBCRUN_SESSION")
+        .map(|v| String::from(v.trim()))
+        .filter(|v| !v.is_empty())
+    {
+        return execute_out_of_process_cobcrun_session(
+            Path::new(&session_bin),
+            &spec,
+            target_name,
+            env_vars,
+            cwd,
+            (stdout, stderr),
+        );
+    }
+
+    if let Ok((code, failed_preloads)) = execute_cobcrun_session(&spec) {
         for fp in failed_preloads {
-            let _ = write!(stderr, "libcob: warning: preloading of '{fp}' failed{LF}");
+            let _ignored = write!(stderr, "libcob: warning: preloading of '{fp}' failed{LF}");
         }
         code
     } else {
         for fp in &plan.preloads {
             if coblang_dynload::preload_module_by_name(fp, &plan.search_dirs).is_err() {
-                let _ = write!(stderr, "libcob: warning: preloading of '{fp}' failed{LF}");
+                let _ignored = write!(stderr, "libcob: warning: preloading of '{fp}' failed{LF}");
             }
         }
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "libcob: error: module '{target_name}' not found{LF}"
         );
         1
+    }
+}
+
+/// Spawns `session_bin` (prefixed by optional `COBLANG_RUNNER_WRAPPER`) to execute `spec` in a target-ISA process.
+///
+/// # Arguments
+///
+/// * `session_bin` - Path to the cross-compiled `target_cobcrun_session` binary.
+/// * `spec` - [`CobcrunExecSpec`] to serialize and execute.
+/// * `display_target` - Original target string for missing-module diagnostics.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+/// * `io_streams` - `(stdout, stderr)` output streams.
+fn execute_out_of_process_cobcrun_session(
+    session_bin: &Path,
+    spec: &CobcrunExecSpec<'_>,
+    display_target: &str,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    io_streams: (&mut dyn Write, &mut dyn Write),
+) -> u8 {
+    /// Platform path-list separator (`';'` on Windows, `':'` on Unix).
+    const ENV_PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
+
+    let (stdout, stderr) = io_streams;
+    let env_lookup = |k: &str| {
+        env_vars
+            .iter()
+            .rfind(|(ek, _)| ek == k)
+            .map(|(_, ev)| ev.clone())
+            .or_else(|| std::env::var(k).ok())
+    };
+    let encoded = coblang_dynload::encode_target_cobcrun_session_args(spec, display_target);
+    let raw_wrap = env_lookup("COBLANG_RUNNER_WRAPPER");
+    let (prog, full_args, ld_pfx) =
+        wrap_command_with_runner_wrapper(raw_wrap.as_deref(), session_bin, &encoded);
+    let mut cmd = std::process::Command::new(&prog);
+    cmd.current_dir(cwd)
+        .args(&full_args)
+        .stdin(std::process::Stdio::inherit());
+    if let Some(pfx) = ld_pfx {
+        cmd.env("QEMU_LD_PREFIX", pfx);
+    }
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    let cur_ld = env_lookup("LD_LIBRARY_PATH");
+    let merged_ld =
+        prepend_dir_to_search_path(spec.runtime_lib_dir, cur_ld.as_deref(), ENV_PATH_SEP);
+    let cur_dyld = env_lookup("DYLD_LIBRARY_PATH");
+    let merged_dyld =
+        prepend_dir_to_search_path(spec.runtime_lib_dir, cur_dyld.as_deref(), ENV_PATH_SEP);
+    cmd.env("LD_LIBRARY_PATH", &merged_ld);
+    cmd.env("DYLD_LIBRARY_PATH", &merged_dyld);
+    match cmd.output() {
+        Ok(out) => {
+            let _ignored = stdout.write_all(&out.stdout);
+            let _ignored = stderr.write_all(&out.stderr);
+            let [code, ..] = out.status.code().unwrap_or(1).to_le_bytes();
+            code
+        }
+        Err(err) => {
+            let _ignored = write!(stderr, "libcob: error: {err}{LF}");
+            1
+        }
+    }
+}
+
+/// Dispatches WebAssembly `cobcrun` invocations either via staged `.wasm_objs/*.o` command linking
+/// or direct `\0asm` module discovery.
+///
+/// # Arguments
+///
+/// * `target_name` - Resolved COBOL program or entry name.
+/// * `exec_target` - Path-resolved target string.
+/// * `plan` - Parsed [`CobcrunReadyPlan`].
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+/// * `stdout` - Output stream.
+/// * `stderr` - Error stream.
+fn try_execute_wasm_cobcrun(
+    target_name: &str,
+    exec_target: &str,
+    plan: &CobcrunReadyPlan,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Option<u8> {
+    if let Some(code) =
+        try_execute_wasm_cobcrun_with_staged_objs(target_name, plan, env_vars, cwd, stdout, stderr)
+    {
+        return Some(code);
+    }
+    let wasm_mod_path = find_wasm_module_for_cobcrun(exec_target, &plan.search_dirs, cwd)?;
+    let wasm_plan = WasmtimeInvocationPlan {
+        wasm_path: &wasm_mod_path,
+        argv0: Some(target_name),
+        guest_args: &plan.trailing_args,
+        env_vars,
+        cwd,
+        invoke_export: None,
+    };
+    Some(
+        match execute_wasm_via_wasmtime(&wasm_plan, Some(target_name), stdout, stderr) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ignored = write!(stderr, "libcob: error: {err}{LF}");
+                1
+            }
+        },
+    )
+}
+
+/// Emits missing-preload warnings for deduplicated `plan.preloads` on WebAssembly sandboxes.
+///
+/// # Arguments
+///
+/// * `plan` - Parsed [`CobcrunReadyPlan`] (with `COB_PRE_LOAD` already merged).
+/// * `cwd` - Sandbox working directory.
+/// * `stderr` - Error stream.
+fn warn_missing_wasm_cobcrun_preloads(
+    plan: &CobcrunReadyPlan,
+    cwd: &Path,
+    stderr: &mut dyn Write,
+) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    for fp in &plan.preloads {
+        if !seen.insert(fp.as_str()) {
+            continue;
+        }
+        if let Some(found) = find_wasm_module_for_cobcrun(fp, &plan.search_dirs, cwd) {
+            resolved.push(found);
+        } else {
+            let _ignored = write!(stderr, "libcob: warning: preloading of '{fp}' failed{LF}");
+        }
+    }
+    resolved
+}
+
+/// Collects and filters staged `<cwd>/.wasm_objs/*.o` objects eligible for a `cobcrun` launch.
+///
+/// Returns `Ok(None)` when no `.wasm_objs` objects exist at all, `Err(())` when `target_name` is
+/// absent from both disk and configured preloads (after writing the standard error message), or
+/// `Ok(Some(objs))` with sorted linkable `.o` paths.
+///
+/// # Arguments
+///
+/// * `target_name` - Requested COBOL entry or module name.
+/// * `plan` - Parsed [`CobcrunReadyPlan`].
+/// * `cwd` - Sandbox working directory.
+/// * `stderr` - Error stream.
+///
+/// # Errors
+///
+/// Returns `Err(())` when validation, decoding, or execution fails.
+fn collect_filtered_wasm_cobcrun_objs(
+    target_name: &str,
+    plan: &CobcrunReadyPlan,
+    cwd: &Path,
+    stderr: &mut dyn Write,
+) -> std::result::Result<Option<Vec<PathBuf>>, ()> {
+    let mut objs: Vec<PathBuf> = std::fs::read_dir(cwd.join(".wasm_objs"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "o"))
+        .collect();
+    if objs.is_empty() {
+        return Ok(None);
+    }
+    let preloaded_paths = warn_missing_wasm_cobcrun_preloads(plan, cwd, stderr);
+    if find_wasm_module_for_cobcrun(target_name, &plan.search_dirs, cwd).is_none()
+        && preloaded_paths.is_empty()
+    {
+        let _ignored = write!(
+            stderr,
+            "libcob: error: module '{target_name}' not found{LF}"
+        );
+        return Err(());
+    }
+    objs.sort();
+    Ok(Some(objs))
+}
+
+/// Links and runs a synthetic WASI command driver over `<cwd>/.wasm_objs/*.o` when `cobcrun`
+/// executes inside a WebAssembly cross-target shell-driver sandbox (`_coblang_cfg/wasm_target.txt`).
+///
+/// # Arguments
+///
+/// * `target_name` - Resolved COBOL program or entry name requested on the `cobcrun` command line.
+/// * `plan` - Parsed [`CobcrunReadyPlan`] (`preloads`, `search_dirs`, `trailing_args`).
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+/// * `stdout` - Output stream.
+/// * `stderr` - Error stream.
+fn try_execute_wasm_cobcrun_with_staged_objs(
+    target_name: &str,
+    plan: &CobcrunReadyPlan,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Option<u8> {
+    let cfg_txt = std::fs::read_to_string(cwd.join("_coblang_cfg").join("wasm_target.txt")).ok()?;
+    let mut cfg_lines = cfg_txt.lines();
+    let triple = cfg_lines.next()?.trim();
+    if triple.is_empty() {
+        return None;
+    }
+    let sysroot_opt = cfg_lines.next().map(str::trim).filter(|s| !s.is_empty());
+    let objs = match collect_filtered_wasm_cobcrun_objs(target_name, plan, cwd, stderr) {
+        Ok(Some(list)) => list,
+        Ok(None) => return None,
+        Err(()) => return Some(1),
+    };
+
+    let esc_tgt = target_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let c_src = format!(
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <libcob.h>\nint main(int argc, char **argv) {{\n    cob_init(argc, argv);\n    void *fn = cob_resolve(\"{esc_tgt}\");\n    if (!fn) {{\n        fprintf(stderr, \"libcob: error: module '%s' not found\\n\", \"{esc_tgt}\");\n        cob_tidy();\n        return 1;\n    }}\n    int rc = ((int (*)(void))fn)();\n    cob_tidy();\n    if (rc != 0) {{\n        exit(rc);\n    }}\n    return 0;\n}}\n"
+    );
+    let seq = CTOR_SHIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let c_path = cwd
+        .join("_coblang_cfg")
+        .join(format!("__cobcrun_entry_{seq}.c"));
+    let wasm_out = cwd
+        .join("_coblang_cfg")
+        .join(format!("__cobcrun_entry_{seq}.wasm"));
+    if std::fs::write(&c_path, c_src.as_bytes()).is_err() {
+        return None;
+    }
+    let mut link_args = vec![
+        format!("--target={triple}"),
+        String::from("-x"),
+        String::from("-fno-wasm-opt"),
+    ];
+    if let Some(sys) = sysroot_opt {
+        link_args.push(format!("--wasm-sysroot={sys}"));
+    }
+    link_args.push(c_path.display().to_string());
+    for obj in &objs {
+        link_args.push(obj.display().to_string());
+    }
+    link_args.push(String::from("-o"));
+    link_args.push(wasm_out.display().to_string());
+    let mut l_out = Vec::new();
+    let mut l_err = Vec::new();
+    let l_rc = execute_compiler_driver(
+        DriverFlavor::Coblang,
+        &link_args,
+        env_vars,
+        cwd,
+        &mut l_out,
+        &mut l_err,
+    );
+    let _ignored = std::fs::remove_file(&c_path);
+    if l_rc != 0 {
+        let _ignored = std::fs::remove_file(&wasm_out);
+        return None;
+    }
+    let mut run_env = env_vars.to_vec();
+    let search_str: Vec<String> = plan
+        .search_dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
+    if !run_env.iter().any(|(k, _)| k == "COB_LIBRARY_PATH") {
+        run_env.push((String::from("COB_LIBRARY_PATH"), search_str.join(":")));
+    }
+    let w_plan = WasmtimeInvocationPlan {
+        wasm_path: &wasm_out,
+        argv0: Some(target_name),
+        guest_args: &plan.trailing_args,
+        env_vars: &run_env,
+        cwd,
+        invoke_export: None,
+    };
+    let res = execute_wasm_via_wasmtime(&w_plan, Some(target_name), stdout, stderr);
+    let _ignored = std::fs::remove_file(&wasm_out);
+    match res {
+        Ok(code) => Some(code),
+        Err(err) => {
+            let _ignored = write!(stderr, "libcob: error: {err}{LF}");
+            Some(1)
+        }
+    }
+}
+
+/// Collects sorted `.wasm_objs/*.o` files inside `cwd` whose lowercase stem is not in `excluded_stems`.
+///
+/// # Arguments
+///
+/// * `cwd` - Sandbox working directory.
+/// * `excluded_stems` - Lowercase stems already compiled in the current command.
+#[must_use]
+fn collect_sandbox_wasm_objs(cwd: &Path, excluded_stems: &[String]) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(cwd.join(".wasm_objs")) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|ext| ext == "o")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| !excluded_stems.contains(&s.to_ascii_lowercase()))
+        })
+        .collect();
+    paths.sort();
+    paths.into_iter().map(|p| p.display().to_string()).collect()
+}
+
+/// Marks `exe_path` executable (`0o755`) on Unix platforms (`Ok(())` no-op on non-Unix).
+///
+/// # Arguments
+///
+/// * `exe_path` - Path to the generated POSIX `/bin/sh` launcher script.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if metadata reading or permission setting fails.
+fn set_wasm_launcher_permissions(exe_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(exe_path).and_then(|meta| {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(exe_path, perms)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _unused = exe_path;
+        Ok(())
+    }
+}
+
+/// Wraps a linked `\0asm` executable at `exe_path` into `<exe_path>.__coblang.wasm` + `<exe_path>.__coblang.relink`
+/// and writes a `0o755` POSIX `/bin/sh` launcher at `exe_path`.
+///
+/// # Arguments
+///
+/// * `exe_path` - Path of the `\0asm` binary produced by `cobc -x`.
+/// * `exec_script` - Path to `_coblang_bin/coblang-wasm-exec`.
+/// * `triple` - Target WebAssembly triple.
+/// * `sysroot` - Optional `--wasm-sysroot` path string.
+/// * `user_args` - Original `cobc` CLI arguments recorded for lazy `.wasm_objs` relinking.
+///
+/// # Errors
+///
+/// Propagates filesystem write, rename, or permission errors.
+fn wrap_wasm_executable_as_launcher(
+    exe_path: &Path,
+    exec_script: &str,
+    triple: &str,
+    sysroot: &str,
+    user_args: &[String],
+) -> Result<()> {
+    if !has_wasm_magic_header(exe_path) {
+        return Ok(());
+    }
+    let wasm_sidecar = PathBuf::from(format!("{}.__coblang.wasm", exe_path.display()));
+    let relink_sidecar = PathBuf::from(format!("{}.__coblang.relink", exe_path.display()));
+    let obj_count = exe_path
+        .parent()
+        .and_then(|d| std::fs::read_dir(d.join(".wasm_objs")).ok())
+        .map_or(0_usize, |rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "o"))
+                .count()
+        });
+    let mut relink_body = format!(
+        "{}\n{}\n{}\n",
+        crate::wasm_runtime::rpc_hex_encode(triple.as_bytes()),
+        crate::wasm_runtime::rpc_hex_encode(sysroot.as_bytes()),
+        crate::wasm_runtime::rpc_hex_encode(obj_count.to_string().as_bytes())
+    );
+    for arg in user_args {
+        relink_body.push_str(&crate::wasm_runtime::rpc_hex_encode(arg.as_bytes()));
+        relink_body.push('\n');
+    }
+    let quoted_exec = format!("'{}'", exec_script.replace('\'', "'\\''"));
+    let script = format!("#!/bin/sh\nexec {quoted_exec} \"$0.__coblang.wasm\" \"$0\" \"$@\"\n");
+    std::fs::rename(exe_path, &wasm_sidecar)
+        .and_then(|()| std::fs::write(&relink_sidecar, relink_body.as_bytes()))
+        .and_then(|()| std::fs::write(exe_path, script.as_bytes()))
+        .and_then(|()| set_wasm_launcher_permissions(exe_path))
+        .map_err(CoblangError::from)
+}
+
+/// Appends mode-specific flags and prior `.wasm_objs/*.o` inputs onto `forwarded` for
+/// [`execute_wasm_shell_cobc_wrapper`], returning the `-x` executable path to wrap as a launcher if any.
+///
+/// # Arguments
+///
+/// * `inv` - Parsed [`ParsedDriverInvocation`].
+/// * `user_args` - User `cobc` CLI arguments.
+/// * `cwd` - Sandbox working directory.
+/// * `forwarded` - Mutable compiler argument vector.
+#[must_use]
+fn prepare_wasm_shell_forwarded_args(
+    inv: &ParsedDriverInvocation,
+    user_args: &[String],
+    cwd: &Path,
+    forwarded: &mut Vec<String>,
+) -> Option<PathBuf> {
+    if inv.emit_c_intermediate.is_enabled() {
+        forwarded.extend(user_args.iter().cloned());
+        return None;
+    }
+    let mut stems: Vec<String> = inv
+        .inputs
+        .iter()
+        .filter_map(|s| {
+            if s == "-" {
+                Some("a")
+            } else {
+                Path::new(s).file_stem().and_then(|st| st.to_str())
+            }
+        })
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if let Some(op) = &inv.output_path {
+        stems.extend(
+            Path::new(&clean_test_output_arg(op))
+                .file_stem()
+                .and_then(|st| st.to_str())
+                .map(str::to_ascii_lowercase),
+        );
+    }
+    if inv.mode == CompilationMode::CompileModule {
+        let _ignored = std::fs::create_dir_all(cwd.join(".wasm_objs"));
+        for inp in &inv.inputs {
+            let p = cwd.join(clean_test_output_arg(inp));
+            if let Some(fname) = p
+                .file_name()
+                .filter(|_| p.extension().is_some_and(|e| e == "o"))
+            {
+                let _ignored = std::fs::copy(&p, cwd.join(".wasm_objs").join(fname));
+            }
+        }
+        forwarded.push(String::from("-fno-wasm-opt"));
+        forwarded.push(String::from("-save-temps=.wasm_objs"));
+        forwarded.extend(user_args.iter().cloned());
+        if inv.job_run.is_some() {
+            forwarded.extend(collect_sandbox_wasm_objs(cwd, &stems));
+        }
+        None
+    } else if inv.mode == CompilationMode::BuildExecutable && inv.job_run.is_none() {
+        forwarded.push(String::from("-fno-wasm-opt"));
+        forwarded.extend(user_args.iter().cloned());
+        forwarded.extend(collect_sandbox_wasm_objs(cwd, &stems));
+        let out_rel = inv.output_path.as_deref().map_or_else(
+            || {
+                if inv.inputs.first().is_some_and(|s| s == "-") {
+                    String::from("a.out")
+                } else {
+                    inv.inputs
+                        .first()
+                        .and_then(|s| Path::new(s).file_stem())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("a")
+                        .to_owned()
+                }
+            },
+            clean_test_output_arg,
+        );
+        if inv.output_path.is_none() {
+            forwarded.push(String::from("-o"));
+            forwarded.push(out_rel.clone());
+        }
+        Some(cwd.join(out_rel))
+    } else {
+        forwarded.extend(user_args.iter().cloned());
+        None
+    }
+}
+
+/// Handles `_coblang_bin/cobc` (`--wasm-shell-wrapper <triple> <sysroot> <exec_script> [args...]`)
+/// inside WebAssembly cross-target Autotest `.at` shell-driver sandboxes.
+///
+/// # Arguments
+///
+/// * `args` - Full CLI vector starting with `"--wasm-shell-wrapper"`.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+/// * `stdin` - Standard input stream.
+/// * `stdout` - Output stream.
+/// * `stderr` - Error stream.
+///
+/// # Errors
+///
+/// Propagates CLI parse or filesystem wrapper errors.
+fn execute_wasm_shell_cobc_wrapper(
+    args: &[String],
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<CobolExitCode> {
+    let triple = args.get(1).map_or("wasm32-wasip1", String::as_str);
+    let sysroot = args.get(2).map_or("", String::as_str);
+    let exec_script = args.get(3).map_or("coblang-wasm-exec", String::as_str);
+    let user_args = args.get(4..).unwrap_or(&[]);
+
+    let is_info_only = user_args.is_empty()
+        || parse_driver_args(DriverFlavor::Cobc, user_args)
+            .is_ok_and(|probed| probed.query.is_some());
+    if is_info_only {
+        return execute_compiler_driver_typed_with_stdin(
+            DriverFlavor::Cobc,
+            user_args,
+            env_vars,
+            cwd,
+            stdin,
+            stdout,
+            stderr,
+        );
+    }
+
+    let mut forwarded = vec![format!("--target={triple}")];
+    if !sysroot.is_empty() {
+        forwarded.push(format!("--wasm-sysroot={sysroot}"));
+    }
+    let wrap_target = if let Ok(inv) = parse_driver_args(DriverFlavor::Cobc, user_args) {
+        prepare_wasm_shell_forwarded_args(&inv, user_args, cwd, &mut forwarded)
+    } else {
+        forwarded.extend(user_args.iter().cloned());
+        None
+    };
+
+    let code = execute_compiler_driver_typed_with_stdin(
+        DriverFlavor::Cobc,
+        &forwarded,
+        env_vars,
+        cwd,
+        stdin,
+        stdout,
+        stderr,
+    )?;
+    if code == CobolExitCode::SUCCESS
+        && let Some(exe_p) = wrap_target
+    {
+        wrap_wasm_executable_as_launcher(&exe_p, exec_script, triple, sysroot, user_args)?;
+    }
+    Ok(code)
+}
+
+/// Lazily relinks `wasm_path` when newer or additional `.wasm_objs/*.o` modules were compiled after `-x`.
+///
+/// # Arguments
+///
+/// * `wasm_s` - String path to `<exe>.__coblang.wasm`.
+/// * `wasm_path` - Path to `<exe>.__coblang.wasm`.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+fn maybe_relink_wasm_shell_executable(
+    wasm_s: &str,
+    wasm_path: &Path,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+) {
+    let relink_path = PathBuf::from(wasm_s.strip_suffix(".__coblang.wasm").map_or_else(
+        || format!("{wasm_s}.relink"),
+        |b| format!("{b}.__coblang.relink"),
+    ));
+    let Ok(relink_txt) = std::fs::read_to_string(&relink_path) else {
+        return;
+    };
+    let Ok(wasm_mtime) = std::fs::metadata(wasm_path).and_then(|m| m.modified()) else {
+        return;
+    };
+    let mut lines = relink_txt.lines();
+    let triple = lines
+        .next()
+        .and_then(crate::wasm_runtime::rpc_hex_decode)
+        .map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+    let sysroot = lines
+        .next()
+        .and_then(crate::wasm_runtime::rpc_hex_decode)
+        .map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+    let recorded_count = lines
+        .next()
+        .and_then(crate::wasm_runtime::rpc_hex_decode)
+        .and_then(|b| String::from_utf8_lossy(&b).parse::<usize>().ok())
+        .unwrap_or(0);
+    let orig_args: Vec<String> = lines
+        .filter_map(crate::wasm_runtime::rpc_hex_decode)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect();
+    if triple.is_empty() {
+        return;
+    }
+    let mut cur_count = 0_usize;
+    let mut has_newer_obj = false;
+    for entry in std::fs::read_dir(cwd.join(".wasm_objs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().is_some_and(|ext| ext == "o") {
+            cur_count += 1;
+            if std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= wasm_mtime)
+            {
+                has_newer_obj = true;
+            }
+        }
+    }
+    if !has_newer_obj && cur_count == recorded_count {
+        return;
+    }
+    let stems: Vec<String> = parse_driver_args(DriverFlavor::Cobc, &orig_args)
+        .ok()
+        .map_or_default(|inv| {
+            inv.inputs
+                .iter()
+                .filter_map(|s| {
+                    if s == "-" {
+                        Some("a")
+                    } else {
+                        Path::new(s).file_stem().and_then(|st| st.to_str())
+                    }
+                })
+                .map(str::to_ascii_lowercase)
+                .collect()
+        });
+    let mut r_args = vec![format!("--target={triple}"), String::from("-fno-wasm-opt")];
+    if !sysroot.is_empty() {
+        r_args.push(format!("--wasm-sysroot={sysroot}"));
+    }
+    r_args.extend(orig_args.clone());
+    r_args.extend(collect_sandbox_wasm_objs(cwd, &stems));
+    r_args.push(String::from("-o"));
+    r_args.push(String::from(wasm_s));
+    let mut out_b = Vec::new();
+    let mut err_b = Vec::new();
+    let _ignored = execute_compiler_driver(
+        DriverFlavor::Cobc,
+        &r_args,
+        env_vars,
+        cwd,
+        &mut out_b,
+        &mut err_b,
+    );
+    let mut new_body = format!(
+        "{}\n{}\n{}\n",
+        crate::wasm_runtime::rpc_hex_encode(triple.as_bytes()),
+        crate::wasm_runtime::rpc_hex_encode(sysroot.as_bytes()),
+        crate::wasm_runtime::rpc_hex_encode(cur_count.to_string().as_bytes())
+    );
+    for arg in &orig_args {
+        new_body.push_str(&crate::wasm_runtime::rpc_hex_encode(arg.as_bytes()));
+        new_body.push('\n');
+    }
+    let _ignored = std::fs::write(&relink_path, new_body.as_bytes());
+}
+
+/// Handles `_coblang_bin/coblang-wasm-exec` (`--wasm-run-cmd <wasm_path> <argv0> [guest_args...]`),
+/// lazily relinking `<wasm_path>` if newer `.wasm_objs/*.o` modules were compiled after `-x`.
+///
+/// # Arguments
+///
+/// * `args` - Full CLI vector starting with `"--wasm-run-cmd"`.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Sandbox working directory.
+/// * `stderr` - Error stream for runtime launch failures.
+fn execute_wasm_shell_run_cmd(
+    args: &[String],
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let (Some(wasm_s), Some(argv0_s)) = (args.get(1), args.get(2)) else {
+        return 1;
+    };
+    let wasm_path = PathBuf::from(wasm_s);
+    let guest_args = args.get(3..).unwrap_or(&[]);
+    maybe_relink_wasm_shell_executable(wasm_s, &wasm_path, env_vars, cwd);
+
+    let eff_env: Vec<(String, String)> = if env_vars.is_empty() {
+        std::env::vars().collect()
+    } else {
+        env_vars.to_vec()
+    };
+    let plan = WasmtimeInvocationPlan {
+        wasm_path: &wasm_path,
+        argv0: Some(argv0_s),
+        guest_args,
+        env_vars: &eff_env,
+        cwd,
+        invoke_export: None,
+    };
+    match execute_wasm_command_inherited(&plan) {
+        Ok(code) => code,
+        Err(err) => {
+            let _ignored = write!(stderr, "libcob: error: {err}{LF}");
+            1
+        }
     }
 }

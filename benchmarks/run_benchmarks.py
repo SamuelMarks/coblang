@@ -49,38 +49,73 @@ def prioritize_windows_msvc_path(
     env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
 
 
-def configure_benchmark_env() -> dict[str, str]:
+DEFAULT_LLVM20_CANDIDATES: tuple[str, ...] = (
+    "C:/llvm-mlir-20",
+    "C:/llvm-mlir-20-x64",
+    "C:/llvm-mlir-20-arm64",
+    "C:/Program Files/LLVM",
+    "/opt/homebrew/opt/llvm@20",
+    "/usr/local/opt/llvm@20",
+    "/usr/lib/llvm-20",
+)
+
+DEFAULT_LLVM23_CANDIDATES: tuple[str, ...] = (
+    "C:/llvm-mlir-23",
+    "C:/llvm-mlir-23-x64",
+    "C:/llvm-mlir-23-arm64",
+    "/opt/homebrew/opt/llvm@23",
+    "/opt/homebrew/opt/llvm",
+    "/usr/local/opt/llvm@23",
+    "/usr/local/opt/llvm",
+    "/usr/lib/llvm-23",
+)
+
+DEFAULT_BREW_LIBS: tuple[str, ...] = ("/opt/homebrew/lib", "/usr/local/lib")
+
+
+def configure_benchmark_env(
+    base_env: Mapping[str, str] | None = None,
+    is_windows: bool = os.name == "nt",
+    extra_bins: Sequence[pathlib.Path] | None = None,
+    cand20_dirs: Sequence[str] = DEFAULT_LLVM20_CANDIDATES,
+    cand23_dirs: Sequence[str] = DEFAULT_LLVM23_CANDIDATES,
+    brew_libs: Sequence[str] = DEFAULT_BREW_LIBS,
+) -> dict[str, str]:
     """Builds a cross-platform Cargo/LLVM/WASM environment dictionary using `os.pathsep`.
+
+    Args:
+        base_env: Optional base environment mapping (`os.environ` when `None`).
+        is_windows: Whether Windows `PATH` sanitization is active (`LIBRARY_PATH` skipped).
+        extra_bins: Optional extra binary directories prepended to `PATH` when existing.
+        cand20_dirs: Candidate LLVM/MLIR 20 installation prefixes.
+        cand23_dirs: Candidate LLVM/MLIR 23 installation prefixes.
+        brew_libs: Candidate Unix library directories prepended to `LIBRARY_PATH`.
 
     Returns:
         Environment dictionary ready for `cargo` and `coblang-bench`.
     """
-    env = dict(os.environ)
+    env = dict(os.environ if base_env is None else base_env)
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    extra_bins = (
-        pathlib.Path.home() / ".cargo" / "bin",
-        pathlib.Path.home() / ".wasmtime" / "bin",
-        repo_root / ".wasm-cache" / "bin",
-        repo_root / "target" / "wasm-cache" / "bin",
+    resolved_bins = (
+        (
+            pathlib.Path.home() / ".cargo" / "bin",
+            pathlib.Path.home() / ".wasmtime" / "bin",
+            repo_root / ".wasm-cache" / "bin",
+            repo_root / "target" / "wasm-cache" / "bin",
+        )
+        if extra_bins is None
+        else tuple(extra_bins)
     )
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    for cand_bin in reversed(extra_bins):
+    for cand_bin in reversed(resolved_bins):
         cand_s = str(cand_bin)
         if cand_bin.is_dir() and cand_s not in path_parts:
             path_parts.insert(0, cand_s)
     env["PATH"] = os.pathsep.join(path_parts)
-    prioritize_windows_msvc_path(env)
+    prioritize_windows_msvc_path(env, is_windows=is_windows)
 
     if not env.get("MLIR_SYS_200_PREFIX") and not env.get("MLIR_SYS_230_PREFIX"):
-        for cand20 in (
-            "C:/llvm-mlir-20",
-            "C:/llvm-mlir-20-x64",
-            "C:/llvm-mlir-20-arm64",
-            "C:/Program Files/LLVM",
-            "/opt/homebrew/opt/llvm@20",
-            "/usr/local/opt/llvm@20",
-            "/usr/lib/llvm-20",
-        ):
+        for cand20 in cand20_dirs:
             if pathlib.Path(cand20).is_dir():
                 env["MLIR_SYS_200_PREFIX"] = cand20
                 env.setdefault("LLVM_SYS_201_PREFIX", cand20)
@@ -88,25 +123,16 @@ def configure_benchmark_env() -> dict[str, str]:
                 break
 
     if not env.get("MLIR_SYS_200_PREFIX") and not env.get("MLIR_SYS_230_PREFIX"):
-        for cand23 in (
-            "C:/llvm-mlir-23",
-            "C:/llvm-mlir-23-x64",
-            "C:/llvm-mlir-23-arm64",
-            "/opt/homebrew/opt/llvm@23",
-            "/opt/homebrew/opt/llvm",
-            "/usr/local/opt/llvm@23",
-            "/usr/local/opt/llvm",
-            "/usr/lib/llvm-23",
-        ):
+        for cand23 in cand23_dirs:
             if pathlib.Path(cand23).is_dir():
                 env["MLIR_SYS_230_PREFIX"] = cand23
                 env.setdefault("LLVM_SYS_231_PREFIX", cand23)
                 env.setdefault("TABLEGEN_230_PREFIX", cand23)
                 break
 
-    if os.name != "nt":
+    if not is_windows:
         lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(os.pathsep) if p]
-        for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
+        for brew_lib in brew_libs:
             if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
                 lib_parts.insert(0, brew_lib)
         if lib_parts:
@@ -335,14 +361,21 @@ def run_self_test() -> int:
 
     Returns:
         Exit code `0` on success.
+
+    Raises:
+        AssertionError: If any unit check fails.
     """
     env = configure_benchmark_env()
     assert "PATH" in env
     w_env = {
-        "PATH": r"C:\Program Files\Git\usr\bin;C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+        "PATH": (
+            r"C:\Program Files\Git\usr\bin;C:\Windows\System32;"
+            r"C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+        )
     }
     prioritize_windows_msvc_path(w_env, sep=";", is_windows=True)
     assert w_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC")
+    assert not is_non_suite_subcommand([])
     assert not oracles_explicitly_optional_or_disabled(["--warmup", "1"], {})
     assert oracles_explicitly_optional_or_disabled(["--cobc-mode", "auto"], {})
     assert oracles_explicitly_optional_or_disabled(
@@ -386,21 +419,163 @@ def run_self_test() -> int:
         "--runs",
         "1",
     ]
+    import contextlib
+    import io
+    import tempfile
+    import unittest
+    import unittest.mock
+
+    tc = unittest.TestCase()
+    assert resolve_effective_wasm_mode(["--platform=wasm32-wasip1"]) == "required"
     for bad_wasm in (["--wasm-mode"], ["--wasm-mode", "bogus"]):
-        try:
+        with tc.assertRaises(ValueError):
             resolve_effective_wasm_mode(bad_wasm)
-            raise AssertionError("expected ValueError on invalid --wasm-mode")
-        except ValueError:
-            pass
+
+    with tempfile.TemporaryDirectory(prefix="bench_selftest_") as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        extra_b = tmp / "extra_bin"
+        extra_b.mkdir()
+        cand23 = tmp / "llvm23"
+        cand23.mkdir()
+        brew_l = tmp / "brew_lib"
+        brew_l.mkdir()
+
+        # Pre-set MLIR_SYS_200_PREFIX + Windows mode:
+        preset = configure_benchmark_env(
+            base_env={"PATH": "", "MLIR_SYS_200_PREFIX": "/custom/llvm20"},
+            is_windows=True,
+            extra_bins=(extra_b,),
+        )
+        assert str(extra_b) in preset["PATH"]
+        assert "LIBRARY_PATH" not in preset
+
+        # LLVM 20 hit:
+        hit20 = configure_benchmark_env(
+            base_env={"PATH": ""},
+            is_windows=False,
+            extra_bins=(),
+            cand20_dirs=(str(tmp / "no20"), str(cand23)),
+            brew_libs=(),
+        )
+        assert hit20["MLIR_SYS_200_PREFIX"] == str(cand23)
+
+        # LLVM 20 miss -> LLVM 23 hit + Unix LIBRARY_PATH insertion:
+        hit23 = configure_benchmark_env(
+            base_env={"PATH": str(extra_b)},
+            is_windows=False,
+            extra_bins=(extra_b,),
+            cand20_dirs=(str(tmp / "no20"),),
+            cand23_dirs=(str(tmp / "no23"), str(cand23)),
+            brew_libs=(str(brew_l), str(brew_l)),
+        )
+        assert hit23["MLIR_SYS_230_PREFIX"] == str(cand23)
+        assert hit23["LIBRARY_PATH"] == str(brew_l)
+
+        # Both LLVM 20 and 23 miss + empty brew_libs:
+        miss_all = configure_benchmark_env(
+            base_env={"PATH": ""},
+            is_windows=False,
+            extra_bins=(tmp / "no_bin",),
+            cand20_dirs=(str(tmp / "no20"),),
+            cand23_dirs=(str(tmp / "no23"),),
+            brew_libs=(str(tmp / "no_lib"),),
+        )
+        assert "MLIR_SYS_200_PREFIX" not in miss_all and "LIBRARY_PATH" not in miss_all
+
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["hyperfine"], 0, "\nhyperfine 2.0.0\n", ""
+            ),
+        ):
+            hf_env: dict[str, str] = {}
+            populate_hardware_telemetry_env(hf_env, "/usr/bin/hyperfine")
+            assert hf_env["COBLANG_BENCH_HYPERFINE_VERSION"] == "hyperfine 2.0.0"
+
+        assert (
+            resolve_cargo_target_dir(tmp, {"CARGO_TARGET_DIR": str(tmp / "ct")})
+            == (tmp / "ct").resolve()
+        )
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["cargo"], 0, json.dumps({"target_directory": str(tmp / "m")}), ""
+            ),
+        ):
+            assert resolve_cargo_target_dir(tmp, {}) == (tmp / "m").resolve()
+        with (
+            unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["cargo"], 1, "", "err"),
+            ),
+            tc.assertRaises(RuntimeError),
+        ):
+            resolve_cargo_target_dir(tmp, {})
+
+        # Exercise `main()` error & success branches under mocked `configure_benchmark_env`, `shutil.which`, and `subprocess.run`:
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(["--wasm-mode", "bogus"]) == 2
+
+        base_mock_env = {"PATH": "/bin", "CARGO_TARGET_DIR": str(tmp / "tdir")}
+        with (
+            unittest.mock.patch.object(
+                sys.modules[__name__],
+                "configure_benchmark_env",
+                return_value=dict(base_mock_env),
+            ),
+            unittest.mock.patch("shutil.which", return_value=None),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            assert main(["--platform", "wasm32-wasip1"]) == 1
+            assert main(["--warmup", "1"]) == 1
+            assert main(["--cobc-mode", "disabled"]) == 1
+
+        # Build failure branch (`returncode != 0`):
+        with (
+            unittest.mock.patch.object(
+                sys.modules[__name__],
+                "configure_benchmark_env",
+                return_value=dict(base_mock_env),
+            ),
+            unittest.mock.patch("shutil.which", return_value="/bin/tool"),
+            unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["cargo"], 5, "", ""),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            assert main(["--cobc-mode", "disabled"]) == 5
+
+        # Full success branch (fresh `work_dir` + pre-existing `work_dir` cleanup + Windows & Unix + `has_cobc` True):
+        for win_flag in (False, True):
+            with (
+                unittest.mock.patch.object(
+                    sys.modules[__name__],
+                    "configure_benchmark_env",
+                    return_value=dict(base_mock_env),
+                ),
+                unittest.mock.patch("shutil.which", return_value="/bin/tool"),
+                unittest.mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        ["cmd"], 0, "hyperfine 2.0\n", ""
+                    ),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                assert main(["--warmup", "1"], is_windows=win_flag) == 0
+                assert main(["--skip-build", "merge-reports"], is_windows=win_flag) == 0
+
     print("run_benchmarks.py: self-test passed.")
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, is_windows: bool = os.name == "nt") -> int:
     """Builds release binaries and launches `coblang-bench` across Unix and Windows MSVC.
 
     Args:
         argv: Optional CLI argument sequence excluding `sys.argv[0]`.
+        is_windows: Whether Windows `.exe` suffix and `PATH` DLL prepending are active.
 
     Returns:
         Process exit status (`0` on success, non-zero on failure).
@@ -482,9 +657,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     target_dir = resolve_cargo_target_dir(repo_root, env)
     release_dir = target_dir / "release"
-    exe_ext = ".exe" if os.name == "nt" else ""
+    exe_ext = ".exe" if is_windows else ""
     env["COBLANG_RT_LIB_DIR"] = str(release_dir)
-    if os.name == "nt":
+    if is_windows:
         env["PATH"] = f"{release_dir}{os.pathsep}{env.get('PATH', '')}"
 
     work_dir = target_dir / "benchmarks-work"

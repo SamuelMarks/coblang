@@ -28,6 +28,14 @@ use coblang_pp::{
 };
 
 /// Exercises `lib.rs` (`pre_copybooks`, empty/absolute/nested `path`) and `replace.rs` edge cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lib_pre_copybooks_and_replace_edge_cases() -> Result<()> {
     let mut mem = InMemoryCopybookResolver::new();
@@ -84,7 +92,7 @@ fn lib_pre_copybooks_and_replace_edge_cases() -> Result<()> {
     let mut bad_sm = SourceMap::new();
     let mut bad_sink = DiagnosticSink::new(WarningPolicy::new(), 50);
     let bad_src = "       REPLACE TWO WORDS.\u{000a}       REPLACE LAST WORD.\u{000a}";
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "b.cob",
         Path::new("."),
         bad_src,
@@ -122,6 +130,14 @@ fn lib_pre_copybooks_and_replace_edge_cases() -> Result<()> {
 }
 
 /// Exercises `FilesystemCopybookResolver`, library fallback warning, fold modes, and nested `COPY`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn copy_filesystem_library_fallback_and_nested_replacing() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("coblang_10a_cpy_{}", std::process::id()));
@@ -145,7 +161,7 @@ fn copy_filesystem_library_fallback_and_nested_replacing() -> Result<()> {
     std::fs::write(lib_dir.join("inlib.cpy"), "       01 LIB-OK PIC X.\u{000a}")?;
 
     let mut lib_map = BTreeMap::new();
-    lib_map.insert(String::from("MAPPEDLIB"), lib_dir.clone());
+    lib_map.insert(String::from("MAPPEDLIB"), lib_dir);
     let fs_empty_env = FilesystemCopybookResolver {
         include_dirs: vec![],
         library_dirs: lib_map,
@@ -213,7 +229,7 @@ fn copy_filesystem_library_fallback_and_nested_replacing() -> Result<()> {
     );
     let mut sm = SourceMap::new();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file_with_limits(
+    let _ignored = preprocess_source_file_with_limits(
         "e.cob",
         &dir,
         err_src,
@@ -224,11 +240,19 @@ fn copy_filesystem_library_fallback_and_nested_replacing() -> Result<()> {
     )?;
     assert!(sink.has_errors());
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ignored = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises `pseudo_text.rs` partial literal modes, separators, qualified operands, and tight coalescing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pseudo_text_partial_replacing_and_operands_coverage() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -307,18 +331,26 @@ fn pseudo_text_partial_replacing_and_operands_coverage() -> Result<()> {
             },
             |l| l.span,
         );
-        let _ = parse_replacing_clauses(&toks, span, &mut sink);
+        let _ignored = parse_replacing_clauses(&toks, span, &mut sink);
         assert!(sink.has_errors());
     }
     Ok(())
 }
 
 /// Exercises all `SourceFormatVariant`s (`CobolX`, `Terminal`, `Fixed`, `Cobol85`, `XCard`, `Crt`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_variants_cobolx_and_terminal() -> Result<()> {
     let fid = FileId::new(0);
     let mut wp = WarningPolicy::new();
-    let _ = wp.apply_cli_flag("-Wextra");
+    let _ignored = wp.apply_cli_flag("-Wextra");
 
     for variant in [
         SourceFormatVariant::Fixed,
@@ -335,7 +367,7 @@ fn format_variants_cobolx_and_terminal() -> Result<()> {
         let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
         cfg.format_variant = variant;
         let mut sink = DiagnosticSink::new(wp.clone(), 50);
-        let _ = normalize_text(
+        let _ignored = normalize_text(
             fid,
             "       IDENTIFICATION DIVISION.\u{000a}",
             SourceFormat::Fixed,
@@ -418,16 +450,20 @@ fn format_variants_cobolx_and_terminal() -> Result<()> {
 }
 
 /// Exercises `Terminal` error paths, `XOpen` free-format indicators, and `gcobol` `Auto` heuristics.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_variants_xopen_and_auto_heuristics() {
     let fid = FileId::new(0);
     let mut wp = WarningPolicy::new();
-    let _ = wp.apply_cli_flag("-Wextra");
+    let _ignored = wp.apply_cli_flag("-Wextra");
 
     let mut term_no_acu = DialectConfig::for_dialect(Dialect::Gnu);
     term_no_acu.format_variant = SourceFormatVariant::Terminal;
     let mut sink = DiagnosticSink::new(wp.clone(), 50);
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "-orphan\u{000a}$SET CONSTANT A 1\u{000a}*> float\u{000a}    MOVE 'X\u{000a}-bad\u{000a}",
         SourceFormat::Fixed,
@@ -446,7 +482,7 @@ fn format_variants_xopen_and_auto_heuristics() {
         DebugLinePolicy::CompileDebugLines,
     ] {
         let mut s = DiagnosticSink::new(wp.clone(), 50);
-        let _ = normalize_text(
+        let _ignored = normalize_text(
             fid,
             xopen_src,
             SourceFormat::Free,
@@ -472,7 +508,7 @@ fn format_variants_xopen_and_auto_heuristics() {
         DebugLinePolicy::CompileDebugLines,
     ] {
         let mut s = DiagnosticSink::new(wp.clone(), 50);
-        let _ = normalize_text(
+        let _ignored = normalize_text(
             fid,
             auto_ext_src,
             SourceFormat::Auto,
@@ -485,11 +521,19 @@ fn format_variants_xopen_and_auto_heuristics() {
 }
 
 /// Exercises fixed-format `>512`, `>72`, missing newline, col-72 split quotes, and `word-continuation`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_fixed_limits_and_continuations_coverage() -> Result<()> {
     let fid = FileId::new(0);
     let mut wp = WarningPolicy::new();
-    let _ = wp.apply_cli_flag("-Wextra");
+    let _ignored = wp.apply_cli_flag("-Wextra");
 
     let mut mf_acu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     mf_acu_cfg.tab_stops = vec![6, 1, 4];
@@ -512,7 +556,7 @@ fn format_fixed_limits_and_continuations_coverage() -> Result<()> {
         over_512
     );
     let mut sink = DiagnosticSink::new(wp, 50);
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         &fixed_mix,
         SourceFormat::Fixed,
@@ -542,7 +586,7 @@ fn format_fixed_limits_and_continuations_coverage() -> Result<()> {
         let mut cfg = DialectConfig::for_dialect(d);
         if d == Dialect::Ibm {
             cfg.feature_rules.insert(
-                String::from("word-continuation"),
+                coblang_diag::FeatureRuleKey::WordContinuation,
                 FeatureDisposition::Archaic,
             );
         }
@@ -550,7 +594,7 @@ fn format_fixed_limits_and_continuations_coverage() -> Result<()> {
         let src = format!(
             "{dq_72}{sq_72}       PROCEDURE DIVISION.\u{000a}           GO\u{000a}      -    BACK.\u{000a}           MOVE \u{0022}UNCLOSED\u{000a}           STOP RUN.\u{000a}"
         );
-        let _ = normalize_text(
+        let _ignored = normalize_text(
             fid,
             &src,
             SourceFormat::Fixed,
@@ -569,7 +613,7 @@ fn format_fixed_limits_and_continuations_coverage() -> Result<()> {
 fn format_areacheck_and_inline_switches_coverage() {
     let fid = FileId::new(0);
     let mut wp = WarningPolicy::new();
-    let _ = wp.apply_cli_flag("-Wextra");
+    let _ignored = wp.apply_cli_flag("-Wextra");
 
     let area_src = concat!(
         "       $SET AREACHECK\u{000a}",
@@ -605,7 +649,7 @@ fn format_areacheck_and_inline_switches_coverage() {
     for d in [Dialect::Cobol85, Dialect::Ibm] {
         let cfg = DialectConfig::for_dialect(d);
         let mut s = DiagnosticSink::new(wp.clone(), 50);
-        let _ = normalize_text(
+        let _ignored = normalize_text(
             fid,
             area_src,
             SourceFormat::Fixed,
@@ -619,7 +663,7 @@ fn format_areacheck_and_inline_switches_coverage() {
     let mut auto_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     auto_cfg.format_variant = SourceFormatVariant::Auto;
     let mut s = DiagnosticSink::new(wp, 50);
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "\u{000a}",
         SourceFormat::Auto,
@@ -628,7 +672,7 @@ fn format_areacheck_and_inline_switches_coverage() {
         ExpansionId::ROOT,
         &mut s,
     );
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "  FREE-START.\u{000a}\u{0022}abc\u{0022}-\u{000a}'def'\u{000a}",
         SourceFormat::Auto,
@@ -637,7 +681,7 @@ fn format_areacheck_and_inline_switches_coverage() {
         ExpansionId::ROOT,
         &mut s,
     );
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "      *> hdr\u{000a}000100 IDENTIFICATION DIVISION.\u{000a}",
         SourceFormat::Auto,
@@ -649,6 +693,10 @@ fn format_areacheck_and_inline_switches_coverage() {
 }
 
 /// Exercises `CONTROL DIVISION` dispositions and dialect-level `CdfEnv::configure_dialect`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_control_division_and_dialect_dispositions_coverage() {
     let fid = FileId::new(0);
@@ -693,9 +741,9 @@ fn cdf_control_division_and_dialect_dispositions_coverage() {
     ] {
         let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
         dcfg.feature_rules
-            .insert(String::from("control-division"), disp);
+            .insert(coblang_diag::FeatureRuleKey::ControlDivision, disp);
         dcfg.feature_rules
-            .insert(String::from("define-constant-directive"), disp);
+            .insert(coblang_diag::FeatureRuleKey::DefineConstantDirective, disp);
         let mut cenv = CdfEnv::with_defines_and_env(&init_defs, &env_pairs);
         cenv.configure_dialect(&dcfg);
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
@@ -726,6 +774,10 @@ fn cdf_control_division_and_dialect_dispositions_coverage() {
 }
 
 /// Exercises `$XFD`, `$SET`, `>>DEFINE PARAMETER/OVERRIDE`, `>>IMP`, and `>>IF`/`>>EVALUATE` expressions.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_xfd_set_define_and_expressions_coverage() {
     let fid = FileId::new(0);
@@ -814,6 +866,10 @@ fn cdf_xfd_set_define_and_expressions_coverage() {
 }
 
 /// Exercises `validate_listing_options` clamping and empty/headerless `render_compiler_listing` modes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn listing_options_validation_and_empty_modes() {
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
@@ -887,6 +943,14 @@ fn build_listing_copybooks() -> InMemoryCopybookResolver {
 }
 
 /// Exercises `listing.rs` directives (`*CONTROL`, `>>LISTING`, `TITLE`, `SKIP`, `EJECT`), `COPY`, and `-Xref`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn listing_pagination_directives_copy_and_xref_coverage() -> Result<()> {
     let mem = build_listing_copybooks();
@@ -974,6 +1038,7 @@ fn listing_pagination_directives_copy_and_xref_coverage() -> Result<()> {
 }
 
 /// Case-sensitive test [`CopybookResolver`] exercising `fold_copy` and `invocation_cwd` fallbacks on APFS/ext4.
+#[derive(Debug)]
 struct CaseSensitiveTestResolver;
 
 impl CopybookResolver for CaseSensitiveTestResolver {
@@ -1005,6 +1070,14 @@ impl CopybookResolver for CaseSensitiveTestResolver {
 }
 
 /// Exercises `lib.rs` `SourceMap` limit propagation, `replace.rs` mid-stream overflow, and `WarningPolicy` flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lib_and_replace_limits_and_warning_flags_coverage() -> Result<()> {
     let mut wp = WarningPolicy::new();
@@ -1021,7 +1094,7 @@ fn lib_and_replace_limits_and_warning_flags_coverage() -> Result<()> {
     assert!(wp.apply_cli_flag("-Wfatal-errors=").is_err());
     assert!(wp.apply_cli_flag("-Wfatal-errors=5").is_err());
     assert!(wp.apply_cli_flag("-Wfatal-errors=abc").is_err());
-    let _ = wp.classify(WarningGroup::GotoDifferentSection);
+    let _ignored = wp.classify(WarningGroup::GotoDifferentSection);
 
     let mut mem = InMemoryCopybookResolver::new();
     mem.insert(
@@ -1055,7 +1128,7 @@ fn lib_and_replace_limits_and_warning_flags_coverage() -> Result<()> {
     );
 
     let mut sm = SourceMap::new();
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "./SUB/p.cob",
         Path::new("cwd_root/SUB"),
         "       IDENTIFICATION DIVISION.\u{000a}",
@@ -1089,6 +1162,14 @@ fn lib_and_replace_limits_and_warning_flags_coverage() -> Result<()> {
 }
 
 /// Exercises case-sensitive `fold_copy`, `invocation_cwd` fallback, empty `library_dirs`, and cycle `SourceMap` limit.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn copy_case_sensitive_fold_and_cycle_limit_branches() -> Result<()> {
     let cs = CaseSensitiveTestResolver;
@@ -1123,7 +1204,7 @@ fn copy_case_sensitive_fold_and_cycle_limit_branches() -> Result<()> {
         copybook_resolver: &cs,
     };
     let mut s2 = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "main.cob",
         Path::new("cwd_root"),
         ">>SET CONSTANT BLANK_RAW *>\u{000a}BLANK_RAW\u{000a}COPY 'MixedCase.cpy' IN 'LIB'.\u{000a}",
@@ -1178,6 +1259,10 @@ fn copy_case_sensitive_fold_and_cycle_limit_branches() -> Result<()> {
 }
 
 /// Exercises remaining `cdf.rs` operators (`PATH` env, `$XFD`, `$SET`, `CONTROL DIVISION`, relational/arith ops).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_remaining_operators_and_parameter_env_branches() {
     let fid = FileId::new(0);
@@ -1238,6 +1323,14 @@ fn cdf_remaining_operators_and_parameter_env_branches() {
 }
 
 /// Exercises remaining `pseudo_text.rs` branches (`wider_spacing`, empty rules, `-E` source emit).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pseudo_text_remaining_branches() -> Result<()> {
     let fid = FileId::new(0);
@@ -1251,7 +1344,7 @@ fn pseudo_text_remaining_branches() -> Result<()> {
         "PFX-ONE\u{000a}",
     );
     let mut sm = SourceMap::new();
-    let _ = sm.add_file(String::from("pt2.cob"), String::new())?;
+    let _ignored = sm.add_file(String::from("pt2.cob"), String::new())?;
     let lines = normalize_text(
         fid,
         pt_src,
@@ -1296,12 +1389,20 @@ fn pseudo_text_remaining_branches() -> Result<()> {
         coblang_common::ByteLength::ZERO,
         ExpansionId::ROOT,
     );
-    let _ = parse_replacing_clauses(&bad_rhs_toks, dummy_span, &mut sink);
+    let _ignored = parse_replacing_clauses(&bad_rhs_toks, dummy_span, &mut sink);
     assert!(sink.has_errors());
     Ok(())
 }
 
 /// Exercises remaining `listing.rs` branches (appendix headers, early `TITLE`/`EJECT`, xref edge cases).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn listing_remaining_xref_and_pager_branches() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1310,7 +1411,7 @@ fn listing_remaining_xref_and_pager_branches() -> Result<()> {
     assert_eq!(def_lpp.lines_per_page, 55);
 
     for hdr in [HeaderVisibility::ShowHeader, HeaderVisibility::HideHeader] {
-        let _ = render_compiler_listing(
+        let _ignored = render_compiler_listing(
             "e.cob",
             &[],
             &[],
@@ -1381,20 +1482,24 @@ fn listing_remaining_xref_and_pager_branches() -> Result<()> {
 }
 
 /// Exercises remaining `format.rs` branches (uniform tabs, free literal overflow, `COBOLX`/`TERMINAL`/`Auto`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_remaining_tabs_continuations_and_directives_branches() {
     let fid = FileId::new(0);
     let mut wp = WarningPolicy::new();
-    let _ = wp.apply_cli_flag("-Wextra");
+    let _ignored = wp.apply_cli_flag("-Wextra");
 
     let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     dcfg.max_literal_length = 4;
     dcfg.feature_rules.insert(
-        String::from("word-continuation"),
+        coblang_diag::FeatureRuleKey::WordContinuation,
         FeatureDisposition::Warning,
     );
     let mut sink = DiagnosticSink::new(wp.clone(), 50);
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "\u{0009}IDENTIFICATION DIVISION.\u{000a}       $SET SOURCEFORMAT\u{000a}       $SET SOURCEFORMAT\u{0022}UNKNOWN\u{0022}\u{000a}           GO\u{000a}      -    BACK.\u{000a}",
         SourceFormat::Fixed,
@@ -1403,7 +1508,7 @@ fn format_remaining_tabs_continuations_and_directives_branches() {
         ExpansionId::ROOT,
         &mut sink,
     );
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "DISPLAY \u{0022}abc\u{0022}-\u{000a}\u{0022}def\u{0022}-\u{000a}\u{0022}ghi\u{0022}\u{000a}DISPLAY 'ab'-\u{000a}'cde'\u{000a}",
         SourceFormat::Free,
@@ -1416,7 +1521,7 @@ fn format_remaining_tabs_continuations_and_directives_branches() {
 
     let mut cobolx_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cobolx_cfg.format_variant = SourceFormatVariant::CobolX;
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "\u{000a}*CONTROL NOSOURCE\u{000a}      MOVE A TO B.\u{000a}",
         SourceFormat::Fixed,
@@ -1428,7 +1533,7 @@ fn format_remaining_tabs_continuations_and_directives_branches() {
 
     let mut term_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     term_cfg.format_variant = SourceFormatVariant::Terminal;
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "    $SET CONSTANT K 1\u{000a}\u{005c}d    MOVE A TO B.\u{000a}",
         SourceFormat::Fixed,
@@ -1438,7 +1543,7 @@ fn format_remaining_tabs_continuations_and_directives_branches() {
         &mut sink,
     );
 
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "      *> gcobol\u{000a}]\u{000a}      *CONTROL LIST\u{000a}      d DISPLAY 'X'\u{000a}      DNOTDBG\u{000a}       MOVE A TO B.\u{000a}",
         SourceFormat::Auto,
@@ -1450,10 +1555,18 @@ fn format_remaining_tabs_continuations_and_directives_branches() {
 }
 
 /// Closes remaining `copy.rs`, `pseudo_text.rs`, `cdf.rs`, and `listing.rs` micro-branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn micro_branches_copy_pseudo_cdf_and_listing() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("coblang_10a_micro_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ignored = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("caseonly.inc"), "       01 C PIC X.\u{000a}")?;
     let fs_res = FilesystemCopybookResolver {
@@ -1463,8 +1576,8 @@ fn micro_branches_copy_pseudo_cdf_and_listing() -> Result<()> {
         library_dirs: BTreeMap::new(),
     };
     assert!(fs_res.resolve_copybook("CASEONLY", None, &dir).is_err());
-    let _ = fs_res.resolve_copybook("Cargo", None, Path::new(""));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ignored = fs_res.resolve_copybook("Cargo", None, Path::new(""));
+    let _ignored = std::fs::remove_dir_all(&dir);
 
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     let mem = InMemoryCopybookResolver::new();
@@ -1477,7 +1590,7 @@ fn micro_branches_copy_pseudo_cdf_and_listing() -> Result<()> {
     };
     let mut sm = SourceMap::new();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "m2.cob",
         Path::new("."),
         "$SET CONSTANT MULTI_TOK 1(2)\u{000a}MOVE MULTI_TOK TO X.\u{000a}",
@@ -1503,7 +1616,7 @@ fn micro_branches_copy_pseudo_cdf_and_listing() -> Result<()> {
         &mut sink,
     );
     let pt_toks = tokenize_normalized_lines(&pt, &mut sink);
-    let _ = apply_replace_statements_with_mode(
+    let _ignored = apply_replace_statements_with_mode(
         &pt_toks,
         500,
         PartialReplaceLiteralMode::DefaultOk,
@@ -1529,15 +1642,19 @@ fn micro_branches_copy_pseudo_cdf_and_listing() -> Result<()> {
         pattern: vec![String::from("'tag-'")],
         replacement: vec![tight_word.clone()],
     };
-    let _ = apply_replacement_rules(
+    let _ignored = apply_replacement_rules(
         std::slice::from_ref(&tight_word),
         std::slice::from_ref(&q_rule),
     );
-    let _ = apply_replacement_rules(&[tight_lit, tight_word], &[q_rule]);
+    let _ignored = apply_replacement_rules(&[tight_lit, tight_word], &[q_rule]);
     Ok(())
 }
 
 /// Closes remaining `cdf.rs`, `copy.rs` multi-token constant, and `listing.rs` micro-branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn micro_branches_cdf_multi_token_and_listing() -> Result<()> {
     let fid = FileId::new(0);
@@ -1576,7 +1693,7 @@ fn micro_branches_cdf_multi_token_and_listing() -> Result<()> {
         extra.code = String::from("UNKNOWN");
         cdf_lines.push(extra);
     }
-    let _ = process_cdf_lines(&cdf_lines, &mut cenv, &mut sink);
+    let _ignored = process_cdf_lines(&cdf_lines, &mut cenv, &mut sink);
     let multi_ref = coblang_pp::PpToken {
         text: String::from("MULTI_TOK"),
         kind: coblang_pp::PpTokenKind::Word,
@@ -1585,7 +1702,7 @@ fn micro_branches_cdf_multi_token_and_listing() -> Result<()> {
         span: dummy_span,
     };
     let mut copy_stack = Vec::new();
-    let _ = coblang_pp::copy::expand_copy_tokens(
+    let _ignored = coblang_pp::copy::expand_copy_tokens(
         &[multi_ref],
         Path::new("."),
         &pp_cfg,
@@ -1605,6 +1722,10 @@ fn micro_branches_cdf_multi_token_and_listing() -> Result<()> {
 ///
 /// * `dcfg` - Active [`DialectConfig`].
 /// * `dummy_span` - Synthetic [`coblang_common::SourceSpan`] for the injected copybook token.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn render_listing_eof_and_space_edges(
     dcfg: &DialectConfig,
     dummy_span: coblang_common::SourceSpan,
@@ -1659,7 +1780,7 @@ fn render_listing_eof_and_space_edges(
                     ),
                 },
             );
-            let _ = render_compiler_listing(
+            let _ignored = render_compiler_listing(
                 "eof.cob",
                 &root_with_copy,
                 &toks,
@@ -1679,7 +1800,7 @@ fn render_listing_eof_and_space_edges(
 fn micro_branches_format_coverage() {
     let fid = FileId::new(0);
     let mut wp = WarningPolicy::new();
-    let _ = wp.apply_cli_flag("-Wextra");
+    let _ignored = wp.apply_cli_flag("-Wextra");
     let mut sink = DiagnosticSink::new(wp, 50);
 
     let mut area_cfg = DialectConfig::for_dialect(Dialect::Cobol85);
@@ -1708,7 +1829,7 @@ fn micro_branches_format_coverage() {
         "004900     THE-BIG-OL-LITERAL-ALPHABET IS 'A+0B-1C*2D/3E=4Fl5G,6H;7I.8J'NC2154.2\u{000a}",
         "005000-    'SINGLE'.\u{000a}",
     );
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         fixed_src,
         SourceFormat::Fixed,
@@ -1719,7 +1840,7 @@ fn micro_branches_format_coverage() {
     );
 
     let mf_cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "       >>SOURCE FORMAT VARIABLE\u{000a}      * var comment\u{000a}       >>SOURCE FORMAT FREE\u{000a}",
         SourceFormat::Fixed,
@@ -1731,7 +1852,7 @@ fn micro_branches_format_coverage() {
 
     let mut cobolx_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cobolx_cfg.format_variant = SourceFormatVariant::CobolX;
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "$SET CONSTANT K 1\u{000a}-orphan\u{000a}>>DEFINE K2 AS 1\u{000a}",
         SourceFormat::Fixed,
@@ -1743,7 +1864,7 @@ fn micro_branches_format_coverage() {
 
     let mut term_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     term_cfg.format_variant = SourceFormatVariant::Terminal;
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         ">>DEFINE K2 AS 1\u{000a}",
         SourceFormat::Fixed,
@@ -1755,6 +1876,10 @@ fn micro_branches_format_coverage() {
 }
 
 /// Closes remaining `format.rs` `acucomment` free-mode and `gcobol` `AutoExtended` micro-branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn micro_branches_format_acu_and_gcobol_auto() -> Result<()> {
     let fid = FileId::new(0);
@@ -1762,7 +1887,7 @@ fn micro_branches_format_acu_and_gcobol_auto() -> Result<()> {
 
     let mut acu_free_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     acu_free_cfg.apply_conf_key_value("acucomment", "yes", "<t>", 1)?;
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "| standalone acu comment\u{000a}DISPLAY 'OK'\u{000a}",
         SourceFormat::Free,
@@ -1773,7 +1898,7 @@ fn micro_branches_format_acu_and_gcobol_auto() -> Result<()> {
     );
 
     let gcobol_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "      >>DEFINE K AS 1\u{000a}000100 IDENTIFICATION DIVISION.\u{000a}",
         SourceFormat::Auto,
@@ -1782,7 +1907,7 @@ fn micro_branches_format_acu_and_gcobol_auto() -> Result<()> {
         ExpansionId::ROOT,
         &mut sink,
     );
-    let _ = normalize_text(
+    let _ignored = normalize_text(
         fid,
         "      *> gcobol\u{000a}       IDENTIFICATION DIVISION.\u{000a} [\u{000a}]\u{000a}DISPLAY 'FREE'\u{000a}      D\u{000a}      d DISPLAY 'X'\u{000a}      DNOTDBG\u{000a}           GO\u{000a}      -    BACK.\u{000a}",
         SourceFormat::Auto,
@@ -1795,11 +1920,21 @@ fn micro_branches_format_acu_and_gcobol_auto() -> Result<()> {
 }
 
 /// Verifies `syn_misc/0041` (`*>` in cols 1–6), `syn_file/0052` (fixed `$XFD`), and `syn_misc/0149` (`PROGRAM-ID. replace.`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn regression_0041_0052_0149_fixed_seq_xfd_and_program_id_replace() -> Result<()> {
     let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-    dcfg.feature_rules
-        .insert(String::from("control-division"), FeatureDisposition::Ok);
+    dcfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ControlDivision,
+        FeatureDisposition::Ok,
+    );
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Fixed,
@@ -1842,7 +1977,7 @@ fn regression_0041_0052_0149_fixed_seq_xfd_and_program_id_replace() -> Result<()
     let xfd_err =
         "      $XFD NAME=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\u{000a}";
     let mut s2 = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "xfd.cob",
         Path::new("."),
         xfd_err,
@@ -1854,7 +1989,7 @@ fn regression_0041_0052_0149_fixed_seq_xfd_and_program_id_replace() -> Result<()
 
     let col7_dollar_err = "      $    DISPLAY 'COMMENTDOLLAR' END-DISPLAY\u{000a}";
     let mut s3 = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "prog2.cob",
         Path::new("."),
         col7_dollar_err,
@@ -1872,9 +2007,17 @@ fn regression_0041_0052_0149_fixed_seq_xfd_and_program_id_replace() -> Result<()
 
 /// Covers `preprocess_source_file_with_env`, `>>IF ... [IS] [NOT] SET`, `P64`, VCS conflict markers,
 /// `$SET`/`>>SET SOURCEFORMAT` validation, `>>COBOL-WORDS`, and `.` before `,`/`;`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_set_p64_conflict_markers_and_sourceformat_validation_coverage() -> Result<()> {
-    let _ = CdfEnv::with_defines(&[]);
+    let _ignored = CdfEnv::with_defines(&[]);
     let mem = InMemoryCopybookResolver::new();
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     let pp_cfg = PreprocessConfig {
@@ -1921,9 +2064,7 @@ fn cdf_set_p64_conflict_markers_and_sourceformat_validation_coverage() -> Result
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
     let env_pairs = vec![(String::from("ENV_P"), String::from("WHITE"))];
     let unit = coblang_pp::preprocess_source_file_with_env(
-        "conf_sf.cob",
-        Path::new("."),
-        src,
+        coblang_pp::PreprocessSourceInput::new("conf_sf.cob", Path::new("."), src),
         &pp_cfg,
         &env_pairs,
         PreprocessLimits::default(),
@@ -1949,6 +2090,14 @@ fn cdf_set_p64_conflict_markers_and_sourceformat_validation_coverage() -> Result
 }
 
 /// Covers `-frelax-syntax-checks` period warnings on `>>SET SOURCEFORMAT` and `>`-prefixed directives in ISO mode.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relaxed_sourceformat_period_and_iso_chevron_warning_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -1963,7 +2112,7 @@ fn relaxed_sourceformat_period_and_iso_chevron_warning_coverage() -> Result<()> 
     };
     let mut sm_rel = SourceMap::new();
     let mut sink_rel = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "rel_sf.cob",
         Path::new("."),
         ">>SET SOURCEFORMAT \"FIXED\".\n       000100 >>D DISPLAY \"STRIPPED\".\n       >>>>>>> raw\n",
@@ -1984,7 +2133,7 @@ fn relaxed_sourceformat_period_and_iso_chevron_warning_coverage() -> Result<()> 
     };
     let mut sm_c23 = SourceMap::new();
     let mut sink_c23 = DiagnosticSink::new(WarningPolicy::new(), 20);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "c23_chev.cob",
         Path::new("."),
         "   >>>>>>> chev_c23\n",
@@ -1997,6 +2146,14 @@ fn relaxed_sourceformat_period_and_iso_chevron_warning_coverage() -> Result<()> 
 }
 
 /// Closes remaining `format.rs` branches (`AutoExtended` switches, `>>SOURCE` forms, `Auto` short headers, Area A checks).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -2023,7 +2180,7 @@ fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
         "       ENTRY 'E1'.\n",
         "       END-IF\n",
     );
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "a1.cob",
         Path::new("."),
         src_auto,
@@ -2046,7 +2203,7 @@ fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
         ">>SOURCE FORMAT FREE\n",
         ">>SOURCE FORMAT COBOL85\n",
     );
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "a2.cob",
         Path::new("."),
         src_sdir,
@@ -2066,7 +2223,7 @@ fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
         copybook_resolver: &mem,
     };
     let mut sink3 = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "s_fix.cob",
         Path::new("."),
         "ID.\n\n*> cmt\n>>DEFINE Z AS 1\nSHORT\n       PROGRAM-ID. P.\n",
@@ -2074,7 +2231,7 @@ fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
         &mut sm,
         &mut sink3,
     )?;
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "s_free.cob",
         Path::new("."),
         "ID.\nPROGRAM-ID. P.\n",
@@ -2086,6 +2243,14 @@ fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
 }
 
 /// Closes remaining `listing.rs` branches (`render_compiler_listing_with_sources`, raw copybook tabs/CRLF, multiline `COPY`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn listing_with_sources_and_multiline_copy_closure() -> Result<()> {
     use coblang_pp::{
@@ -2159,7 +2324,7 @@ fn listing_with_sources_and_multiline_copy_closure() -> Result<()> {
             ..ListingOptions::default()
         },
     ] {
-        let _ = render_compiler_listing_with_sources(
+        let _ignored = render_compiler_listing_with_sources(
             "l1.cob",
             &unit.root_lines,
             &unit.tokens,
@@ -2169,7 +2334,7 @@ fn listing_with_sources_and_multiline_copy_closure() -> Result<()> {
             opts_alt,
         );
     }
-    let _ =
+    let _ignored =
         render_compiler_listing_with_sources("e.cob", &[], &[], Some(&sm), 8, &sink, quiet_opts);
     verify_listing_fallbacks(&unit, &sm, &sink);
     Ok(())
@@ -2190,7 +2355,7 @@ fn verify_listing_fallbacks(
     use coblang_pp::{ListingOptions, render_compiler_listing_with_sources};
 
     let empty_sm = SourceMap::new();
-    let _ = render_compiler_listing_with_sources(
+    let _ignored = render_compiler_listing_with_sources(
         "l1.cob",
         &unit.root_lines,
         &unit.tokens,
@@ -2203,7 +2368,7 @@ fn verify_listing_fallbacks(
     if let Some(last) = unclosed_lines.last_mut() {
         last.code = String::from("COPY 'unclosed'");
     }
-    let _ = render_compiler_listing_with_sources(
+    let _ignored = render_compiler_listing_with_sources(
         "u.cob",
         &unclosed_lines,
         &[],
@@ -2215,6 +2380,14 @@ fn verify_listing_fallbacks(
 }
 
 /// Verifies `syn_misc/0062_redundant_periods` consecutive periods on `REPLACE ==a== BY ==b==..` and `COPY a..`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn regression_0062_consecutive_periods_on_replace_and_copy() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -2245,6 +2418,14 @@ fn regression_0062_consecutive_periods_on_replace_and_copy() -> Result<()> {
 }
 
 /// Verifies `$SET TRACE` / `NOTRACE` / `NO-TRACE` turn records and `>>COBOL-WORDS` / `>>CALL-CONVENTION` / `$SET` passthrough.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stage11a_trace_set_and_directive_passthrough() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -2331,6 +2512,14 @@ fn stage11a_trace_set_and_directive_passthrough() -> Result<()> {
 }
 
 /// Verifies `render_compiler_listing_with_sources` leading `TITLE`, multiline `COPY`, and raw copybook tab/blank rows.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stage11a_listing_tab_and_banner_edge_cases() -> Result<()> {
     use coblang_pp::render_compiler_listing_with_sources;

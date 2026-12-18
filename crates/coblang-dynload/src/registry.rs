@@ -1,7 +1,7 @@
 //! Audited in-binary and shared-library dynamic `CALL` / `CANCEL` module registry.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use coblang_common::{CoblangError, Result};
@@ -42,6 +42,7 @@ struct ContainmentRule {
 }
 
 /// Run-unit dynamic module table resolving in-binary registered modules first, followed by
+///
 /// `COB_PRE_LOAD` libraries, cached shared objects (including alternate `ENTRY` points),
 /// current-process symbols, and `-M` / `COB_LIBRARY_PATH` / `.` DSOs.
 #[derive(Debug)]
@@ -62,6 +63,8 @@ pub struct DynamicModuleRegistry {
     dso_cache: BTreeMap<String, (LoadedModuleHandle, ResolvedEntrySymbol)>,
     /// Deterministic insertion order of `dso_cache` keys for alternate `ENTRY` scanning.
     dso_order: Vec<String>,
+    /// Uppercase stems of subdirectory-staged `.wasm`/`.so` modules activated via directory-qualified `CALL "DIR/SUB"`.
+    activated_subdir_modules: BTreeSet<String>,
 }
 
 impl Default for DynamicModuleRegistry {
@@ -84,6 +87,7 @@ impl DynamicModuleRegistry {
             preloaded_dsos: Vec::new(),
             dso_cache: BTreeMap::new(),
             dso_order: Vec::new(),
+            activated_subdir_modules: BTreeSet::new(),
         }
     }
 
@@ -342,6 +346,9 @@ impl DynamicModuleRegistry {
         }
         let key = trimmed.to_ascii_uppercase();
         if let Some(&entry) = self.in_binary.get(&key) {
+            if self.is_unactivated_subdir_only_module(&key, None) {
+                return None;
+            }
             return Some(Ok(entry));
         }
         if let Some(&(_, entry)) = self.dso_cache.get(&key) {
@@ -375,6 +382,37 @@ impl DynamicModuleRegistry {
         }
         let trimmed = target.trim();
         let key = trimmed.to_ascii_uppercase();
+        if trimmed.contains(['/', '\\'])
+            && let Some(entry) = self.try_activate_subdir_in_binary_module(trimmed, env_lib_path)
+        {
+            return Ok(entry);
+        }
+        if !trimmed.contains(['/', '\\'])
+            && let Some(&entry) = self.in_binary.get(&key)
+        {
+            if self.is_unactivated_subdir_only_module(&key, env_lib_path) {
+                return Err(CoblangError::DynamicModuleLoad {
+                    module_name: String::from(trimmed),
+                    searched_paths: String::from("."),
+                    message: format!(
+                        "module `{trimmed}` is located in a subdirectory and has not been loaded"
+                    ),
+                });
+            }
+            return Ok(entry);
+        }
+        if !trimmed.contains(['/', '\\'])
+            && crate::lookup_static_tu_entry(&key).is_some()
+            && self.is_unactivated_subdir_only_module(&key, env_lib_path)
+        {
+            return Err(CoblangError::DynamicModuleLoad {
+                module_name: String::from(trimmed),
+                searched_paths: String::from("."),
+                message: format!(
+                    "module `{trimmed}` is located in a subdirectory and has not been loaded"
+                ),
+            });
+        }
         let preloaded_hit = self
             .preloaded_dsos
             .iter()
@@ -400,18 +438,18 @@ impl DynamicModuleRegistry {
                 self.dso_cache.insert(key, (handle, entry));
                 Ok(entry)
             }
-            Err(load_err) => {
-                if let Some(entry) = self.dso_order.iter().find_map(|loaded_key| {
+            Err(load_err) => self
+                .dso_order
+                .iter()
+                .find_map(|loaded_key| {
                     self.dso_cache
                         .get(loaded_key)
                         .and_then(|(h, _)| h.lookup_entry(trimmed))
-                }) {
+                })
+                .map_or(Err(load_err), |entry| {
                     self.index_code_ptrs(&key, entry);
                     Ok(entry)
-                } else {
-                    Err(load_err)
-                }
-            }
+                }),
         }
     }
 
@@ -506,19 +544,23 @@ impl DynamicModuleRegistry {
             return CancelOutcome::NotActive;
         }
         if let Some(&entry) = self.in_binary.get(&key) {
-            let _ = entry.reset_state();
+            if physical {
+                let _ignored = self.activated_subdir_modules.remove(&key);
+            }
+            let _ignored = entry.reset_state();
             return CancelOutcome::ResetInBinary;
         }
         if physical {
+            let _ignored = self.activated_subdir_modules.remove(&key);
             let mut removed_keys: Vec<String> = Vec::new();
             let old_cache = std::mem::take(&mut self.dso_cache);
             for (loaded_key, (handle, entry)) in old_cache {
                 let sub_opt = handle.lookup_cobol_entry(trimmed);
                 if loaded_key == key || sub_opt.is_some() {
                     if let Some(sub_entry) = sub_opt {
-                        let _ = sub_entry.reset_state();
+                        let _ignored = sub_entry.reset_state();
                     }
-                    let _ = entry.reset_state();
+                    let _ignored = entry.reset_state();
                     removed_keys.push(loaded_key);
                 } else {
                     self.dso_cache.insert(loaded_key, (handle, entry));
@@ -535,9 +577,9 @@ impl DynamicModuleRegistry {
                 let sub_opt = handle.lookup_cobol_entry(trimmed);
                 if loaded_key == &key || sub_opt.is_some() {
                     if let Some(sub_entry) = sub_opt {
-                        let _ = sub_entry.reset_state();
+                        let _ignored = sub_entry.reset_state();
                     } else {
-                        let _ = entry.reset_state();
+                        let _ignored = entry.reset_state();
                     }
                     reset_any = true;
                 }
@@ -551,15 +593,101 @@ impl DynamicModuleRegistry {
             .iter()
             .find_map(|(_, h)| h.lookup_entry(trimmed));
         if let Some(entry) = preloaded_hit {
-            let _ = entry.reset_state();
+            let _ignored = entry.reset_state();
             return CancelOutcome::ResetInBinary;
         }
-        if let Some((_handle, entry)) = resolve_in_current_process(trimmed)
-            && entry.reset_state()
-        {
-            return CancelOutcome::ResetInBinary;
+        if let Some((_handle, entry)) = resolve_in_current_process(trimmed) {
+            if physical {
+                let _ignored = self.activated_subdir_modules.remove(&key);
+            }
+            if entry.reset_state() {
+                return CancelOutcome::ResetInBinary;
+            }
         }
         CancelOutcome::NotActive
+    }
+
+    /// Checks whether `upper_key` corresponds to a statically linked WebAssembly module staged exclusively
+    /// inside a subdirectory (`<dir>/<stem>.{wasm,so}` starting with `\0asm`) that has not yet been
+    /// activated via a directory-qualified `CALL "DIR/SUB"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `upper_key` - Uppercase module stem (e.g. `"SUB"`).
+    /// * `env_lib_path` - Optional `COB_LIBRARY_PATH` value.
+    #[must_use]
+    pub fn is_unactivated_subdir_only_module(
+        &self,
+        upper_key: &str,
+        env_lib_path: Option<&str>,
+    ) -> bool {
+        if self.activated_subdir_modules.contains(upper_key) {
+            return false;
+        }
+        let dirs = self.build_search_dirs(env_lib_path);
+        let lower_key = upper_key.to_ascii_lowercase();
+        let names = [
+            format!("{upper_key}.wasm"),
+            format!("{upper_key}.so"),
+            format!("{lower_key}.wasm"),
+            format!("{lower_key}.so"),
+        ];
+        for dir in &dirs {
+            if names.iter().any(|n| has_wasm_magic_prefix(&dir.join(n))) {
+                return false;
+            }
+        }
+        for dir in &dirs {
+            let Some(entries) = crate::dynload_read_dir(dir) else {
+                continue;
+            };
+            for sub in entries {
+                if crate::dynload_is_dir(&sub)
+                    && names.iter().any(|n| has_wasm_magic_prefix(&sub.join(n)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolves and activates a directory-qualified `CALL "DIR/SUB"` against `in_binary` when the
+    /// qualified `.wasm`/`.so` artifact exists on disk inside one of the search directories.
+    ///
+    /// # Arguments
+    ///
+    /// * `qualified_target` - Directory-qualified COBOL call target (e.g. `"DIR/SUB"`).
+    /// * `env_lib_path` - Optional `COB_LIBRARY_PATH` value.
+    pub fn try_activate_subdir_in_binary_module(
+        &mut self,
+        qualified_target: &str,
+        env_lib_path: Option<&str>,
+    ) -> Option<ResolvedEntrySymbol> {
+        let stem = Path::new(qualified_target)
+            .file_stem()
+            .and_then(|s| s.to_str())?
+            .to_ascii_uppercase();
+        let entry = self
+            .in_binary
+            .get(&stem)
+            .copied()
+            .or_else(|| crate::lookup_static_tu_entry(&stem))?;
+        let dirs = self.build_search_dirs(env_lib_path);
+        let cands = [
+            String::from(qualified_target),
+            format!("{qualified_target}.wasm"),
+            format!("{qualified_target}.so"),
+        ];
+        let found = dirs
+            .iter()
+            .any(|d| cands.iter().any(|c| has_wasm_magic_prefix(&d.join(c))));
+        if found {
+            let _ignored = self.activated_subdir_modules.insert(stem);
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     /// Releases all cached and preloaded dynamic handles and clears all registrations (`cob_tidy`).
@@ -572,19 +700,21 @@ impl DynamicModuleRegistry {
         self.containment.clear();
         self.entry_owners.clear();
         self.in_binary.clear();
+        self.activated_subdir_modules.clear();
     }
 
     /// Releases dynamically loaded and preloaded DSO handles while resetting static in-binary registrations.
     pub fn clear_loaded_dsos(&mut self) {
+        self.activated_subdir_modules.clear();
         for entry in self.in_binary.values().copied() {
-            let _ = entry.reset_state();
+            let _ignored = entry.reset_state();
         }
         for &(_, entry) in self.dso_cache.values() {
-            let _ = entry.reset_state();
+            let _ignored = entry.reset_state();
         }
         for (mod_stem, handle) in &self.preloaded_dsos {
             if let Some(entry) = handle.lookup_entry(mod_stem) {
-                let _ = entry.reset_state();
+                let _ignored = entry.reset_state();
             }
         }
         self.dso_cache.clear();
@@ -711,6 +841,7 @@ pub fn canonical_owner_for_target(name: &str) -> String {
 #[must_use]
 pub fn lookup_registered_code_ptr(code_addr: usize) -> Option<(ResolvedEntrySymbol, String)> {
     with_module_registry_read(|reg| reg.lookup_by_code_ptr(code_addr))
+        .or_else(|| crate::lookup_static_tu_code_ptr(code_addr))
 }
 
 /// Applies `COB_PRE_LOAD` specifications in [`global_module_registry`].
@@ -810,4 +941,14 @@ pub fn cancel_dynamic_module(target: &str) -> CancelOutcome {
 /// Clears cached dynamic shared objects from [`global_module_registry`].
 pub fn clear_dynamic_module_registry() {
     with_module_registry(DynamicModuleRegistry::clear_loaded_dsos);
+}
+
+/// Returns `true` when `path` is a regular file beginning with the 4-byte `\0asm` WebAssembly magic header.
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+#[must_use]
+fn has_wasm_magic_prefix(path: &Path) -> bool {
+    crate::dynload_read_prefix4(path) == Some(*b"\0asm")
 }

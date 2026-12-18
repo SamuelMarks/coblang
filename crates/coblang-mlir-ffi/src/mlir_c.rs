@@ -1,11 +1,15 @@
 //! Audited `#[repr(C)]` MLIR 20 & MLIR 23 C-API types and `extern 'C'` declarations.
 
-#![allow(non_camel_case_types, non_snake_case)]
+#![expect(
+    non_snake_case,
+    reason = "Verbatim MLIR-C C-ABI function and field identifiers."
+)]
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 
 /// Opaque LLVM context type paired with `mlirTranslateModuleToLLVMIR`.
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMOpaqueContext {
     /// Zero-sized private field preventing value construction outside FFI.
     _private: [u8; 0],
@@ -13,6 +17,7 @@ pub struct LLVMOpaqueContext {
 
 /// Opaque LLVM module type returned by `mlirTranslateModuleToLLVMIR`.
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMOpaqueModule {
     /// Zero-sized private field preventing value construction outside FFI.
     _private: [u8; 0],

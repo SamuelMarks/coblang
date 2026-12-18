@@ -46,21 +46,46 @@ class PgoBuildConfig:
     dry_run: bool
 
 
-def exe_suffix_for_target(target_triple: str | None) -> str:
+from collections.abc import Sequence
+
+
+def exe_suffix_for_target(
+    target_triple: str | None, is_windows: bool = os.name == "nt"
+) -> str:
     """Returns `'.exe'` when targeting Windows, or `''` on Unix targets.
 
     Args:
         target_triple: Optional Rust target triple string.
+        is_windows: Host OS fallback flag when `target_triple` is `None`.
 
     Returns:
         Executable filename suffix (`'.exe'` or `''`).
     """
     if target_triple is not None:
         return ".exe" if "windows" in target_triple.lower() else ""
-    return ".exe" if os.name == "nt" else ""
+    return ".exe" if is_windows else ""
 
 
-def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
+DEFAULT_LLVM_PROFDATA_PREFIXES: tuple[pathlib.Path, ...] = (
+    pathlib.Path("C:/llvm-mlir-23"),
+    pathlib.Path("C:/llvm-mlir-23-x64"),
+    pathlib.Path("C:/llvm-mlir-23-arm64"),
+    pathlib.Path("C:/llvm-mlir-20"),
+    pathlib.Path("C:/llvm-mlir-20-x64"),
+    pathlib.Path("C:/llvm-mlir-20-arm64"),
+    pathlib.Path("C:/Program Files/LLVM"),
+    pathlib.Path("/opt/homebrew/opt/llvm@23"),
+    pathlib.Path("/opt/homebrew/opt/llvm@20"),
+    pathlib.Path("/usr/lib/llvm-23"),
+    pathlib.Path("/usr/lib/llvm-20"),
+)
+
+
+def discover_llvm_profdata(
+    env: dict[str, str],
+    is_windows: bool = os.name == "nt",
+    std_prefixes: Sequence[pathlib.Path] = DEFAULT_LLVM_PROFDATA_PREFIXES,
+) -> pathlib.Path:
     """Locates `llvm-profdata` matching `rustc` across `rustup` `llvm-tools`, LLVM prefixes, and `PATH`.
 
     Prefers `rustc --print sysroot`'s bundled `llvm-tools-preview` `llvm-profdata` ahead of system
@@ -69,6 +94,8 @@ def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
 
     Args:
         env: Process environment dictionary to inspect.
+        is_windows: Whether to search for `llvm-profdata.exe`.
+        std_prefixes: Fallback standard LLVM installation prefixes.
 
     Returns:
         Resolved `pathlib.Path` to `llvm-profdata` (or `llvm-profdata.exe`).
@@ -76,7 +103,7 @@ def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
     Raises:
         FileNotFoundError: If no `llvm-profdata` binary can be located.
     """
-    exe_name = "llvm-profdata.exe" if os.name == "nt" else "llvm-profdata"
+    exe_name = "llvm-profdata.exe" if is_windows else "llvm-profdata"
     override = env.get("LLVM_PROFDATA")
     if override and pathlib.Path(override).is_file():
         return pathlib.Path(override)
@@ -108,19 +135,7 @@ def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
             if cand.is_file():
                 return cand
 
-    for std_prefix in (
-        pathlib.Path("C:/llvm-mlir-23"),
-        pathlib.Path("C:/llvm-mlir-23-x64"),
-        pathlib.Path("C:/llvm-mlir-23-arm64"),
-        pathlib.Path("C:/llvm-mlir-20"),
-        pathlib.Path("C:/llvm-mlir-20-x64"),
-        pathlib.Path("C:/llvm-mlir-20-arm64"),
-        pathlib.Path("C:/Program Files/LLVM"),
-        pathlib.Path("/opt/homebrew/opt/llvm@23"),
-        pathlib.Path("/opt/homebrew/opt/llvm@20"),
-        pathlib.Path("/usr/lib/llvm-23"),
-        pathlib.Path("/usr/lib/llvm-20"),
-    ):
+    for std_prefix in std_prefixes:
         cand = std_prefix / "bin" / exe_name
         if cand.is_file():
             return cand
@@ -236,6 +251,7 @@ def execute_training_workloads(
     release_dir: pathlib.Path,
     profraw_dir: pathlib.Path,
     env: dict[str, str],
+    is_windows: bool = os.name == "nt",
 ) -> None:
     """Compiles and executes all 8 benchmark workloads at `-O2` and `-O3` to record `.profraw` traces.
 
@@ -244,8 +260,9 @@ def execute_training_workloads(
         release_dir: Directory containing instrumented `coblang` and `coblang_rt`.
         profraw_dir: Output directory receiving `LLVM_PROFILE_FILE` `.profraw` files.
         env: Base environment dictionary.
+        is_windows: Whether dynamic loader Unix variables (`LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`) are skipped.
     """
-    suffix = exe_suffix_for_target(cfg.target_triple)
+    suffix = exe_suffix_for_target(cfg.target_triple, is_windows=is_windows)
     coblang_bin = release_dir / f"coblang{suffix}"
     out_dir = cfg.work_dir / "train_bins"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -267,7 +284,7 @@ def execute_training_workloads(
     train_env["PATH"] = (
         f"{release_dir}{os.pathsep}{prev_path}" if prev_path else str(release_dir)
     )
-    if os.name != "nt":
+    if not is_windows:
         for dyn_var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
             prev_dyn = train_env.get(dyn_var, "")
             train_env[dyn_var] = (
@@ -414,9 +431,15 @@ def run_self_test() -> int:
     assert exe_suffix_for_target("x86_64-pc-windows-msvc") == ".exe"
     assert exe_suffix_for_target("aarch64-pc-windows-msvc") == ".exe"
     assert exe_suffix_for_target("x86_64-unknown-linux-gnu") == ""
+    assert exe_suffix_for_target(None, is_windows=True) == ".exe"
+    assert exe_suffix_for_target(None, is_windows=False) == ""
     w_env = {
-        "PATH": r"C:\Program Files\Git\usr\bin;C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+        "PATH": (
+            r"C:\Program Files\Git\usr\bin;C:\Windows\System32;"
+            r"C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+        )
     }
+    prioritize_windows_msvc_path(w_env, sep=";", is_windows=False)
     prioritize_windows_msvc_path(w_env, sep=";", is_windows=True)
     assert w_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC")
     flags = compose_pgo_rustflags(
@@ -425,13 +448,20 @@ def run_self_test() -> int:
     )
     assert flags == "-C target-feature=-crt-static -Cprofile-use=C:/pgo/merged.profdata"
 
+    import contextlib
+    import io
+    import unittest
+    import unittest.mock
+
+    tc = unittest.TestCase()
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="coblang_pgo_test_") as tmp:
+        tmp_p = pathlib.Path(tmp)
         cfg = PgoBuildConfig(
             repo_root=repo_root,
             target_triple="x86_64-pc-windows-msvc",
             llvm_feature="llvm-20",
-            work_dir=pathlib.Path(tmp),
+            work_dir=tmp_p,
             locked=True,
             dry_run=True,
         )
@@ -439,8 +469,143 @@ def run_self_test() -> int:
         assert "--locked" in cmd
         assert "x86_64-pc-windows-msvc" in cmd
         assert "llvm-20" in cmd
-        rc = run_pgo_pipeline(cfg, dict(os.environ))
-        assert rc == 0
+
+        minimal_cfg = PgoBuildConfig(
+            repo_root=repo_root,
+            target_triple=None,
+            llvm_feature=None,
+            work_dir=tmp_p / "min_work",
+            locked=False,
+            dry_run=True,
+        )
+        min_cmd = build_cargo_release_cmd(minimal_cfg)
+        assert (
+            "--locked" not in min_cmd
+            and "--target" not in min_cmd
+            and "--features" not in min_cmd
+        )
+
+        # `discover_llvm_profdata` across override, rustlib, env prefix, std_prefixes, PATH, and FileNotFoundError:
+        fake_pd = tmp_p / "override" / "llvm-profdata"
+        fake_pd.parent.mkdir(parents=True)
+        fake_pd.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_pd.chmod(0o755)
+        assert (
+            discover_llvm_profdata(
+                {"LLVM_PROFDATA": str(fake_pd)}, is_windows=False, std_prefixes=()
+            )
+            == fake_pd
+        )
+
+        fake_sys = tmp_p / "rust_sys"
+        rustlib_bin = fake_sys / "lib" / "rustlib" / "host" / "bin"
+        rustlib_bin.mkdir(parents=True)
+        (rustlib_bin / "notes-llvm-profdata").mkdir()
+        rl_pd = rustlib_bin / "llvm-profdata"
+        rl_pd.write_text("#!/bin/sh\n", encoding="utf-8")
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["rustc"], 0, f"{fake_sys}\n", ""),
+        ):
+            assert (
+                discover_llvm_profdata({}, is_windows=False, std_prefixes=()) == rl_pd
+            )
+
+        empty_sys = tmp_p / "empty_sys"
+        (empty_sys / "lib" / "rustlib" / "host" / "bin").mkdir(parents=True)
+        (empty_sys / "lib" / "rustlib" / "host" / "bin" / "llvm-profdata").mkdir()
+        pref_dir = tmp_p / "mlir_pref"
+        (pref_dir / "bin").mkdir(parents=True)
+        pref_pd = pref_dir / "bin" / "llvm-profdata"
+        pref_pd.write_text("#!/bin/sh\n", encoding="utf-8")
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["rustc"], 0, f"{empty_sys}\n", ""
+            ),
+        ):
+            assert (
+                discover_llvm_profdata(
+                    {
+                        "MLIR_SYS_230_PREFIX": str(tmp_p / "missing_pref"),
+                        "MLIR_SYS_200_PREFIX": str(pref_dir),
+                    },
+                    is_windows=False,
+                    std_prefixes=(),
+                )
+                == pref_pd
+            )
+
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["rustc"], 0, f"{tmp_p / 'no_rl'}\n", ""
+            ),
+        ):
+            assert (
+                discover_llvm_profdata({}, is_windows=False, std_prefixes=(pref_dir,))
+                == pref_pd
+            )
+
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["rustc"], 1, "", ""),
+        ):
+            assert (
+                discover_llvm_profdata({}, is_windows=False, std_prefixes=(pref_dir,))
+                == pref_pd
+            )
+            assert (
+                discover_llvm_profdata(
+                    {"PATH": str(fake_pd.parent)}, is_windows=False, std_prefixes=()
+                )
+                == fake_pd
+            )
+            with tc.assertRaises(FileNotFoundError):
+                discover_llvm_profdata(
+                    {"PATH": ""}, is_windows=False, std_prefixes=(tmp_p / "none",)
+                )
+
+        # `resolve_release_dir` across CARGO_TARGET_DIR and `cargo metadata`, with/without target_triple:
+        assert resolve_release_dir(cfg, {"CARGO_TARGET_DIR": str(tmp_p / "ct")}) == (
+            tmp_p / "ct" / "x86_64-pc-windows-msvc" / "release"
+        )
+        with unittest.mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["cargo"],
+                0,
+                f'{{"target_directory": "{(tmp_p / "meta").as_posix()}"}}',
+                "",
+            ),
+        ):
+            assert resolve_release_dir(minimal_cfg, {}) == tmp_p / "meta" / "release"
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run_pgo_pipeline(cfg, {"LD_LIBRARY_PATH": "/lib"})
+            assert rc == 0
+            execute_training_workloads(
+                cfg, tmp_p / "rel", tmp_p / "prof", {}, is_windows=True
+            )
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["cmd"], 0, "", ""),
+            ):
+                live_cfg = dataclasses.replace(minimal_cfg, dry_run=False)
+                (live_cfg.work_dir / "profraw").mkdir(parents=True, exist_ok=True)
+                (live_cfg.work_dir / "profraw" / "a.profraw").write_bytes(b"P")
+                assert (
+                    run_pgo_pipeline(
+                        live_cfg,
+                        {
+                            "CARGO_TARGET_DIR": str(tmp_p / "ct"),
+                            "LLVM_PROFDATA": str(fake_pd),
+                        },
+                    )
+                    == 0
+                )
+            assert main(["--dry-run", "--work-dir", str(tmp_p / "cli_w")]) == 0
+            assert main(["--dry-run"]) == 0
     ns_locked = parse_args(
         ["--target", "x86_64-unknown-linux-gnu", "--locked", "--dry-run"]
     )

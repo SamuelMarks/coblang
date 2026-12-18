@@ -23,6 +23,17 @@ enum IdentDivisionState {
     Exited,
 }
 
+/// Tracks whether scanning is currently within `PROCEDURE DIVISION` and at the opening of a paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcNoteState {
+    /// Outside `PROCEDURE DIVISION`.
+    OutsideProcedure,
+    /// Inside `PROCEDURE DIVISION`, not immediately after a paragraph header period.
+    InProcedureBody,
+    /// Immediately after `<paragraph-name> .` (a leading `NOTE` skips the entire paragraph).
+    AfterParagraphHeader,
+}
+
 /// Classifies syntactic context of an unsigned all-digit token (`00001.` vs `PERFORM 00001` vs literal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NumericLabelKind {
@@ -35,6 +46,7 @@ enum NumericLabelKind {
 }
 
 /// Stateful context-sensitive COBOL lexer converting [`PpToken`]s into typed [`Token`]s.
+#[derive(Debug)]
 pub struct Lexer<'a> {
     /// Input preprocessed token slice.
     pp_tokens: &'a [PpToken],
@@ -46,6 +58,8 @@ pub struct Lexer<'a> {
     decimal_mode: DecimalCommaMode,
     /// Tracks whether `IDENTIFICATION DIVISION` comment paragraphs are active.
     ident_state: IdentDivisionState,
+    /// Tracks `PROCEDURE DIVISION` paragraph headers for CODASYL `NOTE` commentary scanning.
+    proc_note_state: ProcNoteState,
     /// Uppercase spelling of the most recently emitted `Word` token (for procedure label disambiguation).
     prev_word: Option<String>,
     /// Active dialect configuration profile.
@@ -82,6 +96,7 @@ pub fn lex_tokens(
         mode: LexerMode::Normal,
         decimal_mode: DecimalCommaMode::PeriodIsDecimal,
         ident_state: IdentDivisionState::Active,
+        proc_note_state: ProcNoteState::OutsideProcedure,
         prev_word: None,
         dialect,
         interner,
@@ -106,6 +121,20 @@ impl Lexer<'_> {
             match self.mode {
                 LexerMode::IdCommentParagraph => {
                     if should_exit_id_comment(&pp) {
+                        self.mode = LexerMode::Normal;
+                    } else {
+                        self.cursor += 1;
+                    }
+                }
+                LexerMode::NoteSentence => {
+                    if pp.kind == PpTokenKind::Period {
+                        self.mode = LexerMode::Normal;
+                    } else {
+                        self.cursor += 1;
+                    }
+                }
+                LexerMode::NoteParagraph => {
+                    if should_exit_note_paragraph(&pp, self.pp_tokens.get(self.cursor + 1)) {
                         self.mode = LexerMode::Normal;
                     } else {
                         self.cursor += 1;
@@ -239,6 +268,13 @@ impl Lexer<'_> {
                 self.cursor += 1;
             }
             PpTokenKind::Period => {
+                if self.proc_note_state != ProcNoteState::OutsideProcedure {
+                    self.proc_note_state = if self.preceding_tokens_form_paragraph_header() {
+                        ProcNoteState::AfterParagraphHeader
+                    } else {
+                        ProcNoteState::InProcedureBody
+                    };
+                }
                 self.prev_word = None;
                 out.push(Token {
                     kind: TokenKind::Period,
@@ -282,7 +318,10 @@ impl Lexer<'_> {
             }
             PpTokenKind::StringLiteral => {
                 self.prev_word = None;
-                if self.dialect.feature_rules.get("ebcdic-symbolic-characters")
+                if self
+                    .dialect
+                    .feature_rules
+                    .get(&coblang_diag::FeatureRuleKey::EbcdicSymbolicCharacters)
                     == Some(&FeatureDisposition::Ok)
                     && matches!(pp.text.as_bytes().first(), Some(b'"' | b'\''))
                     && self.pp_tokens.get(self.cursor + 1).is_some_and(|nxt| {
@@ -411,19 +450,43 @@ impl Lexer<'_> {
         out: &mut Vec<Token>,
     ) {
         let upper = word.to_ascii_uppercase();
+        let was_after_para = self.proc_note_state == ProcNoteState::AfterParagraphHeader;
+        if self.proc_note_state == ProcNoteState::AfterParagraphHeader {
+            self.proc_note_state = ProcNoteState::InProcedureBody;
+        }
         match upper.as_str() {
             "IDENTIFICATION" | "ID" => {
                 self.ident_state = IdentDivisionState::Active;
+                self.proc_note_state = ProcNoteState::OutsideProcedure;
             }
-            "ENVIRONMENT" | "DATA" | "PROCEDURE" => {
+            "ENVIRONMENT" | "DATA" => {
                 if self.next_word_eq("DIVISION") {
                     self.ident_state = IdentDivisionState::Exited;
+                    self.proc_note_state = ProcNoteState::OutsideProcedure;
+                }
+            }
+            "PROCEDURE" => {
+                if self.next_word_eq("DIVISION") {
+                    self.ident_state = IdentDivisionState::Exited;
+                    self.proc_note_state = ProcNoteState::InProcedureBody;
                 }
             }
             "END" => {
                 if self.next_word_is_unit_kind() {
                     self.ident_state = IdentDivisionState::Active;
+                    self.proc_note_state = ProcNoteState::OutsideProcedure;
                     self.decimal_mode = DecimalCommaMode::PeriodIsDecimal;
+                }
+            }
+            "NOTE" => {
+                if self.proc_note_state != ProcNoteState::OutsideProcedure
+                    && self.is_note_commentary_mode_enabled()
+                {
+                    self.mode = if was_after_para {
+                        LexerMode::NoteParagraph
+                    } else {
+                        LexerMode::NoteSentence
+                    };
                 }
             }
             "DECIMAL-POINT" => {
@@ -481,36 +544,58 @@ impl Lexer<'_> {
     /// * `name` - Uppercase paragraph header name.
     /// * `span` - Source span of the paragraph header.
     fn diagnose_comment_paragraph(&mut self, name: &str, span: SourceSpan) {
-        let disp = self
-            .dialect
-            .feature_rules
-            .get("comment-paragraphs")
-            .or_else(|| self.dialect.feature_rules.get("author-paragraph"))
-            .copied()
-            .unwrap_or(match self.dialect.base_dialect {
-                Dialect::Cobol85
-                | Dialect::Default
-                | Dialect::Gnu
-                | Dialect::Ibm
-                | Dialect::MicroFocus
-                | Dialect::Acu
-                | Dialect::XOpen => FeatureDisposition::Obsolete,
-                Dialect::Cobol2002 | Dialect::Cobol2014 => {
-                    if self.dialect.relaxed_syntax == RelaxedSyntaxMode::Relaxed {
-                        FeatureDisposition::Warning
-                    } else {
-                        FeatureDisposition::Unconformable
+        let mut disp = if name == "REMARKS"
+            && matches!(
+                self.dialect.base_dialect,
+                Dialect::Cobol74
+                    | Dialect::Cobol85
+                    | Dialect::Cobol2002
+                    | Dialect::Cobol2014
+                    | Dialect::Cobol2023
+            )
+            && !self.dialect.is_gcobol_flavor()
+            && !self.dialect.is_cobc_flavor()
+        {
+            FeatureDisposition::Unconformable
+        } else {
+            self.dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::CommentParagraphs)
+                .or_else(|| {
+                    self.dialect
+                        .feature_rules
+                        .get(&coblang_diag::FeatureRuleKey::AuthorParagraph)
+                })
+                .copied()
+                .unwrap_or_else(|| match self.dialect.base_dialect {
+                    Dialect::Cobol85
+                    | Dialect::Default
+                    | Dialect::Gnu
+                    | Dialect::Ibm
+                    | Dialect::MicroFocus
+                    | Dialect::Acu
+                    | Dialect::XOpen => FeatureDisposition::Obsolete,
+                    Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023 => {
+                        if self.dialect.is_gcobol_flavor() {
+                            FeatureDisposition::Ok
+                        } else {
+                            FeatureDisposition::Unconformable
+                        }
                     }
-                }
-                Dialect::Cobol60
-                | Dialect::Cobol61
-                | Dialect::Cobol61Extended
-                | Dialect::Cobol65
-                | Dialect::Cobol68
-                | Dialect::Cobol74
-                | Dialect::Cobol2023
-                | Dialect::Bs2000 => FeatureDisposition::Ok,
-            });
+                    Dialect::Cobol60
+                    | Dialect::Cobol61
+                    | Dialect::Cobol61Extended
+                    | Dialect::Cobol65
+                    | Dialect::Cobol68
+                    | Dialect::Cobol74
+                    | Dialect::Bs2000 => FeatureDisposition::Ok,
+                })
+        };
+        if disp == FeatureDisposition::Unconformable
+            && self.dialect.relaxed_syntax == RelaxedSyntaxMode::Relaxed
+        {
+            disp = FeatureDisposition::Warning;
+        }
         if disp == FeatureDisposition::Obsolete
             && matches!(self.dialect.base_dialect, Dialect::Gnu | Dialect::Default)
         {
@@ -552,6 +637,48 @@ impl Lexer<'_> {
                     || t.text.eq_ignore_ascii_case("CLASS")
                     || t.text.eq_ignore_ascii_case("INTERFACE"))
         })
+    }
+
+    /// Returns `true` when CODASYL `NOTE` commentary lexing is enabled in `self.dialect`.
+    #[must_use]
+    fn is_note_commentary_mode_enabled(&self) -> bool {
+        self.dialect.reserved_words.contains("NOTE")
+            && self
+                .dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::NoteStatement)
+                .copied()
+                .is_some_and(|d| {
+                    !matches!(
+                        d,
+                        FeatureDisposition::Ignore | FeatureDisposition::Unconformable
+                    )
+                })
+    }
+
+    /// Checks whether the token immediately preceding `self.pp_tokens[self.cursor]` (a `.`)
+    /// forms a `PROCEDURE DIVISION` paragraph header (`<name> .`).
+    #[must_use]
+    fn preceding_tokens_form_paragraph_header(&self) -> bool {
+        let is_valid_prev1 = self
+            .cursor
+            .checked_sub(1)
+            .and_then(|i| self.pp_tokens.get(i))
+            .is_some_and(|prev1| {
+                prev1.kind == PpTokenKind::Word
+                    && (prev1.zone == MarginZone::AreaA || prev1.spacing == SpacingHint::Newline)
+                    && !prev1.text.eq_ignore_ascii_case("DIVISION")
+                    && !prev1.text.eq_ignore_ascii_case("SECTION")
+                    && !prev1.text.eq_ignore_ascii_case("DECLARATIVES")
+            });
+        if !is_valid_prev1 {
+            return false;
+        }
+        let prev2 = self
+            .cursor
+            .checked_sub(2)
+            .and_then(|i| self.pp_tokens.get(i));
+        prev2.is_none_or(|p2| p2.kind == PpTokenKind::Period)
     }
 
     /// Checks whether upcoming tokens form `[IS] COMMA` right after `DECIMAL-POINT`.
@@ -675,6 +802,8 @@ impl Lexer<'_> {
 
     /// Splits `raw` into operators, numeric literals, and COBOL words.
     ///
+    /// Tokenizes a `PpTokenKind::Word` text segment into one or more lexical tokens.
+    ///
     /// # Arguments
     ///
     /// * `raw` - Raw word slice from `PpTokenKind::Word`.
@@ -686,10 +815,6 @@ impl Lexer<'_> {
     /// # Errors
     ///
     /// Propagates symbol interning capacity errors when interning words, literals, or `PICTURE` strings.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Scans operators, signed/unsigned numbers, periods, radices, underscores, words, and PIC strings in one pass."
-    )]
     fn scan_word_segments(
         &mut self,
         raw: &str,
@@ -709,7 +834,7 @@ impl Lexer<'_> {
             } else {
                 SpacingHint::Tight
             };
-            if let Some((op_kind, op_len)) = match_operator_at(bytes, idx) {
+            if let Some((op_kind, op_len)) = match_operator_at(bytes, idx, b) {
                 if (b == b'+' || b == b'-')
                     && let Some(num_end) = scan_signed_numeric_end(bytes, idx)
                 {
@@ -757,30 +882,6 @@ impl Lexer<'_> {
                 continue;
             }
 
-            if b == b'_' {
-                let end = scan_cobol_word_end(bytes, idx);
-                let span = slice_span(base_span, idx, end - idx);
-                self.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0002Lexical,
-                    Some(span),
-                    String::from("invalid symbol '_' - skipping word"),
-                ));
-                idx = end;
-                continue;
-            }
-
-            if b == b'|' {
-                let end = scan_cobol_word_end(bytes, idx + 1).max(idx + 1);
-                let span = slice_span(base_span, idx, end - idx);
-                self.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0002Lexical,
-                    Some(span),
-                    String::from("invalid symbol '|' - skipping word"),
-                ));
-                idx = end;
-                continue;
-            }
-
             if is_word_start_byte(b) {
                 let end = scan_cobol_word_end(bytes, idx);
                 let seg = raw.get(idx..end).unwrap_or("");
@@ -798,30 +899,12 @@ impl Lexer<'_> {
                 if (seg.eq_ignore_ascii_case("PIC") || seg.eq_ignore_ascii_case("PICTURE"))
                     && end < raw.len()
                 {
-                    let mut pic_buf = String::from(raw.get(end..).unwrap_or(""));
-                    let start_pic_sp = slice_span(base_span, end, raw.len() - end);
-                    let mut last_pic_sp = start_pic_sp;
-                    while let Some(next) = self.pp_tokens.get(self.cursor) {
-                        if next.spacing != SpacingHint::Tight {
-                            break;
-                        }
-                        if next.kind == PpTokenKind::Period {
-                            let keep_dot = self
-                                .pp_tokens
-                                .get(self.cursor + 1)
-                                .is_some_and(|after| after.spacing == SpacingHint::Tight);
-                            if !keep_dot {
-                                break;
-                            }
-                        }
-                        pic_buf.push_str(&next.text);
-                        last_pic_sp = next.span;
-                        self.cursor += 1;
-                    }
+                    let (pic_buf, pic_span) =
+                        self.collect_attached_picture_text(raw, end, base_span);
                     let psym = self.interner.intern(&pic_buf)?;
                     out.push(Token {
                         kind: TokenKind::PictureString(psym),
-                        span: start_pic_sp.merge(last_pic_sp),
+                        span: pic_span,
                     });
                     return Ok(false);
                 }
@@ -829,20 +912,95 @@ impl Lexer<'_> {
                 continue;
             }
 
-            let ch_len = raw
-                .get(idx..)
-                .and_then(|s| s.chars().next())
-                .map_or(1, char::len_utf8);
-            let bad = raw.get(idx..idx + ch_len).unwrap_or("?");
-            let span = slice_span(base_span, idx, ch_len);
+            idx = self.skip_invalid_word_byte(raw, idx, b, base_span);
+        }
+        Ok(out.len() == start_out_len + 1 && word_count == 1)
+    }
+
+    /// Collects the raw text and merged [`SourceSpan`] of a `PICTURE` string attached directly to `PIC`/`PICTURE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Enclosing preprocessor word text.
+    /// * `pic_start` - Byte offset within `raw` immediately following `PIC` or `PICTURE`.
+    /// * `base_span` - Base [`SourceSpan`] of `raw`.
+    fn collect_attached_picture_text(
+        &mut self,
+        raw: &str,
+        pic_start: usize,
+        base_span: SourceSpan,
+    ) -> (String, SourceSpan) {
+        let mut pic_buf = String::from(raw.get(pic_start..).unwrap_or(""));
+        let start_pic_sp = slice_span(base_span, pic_start, raw.len() - pic_start);
+        let mut last_pic_sp = start_pic_sp;
+        while let Some(next) = self.pp_tokens.get(self.cursor) {
+            if next.spacing != SpacingHint::Tight {
+                break;
+            }
+            if next.kind == PpTokenKind::Period {
+                let keep_dot = self
+                    .pp_tokens
+                    .get(self.cursor + 1)
+                    .is_some_and(|after| after.spacing == SpacingHint::Tight);
+                if !keep_dot {
+                    break;
+                }
+            }
+            pic_buf.push_str(&next.text);
+            last_pic_sp = next.span;
+            self.cursor += 1;
+        }
+        (pic_buf, start_pic_sp.merge(last_pic_sp))
+    }
+
+    /// Emits a lexical error for an invalid leading byte (`'_'`, `'|'`, or unexpected character) and returns the next byte offset.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw word slice from `PpTokenKind::Word`.
+    /// * `idx` - Byte offset of `b` within `raw`.
+    /// * `b` - Invalid byte encountered at `idx`.
+    /// * `base_span` - Base [`SourceSpan`] of `raw`.
+    fn skip_invalid_word_byte(
+        &mut self,
+        raw: &str,
+        idx: usize,
+        b: u8,
+        base_span: SourceSpan,
+    ) -> usize {
+        let bytes = raw.as_bytes();
+        if b == b'_' {
+            let end = scan_cobol_word_end(bytes, idx);
+            let span = slice_span(base_span, idx, end - idx);
             self.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0002Lexical,
                 Some(span),
-                format!("invalid character `{bad}` in COBOL source"),
+                String::from("invalid symbol '_' - skipping word"),
             ));
-            idx += ch_len;
+            return end;
         }
-        Ok(out.len() == start_out_len + 1 && word_count == 1)
+        if b == b'|' {
+            let end = scan_cobol_word_end(bytes, idx + 1).max(idx + 1);
+            let span = slice_span(base_span, idx, end - idx);
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0002Lexical,
+                Some(span),
+                String::from("invalid symbol '|' - skipping word"),
+            ));
+            return end;
+        }
+        let ch_len = raw
+            .get(idx..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        let bad = raw.get(idx..idx + ch_len).unwrap_or("?");
+        let span = slice_span(base_span, idx, ch_len);
+        self.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0002Lexical,
+            Some(span),
+            format!("invalid character `{bad}` in COBOL source"),
+        ));
+        idx + ch_len
     }
 
     /// Scans `@OPTIONS` or ACUCOBOL `B#`/`O#`/`X#`/`H#` radix prefixes at `idx`, returning the updated byte offset.
@@ -896,10 +1054,9 @@ impl Lexer<'_> {
             && bytes.get(idx + 1) == Some(&b'#')
         {
             let end = scan_cobol_word_end(bytes, idx + 2);
-            let seg = raw.get(idx..end).unwrap_or("");
             let digits = raw.get(idx + 2..end).unwrap_or("");
             let span = slice_span(base_span, idx, end - idx);
-            let tok = self.lex_acu_radix_literal(b, digits, seg, span)?;
+            let tok = self.lex_acu_radix_literal(b, digits, span)?;
             out.push(tok);
             return Ok(Some(end));
         }
@@ -973,13 +1130,15 @@ impl Lexer<'_> {
     ) -> Result<Token> {
         let label_kind = self.classify_proc_label_context(seg, area, spacing, span);
         self.prev_word = None;
-        let (sign, unsigned) = if let Some(rest) = seg.strip_prefix('+') {
-            (LiteralSign::Positive, rest)
-        } else if let Some(rest) = seg.strip_prefix('-') {
-            (LiteralSign::Negative, rest)
-        } else {
-            (LiteralSign::Unsigned, seg)
-        };
+        let (sign, unsigned) = seg.strip_prefix('+').map_or_else(
+            || {
+                seg.strip_prefix('-')
+                    .map_or((LiteralSign::Unsigned, seg), |rest| {
+                        (LiteralSign::Negative, rest)
+                    })
+            },
+            |rest| (LiteralSign::Positive, rest),
+        );
 
         if let Some(exp_pos) = unsigned.find(['E', 'e']) {
             let mantissa = unsigned.get(..exp_pos).unwrap_or("");
@@ -1134,7 +1293,7 @@ impl Lexer<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get("hp-octal-literals")
+            .get(&coblang_diag::FeatureRuleKey::HpOctalLiterals)
             .copied()
             .unwrap_or(FeatureDisposition::Unconformable);
         emit_feature_disposition(self.sink, disp, span, "HP COBOL octal literal");
@@ -1182,7 +1341,6 @@ impl Lexer<'_> {
     ///
     /// * `prefix_byte` - Leading radix indicator (`B`, `O`, `X`, or `H`, case-insensitive).
     /// * `digits` - Characters following `#`.
-    /// * `raw` - Full token spelling for diagnostics.
     /// * `span` - Source span of the literal.
     ///
     /// # Errors
@@ -1192,7 +1350,6 @@ impl Lexer<'_> {
         &mut self,
         prefix_byte: u8,
         digits: &str,
-        raw: &str,
         span: SourceSpan,
     ) -> Result<Token> {
         self.prev_word = None;
@@ -1207,8 +1364,12 @@ impl Lexer<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get("acu-literals")
-            .or_else(|| self.dialect.feature_rules.get("acucobol-literals"))
+            .get(&coblang_diag::FeatureRuleKey::AcuLiterals)
+            .or_else(|| {
+                self.dialect
+                    .feature_rules
+                    .get(&coblang_diag::FeatureRuleKey::AcucobolLiterals)
+            })
             .copied()
             .unwrap_or(default_disp);
         emit_feature_disposition(self.sink, disp, span, "ACUCOBOL numeric literal");
@@ -1223,25 +1384,55 @@ impl Lexer<'_> {
             });
         }
 
-        let (radix, max_len) = match prefix_byte.to_ascii_uppercase() {
+        let prefix_upper = prefix_byte.to_ascii_uppercase();
+        let prefix_ch = char::from(prefix_upper);
+        let (radix, max_len) = match prefix_upper {
             b'B' => (2_u64, 64_usize),
             b'O' => (8_u64, 22_usize),
             _ => (16_u64, 16_usize),
         };
-        let parsed = if !digits.is_empty() && digits.len() <= max_len {
+        let shown = if digits.len() > 38 {
+            format!("{}...", digits.get(..35).unwrap_or(digits))
+        } else {
+            String::from(digits)
+        };
+        let valid_chars = !digits.is_empty()
+            && digits.bytes().all(|b| match prefix_upper {
+                b'B' => matches!(b, b'0' | b'1'),
+                b'O' => matches!(b, b'0'..=b'7'),
+                _ => b.is_ascii_hexdigit(),
+            });
+        let limit = if self.dialect.base_dialect == Dialect::Acu {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        let parsed = if valid_chars && digits.len() <= max_len {
             parse_u64_radix(digits, radix)
         } else {
             None
         };
-        let val = if let Some(v) = parsed {
-            v
-        } else {
-            self.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0002Lexical,
-                Some(span),
-                format!("invalid ACUCOBOL literal `{raw}`"),
-            ));
-            0
+        let val = match parsed {
+            Some(v) if v <= limit => v,
+            Some(_) => {
+                self.sink.emit(
+                    Diagnostic::error(
+                        DiagnosticCode::E0002Lexical,
+                        Some(span),
+                        format!("invalid {prefix_ch}# literal: '{shown}'"),
+                    )
+                    .with_note(Some(span), format!("literal exceeds limit {limit}")),
+                );
+                0
+            }
+            None => {
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0002Lexical,
+                    Some(span),
+                    format!("invalid {prefix_ch}# literal: '{shown}'"),
+                ));
+                0
+            }
         };
         let sym = self.interner.intern(&val.to_string())?;
         Ok(Token {
@@ -1413,13 +1604,17 @@ impl Lexer<'_> {
             }
             StringPrefix::HexX => self.decode_hex_pairs(body, span, OddNibblePolicy::Forbid, None),
             StringPrefix::BitHexBX => {
-                let raw_bytes =
-                    self.decode_hex_pairs(body, span, OddNibblePolicy::PadLeadingZero, Some(16));
                 let is_iso_boolean = matches!(
                     self.dialect.base_dialect,
                     Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
-                ) && self.dialect.feature_rules.get("numeric-boolean")
+                ) && self
+                    .dialect
+                    .feature_rules
+                    .get(&coblang_diag::FeatureRuleKey::NumericBoolean)
                     != Some(&FeatureDisposition::Ok);
+                let max_nib = if is_iso_boolean { None } else { Some(16) };
+                let raw_bytes =
+                    self.decode_hex_pairs(body, span, OddNibblePolicy::PadLeadingZero, max_nib);
                 if !is_iso_boolean {
                     let mut val = 0_u128;
                     for &b in &raw_bytes {
@@ -1439,7 +1634,10 @@ impl Lexer<'_> {
                 let is_iso_boolean = matches!(
                     self.dialect.base_dialect,
                     Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
-                ) && self.dialect.feature_rules.get("numeric-boolean")
+                ) && self
+                    .dialect
+                    .feature_rules
+                    .get(&coblang_diag::FeatureRuleKey::NumericBoolean)
                     != Some(&FeatureDisposition::Ok);
                 if !is_iso_boolean {
                     let val = self.decode_binary_numeric_u64(body, span);
@@ -1523,7 +1721,7 @@ impl Lexer<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get("zero-length-literals")
+            .get(&coblang_diag::FeatureRuleKey::ZeroLengthLiterals)
             .copied()
             .unwrap_or(default_disp);
         emit_feature_disposition(self.sink, disp, span, "zero-length literal");
@@ -1561,6 +1759,7 @@ impl Lexer<'_> {
         nc_form: NationalPrefixForm,
         span: SourceSpan,
     ) -> bool {
+        use coblang_diag::FeatureRuleKey as K;
         if nc_form == NationalPrefixForm::TwoCharNc {
             let default_nc = if self.dialect.base_dialect.is_cobol85_or_earlier() {
                 FeatureDisposition::Unconformable
@@ -1570,7 +1769,7 @@ impl Lexer<'_> {
             let nc_disp = self
                 .dialect
                 .feature_rules
-                .get("national-character-literals")
+                .get(&K::NationalCharacterLiterals)
                 .copied()
                 .unwrap_or(default_nc);
             if nc_disp == FeatureDisposition::Warning {
@@ -1599,17 +1798,17 @@ impl Lexer<'_> {
         }
         let (rule_key, label) = match prefix {
             StringPrefix::Plain | StringPrefix::HexX | StringPrefix::HpOctal => return false,
-            StringPrefix::HexH => ("hexadecimal-h-literals", "`H'...'` hexadecimal literal"),
-            StringPrefix::NullTermZ => ("Null-terminated-literals", "`Z'...'` literal"),
-            StringPrefix::BitB => ("binary-literals", "`B'...'` binary literal"),
-            StringPrefix::BitHexBX => ("hexadecimal-boolean-literals", "`BX'...'` literal"),
-            StringPrefix::NationalN => ("national-literals", "`N'...'` national literal"),
+            StringPrefix::HexH => (K::HexadecimalHLiterals, "`H'...'` hexadecimal literal"),
+            StringPrefix::NullTermZ => (K::NullTerminatedLiterals, "`Z'...'` literal"),
+            StringPrefix::BitB => (K::BinaryLiterals, "`B'...'` binary literal"),
+            StringPrefix::BitHexBX => (K::HexadecimalBooleanLiterals, "`BX'...'` literal"),
+            StringPrefix::NationalN => (K::NationalLiterals, "`N'...'` national literal"),
             StringPrefix::NationalHexNX => (
-                "hexadecimal-national-literals",
+                K::HexadecimalNationalLiterals,
                 "`NX'...'` national hex literal",
             ),
-            StringPrefix::Utf8U => ("utf8-literals", "`U'...'` UTF-8 literal"),
-            StringPrefix::Utf8HexUX => ("hexadecimal-utf8-literals", "`UX'...'` UTF-8 hex literal"),
+            StringPrefix::Utf8U => (K::Utf8Literals, "`U'...'` UTF-8 literal"),
+            StringPrefix::Utf8HexUX => (K::HexadecimalUtf8Literals, "`UX'...'` UTF-8 hex literal"),
         };
         let default_disp = if self.dialect.base_dialect.is_cobol85_or_earlier() {
             FeatureDisposition::Unconformable
@@ -1619,7 +1818,7 @@ impl Lexer<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get(rule_key)
+            .get(&rule_key)
             .copied()
             .unwrap_or(default_disp);
         emit_feature_disposition(self.sink, disp, span, label);
@@ -1765,7 +1964,7 @@ impl Lexer<'_> {
     /// * `body` - Inner `'0'`/`'1'` bit characters.
     /// * `span` - Source span for error diagnostics.
     fn decode_bit_string(&mut self, body: &str, span: SourceSpan) -> Vec<u8> {
-        if !body.bytes().all(|b| b == b'0' || b == b'1') || body.len() > 64 {
+        if !body.bytes().all(|b| b == b'0' || b == b'1') {
             self.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0002Lexical,
                 Some(span),
@@ -1942,6 +2141,37 @@ impl Lexer<'_> {
     }
 }
 
+/// Checks whether `pp` (with optional lookahead `next`) begins a paragraph, section, `END DECLARATIVES`,
+/// or unit-end header terminating [`LexerMode::NoteParagraph`].
+///
+/// # Arguments
+///
+/// * `pp` - Current [`PpToken`].
+/// * `next` - Immediately following [`PpToken`], if any.
+#[must_use]
+fn should_exit_note_paragraph(pp: &PpToken, next: Option<&PpToken>) -> bool {
+    if pp.kind != PpTokenKind::Word {
+        return false;
+    }
+    if pp.zone == MarginZone::AreaA && pp.spacing == SpacingHint::Newline {
+        return true;
+    }
+    if pp.zone != MarginZone::FreeFlow || pp.spacing != SpacingHint::Newline {
+        return false;
+    }
+    let Some(next) = next else {
+        return false;
+    };
+    if next.kind == PpTokenKind::Period {
+        return true;
+    }
+    next.kind == PpTokenKind::Word
+        && (next.text.eq_ignore_ascii_case("SECTION")
+            || (pp.text.eq_ignore_ascii_case("END")
+                && (next.text.eq_ignore_ascii_case("DECLARATIVES")
+                    || next.text.eq_ignore_ascii_case("PROGRAM"))))
+}
+
 /// Checks whether `pp` begins a new division or `IDENTIFICATION DIVISION` paragraph ending a comment entry.
 ///
 /// # Arguments
@@ -2048,9 +2278,9 @@ fn emit_feature_disposition(
 ///
 /// * `bytes` - Raw slice bytes.
 /// * `idx` - Starting byte index.
+/// * `b0` - Leading byte at `bytes[idx]`.
 #[must_use]
-fn match_operator_at(bytes: &[u8], idx: usize) -> Option<(TokenKind, usize)> {
-    let b0 = *bytes.get(idx)?;
+fn match_operator_at(bytes: &[u8], idx: usize, b0: u8) -> Option<(TokenKind, usize)> {
     let b1 = bytes.get(idx + 1).copied();
     match (b0, b1) {
         (b'*', Some(b'*')) => Some((TokenKind::StarStar, 2)),
@@ -2352,7 +2582,7 @@ fn unescape_quotes(body: &str, quote_ch: char) -> String {
     while let Some(c) = chars.next() {
         out.push(c);
         if c == quote_ch && chars.peek() == Some(&quote_ch) {
-            let _ = chars.next();
+            let _ignored = chars.next();
         }
     }
     out
@@ -2397,7 +2627,7 @@ fn parse_u64_radix(body: &str, radix: u64) -> Option<u64> {
         if d >= radix {
             return None;
         }
-        acc = acc.checked_mul(radix)?.checked_add(d)?;
+        acc = acc.checked_mul(radix)?.wrapping_add(d);
     }
     Some(acc)
 }
@@ -2410,11 +2640,12 @@ fn parse_u64_radix(body: &str, radix: u64) -> Option<u64> {
 #[must_use]
 fn pack_nibbles(nibbles: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(nibbles.len().div_ceil(2));
-    let mut idx = 0;
-    if let Some(&first) = nibbles.first().filter(|_| nibbles.len() % 2 == 1) {
+    let mut idx = if let Some(&first) = nibbles.first().filter(|_| nibbles.len() % 2 == 1) {
         bytes.push(first);
-        idx = 1;
-    }
+        1
+    } else {
+        0
+    };
     while let (Some(&hi), Some(&lo)) = (nibbles.get(idx), nibbles.get(idx + 1)) {
         bytes.push((hi << 4) | lo);
         idx += 2;

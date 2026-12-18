@@ -122,7 +122,7 @@ fn cli_vec(raw: &[&str]) -> Vec<String> {
 }
 
 /// Deterministic in-memory [`BenchmarkFsPort`] supporting targeted path fault injection.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct InMemoryBenchmarkFs {
     /// Stored virtual files (`path -> raw_bytes`).
     files: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
@@ -186,6 +186,10 @@ impl InMemoryBenchmarkFs {
     /// # Arguments
     ///
     /// * `path` - Accessed virtual path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::Io` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn check_fault(&self, path: &Path) -> Result<()> {
         if self.faults.borrow().contains(path) {
             return Err(CoblangError::Io(std::io::Error::new(
@@ -287,7 +291,7 @@ impl BenchmarkFsPort for InMemoryBenchmarkFs {
 }
 
 /// Queue-driven deterministic [`BenchmarkProcessPort`] test double.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RecordedProcessRunner {
     /// Queued FIFO subprocess results popped on each `run_command` call.
     queue: RefCell<VecDeque<Result<BenchCommandOutput>>>,
@@ -345,6 +349,10 @@ impl BenchmarkProcessPort for RecordedProcessRunner {
 }
 
 /// Tests all domain newtypes, smart constructors, formatters, and enums in `domain.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn domain_types_and_formatters_cover_all_branches() -> Result<()> {
     let w0 = WarmupCount::new(0)?;
@@ -576,6 +584,10 @@ fn exercise_platform_and_geomean_domain() -> Result<()> {
 }
 
 /// Tests `parse_scaled_u64` and `parse_hyperfine_json` across v1, v2, and invalid inputs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn hyperfine_json_parser_covers_all_branches() -> Result<()> {
     for bad in ["", "   ", "-1.0", "1eX", ".", "+.", "12a.3", "1.2b"] {
@@ -649,6 +661,10 @@ fn hyperfine_json_parser_covers_all_branches() -> Result<()> {
 }
 
 /// Tests `render_benchmark_table`, `upsert_benchmark_table_in_markdown`, and `render_benchmark_json`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn markdown_and_json_renderers_cover_all_branches() -> Result<()> {
     let stats_a = SampleStats {
@@ -800,6 +816,10 @@ fn exercise_meta_multi_platform_and_json_export(
 }
 
 /// Tests `parse_benchmark_cli` and helper functions across all valid and invalid flag combinations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
     let cwd = Path::new("/repo");
@@ -1043,6 +1063,10 @@ fn push_four_way_responses(
 }
 
 /// Tests prerequisite discovery, `--version` calibration, and availability modes in `run_benchmark_suite`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn runner_discovery_and_oracle_modes_cover_all_branches() -> Result<()> {
     let env = ToolSearchEnv::from_raw_parts(
@@ -1221,6 +1245,10 @@ fn exercise_version_and_oracle_mode_branches(
 }
 
 /// Tests workload staging faults, subprocess failures, parity mismatches, `hyperfine` errors, and green runs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
     let env = ToolSearchEnv::from_raw_parts(
@@ -1587,6 +1615,10 @@ fn exercise_print_only_and_cli_runner(runner: &RecordedProcessRunner) -> Result<
 }
 
 /// Exercises `StdBenchmarkFs`, `StdBenchmarkProcessRunner`, `drain_bounded_pipe`, and `coblang-bench` binary.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn real_os_ports_and_binary_entrypoint_cover_all_branches() -> Result<()> {
     check(
@@ -1609,7 +1641,7 @@ fn real_os_ports_and_binary_entrypoint_cover_all_branches() -> Result<()> {
     assert_unit_struct_traits(&std_proc)?;
 
     let tmp = std::env::temp_dir().join(format!("coblang_bench_cov_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std_fs.create_dir_all(&tmp)?;
 
     let cob_a = tmp.join("b02.cbl");
@@ -1750,6 +1782,10 @@ fn exercise_real_process_runner_and_binary(
 }
 
 /// Tests `SpeedupRatioCeiling`, `O3SlowdownTolerancePct`, `verify_regression_ratchets`, and mock `cobc`/`gcobol`/`hyperfine` binaries.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn regression_ratchets_and_mock_gnu_executables_cover_all_branches() -> Result<()> {
     let hi_us = Microseconds::from_raw((1_u64 << 33) + 500);
@@ -1835,7 +1871,7 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
         matches!(
             verify_regression_ratchets(&args, &[row_measured.clone(), row_unavail]),
             Err(CoblangError::BenchmarkRegressionExceeded {
-                metric: "o3-vs-o2",
+                metric: coblang_common::BenchmarkRegressionMetric::O3VsO2,
                 ..
             })
         ),
@@ -1848,7 +1884,7 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
         matches!(
             verify_regression_ratchets(&args, core::slice::from_ref(&row_measured)),
             Err(CoblangError::BenchmarkRegressionExceeded {
-                metric: "workload-ratio",
+                metric: coblang_common::BenchmarkRegressionMetric::WorkloadRatio,
                 ..
             })
         ),
@@ -1860,7 +1896,7 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
         matches!(
             verify_regression_ratchets(&args, core::slice::from_ref(&row_measured)),
             Err(CoblangError::BenchmarkRegressionExceeded {
-                metric: "geomean-ratio",
+                metric: coblang_common::BenchmarkRegressionMetric::GeomeanRatio,
                 ..
             })
         ),
@@ -1872,7 +1908,7 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
         matches!(
             verify_regression_ratchets(&args, core::slice::from_ref(&row_measured)),
             Err(CoblangError::BenchmarkRegressionExceeded {
-                metric: "total-ratio",
+                metric: coblang_common::BenchmarkRegressionMetric::TotalRatio,
                 ..
             })
         ),
@@ -1913,33 +1949,20 @@ fn compile_c_mock_with_msvc(
 
 /// Exercises real `StdBenchmarkProcessRunner` + `StdBenchmarkFs` with mock GNU binaries across `auto` and `required` modes.
 ///
+/// Stages mock `coblang`, `cobc`, `gcobol`, and `hyperfine` executables into `bin_dir` and returns `gcobol`'s path.
+///
+/// # Arguments
+///
+/// * `tmp` - Scratch root directory for Windows `.c` compilations.
+/// * `bin_dir` - Destination mock binary directory.
+///
 /// # Errors
 ///
-/// Returns [`CoblangError`] on unexpected filesystem or subprocess errors.
-#[allow(
-    clippy::too_many_lines,
-    reason = "Covers both Unix sh and Windows cmd/cl mock toolchains across required and auto modes."
-)]
-fn exercise_mock_gnu_binaries_auto_and_required() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("coblang_bench_mock_gnu_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let bin_dir = tmp.join("bin");
-    let suite_dir = tmp.join("suite");
-    let work_dir = tmp.join("work");
-    std::fs::create_dir_all(&bin_dir)?;
-    std::fs::create_dir_all(&suite_dir)?;
-    std::fs::write(
-        suite_dir.join("bench_01_mock.cob"),
-        b"IDENTIFICATION DIVISION.\n",
-    )?;
-    let md_path = tmp.join("BENCHMARKS.md");
-    std::fs::write(
-        &md_path,
-        format!("# Mock\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\n"),
-    )?;
-
+/// Returns [`CoblangError`] on filesystem or mock compiler build errors.
+fn stage_mock_gnu_and_hyperfine_binaries(tmp: &Path, bin_dir: &Path) -> Result<PathBuf> {
     #[cfg(not(windows))]
-    let gcobol_bin_path = {
+    {
+        _ = tmp;
         let compiler_script = "#!/bin/sh\n\
 if [ \"$1\" = \"--version\" ]; then echo \"${0##*/} 1.2.3\"; exit 0; fi\n\
 out=\"\"\n\
@@ -1965,13 +1988,13 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
         let hf_p = bin_dir.join("hyperfine");
         std::fs::write(&hf_p, hf_script)?;
         set_unix_mode(&hf_p, 0o755)?;
-        bin_dir.join("gcobol")
-    };
+        Ok(bin_dir.join("gcobol"))
+    }
     #[cfg(windows)]
-    let gcobol_bin_path = {
+    {
         let stub_exe = tmp.join("mock_ok.exe");
         compile_c_mock_with_msvc(
-            &tmp,
+            tmp,
             "mock_ok.c",
             &stub_exe,
             "#include <stdio.h>\nint main(void) { puts(\"MOCK_OK\"); return 0; }\n",
@@ -1979,7 +2002,7 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
         let stub_posix = stub_exe.to_string_lossy().replace('\\', "/");
         let comp_exe = bin_dir.join("coblang.exe");
         compile_c_mock_with_msvc(
-            &tmp,
+            tmp,
             "mock_compiler.c",
             &comp_exe,
             &format!(
@@ -2010,7 +2033,7 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
         std::fs::copy(&comp_exe, bin_dir.join("gcobol.exe"))?;
 
         compile_c_mock_with_msvc(
-            &tmp,
+            tmp,
             "mock_hyperfine.c",
             &bin_dir.join("hyperfine.exe"),
             "#include <stdio.h>\n\
@@ -2030,8 +2053,32 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
                  return 0;\n\
              }\n",
         )?;
-        bin_dir.join("gcobol.exe")
-    };
+        Ok(bin_dir.join("gcobol.exe"))
+    }
+}
+
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected filesystem or subprocess errors.
+fn exercise_mock_gnu_binaries_auto_and_required() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang_bench_mock_gnu_{}", std::process::id()));
+    let _ignored = std::fs::remove_dir_all(&tmp);
+    let bin_dir = tmp.join("bin");
+    let suite_dir = tmp.join("suite");
+    let work_dir = tmp.join("work");
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::create_dir_all(&suite_dir)?;
+    std::fs::write(
+        suite_dir.join("bench_01_mock.cob"),
+        b"IDENTIFICATION DIVISION.\n",
+    )?;
+    let md_path = tmp.join("BENCHMARKS.md");
+    std::fs::write(
+        &md_path,
+        format!("# Mock\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\n"),
+    )?;
+    let gcobol_bin_path = stage_mock_gnu_and_hyperfine_binaries(&tmp, &bin_dir)?;
 
     let sys_path = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -2121,11 +2168,7 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
 ///
 /// # Errors
 ///
-/// Propagates `std::fs::set_permissions` errors on Unix.
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "Returns Result<()> on Unix where set_permissions is fallible; no-op on Windows."
-)]
+/// Propagates `std::fs::set_permissions` or metadata errors.
 fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -2133,11 +2176,18 @@ fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        let _ignored = core::hint::black_box(&(mode));
+        let _ignored = std::fs::metadata(path)?;
+    }
     Ok(())
 }
 
 /// Exercises Windows MSVC `PATHEXT` binary resolution, `.exe` slot naming, and MSVC SDK environment forwarding.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn windows_msvc_ports_domain_and_env_forwarding_branches() -> Result<()> {
     check(
@@ -2278,6 +2328,7 @@ fn exercise_ambient_hardware_metadata() -> Result<()> {
 ///
 /// Returns [`CoblangError`] if any Windows binary resolution or env assertion fails.
 fn exercise_windows_resolve_and_env() -> Result<()> {
+    use coblang_common::BenchmarkToolRole as Role;
     let vfs = InMemoryBenchmarkFs::default();
     vfs.add_executable("/sib/hyperfine.cmd");
     vfs.add_executable("/pdir/cobc.bat");
@@ -2290,28 +2341,29 @@ fn exercise_windows_resolve_and_env() -> Result<()> {
             (String::from("LIB"), String::from("C:\\VC\\lib")),
         ],
     };
+    let win = TargetOsFamily::Windows;
     check(
-        tenv.resolve_binary_for_os("hf", "hyperfine", None, &vfs, TargetOsFamily::Windows)?
+        tenv.resolve_binary_for_os(Role::Hyperfine, "hyperfine", None, &vfs, win)?
             == Path::new("/sib/hyperfine.cmd")
-            && tenv.resolve_binary_for_os("cobc", "cobc", None, &vfs, TargetOsFamily::Windows)?
+            && tenv.resolve_binary_for_os(Role::Cobc, "cobc", None, &vfs, win)?
                 == Path::new("/pdir/cobc.bat")
             && tenv
-                .resolve_binary_for_os("miss", "nope", None, &vfs, TargetOsFamily::Windows)
+                .resolve_binary_for_os(Role::Gcobol, "nope", None, &vfs, win)
                 .is_err()
             && tenv.resolve_binary_for_os(
-                "exp",
+                Role::Hyperfine,
                 "nope",
                 Some(Path::new("/sib/hyperfine.cmd")),
                 &vfs,
-                TargetOsFamily::Windows,
+                win,
             )? == Path::new("/sib/hyperfine.cmd")
             && tenv
                 .resolve_binary_for_os(
-                    "exp",
+                    Role::Coblang,
                     "nope",
                     Some(Path::new("/missing.exe")),
                     &vfs,
-                    TargetOsFamily::Windows,
+                    win,
                 )
                 .is_err(),
         "resolve_binary_for_os Windows PATHEXT probing",
@@ -2509,6 +2561,10 @@ fn exercise_oracle_subprocess_env_matrix(env_full: &ToolSearchEnv) -> Result<()>
 }
 
 /// Tests [`RunnerHardwareMetadata`], [`ReleaseTagName`], [`RequiredPlatformSet`], and `merge-reports` CLI parsing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn merge_reports_domain_and_cli_cover_all_branches() -> Result<()> {
     let hw_a = RunnerHardwareMetadata::try_new("macOS 15", "Apple M3", 8, "20", "2.0.0")?;
@@ -2643,12 +2699,11 @@ fn make_synthetic_report(
     };
     let mut rows = Vec::with_capacity(stems.len());
     for raw in stems {
-        let gcobol = match custom_unavail {
-            Some(reason) => OracleSlotState::Unavailable {
+        let gcobol = custom_unavail.map_or(OracleSlotState::Measured(metrics), |reason| {
+            OracleSlotState::Unavailable {
                 reason: reason.to_owned(),
-            },
-            None => OracleSlotState::Measured(metrics),
-        };
+            }
+        });
         rows.push(BenchmarkWorkloadRow {
             stem: WorkloadStem::new(raw)?,
             cobc: OracleSlotState::Measured(metrics),
@@ -2677,6 +2732,10 @@ fn make_synthetic_report(
 }
 
 /// Tests lossless JSON round-trip, schema error paths, 5-platform alignment, and `execute_merge_reports`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn report_io_roundtrip_schema_and_merge_cover_all_branches() -> Result<()> {
     let hw = RunnerHardwareMetadata::try_new("Ubuntu 24.04", "AMD EPYC", 4, "20", "2.0.0")?;
@@ -2981,6 +3040,10 @@ fn exercise_merge_vfs_and_cli(aligned: &[BenchmarkSuiteReport]) -> Result<()> {
 }
 
 /// Audits all `.cob` files in `benchmarks/suite/` for clean-room SPDX headers and GCC `gcobol` (`<= 37`-digit) portability.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn benchmark_suite_dialect_portability_audit() -> Result<()> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -3005,6 +3068,10 @@ fn benchmark_suite_dialect_portability_audit() -> Result<()> {
 }
 
 /// Tests `gzip_size.rs` CRC-32, empty/byte-aligned bit flushing, high literals, and LZ77 distance/length buckets.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn gzip_size_compressor_and_crc32_cover_all_branches() -> Result<()> {
     check(
@@ -3092,6 +3159,10 @@ fn sample_wasm_metrics(
 }
 
 /// Tests `Wasm32Wasip1` domain methods, `all-six`, WASM CLI flags, Markdown sub-table, and JSON schema branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn wasm_domain_cli_and_report_io_cover_all_branches() -> Result<()> {
     check(
@@ -3173,6 +3244,10 @@ fn wasm_domain_cli_and_report_io_cover_all_branches() -> Result<()> {
 }
 
 /// Exercises `"wasm"` JSON deserialization `null` and schema error branches in `report_io.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_benchmark_report_json` or a downstream fallible operation fails.
 fn exercise_wasm_report_json_schema_errors() -> Result<()> {
     let vm = "{\"compile_median_us\":1,\"compile_stddev_us\":1,\"compile_peak_rss_bytes\":1,\"run_median_us\":1,\"run_stddev_us\":1,\"run_peak_rss_bytes\":1,\"binary_bytes\":1}";
     let null_doc = format!(
@@ -3223,6 +3298,10 @@ fn exercise_wasm_report_json_schema_errors() -> Result<()> {
 }
 
 /// Tests `effective_wasm_mode`, `build_wasmtime_bench_run_args`, and `resolve_wasm_toolchain` missing/inactive branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn wasm_toolchain_resolution_missing_and_inactive_branches() -> Result<()> {
     let BenchmarkCliCommand::Execute(mut base_args) = parse_benchmark_cli(
@@ -3311,6 +3390,10 @@ fn wasm_toolchain_resolution_missing_and_inactive_branches() -> Result<()> {
 }
 
 /// Tests `resolve_wasm_toolchain` version-calibration & `wasm-opt` probe branches plus `verify_regression_ratchets` WASM ceilings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn wasm_toolchain_calibration_and_ratchets_cover_all_branches() -> Result<()> {
     let BenchmarkCliCommand::Execute(mut base_args) = parse_benchmark_cli(
@@ -3409,6 +3492,10 @@ fn wasm_toolchain_calibration_and_ratchets_cover_all_branches() -> Result<()> {
 /// # Arguments
 ///
 /// * `template` - Base [`BenchmarkCliArgs`] cloned for ratchet configurations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `make_synthetic_report`, `try_new` or a downstream fallible operation fails.
 fn exercise_wasm_ratchet_branches(template: &BenchmarkCliArgs) -> Result<()> {
     let mut rep = make_synthetic_report(
         BenchmarkHostPlatform::LinuxX86_64,
@@ -3554,6 +3641,10 @@ fn exercise_wasm_workload_parity_errors(
 }
 
 /// Tests `measure_wasm_workload` parity failures and primary (`wasm32-wasip1`) suite execution.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn wasm_benchmark_primary_suite_and_parity_errors_cover_all_branches() -> Result<()> {
     let vfs = InMemoryBenchmarkFs::new();
@@ -3629,6 +3720,10 @@ fn wasm_benchmark_primary_suite_and_parity_errors_cover_all_branches() -> Result
 }
 
 /// Tests companion `--wasm-mode` execution attached to a native host benchmark platform run.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn wasm_benchmark_companion_host_suite_execution_covers_all_branches() -> Result<()> {
     let vfs = InMemoryBenchmarkFs::new();
@@ -3719,6 +3814,10 @@ fn wasm_benchmark_companion_host_suite_execution_covers_all_branches() -> Result
 
 /// Verifies `--tier=enterprise` CLI parsing, generator invariants (`250k`-LOC, `ISAM` WAL, `SORT` spill),
 /// companion copybook staging, `COB_SORT_MEMORY=4194304` propagation, and telemetry Markdown rendering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn enterprise_tier_stress_suite_and_telemetry_coverage() -> Result<()> {
     assert_value_traits(
@@ -3821,6 +3920,10 @@ fn enterprise_tier_stress_suite_and_telemetry_coverage() -> Result<()> {
 /// # Arguments
 ///
 /// * `small_loc` - Compact validated [`EnterpriseLocTarget`] used for fast virtual materialization.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `assert_value_traits` or a downstream fallible operation fails.
 fn exercise_enterprise_materialize_faults(small_loc: EnterpriseLocTarget) -> Result<()> {
     let vfs = InMemoryBenchmarkFs::default();
     let mat_a = materialize_enterprise_suite(Path::new("/work/ent_a"), small_loc, &vfs)?;
@@ -3853,6 +3956,10 @@ fn exercise_enterprise_materialize_faults(small_loc: EnterpriseLocTarget) -> Res
 }
 
 /// Executes `run_benchmark_suite` under `--tier=enterprise` across all 3 stress workloads (measured + unavailable oracles) and companion write faults.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `sample_bench_args`, `run_benchmark_suite` or a downstream fallible operation fails.
 fn exercise_enterprise_suite_runner_and_markdown() -> Result<()> {
     let vfs = InMemoryBenchmarkFs::default();
     for bin_name in ["coblang", "cobc", "gcobol", "hyperfine"] {
@@ -3925,7 +4032,7 @@ fn exercise_enterprise_suite_runner_and_markdown() -> Result<()> {
     )?;
 
     // Also cover `gcobol` Measured + `cobc` Unavailable branch in `render_enterprise_telemetry_markdown`.
-    let mut swapped_rows = report.rows.clone();
+    let mut swapped_rows = report.rows;
     for r in &mut swapped_rows {
         core::mem::swap(&mut r.cobc, &mut r.gcobol);
     }
@@ -3958,4 +4065,340 @@ fn exercise_enterprise_suite_runner_and_markdown() -> Result<()> {
         run_benchmark_suite(&fail_args, &env, &fail_comp_vfs, &fail_runner).is_err(),
         "companion copybook staging write error propagated",
     )
+}
+
+/// Covers `--tier` invalid CLI token, `report_io.rs` malformed slot/merge error arms, and
+/// `runner.rs` `resolve_wasm_toolchain` / `materialize_enterprise_suite` error propagation.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any valid setup call or `check` assertion fails.
+#[test]
+fn cli_tier_report_io_and_runner_setup_error_arms_coverage() -> Result<()> {
+    check(
+        parse_benchmark_cli(&cli_vec(&["--tier", "bogus-tier"]), Path::new("/repo")).is_err(),
+        "invalid --tier value rejected",
+    )?;
+
+    let vfs = InMemoryBenchmarkFs::new();
+    for bin_name in ["coblang", "coblang.exe", "hyperfine", "hyperfine.exe"] {
+        vfs.add_executable(&format!("/bin/{bin_name}"));
+    }
+    let env = ToolSearchEnv::from_raw_parts(None, Some(OsStr::new("/bin")), Vec::new());
+
+    let mut wasm_missing_args = sample_bench_args()?;
+    wasm_missing_args.update_mode = TableUpdateMode::PrintOnly;
+    wasm_missing_args.cobc_mode = CompilerAvailabilityMode::Disabled;
+    wasm_missing_args.gcobol_mode = CompilerAvailabilityMode::Disabled;
+    wasm_missing_args.wasm_mode = CompilerAvailabilityMode::Required;
+    let r1 = RecordedProcessRunner::new();
+    r1.push_ok(b"coblang 0.0.2 [MLIR/LLVM 20]\n");
+    r1.push_ok(b"hyperfine 1.19.0\n");
+    check(
+        run_benchmark_suite(&wasm_missing_args, &env, &vfs, &r1).is_err(),
+        "missing wasmtime propagated through prepare_suite_exec_context",
+    )?;
+
+    let mut ent_fault_args = wasm_missing_args;
+    ent_fault_args.wasm_mode = CompilerAvailabilityMode::Disabled;
+    ent_fault_args.tier = BenchmarkSuiteTier::Enterprise;
+    vfs.inject_fault(Path::new("/work/enterprise-suite"));
+    let r2 = RecordedProcessRunner::new();
+    r2.push_ok(b"coblang 0.0.2 [MLIR/LLVM 20]\n");
+    r2.push_ok(b"hyperfine 1.19.0\n");
+    check(
+        run_benchmark_suite(&ent_fault_args, &env, &vfs, &r2).is_err(),
+        "materialize_enterprise_suite fault propagated",
+    )?;
+
+    let sample_metric = r#"{"compile_median_us":10,"compile_stddev_us":1,"compile_peak_rss_bytes":100,"run_median_us":20,"run_stddev_us":2,"run_peak_rss_bytes":200,"binary_bytes":300}"#;
+    let base_json = format!(
+        r#"{{"schema_version":1,"platform_slug":"linux-x86_64","target_triple":"x86_64-unknown-linux-gnu","coblang_version":"0.0.2","cobc_header":"cobc","gcobol_header":"gcobol","workloads":[{{"workload":"w1","cobc":null,"gcobol":null,"coblang_o2":{sample_metric},"coblang_o3":{sample_metric}}}]}}"#
+    );
+    let _valid = parse_benchmark_report_json("ok.json", &base_json)?;
+    let bad_gcobol = base_json.replace(r#""gcobol":null"#, r#""gcobol":123"#);
+    let bad_o3 = base_json.replace(
+        &format!(r#""coblang_o3":{sample_metric}"#),
+        r#""coblang_o3":{}"#,
+    );
+    check(
+        parse_benchmark_report_json("g.json", &bad_gcobol).is_err()
+            && parse_benchmark_report_json("o3.json", &bad_o3).is_err(),
+        "gcobol and coblang_o3 schema failures propagated",
+    )?;
+
+    let merge_vfs = InMemoryBenchmarkFs::new();
+    merge_vfs.put_file(Path::new("/bad.json"), b"{not_json");
+    let tag = ReleaseTagName::new("v0.0.2")?;
+    check(
+        execute_merge_reports(
+            &MergeReportsCliArgs {
+                report_paths: vec![PathBuf::from("/bad.json")],
+                required_platforms: RequiredPlatformSet::empty(),
+                tag: tag.clone(),
+                release_markdown_out: None,
+                step_summary_out: None,
+                combined_json_out: None,
+            },
+            &merge_vfs,
+        )
+        .is_err(),
+        "execute_merge_reports invalid JSON propagated",
+    )?;
+    check(
+        execute_merge_reports(
+            &MergeReportsCliArgs {
+                report_paths: Vec::new(),
+                required_platforms: RequiredPlatformSet::empty(),
+                tag,
+                release_markdown_out: None,
+                step_summary_out: None,
+                combined_json_out: None,
+            },
+            &merge_vfs,
+        )
+        .is_err(),
+        "execute_merge_reports empty alignment failure propagated",
+    )
+}
+
+/// Covers every subprocess failure step and VFS fault path across `wasm_bench.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if valid setup calls or `check` assertions fail.
+#[test]
+fn wasm_bench_every_subprocess_and_vfs_error_arm_coverage() -> Result<()> {
+    let mut args = sample_bench_args()?;
+    args.work_dir = PathBuf::from("/repo/work");
+    args.update_mode = TableUpdateMode::PrintOnly;
+    let stem = WorkloadStem::new("w1")?;
+    let full_seq: [&[u8]; 13] = [
+        b"", b"OK\n", b"", b"OK\n", b"", b"OK\n", b"", b"OK\n", b"", b"", b"", b"", b"",
+    ];
+
+    let vfs = InMemoryBenchmarkFs::new();
+    seed_wasm_workload_vfs(&vfs, Path::new("/repo/work/w1"));
+    let runner = RecordedProcessRunner::new();
+    for ok_prefix in 0..full_seq.len() {
+        let wctx = WasmBenchContext {
+            args: &args,
+            coblang_bin: Path::new("/bin/coblang"),
+            wasmtime_bin: Path::new("/bin/wasmtime"),
+            has_wasm_opt: false,
+            hyperfine_bin: Path::new("/bin/hyperfine"),
+            subproc_env: &[],
+            fs: &vfs,
+            runner: &runner,
+        };
+        runner.clear();
+        for out in full_seq.get(..ok_prefix).unwrap_or(&[]) {
+            runner.push_ok(out);
+        }
+        check(
+            measure_wasm_workload(
+                &stem,
+                "workload.cob",
+                b"SRC",
+                None,
+                Path::new("/repo/work/w1"),
+                &wctx,
+            )
+            .is_err(),
+            "subprocess failure in measure_wasm_workload",
+        )?;
+    }
+
+    for (fault_path, write_only) in [
+        ("/repo/work/w1/slot_wasm_o2", false),
+        ("/repo/work/w1/slot_wasm_o2/workload.cob", true),
+        ("/repo/work/w1/slot_wasm_o2/coblang_wasm_o2.wasm", false),
+        ("/repo/work/w1/slot_wasm_o3", false),
+        ("/repo/work/w1/slot_wasm_o3/coblang_wasm_o3.cwasm", false),
+        ("/repo/work/w1/slot_wasm_oz", false),
+        ("/repo/work/w1/slot_wasm_o2/compile_wasm_o2.json", false),
+    ] {
+        let f_vfs = InMemoryBenchmarkFs::new();
+        seed_wasm_workload_vfs(&f_vfs, Path::new("/repo/work/w1"));
+        if write_only {
+            f_vfs.inject_write_fault(Path::new(fault_path));
+        } else {
+            f_vfs.inject_fault(Path::new(fault_path));
+        }
+        let f_runner = RecordedProcessRunner::new();
+        for out in full_seq {
+            f_runner.push_ok(out);
+        }
+        let wctx = WasmBenchContext {
+            args: &args,
+            coblang_bin: Path::new("/bin/coblang"),
+            wasmtime_bin: Path::new("/bin/wasmtime"),
+            has_wasm_opt: false,
+            hyperfine_bin: Path::new("/bin/hyperfine"),
+            subproc_env: &[],
+            fs: &f_vfs,
+            runner: &f_runner,
+        };
+        check(
+            measure_wasm_workload(
+                &stem,
+                "workload.cob",
+                b"SRC",
+                None,
+                Path::new("/repo/work/w1"),
+                &wctx,
+            )
+            .is_err(),
+            "VFS fault in measure_wasm_workload",
+        )?;
+    }
+    Ok(())
+}
+
+/// Seeds `vfs` with executables and slot artifacts for `/work/w1` companion and primary WASM tests.
+///
+/// # Arguments
+///
+/// * `vfs` - Target [`InMemoryBenchmarkFs`] to populate.
+fn seed_companion_and_primary_wasm_vfs(vfs: &InMemoryBenchmarkFs) {
+    for bin in [
+        "/bin/coblang",
+        "/bin/coblang.exe",
+        "/bin/cobc",
+        "/bin/cobc.exe",
+        "/bin/gcobol",
+        "/bin/gcobol.exe",
+        "/bin/hyperfine",
+        "/bin/hyperfine.exe",
+        "/bin/wasmtime",
+        "/bin/wasmtime.exe",
+    ] {
+        vfs.add_executable(bin);
+    }
+    vfs.put_file(
+        Path::new("/repo/suite/w1.cob"),
+        b"IDENTIFICATION DIVISION.\nPROGRAM-ID. W1.\nSTOP RUN.\n",
+    );
+    seed_wasm_workload_vfs(vfs, Path::new("/work/w1"));
+    for (slot_sub, exe, c_json, r_json) in [
+        (
+            CoblangOptSlot::O2.sandbox_subdir_name(),
+            CoblangOptSlot::O2.exe_name(),
+            CoblangOptSlot::O2.compile_json_name(),
+            CoblangOptSlot::O2.run_json_name(),
+        ),
+        (
+            CoblangOptSlot::O3.sandbox_subdir_name(),
+            CoblangOptSlot::O3.exe_name(),
+            CoblangOptSlot::O3.compile_json_name(),
+            CoblangOptSlot::O3.run_json_name(),
+        ),
+        (
+            GnuOracleKind::Cobc.sandbox_subdir_name(),
+            GnuOracleKind::Cobc.exe_name(),
+            GnuOracleKind::Cobc.compile_json_name(),
+            GnuOracleKind::Cobc.run_json_name(),
+        ),
+        (
+            GnuOracleKind::Gcobol.sandbox_subdir_name(),
+            GnuOracleKind::Gcobol.exe_name(),
+            GnuOracleKind::Gcobol.compile_json_name(),
+            GnuOracleKind::Gcobol.run_json_name(),
+        ),
+    ] {
+        let dir = PathBuf::from(format!("/work/w1/{slot_sub}"));
+        vfs.put_file(&dir.join(exe), b"ELF");
+        vfs.put_file(&dir.join(c_json), SAMPLE_HF_V2_JSON);
+        vfs.put_file(&dir.join(r_json), SAMPLE_HF_V2_JSON);
+    }
+}
+
+/// Covers companion WASM failure (`L1084`/`L1141`) and primary `wasm32-wasip1` WASM + oracle
+/// failure propagation (`L1190`, `L1198`..`L1201`) in `runner.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if valid setup calls or `check` assertions fail.
+#[test]
+fn runner_companion_and_primary_wasm_oracle_error_arms_coverage() -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::new();
+    seed_companion_and_primary_wasm_vfs(&vfs);
+
+    let env = ToolSearchEnv::from_raw_parts(None, Some(OsStr::new("/bin")), Vec::new());
+    let mut comp_args = sample_bench_args()?;
+    comp_args.suite_filter = None;
+    comp_args.json_out = None;
+    comp_args.update_mode = TableUpdateMode::PrintOnly;
+    comp_args.cobc_mode = CompilerAvailabilityMode::Disabled;
+    comp_args.gcobol_mode = CompilerAvailabilityMode::Disabled;
+    comp_args.platform_override = Some(BenchmarkHostPlatform::LinuxX86_64);
+    comp_args.wasm_mode = CompilerAvailabilityMode::Required;
+
+    let comp_runner = RecordedProcessRunner::new();
+    for out in [
+        &b"coblang 0.0.2 [MLIR/LLVM 20]\n"[..],
+        b"wasmtime 29.0.1\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"",
+        b"",
+        b"",
+    ] {
+        comp_runner.push_ok(out);
+    }
+    check(
+        run_benchmark_suite(&comp_args, &env, &vfs, &comp_runner).is_err(),
+        "companion wasm failure propagated through L1141 and L1084",
+    )?;
+
+    let mut prim_args = comp_args;
+    prim_args.platform_override = Some(BenchmarkHostPlatform::Wasm32Wasip1);
+    prim_args.cobc_mode = CompilerAvailabilityMode::Required;
+    prim_args.gcobol_mode = CompilerAvailabilityMode::Required;
+    let prim_steps: [&[u8]; 25] = [
+        b"coblang 0.0.2 [MLIR/LLVM 20]\n",
+        b"cobc (GnuCOBOL) 3.2.0\n",
+        b"gcobol (GCC) 15.1.0\n",
+        b"wasmtime 29.0.1\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"",
+        b"",
+        b"",
+        b"",
+        b"",
+        b"OK\n",
+        b"",
+        b"OK\n",
+        b"",
+        b"",
+        b"",
+        b"",
+    ];
+    for stop_at in [4_usize, 17, 19, 21, 23] {
+        let r = RecordedProcessRunner::new();
+        for out in prim_steps.get(..stop_at).unwrap_or(&[]) {
+            r.push_ok(out);
+        }
+        check(
+            run_benchmark_suite(&prim_args, &env, &vfs, &r).is_err(),
+            "primary wasm32-wasip1 + oracle failure step propagated",
+        )?;
+    }
+    let ok_r = RecordedProcessRunner::new();
+    for out in prim_steps {
+        ok_r.push_ok(out);
+    }
+    let _ok_rep = run_benchmark_suite(&prim_args, &env, &vfs, &ok_r)?;
+    Ok(())
 }

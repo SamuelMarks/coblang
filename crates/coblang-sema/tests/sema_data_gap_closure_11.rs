@@ -18,11 +18,11 @@ use coblang_hir::ResolvedHirModule;
 use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
 };
-use coblang_sema::intrinsics::build_unit_repository_scope;
+use coblang_sema::intrinsics::{RepositoryBuildEnv, build_unit_repository_scope};
 use coblang_sema::lower_compilation_group;
 use coblang_sema::special_names_hir::{
-    DeviceIoDirection, build_special_names_tables_with_dialect, validate_accept_display_device,
-    validate_special_names_division,
+    DeviceIoDirection, SpecialNamesCheckEnv, build_special_names_tables_with_dialect,
+    validate_accept_display_device, validate_special_names_division,
 };
 use coblang_sema::symbols::SymbolTable;
 use coblang_syntax::ast::{
@@ -32,7 +32,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Creates a synthetic [`SourceSpan`] on `FileId(0)` for integration tests.
-fn sp() -> SourceSpan {
+const fn sp() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::new(8),
@@ -82,6 +82,7 @@ fn compile_cobol(
 }
 
 /// Covers `intrinsics.rs` gaps: `program-prototypes: Warning` (`terminator_span` `Some` and `None`),
+///
 /// `__ISO2023__` marker, `TRIM` in COBOL 2023 and on `78` constants, `SYSTEM-OFFSET` conflict vs `OMITTED`,
 /// and mixed `X` + `N` ODO subgroup `LENGTH`/`BYTE-LENGTH` probes.
 ///
@@ -94,8 +95,8 @@ fn intrinsics_repository_iso2023_system_offset_and_odo_probes() -> Result<()> {
     let unit_sym = interner.intern("MAIN-P")?;
     let prog_sym = interner.intern("EXT-P")?;
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    let _ = dcfg.feature_rules.insert(
-        String::from("program-prototypes"),
+    let _ignored = dcfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ProgramPrototypes,
         FeatureDisposition::Warning,
     );
     let mut pol = WarningPolicy::new();
@@ -104,7 +105,7 @@ fn intrinsics_repository_iso2023_system_offset_and_odo_probes() -> Result<()> {
     let sn = SpecialNamesParagraph::default();
     let udfs = BTreeMap::new();
     let mut pkeys = BTreeSet::new();
-    let _ = pkeys.insert(String::from("EXT-P"));
+    let _ignored = pkeys.insert(String::from("EXT-P"));
 
     for term_sp in [Some(sp()), None] {
         let repo = RepositoryParagraph {
@@ -112,14 +113,16 @@ fn intrinsics_repository_iso2023_system_offset_and_odo_probes() -> Result<()> {
             terminator_span: term_sp,
             ..RepositoryParagraph::default()
         };
-        let _ = build_unit_repository_scope(
+        let _ignored = build_unit_repository_scope(
             &repo,
-            unit_sym,
-            false,
-            &sn,
-            &udfs,
-            &pkeys,
-            &dcfg,
+            RepositoryBuildEnv {
+                current_unit_name: unit_sym,
+                is_function_unit: false,
+                special_names: &sn,
+                udf_sigs: &udfs,
+                prog_keys: &pkeys,
+                dialect: &dcfg,
+            },
             &mut interner,
             &mut sink,
         )?;
@@ -154,11 +157,12 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
     let (_, iso_sink) = compile_cobol(iso_src, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
-    let _ = 1_usize / usize::from(iso_sink.has_errors());
+    let _ignored = 1_usize / usize::from(iso_sink.has_errors());
     Ok(())
 }
 
 /// Covers `special_names_hir.rs` gaps in the `lib` instantiation (`NATIONAL COLLATING SEQUENCE`,
+///
 /// `CURRENCY SIGN WITH PICTURE SYMBOL` under COBOL 2023, mismatched alphabet literals, duplicate
 /// `ON`/`OFF` switch clauses, and repeated unknown device diagnostics).
 ///
@@ -178,16 +182,16 @@ fn special_names_iso2023_alphabets_switches_and_devices() -> Result<()> {
     let s_dlr = interner.intern("$")?;
 
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    let _ = dcfg
+    let _ignored = dcfg
         .explicit_reserved_words
         .insert(String::from("SWITCH-B"));
-    let _ = dcfg
+    let _ignored = dcfg
         .explicit_reserved_words
         .insert(String::from("CUSTOM-5"));
-    let _ = dcfg
+    let _ignored = dcfg
         .explicit_reserved_words
         .insert(String::from("CUSTOM-XYZ"));
-    let _ = dcfg
+    let _ignored = dcfg
         .explicit_not_reserved_words
         .insert(String::from("NOT-RES-DEV"));
 
@@ -212,7 +216,7 @@ fn special_names_iso2023_alphabets_switches_and_devices() -> Result<()> {
             span: sp(),
         });
     }
-    let _ = build_special_names_tables_with_dialect(&env, &dcfg, &interner);
+    let _ignored = build_special_names_tables_with_dialect(&env, &dcfg, &interner);
 
     for (nm, dom, mis) in [
         ("A-MIS-1", AlphabetDomain::Alphanumeric, Some(sp())),
@@ -250,20 +254,23 @@ fn special_names_iso2023_alphabets_switches_and_devices() -> Result<()> {
     let mut pol = WarningPolicy::new();
     pol.apply_cli_flag("-Wall")?;
     let mut sink = DiagnosticSink::new(pol, 100);
-    validate_special_names_division(&env, sc, &symtab, &[], &[], &dcfg, &interner, &mut sink);
+    let sn_env = SpecialNamesCheckEnv {
+        scope: sc,
+        symtab: &symtab,
+        dialect: &dcfg,
+        interner: &interner,
+    };
+    validate_special_names_division(&env, &[], &[], sn_env, &mut sink);
     for dev in [s_not_res, s_not_res, s_unk_dev, s_unk_dev] {
         validate_accept_display_device(
             dev,
             DeviceIoDirection::AcceptInput,
-            sc,
-            &symtab,
-            &dcfg,
-            &interner,
             sp(),
+            sn_env,
             &mut sink,
         );
     }
-    let _ = 1_usize / usize::from(sink.has_errors());
+    let _ignored = 1_usize / usize::from(sink.has_errors());
     Ok(())
 }
 
@@ -309,7 +316,7 @@ PROCEDURE DIVISION.
     MOVE WS-LEN TO WS-U99.
     STOP RUN.
 "#;
-    let _ = compile_cobol(cob23_src, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
+    let _ignored = compile_cobol(cob23_src, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
 
     let acu_src = r"IDENTIFICATION DIVISION.
 PROGRAM-ID. GAP-ACU.
@@ -325,7 +332,7 @@ PROCEDURE DIVISION.
     MOVE 0 TO WS-X.
     STOP RUN.
 ";
-    let _ = compile_cobol(acu_src, &DialectConfig::for_dialect(Dialect::Acu))?;
-    let _: SymbolId = SymbolId::new(0);
+    let _ignored = compile_cobol(acu_src, &DialectConfig::for_dialect(Dialect::Acu))?;
+    let _ignored = SymbolId::new(0);
     Ok(())
 }

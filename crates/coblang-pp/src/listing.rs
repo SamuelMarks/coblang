@@ -144,6 +144,15 @@ pub fn emit_preprocessed_source(source_path: &str, tokens: &[PpToken]) -> String
     out
 }
 
+/// Whether source line output is currently enabled (`*CONTROL SOURCE` / `>>LISTING ON`) in [`ListingPager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceLineVisibility {
+    /// Source lines are printed.
+    Visible,
+    /// Source lines are suppressed (`*CONTROL NOSOURCE` / `>>LISTING OFF`).
+    Suppressed,
+}
+
 /// Stateful multi-page formatter for compiler source and cross-reference listings.
 struct ListingPager<'a> {
     /// Display path of the primary source file.
@@ -160,8 +169,8 @@ struct ListingPager<'a> {
     started_any_page: bool,
     /// Whether a deferred page break is pending before the next visible line.
     pending_eject: bool,
-    /// Whether source line output is currently enabled (`*CONTROL SOURCE` / `>>LISTING ON`).
-    source_visible: bool,
+    /// Active source line visibility state.
+    source_visibility: SourceLineVisibility,
     /// Optional active `TITLE "..."` subtitle string.
     subtitle: Option<String>,
     /// Accumulated listing text.
@@ -185,7 +194,11 @@ impl<'a> ListingPager<'a> {
     /// * `source_path` - Display path of the primary source file.
     /// * `opts` - Active [`ListingOptions`].
     /// * `initial_subtitle` - Optional initial `TITLE "..."` subtitle.
-    fn new(source_path: &'a str, opts: ListingOptions, initial_subtitle: Option<String>) -> Self {
+    const fn new(
+        source_path: &'a str,
+        opts: ListingOptions,
+        initial_subtitle: Option<String>,
+    ) -> Self {
         let max_code_cols = match opts.width {
             ListingWidth::Narrow80 => 65_usize,
             ListingWidth::Wide120 => 105_usize,
@@ -198,7 +211,7 @@ impl<'a> ListingPager<'a> {
             line_in_page: 0,
             started_any_page: false,
             pending_eject: false,
-            source_visible: true,
+            source_visibility: SourceLineVisibility::Visible,
             subtitle: initial_subtitle,
             out: String::new(),
         }
@@ -221,13 +234,13 @@ impl<'a> ListingPager<'a> {
         self.pending_eject = false;
 
         if self.opts.header == HeaderVisibility::ShowHeader {
-            let _ = write!(
+            let _ignored = write!(
                 self.out,
                 "coblang 0.0.2           {:<24} Page {:04}{LF}",
                 self.source_path, self.page_no
             );
             if let Some(sub) = &self.subtitle {
-                let _ = write!(self.out, "{sub}{LF}");
+                let _ignored = write!(self.out, "{sub}{LF}");
             }
             self.out.push(LF);
             if ruler_mode == PageRulerMode::IncludeRuler {
@@ -239,7 +252,7 @@ impl<'a> ListingPager<'a> {
                         "...................................................................................................."
                     }
                 };
-                let _ = write!(self.out, "LINE    PG/LN  A...B{dots}{LF}{LF}");
+                let _ignored = write!(self.out, "LINE    PG/LN  A...B{dots}{LF}{LF}");
             }
         }
     }
@@ -332,10 +345,10 @@ pub fn render_compiler_listing_with_sources(
         if apply_listing_control(line.listing_control.as_ref(), &mut pager) {
             continue;
         }
-        if !pager.source_visible {
+        if pager.source_visibility == SourceLineVisibility::Suppressed {
             if line_starts_copy(&line.code) {
-                let _ = copy_blocks.pop_front();
-                let _ = copy_fids.pop_front();
+                let _ignored = copy_blocks.pop_front();
+                let _ignored = copy_fids.pop_front();
             }
             continue;
         }
@@ -348,7 +361,7 @@ pub fn render_compiler_listing_with_sources(
                 && let Some(cfid) = copy_fids.pop_front()
                 && let Ok(sf) = sm.get_file(cfid)
             {
-                let _ = copy_blocks.pop_front();
+                let _ignored = copy_blocks.pop_front();
                 emit_raw_copybook_rows(sf.content(), tab_width, &mut pager);
                 true
             } else {
@@ -376,7 +389,7 @@ pub fn render_compiler_listing_with_sources(
         } else if !pager.out.is_empty() {
             pager.out.push(LF);
         }
-        let _ = write!(
+        let _ignored = write!(
             pager.out,
             "{} warnings in compilation group{LF}{} errors in compilation group{LF}",
             sink.warning_count(),
@@ -421,35 +434,31 @@ fn apply_listing_control(ctrl: Option<&ListingControl>, pager: &mut ListingPager
     };
     match action {
         ListingControl::SourceOff => {
-            pager.source_visible = false;
-            true
+            pager.source_visibility = SourceLineVisibility::Suppressed;
         }
         ListingControl::SourceOn => {
-            pager.source_visible = true;
-            true
+            pager.source_visibility = SourceLineVisibility::Visible;
         }
         ListingControl::Title(new_title) => {
             pager.subtitle = Some(new_title.clone());
             if pager.started_any_page {
                 pager.pending_eject = true;
             }
-            true
         }
         ListingControl::PageEject => {
-            if pager.source_visible && pager.started_any_page {
+            if pager.source_visibility == SourceLineVisibility::Visible && pager.started_any_page {
                 pager.pending_eject = true;
             }
-            true
         }
         ListingControl::SkipLines(count) => {
-            if pager.source_visible {
+            if pager.source_visibility == SourceLineVisibility::Visible {
                 for _ in 0..*count {
                     pager.push_source_row("");
                 }
             }
-            true
         }
     }
+    true
 }
 
 /// Formats one [`NormalizedLine`] into `000001  000100 <code>` listing columns using `disp_line_no`.
@@ -708,30 +717,30 @@ enum XrefScanDivision {
 /// * `out` - Output listing buffer.
 fn render_xref_tables(tokens: &[PpToken], out: &mut String) {
     let (data_rows, label_rows) = collect_xref_rows(tokens);
-    let _ = write!(
+    let _ignored = write!(
         out,
         "SYMBOL CROSS-REFERENCE ({} tokens){LF}{LF}",
         tokens.len()
     );
-    let _ = write!(
+    let _ignored = write!(
         out,
         "SIZE  TYPE           LVL  NAME                           PICTURE{LF}"
     );
     let mut last_sec = "";
     for row in &data_rows {
         if !row.section.is_empty() && row.section != last_sec {
-            let _ = write!(out, "{LF}      {}{LF}{LF}", row.section);
+            let _ignored = write!(out, "{LF}      {}{LF}{LF}", row.section);
             last_sec = &row.section;
         }
         let cat = classify_symbol_type(row.level, &row.picture);
-        let _ = write!(
+        let _ignored = write!(
             out,
             "{:05} {:<14} {:02}   {:<30} {}{LF}",
             row.size_bytes, cat, row.level, row.name, row.picture
         );
     }
 
-    let _ = write!(
+    let _ignored = write!(
         out,
         "{LF}NAME                           DEFINED                REFERENCES{LF}{LF}"
     );
@@ -739,16 +748,16 @@ fn render_xref_tables(tokens: &[PpToken], out: &mut String) {
         let mut refs_str = String::new();
         for &(rline, modified) in &row.refs {
             let prefix = if modified { "*" } else { " " };
-            let _ = write!(refs_str, "{prefix}{rline:<7}");
+            let _ignored = write!(refs_str, "{prefix}{rline:<7}");
         }
         if row.refs.is_empty() {
-            let _ = write!(
+            let _ignored = write!(
                 out,
                 "{:<30} {:<22} unreferenced{LF}",
                 row.name, row.def_line
             );
         } else {
-            let _ = write!(
+            let _ignored = write!(
                 out,
                 "{:<30} {:<8}{refs_str} x{}{LF}",
                 row.name,
@@ -759,16 +768,16 @@ fn render_xref_tables(tokens: &[PpToken], out: &mut String) {
     }
 
     if !label_rows.is_empty() {
-        let _ = write!(
+        let _ignored = write!(
             out,
             "{LF}LABEL                          DEFINED                REFERENCES{LF}{LF}"
         );
         for lrow in &label_rows {
             let mut refs_str = String::new();
             for &rline in &lrow.refs {
-                let _ = write!(refs_str, " {rline:<7}");
+                let _ignored = write!(refs_str, " {rline:<7}");
             }
-            let _ = write!(
+            let _ignored = write!(
                 out,
                 "{} {:<28} {:<8}{refs_str}{LF}",
                 lrow.kind, lrow.name, lrow.def_line

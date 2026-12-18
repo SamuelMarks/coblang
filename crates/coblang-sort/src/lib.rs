@@ -3,9 +3,13 @@
 
 /// Single-byte 256-entry `ALPHABET` collation rank tables (`NATIVE`, `EBCDIC`, and custom `THRU`/`ALSO`).
 pub mod alphabet;
-/// Multi-key COBOL record comparator across alphanumeric, national, zoned, packed, binary, and float keys.
+/// Multi-key COBOL record comparator across alphanumeric, national, zoned, packed, binary,
+///
+/// and float keys.
 pub mod comparator;
-/// Bounded-memory `SortSession` supporting in-memory sort, k-way external spill-merge, `MERGE`, and `SORT-RETURN`.
+/// Bounded-memory `SortSession` supporting in-memory sort, k-way external spill-merge, `MERGE`,
+///
+/// and `SORT-RETURN`.
 pub mod session;
 
 pub use alphabet::{AlphabetSpecEntry, AlphabetTable};

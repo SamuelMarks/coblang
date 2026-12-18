@@ -347,56 +347,58 @@ impl ValuedMergeFlag {
 ///
 /// Returns [`CoblangError::InvalidCli`] or [`CoblangError::InvalidDomainValue`] on invalid flags/values.
 fn parse_merge_reports_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCommand> {
-    let mut cfg = MergeReportsCliArgs {
-        report_paths: Vec::new(),
-        required_platforms: RequiredPlatformSet::empty(),
-        tag: ReleaseTagName::new("v0.0.2")?,
-        release_markdown_out: None,
-        step_summary_out: None,
-        combined_json_out: None,
-    };
-
-    let mut idx: usize = 0;
-    while let Some(arg) = args.get(idx).map(String::as_str) {
-        if matches!(arg, "-h" | "--help" | "help") {
-            return Ok(BenchmarkCliCommand::Help);
-        }
-        let Some(flag) = ValuedMergeFlag::parse(arg) else {
-            return Err(CoblangError::InvalidCli {
-                message: format!("unknown merge-reports option `{arg}`"),
-            });
+    ReleaseTagName::new("v0.0.2").and_then(|default_tag| {
+        let mut cfg = MergeReportsCliArgs {
+            report_paths: Vec::new(),
+            required_platforms: RequiredPlatformSet::empty(),
+            tag: default_tag,
+            release_markdown_out: None,
+            step_summary_out: None,
+            combined_json_out: None,
         };
-        idx = idx.saturating_add(1);
-        let val = require_flag_value(args, idx, arg)?;
-        match flag {
-            ValuedMergeFlag::Report => {
-                cfg.report_paths.push(resolve_cli_path(cwd, val, arg)?);
-            }
-            ValuedMergeFlag::RequirePlatforms => {
-                cfg.required_platforms = RequiredPlatformSet::parse_csv(val)?;
-            }
-            ValuedMergeFlag::Tag => {
-                cfg.tag = ReleaseTagName::new(val)?;
-            }
-            ValuedMergeFlag::ReleaseMarkdownOut => {
-                cfg.release_markdown_out = Some(resolve_cli_path(cwd, val, arg)?);
-            }
-            ValuedMergeFlag::StepSummaryOut => {
-                cfg.step_summary_out = Some(resolve_cli_path(cwd, val, arg)?);
-            }
-            ValuedMergeFlag::CombinedJsonOut => {
-                cfg.combined_json_out = Some(resolve_cli_path(cwd, val, arg)?);
-            }
-        }
-        idx = idx.saturating_add(1);
-    }
 
-    if cfg.report_paths.is_empty() {
-        return Err(CoblangError::InvalidCli {
-            message: String::from("merge-reports requires at least one `--report <file>`"),
-        });
-    }
-    Ok(BenchmarkCliCommand::MergeReports(Box::new(cfg)))
+        let mut idx: usize = 0;
+        while let Some(arg) = args.get(idx).map(String::as_str) {
+            if matches!(arg, "-h" | "--help" | "help") {
+                return Ok(BenchmarkCliCommand::Help);
+            }
+            let Some(flag) = ValuedMergeFlag::parse(arg) else {
+                return Err(CoblangError::InvalidCli {
+                    message: format!("unknown merge-reports option `{arg}`"),
+                });
+            };
+            idx = idx.saturating_add(1);
+            let val = require_flag_value(args, idx, arg)?;
+            match flag {
+                ValuedMergeFlag::Report => {
+                    cfg.report_paths.push(resolve_cli_path(cwd, val, arg)?);
+                }
+                ValuedMergeFlag::RequirePlatforms => {
+                    cfg.required_platforms = RequiredPlatformSet::parse_csv(val)?;
+                }
+                ValuedMergeFlag::Tag => {
+                    cfg.tag = ReleaseTagName::new(val)?;
+                }
+                ValuedMergeFlag::ReleaseMarkdownOut => {
+                    cfg.release_markdown_out = Some(resolve_cli_path(cwd, val, arg)?);
+                }
+                ValuedMergeFlag::StepSummaryOut => {
+                    cfg.step_summary_out = Some(resolve_cli_path(cwd, val, arg)?);
+                }
+                ValuedMergeFlag::CombinedJsonOut => {
+                    cfg.combined_json_out = Some(resolve_cli_path(cwd, val, arg)?);
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+
+        if cfg.report_paths.is_empty() {
+            return Err(CoblangError::InvalidCli {
+                message: String::from("merge-reports requires at least one `--report <file>`"),
+            });
+        }
+        Ok(BenchmarkCliCommand::MergeReports(Box::new(cfg)))
+    })
 }
 
 /// Parses `coblang-bench` command-line arguments (excluding `argv[0]`).
@@ -494,20 +496,20 @@ pub fn run_bench_cli<W1: Write, W2: Write>(
     let parsed = match parse_benchmark_cli(args, cwd) {
         Ok(cmd) => cmd,
         Err(err) => {
-            let _ = writeln!(stderr, "coblang-bench: error: {err}");
+            let _ignored = writeln!(stderr, "coblang-bench: error: {err}");
             return 2;
         }
     };
 
     match parsed {
         BenchmarkCliCommand::Help => {
-            let _ = write!(stdout, "{}", bench_usage_text());
+            let _ignored = write!(stdout, "{}", bench_usage_text());
             0
         }
         BenchmarkCliCommand::Execute(bench_args) => {
             match run_benchmark_suite(&bench_args, env, fs, runner) {
                 Ok(report) => {
-                    let _ = writeln!(
+                    let _ignored = writeln!(
                         stdout,
                         "coblang-bench: completed {} workload(s) on {} ({} vs {} & {})\n\n{}",
                         report.rows.len(),
@@ -520,7 +522,7 @@ pub fn run_bench_cli<W1: Write, W2: Write>(
                     0
                 }
                 Err(err) => {
-                    let _ = writeln!(stderr, "coblang-bench: {err}");
+                    let _ignored = writeln!(stderr, "coblang-bench: {err}");
                     1
                 }
             }
@@ -528,7 +530,7 @@ pub fn run_bench_cli<W1: Write, W2: Write>(
         BenchmarkCliCommand::MergeReports(merge_args) => {
             match execute_merge_reports(&merge_args, fs) {
                 Ok(merged) => {
-                    let _ = writeln!(
+                    let _ignored = writeln!(
                         stdout,
                         "coblang-bench: merged {} platform report(s) for {}\n\n{}",
                         merged.reports.len(),
@@ -538,7 +540,7 @@ pub fn run_bench_cli<W1: Write, W2: Write>(
                     0
                 }
                 Err(err) => {
-                    let _ = writeln!(stderr, "coblang-bench: {err}");
+                    let _ignored = writeln!(stderr, "coblang-bench: {err}");
                     1
                 }
             }

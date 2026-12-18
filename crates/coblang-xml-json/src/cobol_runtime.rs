@@ -331,7 +331,7 @@ pub fn cobol_xml_generate_into_buffer(
 
     let mut out = String::new();
     if opts.xml_decl == CobolXmlDeclMode::IncludeLf {
-        let _ = write!(out, "<?xml version={CH_DQUOTE}1.0{CH_DQUOTE}?>{CH_LF}");
+        let _ignored = write!(out, "<?xml version={CH_DQUOTE}1.0{CH_DQUOTE}?>{CH_LF}");
     }
     let mut ctx = XmlEmitCtx {
         opts,
@@ -374,6 +374,10 @@ pub fn cobol_xml_generate_into_buffer(
 ///
 /// # Arguments
 /// * `raw` - Optional raw COBOL bytes of the `NAMESPACE` expression.
+///
+/// # Errors
+///
+/// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
 fn validate_namespace_uri(raw: Option<&[u8]>) -> Result<Option<String>, XmlCode> {
     let Some(bytes) = raw else {
         return Ok(None);
@@ -399,6 +403,10 @@ fn validate_namespace_uri(raw: Option<&[u8]>) -> Result<Option<String>, XmlCode>
 /// # Arguments
 /// * `raw` - Optional raw COBOL bytes of the `NAMESPACE-PREFIX` expression.
 /// * `ns_uri` - Active `NAMESPACE` URI if present.
+///
+/// # Errors
+///
+/// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
 fn validate_namespace_prefix(
     raw: Option<&[u8]>,
     ns_uri: Option<&str>,
@@ -568,7 +576,7 @@ fn trim_cobol_alpha(s: &str, just: JustifiedTrim) -> String {
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let _ = write!(out, "{b:02x}");
+        let _ignored = write!(out, "{b:02x}");
     }
     out
 }
@@ -670,16 +678,16 @@ fn emit_xml_node(
             match format_xml_scalar(*category, formatted, raw_bytes, ctx.opts.decimal_sep) {
                 FormattedXmlScalar::Text(val) => {
                     if val.is_empty() {
-                        let _ = write!(out, "<{qname}{xmlns_decl}/>");
+                        let _ignored = write!(out, "<{qname}{xmlns_decl}/>");
                     } else {
-                        let _ = write!(out, "<{qname}{xmlns_decl}>");
+                        let _ignored = write!(out, "<{qname}{xmlns_decl}>");
                         push_xml_text(&val, out);
-                        let _ = write!(out, "</{qname}>");
+                        let _ignored = write!(out, "</{qname}>");
                     }
                 }
                 FormattedXmlScalar::InvalidHex(hex_str) => {
                     ctx.had_hex = true;
-                    let _ = write!(out, "<hex.{qname}{xmlns_decl}>{hex_str}</hex.{qname}>");
+                    let _ignored = write!(out, "<hex.{qname}{xmlns_decl}>{hex_str}</hex.{qname}>");
                 }
             }
             true
@@ -728,9 +736,9 @@ fn emit_xml_group(
     if let Some(local_tag) = tag_opt {
         let qname = qualify_tag(ctx.ns_pfx, &local_tag);
         if body_buf.is_empty() {
-            let _ = write!(out, "<{qname}{attr_buf}/>");
+            let _ignored = write!(out, "<{qname}{attr_buf}/>");
         } else {
-            let _ = write!(out, "<{qname}{attr_buf}>{body_buf}</{qname}>");
+            let _ignored = write!(out, "<{qname}{attr_buf}>{body_buf}</{qname}>");
         }
     } else {
         out.push_str(&body_buf);
@@ -843,11 +851,7 @@ fn effective_xml_placement(child: &CobolGenNode, opts: &CobolXmlGenOptions) -> X
 /// * `prefix` - Optional namespace prefix.
 /// * `local` - Local tag name.
 fn qualify_tag(prefix: Option<&str>, local: &str) -> String {
-    if let Some(p) = prefix {
-        format!("{p}:{local}")
-    } else {
-        local.to_owned()
-    }
+    prefix.map_or_else(|| local.to_owned(), |p| format!("{p}:{local}"))
 }
 
 /// Formats root `xmlns` attribute declaration if active.
@@ -865,9 +869,9 @@ fn root_xmlns_attr(depth: NodeDepth, ns_uri: Option<&str>, ns_pfx: Option<&str>)
     };
     let mut s = String::new();
     if let Some(pfx) = ns_pfx {
-        let _ = write!(s, " xmlns:{pfx}={CH_DQUOTE}");
+        let _ignored = write!(s, " xmlns:{pfx}={CH_DQUOTE}");
     } else {
-        let _ = write!(s, " xmlns={CH_DQUOTE}");
+        let _ignored = write!(s, " xmlns={CH_DQUOTE}");
     }
     push_xml_attr(uri, &mut s);
     s.push(CH_DQUOTE);
@@ -1216,7 +1220,7 @@ impl StreamFlags {
     /// # Arguments
     ///
     /// * `bit` - Single-bit flag mask to set.
-    fn set(&mut self, bit: u8) {
+    const fn set(&mut self, bit: u8) {
         self.0 |= bit;
     }
 
@@ -1225,7 +1229,7 @@ impl StreamFlags {
     /// # Arguments
     ///
     /// * `bit` - Single-bit flag mask to clear.
-    fn clear(&mut self, bit: u8) {
+    const fn clear(&mut self, bit: u8) {
         self.0 &= !bit;
     }
 }
@@ -1342,40 +1346,41 @@ impl CobolXmlStreamParser {
         if self.queue.is_empty() {
             self.pump_scanner(EofState::SegmentBoundary);
         }
-        let mut ev = self.queue.pop_front()?;
-        if ev.event_name != "EXCEPTION"
-            && let Some(validator) = self.validator.as_mut()
-            && let Err(val_code) = validator.observe_event_name(ev.event_name, &ev.xml_text)
-        {
-            self.queue.clear();
-            ev = CobolXmlStreamEvent {
-                event_name: "EXCEPTION",
-                xml_code: val_code.raw(),
-                xml_information: 0,
-                xml_text: ev.xml_text,
-                xml_namespace: ev.xml_namespace,
-                xml_namespace_prefix: ev.xml_namespace_prefix,
-                stderr_warning: None,
-            };
-        }
-        if ev.event_name == "END-OF-INPUT" {
-            self.await_kind = AwaitKind::EndOfInput;
-        } else if ev.event_name == "EXCEPTION"
-            && matches!(
-                ev.xml_code,
-                XML_CODE_UNDECLARED_ATTR_NS | XML_CODE_UNDECLARED_ELEM_NS
-            )
-        {
-            self.await_kind = AwaitKind::RecoverableException;
-        } else {
-            self.await_kind = AwaitKind::Normal;
-            if ev.event_name == "EXCEPTION" {
-                self.flags.set(StreamFlags::HAD_EXC | StreamFlags::DONE);
-            } else if ev.event_name == "END-OF-DOCUMENT" {
-                self.flags.set(StreamFlags::DONE);
+        self.queue.pop_front().map(|mut ev| {
+            if ev.event_name != "EXCEPTION"
+                && let Some(validator) = self.validator.as_mut()
+                && let Err(val_code) = validator.observe_event_name(ev.event_name, &ev.xml_text)
+            {
+                self.queue.clear();
+                ev = CobolXmlStreamEvent {
+                    event_name: "EXCEPTION",
+                    xml_code: val_code.raw(),
+                    xml_information: 0,
+                    xml_text: ev.xml_text,
+                    xml_namespace: ev.xml_namespace,
+                    xml_namespace_prefix: ev.xml_namespace_prefix,
+                    stderr_warning: None,
+                };
             }
-        }
-        Some(ev)
+            if ev.event_name == "END-OF-INPUT" {
+                self.await_kind = AwaitKind::EndOfInput;
+            } else if ev.event_name == "EXCEPTION"
+                && matches!(
+                    ev.xml_code,
+                    XML_CODE_UNDECLARED_ATTR_NS | XML_CODE_UNDECLARED_ELEM_NS
+                )
+            {
+                self.await_kind = AwaitKind::RecoverableException;
+            } else {
+                self.await_kind = AwaitKind::Normal;
+                if ev.event_name == "EXCEPTION" {
+                    self.flags.set(StreamFlags::HAD_EXC | StreamFlags::DONE);
+                } else if ev.event_name == "END-OF-DOCUMENT" {
+                    self.flags.set(StreamFlags::DONE);
+                }
+            }
+            ev
+        })
     }
 
     /// Evaluates `XML-CODE` after the COBOL `PROCESSING PROCEDURE` finishes an event.
@@ -1919,15 +1924,13 @@ impl CobolXmlStreamParser {
         let lt_pos = self.buf.find('<').unwrap_or(self.buf.len());
         let chunk = self.buf.get(..lt_pos).unwrap_or("");
         let safe_end = if lt_pos == self.buf.len() && !eof_confirmed {
-            if let Some(amp_rel) = chunk.rfind('&') {
+            chunk.rfind('&').map_or(lt_pos, |amp_rel| {
                 if chunk.get(amp_rel..).unwrap_or("").contains(';') {
                     lt_pos
                 } else {
                     amp_rel
                 }
-            } else {
-                lt_pos
-            }
+            })
         } else {
             lt_pos
         };
@@ -2185,7 +2188,7 @@ fn decode_xml_entities(raw: &str) -> Option<String> {
     while let Some(ch) = chars.next() {
         if ch == CH_CR {
             if chars.peek() == Some(&CH_LF) {
-                let _ = chars.next();
+                let _ignored = chars.next();
             }
             out.push(CH_LF);
         } else if ch == '&' {

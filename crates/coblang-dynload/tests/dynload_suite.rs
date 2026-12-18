@@ -26,6 +26,10 @@ fn lock_global_reg() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Creates a fresh temporary directory for compiling test shared objects.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_scratch_dir() -> Result<PathBuf> {
     let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -103,6 +107,14 @@ fn extract_c_function_exports(c_src: &str) -> Vec<String> {
 /// * `stem` - C source stem name.
 /// * `c_src` - C source text.
 /// * `out_lib` - Destination `.so` / `.dylib` / `.dll` path.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `write`, `status` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_c_shared(dir: &Path, stem: &str, c_src: &str, out_lib: &Path) -> Result<()> {
     let c_path = dir.join(format!("{stem}.c"));
     fs::write(&c_path, c_src)?;
@@ -155,6 +167,10 @@ fn compile_c_shared(dir: &Path, stem: &str, c_src: &str, out_lib: &Path) -> Resu
 }
 
 /// Verifies [`mangle_program_symbol`] and [`candidate_library_filenames`] across mixed-case and hyphenated names.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbol_mangling_and_candidate_filenames() {
     assert_eq!(
@@ -177,6 +193,14 @@ fn symbol_mangling_and_candidate_filenames() {
 }
 
 /// Verifies canonical, raw-C fallback, missing-symbol, invalid-binary, interior-NUL, empty-name, and in-process resolution paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dynamic_loader_end_to_end_and_error_branches() -> Result<()> {
     let dir = make_scratch_dir()?;
@@ -283,12 +307,20 @@ fn dynamic_loader_end_to_end_and_error_branches() -> Result<()> {
         assert_eq!(format_dlerror_ptr(c"sample error".as_ptr()), "sample error");
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `as_fn_ptr`, explicit parent/extension resolution, `open_shared_object_global`,
 /// and `preload_module_by_name` across all success and error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn preload_and_global_resolution_branches() -> Result<()> {
     use coblang_dynload::{open_shared_object_global, preload_module_by_name};
@@ -341,11 +373,19 @@ fn preload_and_global_resolution_branches() -> Result<()> {
     let _g_stem = preload_module_by_name("submod", std::slice::from_ref(&sub))?;
     assert!(preload_module_by_name("missing_preload_xyz", std::slice::from_ref(&dir)).is_err());
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `execute_cobcrun_session` across missing runtime symbols, preloads, and DSO/entry dispatch.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobcrun_session_dispatch_and_error_branches() -> Result<()> {
     use coblang_dynload::{CobcrunExecSpec, execute_cobcrun_session};
@@ -446,12 +486,112 @@ fn cobcrun_session_dispatch_and_error_branches() -> Result<()> {
         );
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    verify_target_cobcrun_session_cli_branches(&rt_valid, &sub, &preloads, &args_nul);
+
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
+/// Exercises every parser, preload-warning, success, and missing-module branch of
+/// [`coblang_dynload::encode_target_cobcrun_session_args`] and
+/// [`coblang_dynload::run_target_cobcrun_session_cli`].
+///
+/// # Arguments
+///
+/// * `rt_valid` - Directory containing a valid test `libcoblang_rt.so`.
+/// * `sub` - Directory containing `submod.so`.
+/// * `preloads` - Mixed `[valid, missing]` preload list.
+/// * `args_nul` - Trailing guest argument slice.
+///
+/// # Panics
+///
+/// Panics if any CLI exit code or diagnostic assertion fails.
+fn verify_target_cobcrun_session_cli_branches(
+    rt_valid: &Path,
+    sub: &Path,
+    preloads: &[String],
+    args_nul: &[String],
+) {
+    use coblang_dynload::{
+        CobcrunExecSpec, encode_target_cobcrun_session_args, run_target_cobcrun_session_cli,
+    };
+
+    for bad_raw in [
+        &[][..],
+        &["rt"],
+        &["rt", "disp"],
+        &["rt", "disp", "exec"],
+        &["rt", "disp", "exec", "bad_int"],
+        &["rt", "disp", "exec", "999"],
+        &["rt", "disp", "exec", "2", "only_one"],
+        &["rt", "disp", "exec", "0"],
+        &["rt", "disp", "exec", "0", "bad_sd_int"],
+        &["rt", "disp", "exec", "0", "999"],
+        &["rt", "disp", "exec", "0", "2", "only_one_sd"],
+    ] {
+        let bad_cli: Vec<String> = bad_raw.iter().map(|s| String::from(*s)).collect();
+        let mut err = Vec::new();
+        assert_eq!(run_target_cobcrun_session_cli(&bad_cli, &mut err), 1);
+        assert!(String::from_utf8_lossy(&err).contains("invalid target_cobcrun_session"));
+    }
+
+    let ok_encoded = encode_target_cobcrun_session_args(
+        &CobcrunExecSpec {
+            runtime_lib_dir: rt_valid,
+            preloads,
+            search_dirs: std::slice::from_ref(&sub.to_path_buf()),
+            target: "SUBMOD",
+            args: args_nul,
+        },
+        "SUBMOD",
+    );
+    let mut ok_err = Vec::new();
+    assert_eq!(run_target_cobcrun_session_cli(&ok_encoded, &mut ok_err), 12);
+    assert!(
+        String::from_utf8_lossy(&ok_err)
+            .contains("libcob: warning: preloading of 'no_such_preload' failed")
+    );
+
+    let clean_encoded = encode_target_cobcrun_session_args(
+        &CobcrunExecSpec {
+            runtime_lib_dir: rt_valid,
+            preloads: &[],
+            search_dirs: std::slice::from_ref(&sub.to_path_buf()),
+            target: "SUBMOD",
+            args: &[],
+        },
+        "SUBMOD",
+    );
+    let mut clean_err = Vec::new();
+    assert_eq!(
+        run_target_cobcrun_session_cli(&clean_encoded, &mut clean_err),
+        12
+    );
+    assert_eq!(clean_err, Vec::<u8>::new());
+
+    let miss_encoded = encode_target_cobcrun_session_args(
+        &CobcrunExecSpec {
+            runtime_lib_dir: rt_valid,
+            preloads,
+            search_dirs: std::slice::from_ref(&sub.to_path_buf()),
+            target: "NO_SUCH_TARGET",
+            args: &[],
+        },
+        "DISP_NO_SUCH",
+    );
+    let mut miss_err = Vec::new();
+    assert_eq!(
+        run_target_cobcrun_session_cli(&miss_encoded, &mut miss_err),
+        1
+    );
+    let miss_txt = String::from_utf8_lossy(&miss_err);
+    assert!(miss_txt.contains("libcob: warning: preloading of 'no_such_preload' failed"));
+    assert!(!miss_txt.contains("preloading of 'submod' failed"));
+    assert!(miss_txt.contains("libcob: error: module 'DISP_NO_SUCH' not found"));
+}
+
 /// Sample in-binary 0-arg C-ABI callback.
-extern "C" fn inbin_zero_fn() -> i32 {
+const extern "C" fn inbin_zero_fn() -> i32 {
     41
 }
 
@@ -460,7 +600,7 @@ static INBIN_CANCEL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Sample in-binary `CANCEL` reset callback.
 extern "C" fn inbin_cancel_hook() {
-    let _ = INBIN_CANCEL_COUNT.fetch_add(1, Ordering::Relaxed);
+    let _ignored = INBIN_CANCEL_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Sample arity-generic COBOL thunk summing `word_count` `u64` words.
@@ -469,25 +609,29 @@ extern "C" fn inbin_cancel_hook() {
 ///
 /// * `word_count` - Word count.
 /// * `words_ptr` - Pointer to `word_count` `u64` words (or null when `word_count <= 0`).
-extern "C" fn inbin_sum_thunk(word_count: i32, words_ptr: *const u64) -> i64 {
+///
+/// # Safety
+///
+/// When `word_count > 0` and `!words_ptr.is_null()`, `words_ptr` must reference `word_count` readable `u64` words.
+#[expect(
+    unsafe_code,
+    reason = "Audited `CobolThunkFn` adapter inside unit test."
+)]
+unsafe extern "C" fn inbin_sum_thunk(word_count: i32, words_ptr: *const u64) -> i64 {
     let Ok(n) = usize::try_from(word_count) else {
         return -1;
     };
     if n == 0 || words_ptr.is_null() {
         return 99;
     }
-    #[expect(
-        unsafe_code,
-        reason = "Audited slice reconstruction inside unit-test COBOL thunk."
-    )]
-    // SAFETY: Unit test passes valid `words_ptr` slice of length `n`.
+    // SAFETY: Caller supplies valid `words_ptr` slice of length `n`.
     let words = unsafe { core::slice::from_raw_parts(words_ptr, n) };
     let total: u64 = words.iter().copied().sum();
     i64::try_from(total).unwrap_or(i64::MAX)
 }
 
 /// Sample 0-arg C companion function.
-extern "C" fn raw_c_0() -> isize {
+const extern "C" fn raw_c_0() -> isize {
     10
 }
 /// Sample 1-arg C companion function.
@@ -495,7 +639,7 @@ extern "C" fn raw_c_0() -> isize {
 /// # Arguments
 ///
 /// * `a0` - Test `usize` a0 argument.
-extern "C" fn raw_c_1(a0: usize) -> isize {
+const extern "C" fn raw_c_1(a0: usize) -> isize {
     a0.cast_signed()
 }
 /// Sample 2-arg C companion function.
@@ -504,7 +648,7 @@ extern "C" fn raw_c_1(a0: usize) -> isize {
 ///
 /// * `a0` - Test `usize` a0 argument.
 /// * `a1` - Test `usize` a1 argument.
-extern "C" fn raw_c_2(a0: usize, a1: usize) -> isize {
+const extern "C" fn raw_c_2(a0: usize, a1: usize) -> isize {
     (a0 + a1).cast_signed()
 }
 /// Sample 3-arg C companion function.
@@ -514,7 +658,7 @@ extern "C" fn raw_c_2(a0: usize, a1: usize) -> isize {
 /// * `a0` - Test `usize` a0 argument.
 /// * `a1` - Test `usize` a1 argument.
 /// * `a2` - Test `usize` a2 argument.
-extern "C" fn raw_c_3(a0: usize, a1: usize, a2: usize) -> isize {
+const extern "C" fn raw_c_3(a0: usize, a1: usize, a2: usize) -> isize {
     (a0 + a1 + a2).cast_signed()
 }
 /// Sample 4-arg C companion function.
@@ -525,7 +669,7 @@ extern "C" fn raw_c_3(a0: usize, a1: usize, a2: usize) -> isize {
 /// * `a1` - Test `usize` a1 argument.
 /// * `a2` - Test `usize` a2 argument.
 /// * `a3` - Test `usize` a3 argument.
-extern "C" fn raw_c_4(a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+const extern "C" fn raw_c_4(a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
     (a0 + a1 + a2 + a3).cast_signed()
 }
 /// Sample 5-arg C companion function.
@@ -537,7 +681,7 @@ extern "C" fn raw_c_4(a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
 /// * `a2` - Test `usize` a2 argument.
 /// * `a3` - Test `usize` a3 argument.
 /// * `a4` - Test `usize` a4 argument.
-extern "C" fn raw_c_5(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+const extern "C" fn raw_c_5(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     (a0 + a1 + a2 + a3 + a4).cast_signed()
 }
 /// Sample 6-arg C companion function.
@@ -550,11 +694,26 @@ extern "C" fn raw_c_5(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> 
 /// * `a3` - Test `usize` a3 argument.
 /// * `a4` - Test `usize` a4 argument.
 /// * `a5` - Test `usize` a5 argument.
-extern "C" fn raw_c_6(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+const extern "C" fn raw_c_6(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
     (a0 + a1 + a2 + a3 + a4 + a5).cast_signed()
 }
 
 /// Verifies `CobolThunk`/`CobolCancel` mangling and `ResolvedEntrySymbol::call_with_args` across all arities.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn resolved_entry_thunk_and_companion_arity_dispatch() -> Result<()> {
     use coblang_dynload::{ResolvedEntrySymbol, ResolvedTargetKind};
@@ -636,6 +795,14 @@ fn resolved_entry_thunk_and_companion_arity_dispatch() -> Result<()> {
 
 /// Verifies [`DynamicModuleRegistry`] in-binary priority, `-M` / `COB_LIBRARY_PATH` search,
 /// `CANCEL` state reset, and singleton poison recovery.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn registry_resolution_and_cancel_state_reset() -> Result<()> {
     use coblang_dynload::{
@@ -720,11 +887,19 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
     assert_eq!(reg.resolve_module("envonly", Some(&env_str))?.call(), 55);
     assert!(reg.resolve_module("missing_mod_xyz", None).is_err());
     reg.clear_loaded_dsos();
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies global singleton [`DynamicModuleRegistry`] helpers and `RwLock` poison recovery.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn global_registry_singleton_and_poison_recovery() -> Result<()> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -748,7 +923,7 @@ fn global_registry_singleton_and_poison_recovery() -> Result<()> {
         );
         clear_dynamic_module_registry();
 
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ignored = catch_unwind(AssertUnwindSafe(|| {
             let _guard = global_module_registry().write();
             std::panic::resume_unwind(Box::new("simulated registry poison"));
         }));
@@ -758,11 +933,19 @@ fn global_registry_singleton_and_poison_recovery() -> Result<()> {
         );
         with_module_registry(DynamicModuleRegistry::clear_all);
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies contained-program `COMMON` visibility matrix and reverse code-pointer indexing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn containment_visibility_and_reverse_code_ptr_lookup() -> Result<()> {
     use coblang_dynload::{
@@ -813,10 +996,10 @@ fn containment_visibility_and_reverse_code_ptr_lookup() -> Result<()> {
         Some(alias_addr),
         Some(inbin_cancel_hook),
     )
-    .with_program_flags(true, false);
+    .with_program_flags(coblang_dynload::EntryProgramFlags::NONREC_INITIAL);
     assert!(cob_sym.is_nonrec_initial());
     assert!(!cob_sym.has_chaining());
-    let chain_sym = cob_sym.with_program_flags(false, true);
+    let chain_sym = cob_sym.with_program_flags(coblang_dynload::EntryProgramFlags::CHAINING);
     assert!(!chain_sym.is_nonrec_initial());
     assert!(chain_sym.has_chaining());
 
@@ -847,6 +1030,14 @@ fn containment_visibility_and_reverse_code_ptr_lookup() -> Result<()> {
 /// * `reg` - Test `&mut coblang_dynload::DynamicModuleRegistry` reg argument.
 /// * `dir` - Test `&Path` dir argument.
 /// * `dir_str` - Test `&str` dir str argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_sibling_primary_dso_scan(
     reg: &mut coblang_dynload::DynamicModuleRegistry,
     dir: &Path,
@@ -878,6 +1069,14 @@ fn verify_sibling_primary_dso_scan(
 
 /// Verifies `COB_PRE_LOAD` priority (`Local` + `Global`), alternate `ENTRY` scanning on loaded DSOs,
 /// and entry-point error classification.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
     use coblang_dynload::{
@@ -950,7 +1149,7 @@ fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
     assert_eq!(main_sym.call(), 101);
     assert_eq!(reg.resolve_module("MAINMOD", Some(&dir_str))?.call(), 101);
     assert_eq!(reg.resolve_module("SUBENT", Some(&dir_str))?.call(), 103);
-    let _ = reg.apply_preload_list(
+    let _ignored = reg.apply_preload_list(
         Some("mainmod"),
         Some(&dir_str),
         SymbolVisibilityScope::Local,
@@ -978,11 +1177,12 @@ fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
 
     verify_global_registry_wrappers(&dir_str);
     verify_external_only_and_secondary_c_branches(&dir, &dir_str)?;
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises `resolve_and_load_module_external_only`, `resolve_module_external_only`,
+///
 /// `resolve_dynamic_module_external_only`, `$PWD`/`${PWD}` preload placeholders, invalid C
 /// identifier characters, cancel-marker alternate entry discovery, and cached secondary C lookup.
 ///
@@ -990,6 +1190,14 @@ fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
 ///
 /// * `dir` - Temporary DSO directory.
 /// * `dir_str` - Stringified temporary DSO directory path.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `load_module_from_file`, `resolve_module_for_caller` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_external_only_and_secondary_c_branches(dir: &Path, dir_str: &str) -> Result<()> {
     use coblang_dynload::{
         DynamicModuleRegistry, SymbolVisibilityScope, load_module_from_file,
@@ -1063,7 +1271,7 @@ fn verify_external_only_and_secondary_c_branches(dir: &Path, dir_str: &str) -> R
             .call(),
         101
     );
-    let _ = reg.apply_preload_list(
+    let _ignored = reg.apply_preload_list(
         Some("$PWD/nonexistent_pwd_mod:${PWD}/nonexistent_pwd_mod2:pre_a"),
         Some(dir_str),
         SymbolVisibilityScope::Local,
@@ -1091,6 +1299,10 @@ fn verify_external_only_and_secondary_c_branches(dir: &Path, dir_str: &str) -> R
 /// # Arguments
 ///
 /// * `dir_str` - Test `&str` dir str argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_global_registry_wrappers(dir_str: &str) {
     use coblang_dynload::{
         ContainedVisibility, DynamicModuleRegistry, ResolvedEntrySymbol, SymbolVisibilityScope,
@@ -1122,6 +1334,14 @@ fn verify_global_registry_wrappers(dir_str: &str) {
 }
 
 /// Exercises Windows drive-letter path splitting, `.dll` candidate ordering, and `ProcessTreeGuard`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
     use coblang_common::TargetOsFamily;
@@ -1184,7 +1404,7 @@ fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
     let guard = ProcessTreeGuard::attach(&child);
     assert_ne!(guard.child_pid(), 0);
     guard.kill_tree(&mut child);
-    let _ = child.wait();
+    let _ignored = child.wait();
 
     let mut missing_cmd = Command::new("/nonexistent/coblang_dynload_missing_bin_xyz");
     assert!(coblang_dynload::spawn_command_retrying_busy(&mut missing_cmd).is_err());
@@ -1207,7 +1427,7 @@ fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
                 ok_cmd.spawn()
             }
         })?;
-    let _ = recovered_child.wait();
+    let _ignored = recovered_child.wait();
     assert_eq!(transient_calls, 3);
 
     let mut exhausted_calls = 0_u32;
@@ -1227,6 +1447,14 @@ fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
 }
 
 /// Verifies [`coblang_dynload::ModuleVisibilityTracker`] state transitions and `Local` vs `Global` DSO symbol isolation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn module_visibility_tracker_and_local_vs_global_dso_isolation() -> Result<()> {
     use coblang_dynload::{
@@ -1293,7 +1521,7 @@ fn module_visibility_tracker_and_local_vs_global_dso_isolation() -> Result<()> {
     if let Some((_hg, entry)) = resolved_glob {
         assert_eq!(entry.call(), 77);
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -1308,6 +1536,10 @@ fn sample_wasm_host_loader(name: &str) -> Option<coblang_dynload::ResolvedEntryS
 }
 
 /// Verifies WebAssembly `__indirect_function_table` code-address bounds (`>= 1`), `.wasm` candidate filenames, and host module loader hooks.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_table_pointer_and_host_loader_hooks() {
     use coblang_common::TargetOsFamily;
@@ -1353,15 +1585,19 @@ fn wasm_table_pointer_and_host_loader_hooks() {
 ///
 /// * `param_count` - Number of `u64` words in `param_words`.
 /// * `param_words` - Pointer to `param_count` 64-bit argument words.
-extern "C" fn sum_u64_thunk(param_count: i32, param_words: *const u64) -> i64 {
+///
+/// # Safety
+///
+/// When `param_count > 0` and `!param_words.is_null()`, `param_words` must reference `param_count` readable `u64` words.
+#[expect(
+    unsafe_code,
+    reason = "Reads `n` validated `u64` words supplied by `call_with_u64_args`."
+)]
+unsafe extern "C" fn sum_u64_thunk(param_count: i32, param_words: *const u64) -> i64 {
     let n = usize::try_from(param_count).unwrap_or(0);
     if n == 0 || param_words.is_null() {
         return 0;
     }
-    #[expect(
-        unsafe_code,
-        reason = "Reads `n` validated `u64` words supplied by `call_with_u64_args`."
-    )]
     // SAFETY: Caller supplies `n` readable `u64` elements at `param_words`.
     let slice = unsafe { core::slice::from_raw_parts(param_words, n) };
     let mut acc = 0_u64;
@@ -1372,6 +1608,14 @@ extern "C" fn sum_u64_thunk(param_count: i32, param_words: *const u64) -> i64 {
 }
 
 /// Verifies `RwLock` read probing, `entry_owners` hidden-entry diagnostics, and 64-bit `call_with_u64_args` (`Phase G7`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase_g7_rwlock_entry_owners_and_u64_thunk_forwarding() -> Result<()> {
     use coblang_dynload::{
@@ -1393,7 +1637,8 @@ fn phase_g7_rwlock_entry_owners_and_u64_thunk_forwarding() -> Result<()> {
     }
     assert!(reg.try_resolve_cached_for_caller("   ", None).is_some());
 
-    let _ = with_module_registry_read(|r| r.try_resolve_cached_for_caller("NO_SUCH_G7", None));
+    let _ignored =
+        with_module_registry_read(|r| r.try_resolve_cached_for_caller("NO_SUCH_G7", None));
 
     let sym = ResolvedEntrySymbol::from_thunk(inbin_zero_fn, sum_u64_thunk, None);
     let hi_word: u64 = 0x0123_4567_89AB_CDEF;
@@ -1409,5 +1654,112 @@ fn phase_g7_rwlock_entry_owners_and_u64_thunk_forwarding() -> Result<()> {
         );
         assert_eq!(sym.call_cobol_or_c_u64(&[hi_word])?, hi_word.cast_signed());
     }
+    Ok(())
+}
+
+/// Covers subdirectory-staged `.wasm` module gating, activation, static TU code-ptr lookup, and logical in-process cancel.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary filesystem setup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn subdir_wasm_activation_and_logical_in_process_cancel_coverage() -> Result<()> {
+    use coblang_dynload::{
+        CancelOutcome, DynamicModuleRegistry, ResolvedEntrySymbol, lookup_registered_code_ptr,
+        lookup_static_tu_code_ptr, register_static_tu_entry,
+    };
+
+    let _guard = lock_global_reg();
+    let dir = make_scratch_dir()?;
+    let missing_dir = dir.join("missing_search_dir");
+    let sub_dir = dir.join("sub_dir");
+    let static_dir = dir.join("static_dir");
+    let override_dir = dir.join("override_top");
+    fs::create_dir_all(&sub_dir)?;
+    fs::create_dir_all(&static_dir)?;
+    fs::create_dir_all(&override_dir)?;
+
+    let wasm_hdr = b"\0asm\x01\x00\x00\x00";
+    fs::write(sub_dir.join("WASM_SUB.wasm"), wasm_hdr)?;
+    fs::write(sub_dir.join("ENV_OVERRIDE_SUB.wasm"), wasm_hdr)?;
+    fs::write(override_dir.join("ENV_OVERRIDE_SUB.wasm"), wasm_hdr)?;
+    fs::write(dir.join("TOP_WASM.wasm"), wasm_hdr)?;
+    fs::write(dir.join("plain_note.txt"), b"note")?;
+    fs::write(static_dir.join("STATIC_SUB_77.wasm"), wasm_hdr)?;
+
+    let sym = ResolvedEntrySymbol::from_cobol_in_binary(inbin_zero_fn, Some(0xBEEF_7701), None);
+    register_static_tu_entry("STATIC_SUB_77", sym);
+    assert!(lookup_static_tu_code_ptr(0).is_none());
+    assert!(lookup_static_tu_code_ptr(0xDEAD_FFFF).is_none());
+    assert_eq!(
+        lookup_registered_code_ptr(0xBEEF_7701).map(|(_, n)| n),
+        Some(String::from("STATIC_SUB_77"))
+    );
+    assert_eq!(
+        lookup_static_tu_code_ptr(sym.as_fn_ptr().expose_provenance()).map(|(_, n)| n),
+        Some(String::from("STATIC_SUB_77"))
+    );
+
+    let mut reg = DynamicModuleRegistry::new();
+    reg.set_extra_search_dirs(vec![missing_dir, dir.clone()]);
+    reg.register_in_binary("WASM_SUB", sym);
+    reg.register_in_binary("ENV_OVERRIDE_SUB", sym);
+    reg.register_in_binary("TOP_WASM", sym);
+
+    assert!(
+        reg.resolve_module_for_caller("WASM_SUB", None, None)
+            .is_err()
+    );
+    assert!(
+        reg.resolve_module_for_caller("TOP_WASM", None, None)
+            .is_ok()
+    );
+    let override_str = override_dir.to_string_lossy().into_owned();
+    assert!(
+        reg.resolve_module_for_caller("ENV_OVERRIDE_SUB", None, Some(&override_str))
+            .is_ok()
+    );
+    assert!(
+        reg.try_activate_subdir_in_binary_module("/", None)
+            .is_none()
+    );
+    assert!(
+        reg.resolve_module_for_caller("missing_sub/WASM_SUB", None, None)
+            .is_err()
+    );
+    assert!(
+        reg.resolve_module_for_caller("sub_dir/WASM_SUB", None, None)
+            .is_ok()
+    );
+    assert!(
+        reg.resolve_module_for_caller("WASM_SUB", None, None)
+            .is_ok()
+    );
+    assert!(
+        reg.resolve_module_for_caller("STATIC_SUB_77", None, None)
+            .is_err()
+    );
+    register_static_tu_entry(
+        "STATIC_NONSUB_77",
+        ResolvedEntrySymbol::from_cobol_in_binary(inbin_zero_fn, Some(0xBEEF_7702), None),
+    );
+    assert!(
+        reg.resolve_module_for_caller("STATIC_NONSUB_77", None, None)
+            .is_err()
+    );
+    assert!(
+        reg.try_activate_subdir_in_binary_module("static_dir/STATIC_SUB_77", None)
+            .is_some()
+    );
+    assert_eq!(
+        reg.cancel_module_with_policy("getpid", false),
+        CancelOutcome::NotActive
+    );
+
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

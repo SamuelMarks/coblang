@@ -14,8 +14,7 @@ pub mod promote_perform;
 
 use std::collections::BTreeMap;
 
-use coblang_common::{OptimizationLevel, Result};
-use melior::dialect::llvm;
+use coblang_common::{OptimizationLevel, Result, TargetEndianness};
 use melior::ir::attribute::{IntegerAttribute, StringAttribute};
 use melior::ir::block::BlockLike;
 use melior::ir::operation::{OperationBuilder, OperationLike};
@@ -25,10 +24,12 @@ use melior::ir::{
 };
 
 use crate::context::CobolMlirContext;
-use crate::ops::{CobolOpKind, CobolStorageOp, StorageKind, decode_hex_bytes, encode_hex_bytes};
+use crate::ops::{
+    CobolOpKind, CobolStorageOp, StorageKind, decode_hex_bytes, encode_hex_bytes, unwrap_built_op,
+};
 use crate::verifier::{VerifiedCobolMlirModule, verify_cobol_module};
 
-pub use const_fold_move::run_const_fold_move_pass;
+pub use const_fold_move::{run_const_fold_move_pass, run_const_fold_move_pass_for_target};
 pub use fuse_decimal::run_fuse_decimal_pass;
 pub use promote_perform::{
     PromotablePerformPlan, analyze_promotable_performs, run_promote_perform_pass,
@@ -69,29 +70,48 @@ pub(crate) struct ReadOnlyConstPool {
     next_id: u32,
     /// Newly materialized `(sym_name, bytes)` globals to emit at the top of the rewritten module.
     pending_globals: Vec<(String, Vec<u8>)>,
+    /// Target CPU native byte order used when folding target-native scalars (`COMP-5`, `COMP-1`, `COMP-2`, `FLOAT-EXTENDED`, `FLOAT-DECIMAL-*`).
+    pub(crate) target_endianness: TargetEndianness,
 }
 
 impl ReadOnlyConstPool {
-    /// Scans top-level `cobol.storage` operations in `module` to populate read-only byte payloads.
+    /// Scans top-level `cobol.storage` operations in `module` using host default [`TargetEndianness`].
     ///
     /// # Arguments
     ///
     /// * `module` - Verified `cobol` MLIR [`Module`] to inspect.
     #[must_use]
     pub(crate) fn from_module(module: &Module<'_>) -> Self {
-        let mut pool = Self::default();
+        Self::from_module_for_target(module, TargetEndianness::default())
+    }
+
+    /// Scans top-level `cobol.storage` operations in `module` with explicit `target_endianness`.
+    ///
+    /// # Arguments
+    ///
+    /// * `module` - Verified `cobol` MLIR [`Module`] to inspect.
+    /// * `target_endianness` - Target CPU native byte order.
+    #[must_use]
+    pub(crate) fn from_module_for_target(
+        module: &Module<'_>,
+        target_endianness: TargetEndianness,
+    ) -> Self {
+        let mut pool = Self {
+            target_endianness,
+            ..Self::default()
+        };
         let mut cur = module.body().first_operation();
         while let Some(op) = cur {
             let name_id = op.name();
             if name_id.as_string_ref().as_str().unwrap_or("") == CobolOpKind::Storage.op_name() {
                 let sym = read_op_str_attr(op, "sym_name");
                 let kind = read_op_str_attr(op, "storage_kind");
-                let _ = pool.defined_syms.insert(sym.clone(), kind.clone());
+                let _ignored = pool.defined_syms.insert(sym.clone(), kind.clone());
                 if kind == StorageKind::StaticConst.as_str() {
                     let bytes =
                         decode_hex_bytes(&read_op_str_attr(op, "init_hex")).unwrap_or_default();
-                    let _ = pool.by_hex.insert(encode_hex_bytes(&bytes), sym.clone());
-                    let _ = pool.by_sym.insert(sym, bytes);
+                    let _ignored = pool.by_hex.insert(encode_hex_bytes(&bytes), sym.clone());
+                    let _ignored = pool.by_sym.insert(sym, bytes);
                 }
             }
             cur = op.next_in_block();
@@ -123,23 +143,25 @@ impl ReadOnlyConstPool {
         len_val: Value<'_, '_>,
         origins: &SsaOriginMap,
     ) -> Option<Vec<u8>> {
-        let raw_len = resolve_const_int(len_val, origins)?;
-        let len = usize::try_from(raw_len).ok()?;
-        if len == 0 {
-            return Some(Vec::new());
-        }
-        let Some(SsaValueOrigin::FieldSlice {
-            storage_sym,
-            byte_offset,
-            ..
-        }) = origins.get(&val_key(ptr_val))
-        else {
-            return None;
-        };
-        let backing = self.by_sym.get(storage_sym)?;
-        let start = *byte_offset as usize;
-        let end = start.checked_add(len)?;
-        backing.get(start..end).map(<[u8]>::to_vec)
+        resolve_const_int(len_val, origins)
+            .and_then(|raw_len| usize::try_from(raw_len).ok())
+            .and_then(|len| {
+                if len == 0 {
+                    return Some(Vec::new());
+                }
+                match origins.get(&val_key(ptr_val)) {
+                    Some(SsaValueOrigin::FieldSlice {
+                        storage_sym,
+                        byte_offset,
+                        ..
+                    }) => self.by_sym.get(storage_sym).and_then(|backing| {
+                        let start = *byte_offset as usize;
+                        let end = start.saturating_add(len);
+                        backing.get(start..end).map(<[u8]>::to_vec)
+                    }),
+                    _ => None,
+                }
+            })
     }
 
     /// Interns `bytes` (`len >= 1`) into a deduplicated read-only `cobol.storage` symbol.
@@ -157,12 +179,12 @@ impl ReadOnlyConstPool {
             self.next_id = self.next_id.saturating_add(1);
             if !self.defined_syms.contains_key(&candidate) {
                 let owned = bytes.to_vec();
-                let _ = self.defined_syms.insert(
+                let _ignored = self.defined_syms.insert(
                     candidate.clone(),
                     String::from(StorageKind::StaticConst.as_str()),
                 );
-                let _ = self.by_hex.insert(hex, candidate.clone());
-                let _ = self.by_sym.insert(candidate.clone(), owned.clone());
+                let _ignored = self.by_hex.insert(hex, candidate.clone());
+                let _ignored = self.by_sym.insert(candidate.clone(), owned.clone());
                 self.pending_globals.push((candidate.clone(), owned));
                 return candidate;
             }
@@ -179,16 +201,18 @@ impl ReadOnlyConstPool {
         let loc = ctx.unknown_location();
         for (sym, bytes) in &self.pending_globals {
             let byte_size = u32::try_from(bytes.len()).unwrap_or(1).max(1);
-            let op = CobolStorageOp {
-                sym_name: sym,
-                storage_kind: StorageKind::StaticConst,
-                byte_size,
-                alignment: 1,
-                init_bytes: bytes,
-            }
-            .build(ctx, loc)
-            .unwrap_or(llvm::unreachable(loc));
-            let _ = out_module.body().append_operation(op);
+            let op = unwrap_built_op(
+                CobolStorageOp {
+                    sym_name: sym,
+                    storage_kind: StorageKind::StaticConst,
+                    byte_size,
+                    alignment: 1,
+                    init_bytes: bytes,
+                }
+                .build(ctx, loc),
+                loc,
+            );
+            let _ignored = out_module.body().append_operation(op);
         }
     }
 }
@@ -211,12 +235,33 @@ pub fn run_cobol_opt_passes<'ctx>(
     verified: VerifiedCobolMlirModule<'ctx>,
     opt_level: OptimizationLevel,
 ) -> Result<VerifiedCobolMlirModule<'ctx>> {
+    run_cobol_opt_passes_for_target(ctx, verified, opt_level, TargetEndianness::default())
+}
+
+/// Runs all Milestone M21 `cobol.*` MLIR optimization passes parameterized by `target_endianness`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `verified` - Verified `cobol.*` MLIR module produced from HIR.
+/// * `opt_level` - Requested compiler optimization level (`-O0`..`-Os`).
+/// * `target_endianness` - Target CPU native byte order.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if post-pass dialect verification fails.
+pub fn run_cobol_opt_passes_for_target<'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    verified: VerifiedCobolMlirModule<'ctx>,
+    opt_level: OptimizationLevel,
+    target_endianness: TargetEndianness,
+) -> Result<VerifiedCobolMlirModule<'ctx>> {
     if opt_level == OptimizationLevel::O0 {
         return Ok(verified);
     }
-    let folded = run_const_fold_move_pass(ctx, verified)?;
-    let fused = run_fuse_decimal_pass(ctx, folded)?;
-    run_promote_perform_pass(ctx, fused)
+    run_const_fold_move_pass_for_target(ctx, verified, target_endianness)
+        .and_then(|folded| run_fuse_decimal_pass(ctx, folded))
+        .and_then(|fused| run_promote_perform_pass(ctx, fused))
 }
 
 /// Returns the pointer identity (`usize`) of an MLIR [`Value`].
@@ -272,7 +317,7 @@ pub(crate) fn record_ssa_origin(op: OperationRef<'_, '_>, origins: &mut SsaOrigi
             .zip(read_op_int_attr(op, "value"))
         {
             let v: Value<'_, '_> = res.into();
-            let _ = origins.insert(val_key(v), SsaValueOrigin::IntConst(val));
+            let _ignored = origins.insert(val_key(v), SsaValueOrigin::IntConst(val));
         }
     } else if op_name == CobolOpKind::FieldView.op_name() {
         for res in (0..op.result_count()).filter_map(|i| op.result(i).ok()) {
@@ -280,7 +325,7 @@ pub(crate) fn record_ssa_origin(op: OperationRef<'_, '_>, origins: &mut SsaOrigi
             let off = u32::try_from(read_op_int_attr(op, "byte_offset").unwrap_or(0)).unwrap_or(0);
             let len = u32::try_from(read_op_int_attr(op, "byte_len").unwrap_or(0)).unwrap_or(0);
             let v: Value<'_, '_> = res.into();
-            let _ = origins.insert(
+            let _ignored = origins.insert(
                 val_key(v),
                 SsaValueOrigin::FieldSlice {
                     storage_sym: sym,
@@ -314,15 +359,18 @@ pub(crate) fn read_op_str_attr(op: OperationRef<'_, '_>, key: &str) -> String {
 /// * `key` - Attribute name.
 #[must_use]
 pub(crate) fn read_op_int_attr(op: OperationRef<'_, '_>, key: &str) -> Option<i64> {
-    let attr = op.attribute(key).ok()?;
-    let int_attr = IntegerAttribute::try_from(attr).ok()?;
-    let text = Attribute::from(int_attr).to_string();
-    text.split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .parse::<i64>()
+    op.attribute(key)
         .ok()
+        .and_then(|attr| IntegerAttribute::try_from(attr).ok())
+        .and_then(|int_attr| {
+            let text = Attribute::from(int_attr).to_string();
+            text.split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
 }
 
 /// Builds an [`Operation`] infallibly in safe Rust, falling back to `llvm.unreachable` without panicking.
@@ -332,7 +380,7 @@ pub(crate) fn read_op_int_attr(op: OperationRef<'_, '_>, key: &str) -> Option<i6
 /// * `builder` - Configured `melior` [`OperationBuilder`].
 /// * `loc` - Fallback [`Location`].
 pub(crate) fn build_safe_op<'c>(builder: OperationBuilder<'c>, loc: Location<'c>) -> Operation<'c> {
-    builder.build().unwrap_or(llvm::unreachable(loc))
+    unwrap_built_op(builder.build(), loc)
 }
 
 /// Attaches up to 3 regions from `regions` onto `builder` (`cobol.program` / `scf.if` / `cobol.loop` / `cobol.div_rem`).
@@ -426,7 +474,7 @@ pub(crate) fn append_block_preserving_args<'r, 'p: 'r, 'ctx>(
         .collect();
     let dst_blk = dst_reg.append_block(Block::new(&arg_sig));
     for i in 0..arg_sig.len() {
-        let _ = src_blk
+        let _ignored = src_blk
             .argument(i)
             .ok()
             .zip(dst_blk.argument(i).ok())
@@ -484,7 +532,7 @@ pub(crate) fn bind_cloned_results<'a, 'ctx>(
     {
         let old_v: Value<'ctx, '_> = old_res.into();
         let new_v: Value<'ctx, 'a> = new_res.into();
-        let _ = remap.insert(val_key(old_v), new_v);
+        let _ignored = remap.insert(val_key(old_v), new_v);
     }
 }
 

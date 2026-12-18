@@ -1,6 +1,6 @@
 # `coblang` Usage, CLI Reference, & Developer Guide
 
-This manual documents building `coblang`, invoking its four compiler/runtime driver personalities (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), configuring dialects and runtime environment variables, running the 2,527-test conformance suite (`coblang-test`), and executing parallel development workflows.
+This manual documents building `coblang`, invoking its four compiler/runtime driver personalities (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), configuring dialects and runtime environment variables, running the 2,586-test zero-XFAIL/zero-SKIP conformance suite (`coblang-test`), and executing parallel development workflows.
 
 ---
 
@@ -276,7 +276,7 @@ Compiled executables and `cobcrun-shim` honor standard clean-room runtime enviro
 # Run a single bundle file
 cargo run -p coblang-test-runner --bin coblang-test -- run --bundle tests/ported/gcobol/group1.bundle -j 8
 
-# Filter across all 2,527 tests by name substring or taxonomy FeatureTag
+# Filter across all 2,586 tests by name substring or taxonomy FeatureTag
 cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --tag feature:arith --filter multiply -j 8
 
 # Debug a single test ID with verbose step stdout/stderr
@@ -285,12 +285,12 @@ cargo run -p coblang-test-runner --bin coblang-test -- run-one --bundle tests/po
 
 ### Ratchet Baseline Expectations & Regenerate Scoreboard (Native & WebAssembly)
 ```bash
-# Native host conformance ratchet & scoreboard (2,516 PASS / 0 XFAIL / 11 SKIP / 0 FAIL)
-cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --write-baseline tests/expectations/baseline.toml --ratchet -j 8
+# Native host conformance ratchet & scoreboard (2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL)
+cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --write-baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j 8
 cargo run -p coblang-test-runner --bin coblang-test -- summary --bundle-dir tests --output tests/expectations/SCOREBOARD.md --json tests/expectations/SCOREBOARD.json -j 8
 
-# WebAssembly (wasm32-wasip1 under Wasmtime) conformance ratchet & scoreboard (2,328 PASS / 63 XFAIL / 136 SKIP / 0 FAIL)
-cargo run -p coblang-test-runner --bin coblang-test -- run --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests --baseline tests/expectations/baseline-wasm32-wasip1.toml --ratchet -j 8
+# WebAssembly (wasm32-wasip1 under Wasmtime) conformance ratchet & scoreboard (2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL)
+cargo run -p coblang-test-runner --bin coblang-test -- run --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests --baseline tests/expectations/baseline-wasm32-wasip1.toml --ratchet --require-all-pass -j 8
 cargo run -p coblang-test-runner --bin coblang-test -- summary --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests --output tests/expectations/SCOREBOARD_WASM.md --json tests/expectations/SCOREBOARD_WASM.json -j 8
 
 # Enterprise stress suite (250k-LOC COPY batch, 4-process ISAM WAL contention, external SORT spill)
@@ -323,4 +323,4 @@ python3 benchmarks/run_benchmarks.py --platform wasm32-wasip1 --update-mode prin
 # Windows PowerShell / cross-platform Python
 python scripts/check_quality.py
 ```
-`check_quality.py` (invoked by `check-quality.sh`) enforces: (1) `cargo fmt --check`, (2) strict workspace `cargo clippy --all-targets -- -D warnings`, (3) `RUSTDOCFLAGS="-D warnings ..."` private-item Rustdoc build, (4) `100%` 5-way documentation coverage verification (`scripts/update-readme-shields.py --metric doc --verify-strict-100`), (5) workspace member, unified `CoblangError` (`derive_more`), no-upload, & GPLv3 clean-room audit, (6) `100.00%` function, line, and branch coverage via `cargo +nightly llvm-cov --workspace --branch`, and (7) zero-regression `coblang-test --ratchet` across all 2,527 tests.
+`check_quality.py` (invoked by `check-quality.sh`) enforces: (1) `cargo fmt --check`, (2) strict workspace `cargo clippy --all-targets -- -D warnings`, (3) `RUSTDOCFLAGS="-D warnings ..."` private-item Rustdoc build, (4) `100%` 5-way documentation coverage verification (`scripts/update-readme-shields.py --metric doc --verify-strict-100`), (5) workspace member, unified `CoblangError` (`derive_more`), no-upload, Python/C/C++/TS lints & 100% Python/ESM glue branch coverage, & GPLv3 clean-room audit, (6) `100.00%` function, line, branch, and region coverage via `cargo +nightly llvm-cov --workspace --branch --include-build-script --include-ffi`, and (7) zero-regression `coblang-test --ratchet --require-all-pass` across all 2,586 tests.

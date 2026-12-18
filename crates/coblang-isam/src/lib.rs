@@ -2,11 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-/// Order-$B$ B+Tree internal/leaf nodes, doubly-linked cursors, composite/split keys, and COBOL `INDEXED` verbs.
+/// Order-$B$ B+Tree internal/leaf nodes, doubly-linked cursors, composite/split keys,
+///
+/// and COBOL `INDEXED` verbs.
 pub mod btree;
-/// Fixed 4096-byte `COBLISAM` page framing, IEEE CRC32 checksums, freelist reclamation, and schema metadata.
+/// Fixed 4096-byte `COBLISAM` page framing, IEEE CRC32 checksums, freelist reclamation,
+///
+/// and schema metadata.
 pub mod page;
-/// Page-level `COBLWAL1` undo write-ahead journal for `O(dirty_pages)` `COMMIT`, `ROLLBACK`, and crash recovery.
+/// Page-level `COBLWAL1` undo write-ahead journal for `O(dirty_pages)` `COMMIT`, `ROLLBACK`,
+///
+/// and crash recovery.
 pub mod wal;
 
 pub use btree::{

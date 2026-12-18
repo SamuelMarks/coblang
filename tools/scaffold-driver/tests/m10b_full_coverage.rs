@@ -79,11 +79,19 @@ fn run_drv(
 
 /// Covers CLI option parsing, stage extension inference, link binding transitions, bundled `-j*`,
 /// and attached short options in `lib.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn parse_driver_and_cobcrun_all_flag_branches() -> Result<()> {
     let c_stage_locked =
         parse_driver_args(DriverFlavor::Cobc, &svec(&["-C", "-o", "x.o", "a.cob"]))?;
-    assert!(c_stage_locked.emit_c_intermediate);
+    assert!(c_stage_locked.emit_c_intermediate.is_enabled());
     assert_eq!(c_stage_locked.mode, CompilationMode::CompileModule);
 
     let mod_stage_locked =
@@ -171,10 +179,18 @@ fn parse_driver_and_cobcrun_all_flag_branches() -> Result<()> {
 }
 
 /// Covers compiler `.conf` pre-validation branches in `runtime_conf.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_conf_compiler_conf_prevalidation_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-rc1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let cfg_dir = tmp.join("cfgdir");
     std::fs::create_dir_all(&cfg_dir)?;
 
@@ -256,10 +272,18 @@ fn runtime_conf_compiler_conf_prevalidation_branches() -> Result<()> {
 }
 
 /// Covers `cobcrun` `.cfg` loading, typed tag validation, template expansion, and `--runtime-conf` reporting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_conf_cfg_evaluation_and_template_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-rc2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let mut env_map = BTreeMap::new();
@@ -267,7 +291,11 @@ fn runtime_conf_cfg_evaluation_and_template_branches() -> Result<()> {
     env_map.insert(String::from("EMPTY_V"), String::new());
     assert_eq!(
         expand_runtime_env_template(
-            "a=${SET_V} b=${EMPTY_V:-fb1} c=${UNSET:fb2} d=${UNSET} e=${UNCLOSED",
+            concat!(
+                "a=${SET_V} b=${EMPTY_V",
+                ":-fb1} c=${UNSET",
+                ":fb2} d=${UNSET} e=${UNCLOSED"
+            ),
             &env_map
         ),
         "a=hello b=fb1 c=fb2 d= e=${UNCLOSED"
@@ -341,15 +369,23 @@ fn runtime_conf_cfg_evaluation_and_template_branches() -> Result<()> {
 }
 
 /// Covers `cli_features.rs` queries and `ensure_parent_dir`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_queries_and_parent_dir_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf1a-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
-    ensure_parent_dir(Path::new(""));
-    ensure_parent_dir(Path::new("plain.d"));
-    ensure_parent_dir(&tmp.join("sub_a/sub_b/out.d"));
+    ensure_parent_dir(Path::new(""))?;
+    ensure_parent_dir(Path::new("plain.d"))?;
+    ensure_parent_dir(&tmp.join("sub_a/sub_b/out.d"))?;
     assert!(tmp.join("sub_a/sub_b").is_dir());
     assert_eq!(
         strip_return_path_wrapper(&format!("$(_return_path {DQ}foo/bar{DQ})")),
@@ -395,10 +431,18 @@ fn cli_features_queries_and_parent_dir_branches() -> Result<()> {
 }
 
 /// Covers `-MG` copybook fallback and Makefile dependency rule formatting/writing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_dependencies_and_mg_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf1b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     std::fs::write(tmp.join("REAL.CPY"), format!("       01 X PIC 9.{LF}"))?;
@@ -427,11 +471,11 @@ fn cli_features_dependencies_and_mg_branches() -> Result<()> {
 
     let mut sm = SourceMap::new();
     let root_id = sm.add_file(String::from("prog.cob"), format!("ID DIVISION.{LF}"))?;
-    let _ = sm.add_file(
+    let _ignored = sm.add_file(
         String::from("/outside_10b_virtual/EXT.CPY"),
         format!("01 A.{LF}"),
     )?;
-    let _ = sm.add_file(
+    let _ignored = sm.add_file(
         String::from("/outside_10b_virtual/EXT.CPY"),
         format!("01 A.{LF}"),
     )?;
@@ -495,10 +539,18 @@ fn mk_test_tok(text: &str, kind: PpTokenKind) -> PpToken {
 }
 
 /// Covers C include header validation, prototype extraction, comment stripping, and `CALL` arity rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_c_header_and_call_modifier_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let inc_dir = tmp.join("inc");
     std::fs::create_dir_all(&inc_dir)?;
 
@@ -602,10 +654,18 @@ fn cli_features_c_header_and_call_modifier_branches() -> Result<()> {
 }
 
 /// Verifies diagnostic notes, `COPY IN` formatting, and `-fno-diagnostics-*` overrides.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_diagnostic_notes_and_flag_overrides() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf3a-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let mut sm0 = SourceMap::new();
@@ -667,10 +727,18 @@ fn cli_features_diagnostic_notes_and_flag_overrides() -> Result<()> {
 }
 
 /// Verifies exact `GnuCOBOL` `0029` caret truncation and no-trailing-newline `<EOF>` behavior.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cli_features_caret_exact_0029_nonleof_and_longyl() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-cf3b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let mut sm_nonl = SourceMap::new();
@@ -704,7 +772,7 @@ fn cli_features_caret_exact_0029_nonleof_and_longyl() -> Result<()> {
     assert!(out_nonl.contains(&format!(" > DISPLAY 'HELLO'.<EOF>{LF}")));
 
     let mut sm_long = SourceMap::new();
-    let _ = sm_long.add_file(String::from("longyl.cob"), "d".repeat(79))?;
+    let _ignored = sm_long.add_file(String::from("longyl.cob"), "d".repeat(79))?;
     let mut sink_long = DiagnosticSink::new(WarningPolicy::new(), 10);
     sink_long.emit(Diagnostic::error(
         DiagnosticCode::E0003Syntax,
@@ -729,10 +797,18 @@ fn cli_features_caret_exact_0029_nonleof_and_longyl() -> Result<()> {
 
 /// Covers remaining `pipeline.rs` execution paths: `-C` intermediate C round-trip, `-save-temps`,
 /// `--tlines`, `-febcdic-table`, `-Wbogus`, `-cb_conf` error, and `cobcrun` positional dir/cfg modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pipeline_intermediate_c_save_temps_and_cobcrun_modes() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-pipe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let src = format!(
@@ -843,13 +919,21 @@ fn pipeline_intermediate_c_save_temps_and_cobcrun_modes() -> Result<()> {
 }
 
 /// Verifies OS-specific `PATHSEP` (`':'` on Unix, `';'` on Windows) validation on `trace_file` in `evaluate_runtime_config_for_os`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_conf_os_pathsep_trace_file_coverage() -> Result<()> {
     use coblang_common::TargetOsFamily;
     use coblang_scaffold_driver::runtime_conf::evaluate_runtime_config_for_os;
 
     let tmp = std::env::temp_dir().join(format!("coblang-10b-rtsep-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let mut err = Vec::new();
 

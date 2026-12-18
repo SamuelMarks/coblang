@@ -67,7 +67,7 @@ fn run_src_with_copybooks(
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("p1.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -95,6 +95,10 @@ fn mk_pp(kind: PpTokenKind, text: &str, zone: MarginZone, spacing: SpacingHint) 
 }
 
 /// Covers remaining branches in `src/lib.rs` and `src/parser/stmt_diag.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cover_lib_and_stmt_diag_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -124,6 +128,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers remaining branches in `src/parser/report_screen.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cover_report_screen_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -171,6 +179,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers remaining functions, lines, and branches in `src/parser/word_directives.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cover_word_directives_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -209,6 +221,10 @@ fn cover_word_directives_branches() -> Result<()> {
 }
 
 /// Covers remaining functions, lines, and branches in `src/parser/mod.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cover_parser_mod_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -290,7 +306,7 @@ END PROGRAM \"NOTOPEN\".
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
     cover_parser_mod_missing_period_dialects(gnu)
 }
 
@@ -305,7 +321,8 @@ END PROGRAM \"NOTOPEN\".
 /// Propagates preprocessing, lexing, or parsing errors.
 fn cover_parser_mod_missing_period_dialects(gnu: DialectConfig) -> Result<()> {
     let mut c85 = DialectConfig::for_dialect(Dialect::Cobol85);
-    c85.feature_rules.remove("missing-period");
+    c85.feature_rules
+        .remove(&coblang_diag::FeatureRuleKey::MissingPeriod);
     run_src(
         "IDENTIFICATION DIVISION\nPROGRAM-ID. C85A.\n",
         SourceFormat::Free,
@@ -318,9 +335,10 @@ fn cover_parser_mod_missing_period_dialects(gnu: DialectConfig) -> Result<()> {
         &c85,
     )?;
     let mut ok_mp = gnu;
-    ok_mp
-        .feature_rules
-        .insert(String::from("missing-period"), FeatureDisposition::Ok);
+    ok_mp.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::MissingPeriod,
+        FeatureDisposition::Ok,
+    );
     run_src(
         "IDENTIFICATION DIVISION\nPROGRAM-ID. OKMP.\n",
         SourceFormat::Free,
@@ -330,6 +348,10 @@ fn cover_parser_mod_missing_period_dialects(gnu: DialectConfig) -> Result<()> {
 }
 
 /// Covers remaining functions, lines, and branches in `src/parser/expr_cond.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cover_expr_cond_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -386,6 +408,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers remaining functions, lines, and branches in `src/lexer.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn cover_lexer_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -472,7 +498,7 @@ PROCEDURE DIVISION.
         ],
     ];
     for slice in pic_edge_slices {
-        let _ = lex_tokens(slice, eof_sp, &gnu, &mut interner, &mut sink)?;
+        let _ignored = lex_tokens(slice, eof_sp, &gnu, &mut interner, &mut sink)?;
     }
 
     cover_lexer_comma_float_fusion(&gnu, eof_sp, &mut interner, &mut sink)?;
@@ -544,7 +570,7 @@ fn cover_lexer_comma_float_fusion(
     for tail in tails {
         let mut seq = hdr();
         seq.extend(tail);
-        let _ = lex_tokens(&seq, eof_sp, gnu, interner, sink)?;
+        let _ignored = lex_tokens(&seq, eof_sp, gnu, interner, sink)?;
     }
     Ok(())
 }

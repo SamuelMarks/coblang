@@ -67,12 +67,12 @@ unsafe extern "C" {
 }
 
 /// Sample in-binary COBOL entrypoint for `coblang_rt_resolve_entry` coverage.
-extern "C" fn sample_entry_fn() -> i32 {
+const extern "C" fn sample_entry_fn() -> i32 {
     0
 }
 
 /// Dummy callback target for `CBL_EXIT_PROC` and `CBL_ERROR_PROC` registration tests.
-extern "C" fn dummy_proc_cb() -> i32 {
+const extern "C" fn dummy_proc_cb() -> i32 {
     0
 }
 
@@ -128,6 +128,10 @@ fn run_isolated_worker(mode: &str) -> i32 {
 }
 
 /// Single-threaded worker entrypoint executing `fork()` and `std::process::exit` branches safely.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[ignore = "invoked via --ignored in isolated single-threaded subprocess"]
 #[expect(
@@ -188,7 +192,7 @@ fn isolated_fork_and_exit_worker() {
             });
             // SAFETY: Ignores `SIGSEGV` (`11`) while exercising `raise(11)`.
             unsafe {
-                let _ = signal(11, 1);
+                let _ignored = signal(11, 1);
                 let rc = coblang_rt_check_based(
                     core::ptr::null(),
                     b"t.cob:4".as_ptr(),
@@ -205,7 +209,7 @@ fn isolated_fork_and_exit_worker() {
             let init = *b"12345678";
             // SAFETY: Valid 8-byte external creation followed by fatal larger request.
             unsafe {
-                let _ =
+                let _ignored =
                     coblang_rt_resolve_external(b"M11_EXT_SZ\t".as_ptr(), 11, 8, init.as_ptr(), 8);
             }
             with_c_abi_state(|st| {
@@ -214,7 +218,7 @@ fn isolated_fork_and_exit_worker() {
             });
             // SAFETY: Exits worker with status `1` on external size mismatch.
             unsafe {
-                let _ = coblang_rt_resolve_external(
+                let _ignored = coblang_rt_resolve_external(
                     b"M11_EXT_SZ".as_ptr(),
                     10,
                     16,
@@ -229,6 +233,10 @@ fn isolated_fork_and_exit_worker() {
 
 /// Exercises `hosted_errno_ptr`, `hosted_stdio_ptr`, `hosted_tz_globals`, `posix_fork_flushed`,
 /// `posix_waitpid_status`, and `decode_wait_status` across all branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn hosted_globals_and_fork_waitpid_branches() {
     let _serial = serial_lock();
     let ep = hosted_errno_ptr();
@@ -248,6 +256,10 @@ fn hosted_globals_and_fork_waitpid_branches() {
 }
 
 /// Exercises `default_alphanumeric`, `is_numeric_cob_type`, and `COB_FLAG_REAL_BINARY` / `COB_TYPE_NUMERIC_COMP5` paths.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn cob_field_attr_defaults_and_real_binary_branches() {
     let _serial = serial_lock();
     let def = CobFieldAttr::default_alphanumeric();
@@ -319,6 +331,10 @@ fn cob_field_attr_defaults_and_real_binary_branches() {
 }
 
 /// Exercises `arm_x91_bad_char_fstat` and `coblang_rt_check_based` offset branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises C-ABI `coblang_rt_check_based` in integration test."
@@ -331,7 +347,7 @@ fn check_based_x91_status_offset_branches() {
     let mut st_buf = *b"00";
     let other_buf = *b"00";
     let tmp_path = std::env::temp_dir().join("coblang_m11_x91_cov.dat");
-    let _ = fs::write(&tmp_path, b"ABCD\n");
+    let _ignored = fs::write(&tmp_path, b"ABCD\n");
     for cand in [std::path::Path::new(""), tmp_path.as_path()] {
         if let Ok(mut f) = fs::File::open(cand) {
             #[cfg(unix)]
@@ -384,7 +400,7 @@ fn check_based_x91_status_offset_branches() {
             assert_eq!(rc_before, 0);
             assert_eq!(&st_buf, b"00");
             let mut one = [0_u8; 1];
-            let _ = f.read(&mut one);
+            let _ignored = f.read(&mut one);
             // SAFETY: Valid 2-byte `st_buf` pointer after advancing `f` past offset `0`.
             let rc_after = unsafe {
                 coblang_rt_check_based(
@@ -411,17 +427,17 @@ fn check_based_x91_status_offset_branches() {
                 }
                 // SAFETY: `raw_fd` owns the duplicated `HANDLE` transferred to `_open_osfhandle` above.
                 unsafe {
-                    let _ = _close(raw_fd);
+                    let _ignored = _close(raw_fd);
                 }
             }
         }
     }
-    let _ = fs::remove_file(&tmp_path);
+    let _ignored = fs::remove_file(&tmp_path);
 
     st_buf = *b"00";
     arm_x91_bad_char_fstat((&raw mut st_buf) as usize, -1, 0);
     // SAFETY: Valid 2-byte `st_buf`.
-    let _ = unsafe {
+    let _ignored = unsafe {
         coblang_rt_check_based(
             (&raw const st_buf).cast::<u8>(),
             core::ptr::null(),
@@ -436,12 +452,20 @@ fn check_based_x91_status_offset_branches() {
 }
 
 /// Exercises `COB_SIGNAL_REGIME` `raise(SIGSEGV)` inside an isolated single-threaded child process.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_based_signal_regime_child_branch() {
     let _serial = serial_lock();
     assert_eq!(run_isolated_worker("sig_regime"), 0);
 }
 
 /// Exercises `coblang_rt_resolve_entry` and `coblang_rt_resolve_external` `errno` and size-mismatch paths.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises C-ABI `coblang_rt_resolve_entry` / `external` in integration test."
@@ -507,6 +531,10 @@ fn resolve_entry_and_external_size_mismatch_branches() {
 }
 
 /// Exercises `read_signed_int_sized`, `write_signed_int_sized`, `CBL_GC_HOSTED`, and `CBL_OC_HOSTED`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises C-ABI `CBL_GC_HOSTED` and sized integer helpers."
@@ -584,6 +612,10 @@ fn hosted_and_sized_integer_codec_coverage() {
 }
 
 /// Exercises `dispatch_builtin_from_call_invoke`, `CBL_GC_FORK`, and `CBL_GC_WAITPID`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `dispatch_builtin_from_call_invoke` and `CBL_GC_FORK`."
@@ -661,6 +693,10 @@ fn invoke_scalar_and_fork_waitpid_coverage() {
 }
 
 /// Exercises `getopt_with_meta` across short options, long options, ambiguity, truncation, and errors.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `getopt_with_meta` with stack buffers."
@@ -728,6 +764,10 @@ fn getopt_short_and_long_coverage() {
 }
 
 /// Exercises `CBL_EXIT_PROC`, `CBL_ERROR_PROC`, and `X"91"` (`46`..`49` and `69` error paths).
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `CBL_EXIT_PROC`, `CBL_ERROR_PROC`, and `dispatch_x91_builtin`."
@@ -801,15 +841,15 @@ fn exit_error_proc_and_x91_coverage() {
     };
     // SAFETY: Validated stack `res_byte`, `fun*`, and `CobX91FileBridge` structs.
     unsafe {
-        let _ = dispatch_x91_builtin(&[(&raw mut res_byte) as usize, 0, 0], &[1, 1, 0], &[]);
+        let _ignored = dispatch_x91_builtin(&[(&raw mut res_byte) as usize, 0, 0], &[1, 1, 0], &[]);
         assert_eq!(res_byte, 69);
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[(&raw mut res_byte) as usize, (&raw const fun99) as usize, 0],
             &[1, 1, 0],
             &[],
         );
         assert_eq!(res_byte, 69);
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[
                 (&raw mut res_byte) as usize,
                 (&raw const fun46) as usize,
@@ -820,7 +860,7 @@ fn exit_error_proc_and_x91_coverage() {
         );
         assert_eq!(res_byte, 69);
         for fcode in [46_u8, 47, 48, 49] {
-            let _ = dispatch_x91_builtin(
+            let _ignored = dispatch_x91_builtin(
                 &[
                     (&raw mut res_byte) as usize,
                     (&raw const fcode) as usize,
@@ -835,6 +875,10 @@ fn exit_error_proc_and_x91_coverage() {
 }
 
 /// Exercises `SYSTEM` `$PATH` expansion, `decode_sleep_u64` BCD/BE/LE arms, and `hosted_with_sizes`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises C-ABI builtin dispatchers and stack parameter buffers."
@@ -847,17 +891,23 @@ fn additional_10g_dispatch_sleep_and_hosted_branches() {
     assert_eq!(decode_sleep_u64(&[0x01, 0x2D], false, 4), 0);
     assert_eq!(decode_sleep_u64(&[0xFA, 0x0C], false, 4), 0);
     assert_eq!(decode_sleep_u64(&[1, 2], false, 4), 0);
-    assert_eq!(decode_sleep_u64(&5_i64.to_be_bytes(), true, 8), 5);
-    assert_eq!(decode_sleep_u64(&5_i64.to_ne_bytes(), false, 8), 5);
-    assert_eq!(decode_sleep_u64(&7_i32.to_be_bytes(), true, 4), 7);
-    assert_eq!(decode_sleep_u64(&7_i32.to_ne_bytes(), false, 4), 7);
+    assert_eq!(decode_sleep_u64(&12_i64.to_be_bytes(), true, 8), 12);
+    assert_eq!(
+        decode_sleep_u64(&12_i64.to_ne_bytes(), cfg!(target_endian = "big"), 8),
+        12
+    );
+    assert_eq!(decode_sleep_u64(&12_i32.to_be_bytes(), true, 4), 12);
+    assert_eq!(
+        decode_sleep_u64(&12_i32.to_ne_bytes(), cfg!(target_endian = "big"), 4),
+        12
+    );
     assert_eq!(decode_sleep_u64(&[1, 2, 3], false, 2), 0);
 
     let saved_path = std::env::var_os("PATH");
     // SAFETY: Serialized under `serial_lock`.
     unsafe {
         std::env::set_var("PATH", "$PATH:/usr/bin:/bin");
-        let _ = SYSTEM(c"true".as_ptr().cast::<u8>());
+        let _ignored = SYSTEM(c"true".as_ptr().cast::<u8>());
         if let Some(p) = saved_path {
             std::env::set_var("PATH", p);
         }
@@ -873,6 +923,41 @@ fn additional_10g_dispatch_sleep_and_hosted_branches() {
             sync_hosted_errno_after_c_call();
             sync_hosted_errno_before_c_call();
         }
+        assert!(!coblang_rt::cob_lifecycle_abi::binary_by_val_uses_be_tail(
+            0, false
+        ));
+        assert!(coblang_rt::cob_lifecycle_abi::binary_by_val_uses_be_tail(
+            0, true
+        ));
+        assert!(coblang_rt::cob_lifecycle_abi::binary_by_val_uses_be_tail(
+            1, false
+        ));
+        assert_eq!(
+            coblang_rt::cob_lifecycle_abi::effective_builtin_be_flag(1, 0x12, false),
+            1
+        );
+        assert_eq!(
+            coblang_rt::cob_lifecycle_abi::effective_builtin_be_flag(0, 0x11, true),
+            1
+        );
+        assert_eq!(
+            coblang_rt::cob_lifecycle_abi::effective_builtin_be_flag(0, 0x12, true),
+            0
+        );
+        assert_eq!(
+            coblang_rt::cob_lifecycle_abi::effective_builtin_be_flag(0, 0x11, false),
+            0
+        );
+        let mut big_endian_handle4 = [0_u8; 4];
+        let mut little_endian_handle8 = [0_u8; 8];
+        coblang_rt::xml_json_oo_abi::encode_native_oo_handle(&mut big_endian_handle4, 0x1234, true);
+        assert_eq!(big_endian_handle4, [0, 0, 0x12, 0x34]);
+        coblang_rt::xml_json_oo_abi::encode_native_oo_handle(
+            &mut little_endian_handle8,
+            0x1234,
+            false,
+        );
+        assert_eq!(little_endian_handle8, [0x34, 0x12, 0, 0, 0, 0, 0, 0]);
 
         with_c_abi_state(CAbiRuntimeState::reset);
         with_global_runtime(|rt| rt.initialize(vec![String::from("p0"), String::from("a1")]));
@@ -899,10 +984,55 @@ fn additional_10g_dispatch_sleep_and_hosted_branches() {
     }
 }
 
-/// Exercises `dispatch_builtin_from_call_invoke`, `try_dispatch_builtin_with_meta`, and `exit`/`error` proc branches.
+/// Exercises `exit_proc_with_sizes` and `error_proc_with_sizes` null, zero-address, and duplicate-registration branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
-    clippy::too_many_lines,
+    reason = "Exercises `exit_proc_with_sizes` and `error_proc_with_sizes` pointer guards."
+)]
+fn verify_exit_and_error_proc_with_sizes_branches() {
+    let zero_ptr_buf = [0_u8; 9];
+    let mut p8 = (dummy_proc_cb as *const ())
+        .expose_provenance()
+        .to_ne_bytes();
+    // SAFETY: Caller holds `serial_lock` and stack buffers match the declared sizes.
+    unsafe {
+        assert_eq!(
+            exit_proc_with_sizes(&0, 0, false, core::ptr::null_mut(), 9),
+            -1
+        );
+        assert_eq!(
+            exit_proc_with_sizes(&0, 0, false, zero_ptr_buf.as_ptr().cast_mut(), 9),
+            -1
+        );
+        with_c_abi_state(|st| st.exit_procs.clear());
+        assert_eq!(exit_proc_with_sizes(&2, 1, false, p8.as_mut_ptr(), 8), -1);
+        assert_eq!(exit_proc_with_sizes(&3, 1, false, p8.as_mut_ptr(), 8), 0);
+        assert_eq!(exit_proc_with_sizes(&2, 1, false, p8.as_mut_ptr(), 8), 0);
+        assert_eq!(
+            error_proc_with_sizes(&0, 0, false, core::ptr::null(), 8),
+            -1
+        );
+        assert_eq!(
+            error_proc_with_sizes(&0, 0, false, zero_ptr_buf.as_ptr(), 8),
+            -1
+        );
+        with_c_abi_state(|st| st.error_procs.clear());
+        assert_eq!(error_proc_with_sizes(&0, 1, false, p8.as_ptr(), 8), 0);
+        assert_eq!(error_proc_with_sizes(&0, 1, false, p8.as_ptr(), 8), 0);
+    }
+}
+
+/// Exercises `dispatch_builtin_from_call_invoke`, `try_dispatch_builtin_with_meta`, and `exit`/`error` proc branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+#[expect(
+    unsafe_code,
     reason = "Exercises C-ABI builtin dispatchers and stack parameter buffers."
 )]
 fn additional_10g_meta_dispatch_and_proc_branches() {
@@ -915,7 +1045,7 @@ fn additional_10g_meta_dispatch_and_proc_branches() {
             resolve_invoke_scalar_arg(&[9], &[0], &[4], &[0], &[0], 0),
             0
         );
-        let _ = dispatch_builtin_from_call_invoke(
+        let _ignored = dispatch_builtin_from_call_invoke(
             "CBL_GET_PROGRAM_INFO",
             &[99],
             &[0, 0, 0, 0],
@@ -930,10 +1060,10 @@ fn additional_10g_meta_dispatch_and_proc_branches() {
             "CBL_GC_SET_SCR_SIZE",
             "NO_SUCH",
         ] {
-            let _ = dispatch_builtin_from_call_invoke(short_fn, &[], &[], &[], &[], &[]);
+            let _ignored = dispatch_builtin_from_call_invoke(short_fn, &[], &[], &[], &[], &[]);
         }
 
-        let _ = try_dispatch_builtin_with_meta(
+        let _ignored = try_dispatch_builtin_with_meta(
             "CBL_GET_PROGRAM_INFO",
             &[99, 0, 0, 0],
             &[4; 4],
@@ -941,13 +1071,13 @@ fn additional_10g_meta_dispatch_and_proc_branches() {
         );
         let mut r91 = 0_u8;
         let f99 = 99_i32.to_be_bytes();
-        let _ = try_dispatch_builtin_with_meta(
+        let _ignored = try_dispatch_builtin_with_meta(
             "__COBLANG_X91__",
             &[0, f99.as_ptr() as usize, 0],
             &[0, 4, 0],
             &[0, 1, 0],
         );
-        let _ = try_dispatch_builtin_with_meta(
+        let _ignored = try_dispatch_builtin_with_meta(
             "\u{0091}",
             &[(&raw mut r91) as usize, f99.as_ptr() as usize, 0],
             &[1, 4, 0],
@@ -976,47 +1106,24 @@ fn additional_10g_meta_dispatch_and_proc_branches() {
             ),
             Some(0)
         );
-        let _ = try_dispatch_builtin_with_meta(
+        let _ignored = try_dispatch_builtin_with_meta(
             "CBL_GC_HOSTED",
             &[slot8.as_mut_ptr() as usize, b"argc".as_ptr() as usize],
             &[4, 4],
             &[0, 0],
         );
-        let _ = try_dispatch_builtin_with_meta("CBL_GC_GETOPT", &[0; 6], &[0; 6], &[0; 6]);
-        let _ = try_dispatch_builtin_with_meta("CBL_EXIT_PROC", &[0, 0], &[1, 8], &[0, 0]);
-        let _ = try_dispatch_builtin_with_meta("CBL_ERROR_PROC", &[0, 0], &[1, 8], &[0, 0]);
-
-        let zero_ptr_buf = [0_u8; 9];
-        assert_eq!(
-            exit_proc_with_sizes(&0, 0, false, core::ptr::null_mut(), 9),
-            -1
-        );
-        assert_eq!(
-            exit_proc_with_sizes(&0, 0, false, zero_ptr_buf.as_ptr().cast_mut(), 9),
-            -1
-        );
-        let mut p8 = (dummy_proc_cb as *const ())
-            .expose_provenance()
-            .to_ne_bytes();
-        with_c_abi_state(|st| st.exit_procs.clear());
-        assert_eq!(exit_proc_with_sizes(&2, 1, false, p8.as_mut_ptr(), 8), -1);
-        assert_eq!(exit_proc_with_sizes(&3, 1, false, p8.as_mut_ptr(), 8), 0);
-        assert_eq!(exit_proc_with_sizes(&2, 1, false, p8.as_mut_ptr(), 8), 0);
-        assert_eq!(
-            error_proc_with_sizes(&0, 0, false, core::ptr::null(), 8),
-            -1
-        );
-        assert_eq!(
-            error_proc_with_sizes(&0, 0, false, zero_ptr_buf.as_ptr(), 8),
-            -1
-        );
-        with_c_abi_state(|st| st.error_procs.clear());
-        assert_eq!(error_proc_with_sizes(&0, 1, false, p8.as_ptr(), 8), 0);
-        assert_eq!(error_proc_with_sizes(&0, 1, false, p8.as_ptr(), 8), 0);
+        let _ignored = try_dispatch_builtin_with_meta("CBL_GC_GETOPT", &[0; 6], &[0; 6], &[0; 6]);
+        let _ignored = try_dispatch_builtin_with_meta("CBL_EXIT_PROC", &[0, 0], &[1, 8], &[0, 0]);
+        let _ignored = try_dispatch_builtin_with_meta("CBL_ERROR_PROC", &[0, 0], &[1, 8], &[0, 0]);
     }
+    verify_exit_and_error_proc_with_sizes_branches();
 }
 
 /// Exercises remaining `CBL_GC_GETOPT` (`long_only`, prefix match, missing/next-arg, truncation) branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `CBL_GC_GETOPT` C-ABI symbol and stack option buffers."
@@ -1176,7 +1283,7 @@ fn run_live_x91_write_cycles(
     // SAFETY: Validated `lit_spec`, `combined`, `rec_data`, and `fstat` stack slices.
     unsafe {
         for round in [0_u8, 1] {
-            let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+            let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
                 lit_spec.as_ptr(),
                 lit_spec.len(),
                 core::ptr::null(),
@@ -1190,7 +1297,7 @@ fn run_live_x91_write_cycles(
                 fstat.as_mut_ptr(),
                 0,
             );
-            let _ = dispatch_x91_builtin(
+            let _ignored = dispatch_x91_builtin(
                 &[
                     (&raw mut rbyte) as usize,
                     (&raw const f48) as usize,
@@ -1199,7 +1306,7 @@ fn run_live_x91_write_cycles(
                 &[1, 1, combined.len()],
                 &[],
             );
-            let _ = coblang_rt::fileio_abi::coblang_rt_file_write(
+            let _ignored = coblang_rt::fileio_abi::coblang_rt_file_write(
                 lit_spec.as_ptr(),
                 lit_spec.len(),
                 rec_data.as_ptr(),
@@ -1213,7 +1320,7 @@ fn run_live_x91_write_cycles(
                 0,
             );
             if round == 0 {
-                let _ = dispatch_x91_builtin(
+                let _ignored = dispatch_x91_builtin(
                     &[
                         (&raw mut rbyte) as usize,
                         (&raw const f49) as usize,
@@ -1223,7 +1330,7 @@ fn run_live_x91_write_cycles(
                     &[],
                 );
             }
-            let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+            let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
                 lit_spec.as_ptr(),
                 lit_spec.len(),
                 0,
@@ -1261,7 +1368,7 @@ fn run_live_x91_open_write_read_cycles(
     let mut rbyte = 0_u8;
     // SAFETY: Validated `lit_spec`, `combined`, `rec_data`, and `fstat` stack slices.
     unsafe {
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
             lit_spec.as_ptr(),
             lit_spec.len(),
             core::ptr::null(),
@@ -1275,7 +1382,7 @@ fn run_live_x91_open_write_read_cycles(
             fstat.as_mut_ptr(),
             0,
         );
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[
                 (&raw mut rbyte) as usize,
                 (&raw const f49) as usize,
@@ -1284,15 +1391,15 @@ fn run_live_x91_open_write_read_cycles(
             &[1, 1, combined.len()],
             &[],
         );
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
             lit_spec.as_ptr(),
             lit_spec.len(),
             0,
             fstat.as_mut_ptr(),
             0,
         );
-        let _ = fs::write(tmp_p, b"\x1F\n\x1E\n");
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+        let _ignored = fs::write(tmp_p, b"\x1F\n\x1E\n");
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
             lit_spec.as_ptr(),
             lit_spec.len(),
             core::ptr::null(),
@@ -1306,7 +1413,7 @@ fn run_live_x91_open_write_read_cycles(
             fstat.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_read(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_read(
             lit_spec.as_ptr(),
             lit_spec.len(),
             rec_data.as_mut_ptr(),
@@ -1321,7 +1428,7 @@ fn run_live_x91_open_write_read_cycles(
             fstat.as_mut_ptr(),
             0,
         );
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[
                 (&raw mut rbyte) as usize,
                 (&raw const f46) as usize,
@@ -1330,7 +1437,7 @@ fn run_live_x91_open_write_read_cycles(
             &[1, 1, combined.len()],
             &[],
         );
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
             lit_spec.as_ptr(),
             lit_spec.len(),
             0,
@@ -1341,6 +1448,10 @@ fn run_live_x91_open_write_read_cycles(
 }
 
 /// Exercises live `X'91'` `LINE SEQUENTIAL` connector refresh and `COB_LS_INSTAB` / `COB_LS_NULLS` helpers.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises live X91 file bridge reopen and fileio_abi calls."
@@ -1407,7 +1518,7 @@ fn additional_10g_live_x91_branches() {
             is_line_sequential: 0,
             ..br_lit
         };
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[
                 (&raw mut rbyte) as usize,
                 (&raw const f46) as usize,
@@ -1447,13 +1558,93 @@ fn additional_10g_live_x91_branches() {
     }
     coblang_rt::fileio_abi::close_all_open_connectors();
     arm_x91_bad_char_fstat(0, -1, 0);
-    let _ = fs::remove_file(&tmp_p);
+    let _ignored = fs::remove_file(&tmp_p);
+}
+
+/// Exercises `parse_getopt_long_table` and `getopt_with_meta` optional-arg, flag-pointer, and malformed-table branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+#[expect(
+    unsafe_code,
+    reason = "Exercises `parse_getopt_long_table` and `getopt_with_meta` with stack option buffers."
+)]
+fn verify_remaining_10g_getopt_with_meta_branches() {
+    // SAFETY: Caller holds `serial_lock` and stack buffers outlive all `getopt_with_meta` calls.
+    unsafe {
+        let dummy_tbl = [b' '; 10];
+        assert!(parse_getopt_long_table(dummy_tbl.as_ptr(), 10).is_empty());
+
+        let mut ov_unused = [b' '; 4];
+        let mut vp = *b"    ";
+        let mut long_tbl = Vec::new();
+        long_tbl.extend_from_slice(&make_longopt_record(
+            b"alpha",
+            b'1',
+            (&raw mut vp) as usize,
+            *b"ALPH",
+        ));
+        let zero_lo = 0_i32.to_ne_bytes();
+        let so = b":ak::\0";
+        with_global_runtime(|rt| {
+            rt.initialize(vec![
+                String::from("p"),
+                String::from("-kopt"),
+                String::from("-:"),
+                String::from("--alpha=hi"),
+                String::from("-a"),
+            ]);
+        });
+        let args = [
+            so.as_ptr() as usize,
+            long_tbl.as_ptr() as usize,
+            0,
+            zero_lo.as_ptr() as usize,
+            0,
+            ov_unused.as_mut_ptr() as usize,
+        ];
+        assert_eq!(
+            getopt_with_meta(&args, &[5, long_tbl.len(), 0, 4, 0, 0], &[0; 6]),
+            i32::from(b'k')
+        );
+        assert_eq!(
+            getopt_with_meta(&args, &[5, long_tbl.len(), 0, 4, 0, 4], &[0; 6]),
+            i32::from(b'?')
+        );
+        assert_eq!(
+            getopt_with_meta(&args, &[5, long_tbl.len(), 0, 4, 0, 4], &[0; 6]),
+            0
+        );
+        with_global_runtime(|rt| {
+            rt.initialize(vec![String::from("p2"), String::from("-a")]);
+        });
+        let args_empty_lo = [so.as_ptr() as usize, long_tbl.as_ptr() as usize, 0, 1, 0, 0];
+        assert_eq!(
+            getopt_with_meta(&args_empty_lo, &[5, 0, 0, 4, 0, 0], &[0; 6]),
+            i32::from(b'a')
+        );
+
+        let loc_ptr = core::ptr::with_exposed_provenance_mut::<u64>(
+            c"gopt.cob:12".as_ptr().expose_provenance(),
+        );
+        let _ignored = coblang_rt::cob_lifecycle_abi::coblang_rt_get_call_param(
+            (-4_i64).cast_unsigned(),
+            loc_ptr,
+        );
+        with_c_abi_state(|st| st.stop_run_exit_enabled = false);
+        assert_eq!(getopt_with_meta(&args, &[5, 37, 0, 4, 0, 4], &[0; 6]), -1);
+        with_c_abi_state(|st| st.stop_run_exit_enabled = true);
+    }
 }
 
 /// Covers remaining `SYSTEM`, `sleep_with_meta`, `hosted_with_sizes`, and `getopt_with_meta` branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
-    clippy::too_many_lines,
     reason = "Exercises C-ABI builtins and stack option buffers."
 )]
 fn remaining_10g_builtins_edge_and_getopt_branches() {
@@ -1466,7 +1657,7 @@ fn remaining_10g_builtins_edge_and_getopt_branches() {
     // SAFETY: Serialized under `serial_lock`.
     unsafe {
         std::env::remove_var("PATH");
-        let _ = SYSTEM(c"exit 0".as_ptr().cast::<u8>());
+        let _ignored = SYSTEM(c"exit 0".as_ptr().cast::<u8>());
         if let Some(p) = saved_path {
             std::env::set_var("PATH", p);
         }
@@ -1527,70 +1718,8 @@ fn remaining_10g_builtins_edge_and_getopt_branches() {
         }
         with_c_abi_state(|st| st.exit_procs.clear());
         assert_eq!(exit_proc_with_sizes(&0, 0, false, param.as_mut_ptr(), 0), 0);
-
-        let dummy_tbl = [b' '; 10];
-        assert!(parse_getopt_long_table(dummy_tbl.as_ptr(), 10).is_empty());
-
-        let mut ov_unused = [b' '; 4];
-        let mut vp = *b"    ";
-        let mut long_tbl = Vec::new();
-        long_tbl.extend_from_slice(&make_longopt_record(
-            b"alpha",
-            b'1',
-            (&raw mut vp) as usize,
-            *b"ALPH",
-        ));
-        let zero_lo = 0_i32.to_ne_bytes();
-        let so = b":ak::\0";
-        with_global_runtime(|rt| {
-            rt.initialize(vec![
-                String::from("p"),
-                String::from("-kopt"),
-                String::from("-:"),
-                String::from("--alpha=hi"),
-                String::from("-a"),
-            ]);
-        });
-        let args = [
-            so.as_ptr() as usize,
-            long_tbl.as_ptr() as usize,
-            0,
-            zero_lo.as_ptr() as usize,
-            0,
-            ov_unused.as_mut_ptr() as usize,
-        ];
-        assert_eq!(
-            getopt_with_meta(&args, &[5, long_tbl.len(), 0, 4, 0, 0], &[0; 6]),
-            i32::from(b'k')
-        );
-        assert_eq!(
-            getopt_with_meta(&args, &[5, long_tbl.len(), 0, 4, 0, 4], &[0; 6]),
-            i32::from(b'?')
-        );
-        assert_eq!(
-            getopt_with_meta(&args, &[5, long_tbl.len(), 0, 4, 0, 4], &[0; 6]),
-            0
-        );
-        with_global_runtime(|rt| {
-            rt.initialize(vec![String::from("p2"), String::from("-a")]);
-        });
-        let args_empty_lo = [so.as_ptr() as usize, long_tbl.as_ptr() as usize, 0, 1, 0, 0];
-        assert_eq!(
-            getopt_with_meta(&args_empty_lo, &[5, 0, 0, 4, 0, 0], &[0; 6]),
-            i32::from(b'a')
-        );
-
-        let loc_ptr = core::ptr::with_exposed_provenance_mut::<u64>(
-            c"gopt.cob:12".as_ptr().expose_provenance(),
-        );
-        let _ = coblang_rt::cob_lifecycle_abi::coblang_rt_get_call_param(
-            (-4_i64).cast_unsigned(),
-            loc_ptr,
-        );
-        with_c_abi_state(|st| st.stop_run_exit_enabled = false);
-        assert_eq!(getopt_with_meta(&args, &[5, 37, 0, 4, 0, 4], &[0; 6]), -1);
-        with_c_abi_state(|st| st.stop_run_exit_enabled = true);
     }
+    verify_remaining_10g_getopt_with_meta_branches();
 }
 
 /// Exercises `dispatch_x91_builtin` null/magic/null-record guard branches for `X'91'`.
@@ -1604,19 +1733,23 @@ fn remaining_10g_builtins_edge_and_getopt_branches() {
 ///
 /// * `br_empty` - Test `&CobX91FileBridge` br empty argument.
 /// * `fstat` - Test `&mut [u8; 2]` fstat argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn run_x91_bridge_guard_branches(br_empty: &CobX91FileBridge, fstat: &mut [u8; 2]) {
     let f46 = 46_u8;
     let mut rbyte = 0_u8;
     let zero_combined = [0_u8; size_of::<CobFile>() + size_of::<CobX91FileBridge>()];
     // SAFETY: Validated stack buffers.
     unsafe {
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[(&raw mut rbyte) as usize, (&raw const f46) as usize, 0],
             &[1, 1, 0],
             &[],
         );
         assert_eq!(rbyte, 69);
-        let _ = dispatch_x91_builtin(
+        let _ignored = dispatch_x91_builtin(
             &[
                 (&raw mut rbyte) as usize,
                 (&raw const f46) as usize,
@@ -1657,7 +1790,7 @@ fn run_x91_bridge_guard_branches(br_empty: &CobX91FileBridge, fstat: &mut [u8; 2
                     .cast::<CobX91FileBridge>(),
                 *br_empty,
             );
-            let _ = dispatch_x91_builtin(
+            let _ignored = dispatch_x91_builtin(
                 &[
                     (&raw mut rbyte) as usize,
                     (&raw const f46) as usize,
@@ -1698,10 +1831,10 @@ fn run_x91_seek_and_dyn_reopen_branches(
     let mut big = Vec::from(&b"\x1F\n\x1E\n"[..]);
     big.resize(20_000, b'A');
     big.push(b'\n');
-    let _ = fs::write(tmp_p, &big);
+    let _ignored = fs::write(tmp_p, &big);
     // SAFETY: Validated stack wire specs and `fstat` buffer.
     unsafe {
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
             lit_spec.as_ptr(),
             lit_spec.len(),
             core::ptr::null(),
@@ -1725,7 +1858,7 @@ fn run_x91_seek_and_dyn_reopen_branches(
             None,
         );
         let mut rbuf = [0_u8; 18];
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_read(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_read(
             lit_spec.as_ptr(),
             lit_spec.len(),
             rbuf.as_mut_ptr(),
@@ -1741,7 +1874,7 @@ fn run_x91_seek_and_dyn_reopen_branches(
             0,
         );
         refresh_open_x91_line_seq_file(46, br_lit, None);
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
             lit_spec.as_ptr(),
             lit_spec.len(),
             0,
@@ -1749,7 +1882,7 @@ fn run_x91_seek_and_dyn_reopen_branches(
             0,
         );
 
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
             dyn_spec.as_ptr(),
             dyn_spec.len(),
             tmp_s.as_ptr(),
@@ -1774,7 +1907,7 @@ fn run_x91_seek_and_dyn_reopen_branches(
             },
             None,
         );
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
             dyn_spec.as_ptr(),
             dyn_spec.len(),
             0,
@@ -1784,13 +1917,61 @@ fn run_x91_seek_and_dyn_reopen_branches(
     }
 }
 
-/// Exercises `COB_LS_INSTAB` `48`/`49` tab-rewrite and mismatch branches on `lit_spec`.
+/// Opens `spec` with `mode` and default arguments for `X'91'` line-sequential bridge tests.
+///
+/// # Arguments
+///
+/// * `spec` - Encoded `FileConnectorWireSpec` bytes.
+/// * `mode` - Open mode code (`0` = input, `1` = output).
+/// * `fstat` - Mutable 2-byte `FILE STATUS` buffer.
 #[expect(
     unsafe_code,
-    clippy::too_many_lines,
-    reason = "Exercises `refresh_open_x91_line_seq_file` `48`/`49` rewrite paths."
+    reason = "Calls `coblang_rt_file_open` with valid local slice pointers."
 )]
-/// Helper `run_x91_instab_rewrite_branches`.
+fn open_x91_test_file(spec: &[u8], mode: i32, fstat: &mut [u8; 2]) {
+    // SAFETY: `spec` and `fstat` are valid slices for their lengths.
+    unsafe {
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
+            spec.as_ptr(),
+            spec.len(),
+            core::ptr::null(),
+            0,
+            mode,
+            0,
+            0,
+            0,
+            0,
+            0,
+            fstat.as_mut_ptr(),
+            0,
+        );
+    }
+}
+
+/// Closes `spec` with default options for `X'91'` line-sequential bridge tests.
+///
+/// # Arguments
+///
+/// * `spec` - Encoded `FileConnectorWireSpec` bytes.
+/// * `fstat` - Mutable 2-byte `FILE STATUS` buffer.
+#[expect(
+    unsafe_code,
+    reason = "Calls `coblang_rt_file_close` with valid local slice pointers."
+)]
+fn close_x91_test_file(spec: &[u8], fstat: &mut [u8; 2]) {
+    // SAFETY: `spec` and `fstat` are valid slices for their lengths.
+    unsafe {
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
+            spec.as_ptr(),
+            spec.len(),
+            0,
+            fstat.as_mut_ptr(),
+            0,
+        );
+    }
+}
+
+/// Exercises `COB_LS_INSTAB` `48`/`49` tab-rewrite and mismatch branches on `lit_spec`.
 ///
 /// # Arguments
 ///
@@ -1800,6 +1981,10 @@ fn run_x91_seek_and_dyn_reopen_branches(
 /// * `br_lit` - Test `&CobX91FileBridge` br lit argument.
 /// * `br_empty` - Test `&CobX91FileBridge` br empty argument.
 /// * `fstat` - Test `&mut [u8; 2]` fstat argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn run_x91_instab_rewrite_branches(
     tmp_p: &std::path::Path,
     tmp_s: &str,
@@ -1810,143 +1995,55 @@ fn run_x91_instab_rewrite_branches(
 ) {
     let tab_rec = b"A\tB     C         ";
     let (buggy_bytes, exact_bytes) = encode_instab_preserving_tabs(tab_rec);
-    // SAFETY: Validated stack wire specs and `fstat` buffer.
-    unsafe {
-        let _ = fs::write(tmp_p, b"PLAIN_NO_TAB\n");
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            core::ptr::null(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
-        refresh_open_x91_line_seq_file(46, br_lit, None);
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
+    let _ignored = fs::write(tmp_p, b"PLAIN_NO_TAB\n");
+    open_x91_test_file(lit_spec, 0, fstat);
+    refresh_open_x91_line_seq_file(46, br_lit, None);
+    close_x91_test_file(lit_spec, fstat);
 
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            core::ptr::null(),
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
-        refresh_open_x91_line_seq_file(46, br_lit, None);
-        refresh_open_x91_line_seq_file(47, br_lit, None);
-        refresh_open_x91_line_seq_file(48, br_lit, None);
-        refresh_open_x91_line_seq_file(48, br_lit, Some(b"NO_TAB_BYTES      "));
-        refresh_open_x91_line_seq_file(48, br_lit, Some(tab_rec));
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
+    open_x91_test_file(lit_spec, 1, fstat);
+    refresh_open_x91_line_seq_file(46, br_lit, None);
+    refresh_open_x91_line_seq_file(47, br_lit, None);
+    refresh_open_x91_line_seq_file(48, br_lit, None);
+    refresh_open_x91_line_seq_file(48, br_lit, Some(b"NO_TAB_BYTES      "));
+    refresh_open_x91_line_seq_file(48, br_lit, Some(tab_rec));
+    close_x91_test_file(lit_spec, fstat);
 
-        let _ = fs::write(tmp_p, &buggy_bytes);
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            core::ptr::null(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
-        refresh_open_x91_line_seq_file(49, br_lit, None);
-        assert_eq!(
-            fs::read(tmp_p).ok().as_deref(),
-            Some(exact_bytes.as_slice())
-        );
-        let mut bad_isam_spec =
-            make_x91_ls_spec(98, 9, "FY", WireAssignKind::Literal(String::from(tmp_s)));
-        if let Some(org) = bad_isam_spec.iter_mut().find(|&&mut b| b == 1) {
-            *org = 2;
-        }
-        refresh_open_x91_line_seq_file(
-            47,
-            &CobX91FileBridge {
-                spec_ptr: bad_isam_spec.as_ptr(),
-                spec_len: bad_isam_spec.len(),
-                ..*br_empty
-            },
-            None,
-        );
-
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            core::ptr::null(),
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
-        refresh_open_x91_line_seq_file(48, br_lit, Some(tab_rec));
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
-        let _ = fs::write(tmp_p, b"DIFFERENT\n");
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            core::ptr::null(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
-        refresh_open_x91_line_seq_file(49, br_lit, None);
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
-            lit_spec.as_ptr(),
-            lit_spec.len(),
-            0,
-            fstat.as_mut_ptr(),
-            0,
-        );
+    let _ignored = fs::write(tmp_p, &buggy_bytes);
+    open_x91_test_file(lit_spec, 0, fstat);
+    refresh_open_x91_line_seq_file(49, br_lit, None);
+    assert_eq!(
+        fs::read(tmp_p).ok().as_deref(),
+        Some(exact_bytes.as_slice())
+    );
+    let mut bad_isam_spec =
+        make_x91_ls_spec(98, 9, "FY", WireAssignKind::Literal(String::from(tmp_s)));
+    if let Some(org) = bad_isam_spec.iter_mut().find(|&&mut b| b == 1) {
+        *org = 2;
     }
+    refresh_open_x91_line_seq_file(
+        47,
+        &CobX91FileBridge {
+            spec_ptr: bad_isam_spec.as_ptr(),
+            spec_len: bad_isam_spec.len(),
+            ..*br_empty
+        },
+        None,
+    );
+
+    open_x91_test_file(lit_spec, 1, fstat);
+    refresh_open_x91_line_seq_file(48, br_lit, Some(tab_rec));
+    close_x91_test_file(lit_spec, fstat);
+    let _ignored = fs::write(tmp_p, b"DIFFERENT\n");
+    open_x91_test_file(lit_spec, 0, fstat);
+    refresh_open_x91_line_seq_file(49, br_lit, None);
+    close_x91_test_file(lit_spec, fstat);
 }
 
 /// Covers remaining `X'91'` bridge layout, `encode_instab_preserving_tabs` single-space column-8, and reopen branches.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `dispatch_x91_builtin` and `refresh_open_x91_line_seq_file` branches."
@@ -1958,7 +2055,7 @@ fn remaining_10g_x91_reopen_and_instab_branches() {
 
     let dev_null = fs::File::open("/dev/null").ok();
     let other_tmp = std::env::temp_dir().join("coblang_x91_other_10g.dat");
-    let _ = fs::write(&other_tmp, b"x\n");
+    let _ignored = fs::write(&other_tmp, b"x\n");
     let other_open = fs::File::open(&other_tmp).ok();
 
     let tmp_p = std::env::temp_dir().join("coblang_x91_rem_10g.dat");
@@ -2046,8 +2143,8 @@ fn remaining_10g_x91_reopen_and_instab_branches() {
     drop(other_open);
     drop(dev_null);
     coblang_rt::fileio_abi::close_all_open_connectors();
-    let _ = fs::remove_file(&other_tmp);
-    let _ = fs::remove_file(&tmp_p);
+    let _ignored = fs::remove_file(&other_tmp);
+    let _ignored = fs::remove_file(&tmp_p);
     arm_x91_bad_char_fstat(0, -1, 0);
 }
 
@@ -2092,7 +2189,7 @@ fn open_sibling_x91_test_connectors(other_s: &str) {
     // SAFETY: Validated stack wire specs and 2-byte `st` buffer.
     unsafe {
         for sp in [&seq_other_spec, &ls_closed_spec, &ls_other_spec] {
-            let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+            let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
                 sp.as_ptr(),
                 sp.len(),
                 core::ptr::null(),
@@ -2107,7 +2204,7 @@ fn open_sibling_x91_test_connectors(other_s: &str) {
                 0,
             );
         }
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_close(
             ls_closed_spec.as_ptr(),
             ls_closed_spec.len(),
             0,
@@ -2126,6 +2223,10 @@ fn open_sibling_x91_test_connectors(other_s: &str) {
 /// * `lit_spec` - Encoded `LINE SEQUENTIAL` wire spec for `tmp_p`.
 /// * `br_lit` - Bridge descriptor referencing `lit_spec`.
 /// * `fstat` - Mutable 2-byte `FILE STATUS` buffer.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `coblang_rt_file_*` and `coblang_rt_check_based` across armed `X'91'` `46` connectors."
@@ -2138,13 +2239,13 @@ fn run_x91_connector_table_and_armed_poll_branches(
     fstat: &mut [u8; 2],
 ) {
     let other_s = other_tmp.to_string_lossy().into_owned();
-    let _ = fs::write(tmp_p, b"\x1F\n\x1E\n");
+    let _ignored = fs::write(tmp_p, b"\x1F\n\x1E\n");
     *fstat = *b"00";
     open_sibling_x91_test_connectors(&other_s);
 
     // SAFETY: Validated stack wire specs, record buffer, and 2-byte `fstat` buffer.
     unsafe {
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_open(
             lit_spec.as_ptr(),
             lit_spec.len(),
             core::ptr::null(),
@@ -2162,7 +2263,7 @@ fn run_x91_connector_table_and_armed_poll_branches(
         refresh_open_x91_line_seq_file(46, br_lit, None);
         open_sibling_x91_test_connectors(&other_s);
 
-        let _ = coblang_rt_check_based(
+        let _ignored = coblang_rt_check_based(
             fstat.as_ptr(),
             core::ptr::null(),
             0,
@@ -2174,7 +2275,7 @@ fn run_x91_connector_table_and_armed_poll_branches(
         assert_eq!(fstat, b"00");
 
         let mut rbuf = [0_u8; 18];
-        let _ = coblang_rt::fileio_abi::coblang_rt_file_read(
+        let _ignored = coblang_rt::fileio_abi::coblang_rt_file_read(
             lit_spec.as_ptr(),
             lit_spec.len(),
             rbuf.as_mut_ptr(),
@@ -2189,7 +2290,7 @@ fn run_x91_connector_table_and_armed_poll_branches(
             fstat.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_check_based(
+        let _ignored = coblang_rt_check_based(
             fstat.as_ptr(),
             core::ptr::null(),
             0,

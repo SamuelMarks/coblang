@@ -2,13 +2,17 @@
 
 #![deny(clippy::indexing_slicing)]
 
-/// Declarative `RD` report descriptor, hierarchical `01`..`49` group nodes, `SUM` rules, and schema validation.
+/// Declarative `RD` report descriptor, hierarchical `01`..`49` group nodes, `SUM` rules,
+///
+/// and schema validation.
 pub mod descriptor;
 /// Stateful `ReportState` engine executing `INITIATE`, `GENERATE`, `TERMINATE`, and `SUPPRESS PRINTING`.
 pub mod engine;
 /// Runtime data-binding environment (`ReportEnv`, `MemoryReportEnv`) and `USE BEFORE REPORTING` hook context.
 pub mod env;
-/// Strongly-typed domain primitives (`ReportGroupKind`, `LinePositionSpec`, `ControlLevelIndex`, `PageLimits`, `ReportLine`).
+/// Strongly-typed domain primitives (`ReportGroupKind`, `LinePositionSpec`, `ControlLevelIndex`, `PageLimits`,
+///
+/// `ReportLine`).
 pub mod types;
 
 pub use descriptor::{

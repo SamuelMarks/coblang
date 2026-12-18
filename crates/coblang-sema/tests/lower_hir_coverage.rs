@@ -19,7 +19,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Dummy span helper for synthetic AST edge cases.
-fn span() -> SourceSpan {
+const fn span() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::ZERO,
@@ -92,6 +92,14 @@ fn lower_cobol(
 }
 
 /// Covers `PROGRAM-ID`, `REPORT SECTION`, `DECLARATIVES`, `SPECIAL-NAMES`, sections, and nested programs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn program_special_names_declaratives_and_nested_programs() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -163,6 +171,14 @@ END PROGRAM MAIN-UNIT.
 }
 
 /// Covers `FUNCTION-ID`, `CLASS-ID` (`FACTORY` & `OBJECT`), and `INTERFACE-ID` HIR lowering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn function_class_and_interface_units_lowering() -> Result<()> {
     let src = r"IDENTIFICATION DIVISION.
@@ -230,6 +246,14 @@ END INTERFACE IFC-SAMPLE.
 }
 
 /// Covers `SymbolInterner` capacity exhaustion across `BuiltinSymbols::new` and all unit kinds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn interner_capacity_exhaustion_across_all_unit_kinds() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -334,6 +358,14 @@ END INTERFACE I.
 }
 
 /// Covers arithmetic (`ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, `COMPUTE`) and `CORRESPONDING` desugaring.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn arithmetic_and_corresponding_desugaring_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -402,6 +434,14 @@ PROCEDURE DIVISION.
 }
 
 /// Covers negative/error paths in `MOVE`, `MOVE CORRESPONDING`, `ADD CORRESPONDING`, and unresolved places.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_and_arith_corresponding_error_branches() -> Result<()> {
     let err_src = r#"IDENTIFICATION DIVISION.
@@ -433,6 +473,14 @@ PROCEDURE DIVISION.
 }
 
 /// Covers conditions (`88`, switches, class/sign/omitted checks, abbreviated relations) and control flow.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn conditions_and_control_flow_lowering_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -502,6 +550,14 @@ P-END.
 }
 
 /// Covers invalid conditions, unresolved `PERFORM` / `GO TO` / `OMITTED`, and intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn invalid_conditions_and_intrinsics_coverage() -> Result<()> {
     let ok_intrinsics = r#"IDENTIFICATION DIVISION.
@@ -554,6 +610,14 @@ PLAIN-PARA.
 /// Covers all checked high-level verbs (`ACCEPT`, `ALLOCATE`, `ALTER`, `CANCEL`, `EVALUATE`,
 /// `EXHIBIT`, `FREE`, `INITIALIZE`, `INSPECT`, `READ`, `REWRITE`, `SEARCH`, `STRING`, `UNSTRING`,
 /// `VALIDATE`, `WRITE`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn checked_high_level_verbs_lowering_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -624,6 +688,14 @@ P-TWO.
 }
 
 /// Covers all 28 pure tag-stamped M8–M20 high-level verbs (`CLOSE` through `XML PARSE`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pure_tag_high_level_verbs_lowering_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -694,6 +766,14 @@ P-XML.
 }
 
 /// Covers synthetic `ValueAtom::Identifier`, `InlineInvoke`, and uninterned bare repository calls.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_inline_invoke_and_identifier_atom_branches() -> Result<()> {
     let base_src = r#"IDENTIFICATION DIVISION.
@@ -706,8 +786,8 @@ WORKING-STORAGE SECTION.
 PROCEDURE DIVISION.
     STOP RUN.
 "#;
-    let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    let (mut grp, mut interner, mut sink) = parse_only(base_src, Dialect::Cobol2023)?;
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let (mut grp, mut interner, mut sink) = parse_only(base_src, Dialect::Gnu)?;
     let k_num = interner.intern("K-NUM")?;
     let k_str = interner.intern("K-STR")?;
     let v_num = interner.intern("V-NUM")?;
@@ -760,11 +840,19 @@ PROCEDURE DIVISION.
 }
 
 /// Covers synthetic empty arithmetic `operands` and `GIVING` statements with `rhs: None`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_empty_arith_and_missing_rhs_branches() -> Result<()> {
     let base_src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. SYN-AR.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 V-NUM PIC 9 VALUE 0.\nPROCEDURE DIVISION.\nSTOP RUN.\n";
-    let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    let (mut grp, mut interner, mut sink) = parse_only(base_src, Dialect::Cobol2023)?;
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let (mut grp, mut interner, mut sink) = parse_only(base_src, Dialect::Gnu)?;
     let v_num = interner.intern("V-NUM")?;
     let v_ref = coblang_syntax::ast::DataRef {
         name: coblang_syntax::ast::QualifiedName {
@@ -839,6 +927,14 @@ fn synthetic_empty_arith_and_missing_rhs_branches() -> Result<()> {
 }
 
 /// Covers default `INITIALIZE`, `INITIALIZE WITH FILLER` / `TO VALUE`, and `EXIT` variants (`PlainEndpoint`, `Program`, `Function`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn initialize_and_exit_variants_lowering_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -882,6 +978,14 @@ END FUNCTION FN-EXIT-TEST.
 
 /// Verifies `DisplaySignMode::Ebcdic`, out-of-line `PERFORM ... UNTIL`, in-place `DIVIDE ... REMAINDER`,
 /// all `INITIALIZE REPLACING` categories, and all 8 ISO 2023 `ROUNDED MODE IS` keywords.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ebcdic_sign_rounded_modes_and_init_categories_lowering_coverage() -> Result<()> {
     let extra_src = r#"IDENTIFICATION DIVISION.
@@ -956,6 +1060,14 @@ P-BODY.
 }
 
 /// Exercises M8 `SPECIAL-NAMES` (`ALPHABET`, `CLASS`, `SWITCH`), `EVALUATE`, `PERFORM VARYING ... AFTER`, `SET`, `ALTER`, and `NEXT SENTENCE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m8_special_names_and_control_flow_desugaring_coverage() -> Result<()> {
     let m8_ok = concat!(
@@ -1058,6 +1170,14 @@ fn m8_special_names_and_control_flow_desugaring_coverage() -> Result<()> {
 }
 
 /// Exercises identity `PROGRAM COLLATING SEQUENCE` and negative error-recovery paths in `m8_flow.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m8_identity_collation_and_error_recovery_coverage() -> Result<()> {
     let id_coll = concat!(
@@ -1112,6 +1232,14 @@ fn m8_identity_collation_and_error_recovery_coverage() -> Result<()> {
 }
 
 /// Exercises M9 `EC-BOUND-*` masks, `DefaultColSeqMode::Ebcdic`, `SEARCH` / `SEARCH ALL`, and `SORT table` lowering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_tables_search_sort_turns_and_colseq_coverage() -> Result<()> {
     use coblang_diag::{BoundCheckToggle, DefaultColSeqMode};
@@ -1185,6 +1313,14 @@ fn m9_tables_search_sort_turns_and_colseq_coverage() -> Result<()> {
 }
 
 /// Exercises synthetic M9 AST edge cases and negative `SEARCH` / `SORT` table diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_synthetic_ast_and_negative_diagnostics_coverage() -> Result<()> {
     use coblang_pp::{TurnCheckingState, TurnDirectiveRecord};
@@ -1280,6 +1416,14 @@ fn m9_synthetic_ast_and_negative_diagnostics_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `ACCEPT`, `STRING`, `UNSTRING`, `INSPECT`, and `TRANSFORM` valid lowering across all sources, qualifiers, bounds, alphabets, and pointer types.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_strings_accept_inspect_transform_lowering_coverage() -> Result<()> {
     let m10_ok = concat!(
@@ -1357,6 +1501,14 @@ fn m10_strings_accept_inspect_transform_lowering_coverage() -> Result<()> {
 }
 
 /// Exercises M10 negative semantic diagnostics and synthetic AST branches in `m10_strings.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_strings_negative_diagnostics_and_synthetic_coverage() -> Result<()> {
     use coblang_syntax::ast::{
@@ -1431,6 +1583,14 @@ fn m10_strings_negative_diagnostics_and_synthetic_coverage() -> Result<()> {
 
 /// Covers M11 valid `USING`/`CHAINING`/`RETURNING`, `SET` pointer/address/entry/step/object-ref,
 /// `ALLOCATE`, `FREE`, and multi-level nested `IS GLOBAL` storage inheritance.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_pointers_allocate_free_and_nested_global_valid_coverage() -> Result<()> {
     let valid_src = concat!(
@@ -1520,6 +1680,14 @@ fn m11_pointers_allocate_free_and_nested_global_valid_coverage() -> Result<()> {
 }
 
 /// Covers all M11 negative diagnostic branches across `SET`, `ALLOCATE`, `FREE`, and `PROCEDURE USING`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_pointers_allocate_free_diagnostic_branches_coverage() -> Result<()> {
     let bad_src = concat!(
@@ -1571,6 +1739,14 @@ fn m11_pointers_allocate_free_diagnostic_branches_coverage() -> Result<()> {
 }
 
 /// Covers `REDEFINES`, `APPLY COMMIT`, file/table `SORT`/`RETURN`/`RELEASE`, and `XML GENERATE` semantic validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn redefines_sort_apply_commit_and_xml_generate_sema_coverage() -> Result<()> {
     let sort_redef_src = concat!(
@@ -1618,7 +1794,7 @@ fn redefines_sort_apply_commit_and_xml_generate_sema_coverage() -> Result<()> {
     let mut cfg_ok = DialectConfig::for_dialect(Dialect::MicroFocus);
     cfg_ok.larger_redefines = coblang_diag::FeatureDisposition::Ok;
     cfg_ok.feature_rules.insert(
-        String::from("free-redefines-position"),
+        coblang_diag::FeatureRuleKey::FreeRedefinesPosition,
         coblang_diag::FeatureDisposition::Ok,
     );
     let fs_res = InMemoryCopybookResolver::new();
@@ -1641,12 +1817,20 @@ fn redefines_sort_apply_commit_and_xml_generate_sema_coverage() -> Result<()> {
     )?;
     let mut int = SymbolInterner::new();
     let g = parse_preprocessed_unit(&u, &cfg_ok, &mut int, &mut sk)?;
-    let _ = lower_compilation_group(&g, &cfg_ok, &mut int, &mut sk)?;
+    let _ignored = lower_compilation_group(&g, &cfg_ok, &mut int, &mut sk)?;
     assert!(!sk.has_errors());
     Ok(())
 }
 
 /// Covers `XML GENERATE` semantic validation across receiving items, input records, `NAMESPACE`, `NAME OF`, `TYPE OF`, and `SUPPRESS`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_sema_validation_coverage() -> Result<()> {
     let xml_bad_src = concat!(
@@ -1720,12 +1904,20 @@ fn lower_with_dialect_cfg(src: &str, cfg: &DialectConfig) -> Result<DiagnosticSi
     let u = preprocess_source_file("s11g.cob", Path::new("."), src, &pp, &mut sm, &mut sk)?;
     let mut int = SymbolInterner::new();
     let g = parse_preprocessed_unit(&u, cfg, &mut int, &mut sk)?;
-    let _ = lower_compilation_group(&g, cfg, &mut int, &mut sk)?;
+    let _ignored = lower_compilation_group(&g, cfg, &mut int, &mut sk)?;
     Ok(sk)
 }
 
 /// Covers `adapt_dialect_figurative_move`, `validate_figurative_move` (`-std=mf` / `-std=acu` raw byte fill & `ALL` tiling),
 /// and `-fdump` variable/file/dynamic-base instrumentation in `m13_exceptions`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn mf_acu_figurative_to_numeric_and_fdump_sema_closure() -> Result<()> {
     let fig_src = concat!(
@@ -1746,18 +1938,18 @@ fn mf_acu_figurative_to_numeric_and_fdump_sema_closure() -> Result<()> {
         "    STOP RUN.\n",
     );
     let mf_default = DialectConfig::for_dialect(Dialect::MicroFocus);
-    let _ = lower_with_dialect_cfg(fig_src, &mf_default)?;
+    let _ignored = lower_with_dialect_cfg(fig_src, &mf_default)?;
 
     let mut mf_raw = DialectConfig::for_dialect(Dialect::MicroFocus);
-    let _ = mf_raw.feature_rules.insert(
-        String::from("move-non-numeric-lit-to-numeric-is-zero"),
+    let _ignored = mf_raw.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::MoveNonNumericLitToNumericIsZero,
         coblang_diag::FeatureDisposition::Error,
     );
     let sk_mf_raw = lower_with_dialect_cfg(fig_src, &mf_raw)?;
     assert_eq!(sk_mf_raw.error_count(), 0);
 
     let acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
-    let _ = lower_with_dialect_cfg(fig_src, &acu_cfg)?;
+    let _ignored = lower_with_dialect_cfg(fig_src, &acu_cfg)?;
 
     let dump_src = concat!(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. DMPTST.\n",
@@ -1789,17 +1981,14 @@ fn mf_acu_figurative_to_numeric_and_fdump_sema_closure() -> Result<()> {
         "    MOVE 'A' TO BSD-F.\n",
     );
     let mut dump_all = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = dump_all
-        .feature_rules
-        .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
+    dump_all.dump_divisions_mask.enable_all();
     let sk_dmp = lower_with_dialect_cfg(dump_src, &dump_all)?;
     assert_eq!(sk_dmp.error_count(), 0);
 
-    let mut dump_ws = dump_all.clone();
-    let _ = dump_ws.feature_rules.insert(
-        String::from("fdump-ws"),
-        coblang_diag::FeatureDisposition::Ok,
-    );
+    let mut dump_ws = DialectConfig::for_dialect(Dialect::Gnu);
+    dump_ws
+        .dump_divisions_mask
+        .enable_scope(coblang_diag::DumpDivisionScope::WorkingStorage);
     let sk_ws = lower_with_dialect_cfg(dump_src, &dump_ws)?;
     assert_eq!(sk_ws.error_count(), 0);
     Ok(())

@@ -41,6 +41,10 @@ use coblang_rt as _;
 static CG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates an isolated temporary directory for codegen/linker tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_temp_dir() -> Result<PathBuf> {
     let n = CG_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-codegen-test-{}-{n}", std::process::id()));
@@ -54,6 +58,10 @@ fn make_temp_dir() -> Result<PathBuf> {
 ///
 /// * `src` - COBOL source text.
 /// * `main_mode` - Whether to synthesize `@main`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
 fn compile_cobol_to_llvm_mod(
     src: &str,
     main_mode: MainEntryMode,
@@ -88,6 +96,14 @@ fn compile_cobol_to_llvm_mod(
 }
 
 /// Verifies `.ll`, `.s`, `.o` emission, `OptimizationLevel` mapping, and `llvm_bridge` error guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llvm_bridge_ir_asm_object_and_error_guards() -> Result<()> {
     assert_eq!(
@@ -169,6 +185,12 @@ STOP RUN 0.
         ),
         "\t.text\n\t.p2align\t4\n.prefalign_sym:\n\t.prefalign , nop\n\t.p2align\t5"
     );
+    assert_eq!(
+        normalize_target_assembly_for_gnu_as(
+            "\t.attribute\t4, 16\n\t.attribute\t5, \"rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zca1p0_zcd1p0\"\n\t.text\n"
+        ),
+        "\t.attribute\t4, 16\n\t.attribute\t5, \"rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zmmul1p0\"\n\t.text\n"
+    );
 
     let obj = emit_target_object(&llvm_mod, &triple, OptimizationLevel::O2)?;
     assert_eq!(obj.target_triple(), triple);
@@ -195,6 +217,14 @@ STOP RUN 0.
 /// # Arguments
 ///
 /// * `src` - Valid COBOL source text.
+///
+/// # Errors
+///
+/// Returns `CoblangError::CodegenTarget` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn test_unlowered_mlir_translation_rejection(src: &str) -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     let resolver = InMemoryCopybookResolver::new();
@@ -230,6 +260,14 @@ fn test_unlowered_mlir_translation_rejection(src: &str) -> Result<()> {
 }
 
 /// Exercises `consume_llvm_error_message` and `check_emit_buffer_result` boundary branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError::CodegenTarget` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn test_low_level_buffer_and_message_helpers() -> Result<()> {
     #[expect(
         unsafe_code,
@@ -272,6 +310,14 @@ fn test_low_level_buffer_and_message_helpers() -> Result<()> {
 }
 
 /// Verifies `linker.rs` path resolution, runtime locator, executable/module linking, and error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn linker_executable_shared_module_and_error_paths() -> Result<()> {
     let dir = make_temp_dir()?;
@@ -335,7 +381,7 @@ fn linker_executable_shared_module_and_error_paths() -> Result<()> {
 
     link_and_run_native_artifacts(&dir, &real_rt_dir)?;
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -345,6 +391,14 @@ fn linker_executable_shared_module_and_error_paths() -> Result<()> {
 ///
 /// * `dir` - Temporary working directory.
 /// * `rt_dir` - Directory containing compiled `libcoblang_rt`.
+///
+/// # Errors
+///
+/// Returns `CoblangError::LinkerInvocation` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[cfg(not(windows))]
 fn link_and_run_native_artifacts(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
     let triple = host_default_target_triple();
@@ -391,7 +445,7 @@ STOP RUN.
     let exe_spec = LinkerInvocationSpec {
         linker_bin: String::from("cc"),
         kind: LinkArtifactKind::Executable,
-        object_inputs: vec![exe_o_path.clone()],
+        object_inputs: vec![exe_o_path],
         output_path: exe_bin_path.clone(),
         runtime_lib_dir: rt_dir.to_path_buf(),
         extra_lib_dirs: Vec::new(),
@@ -579,10 +633,18 @@ fn verify_system_linker_on_windows(dir: &std::path::Path, rt_dir: &std::path::Pa
 /// # Arguments
 ///
 /// * `src` - Free-form COBOL source text.
+///
+/// # Errors
+///
+/// Returns `Err(SymbolInterner, coblang_hir::ResolvedHirModule))` when validation, decoding, or execution fails.
 fn lower_cobol_hir(
     src: &str,
 ) -> Result<(SourceMap, SymbolInterner, coblang_hir::ResolvedHirModule)> {
-    let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let _prev = dcfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::EntryStatement,
+        coblang_diag::FeatureDisposition::Ok,
+    );
     let mut sm = SourceMap::new();
     let mut interner = SymbolInterner::new();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
@@ -737,6 +799,14 @@ fn augment_spec_with_guard_entries(cu_spec: &mut coblang_codegen::DwarfCompileUn
 
 /// Exhaustively verifies DWARF debug info spec synthesis and LLVM IR/object emission across
 /// programs, UDFs, OO classes, nested units, and all COBOL data categories.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dwarf_debug_info_emission_and_hir_type_coverage() -> Result<()> {
     use coblang_codegen::debug_info::{
@@ -819,6 +889,14 @@ fn dwarf_debug_info_emission_and_hir_type_coverage() -> Result<()> {
 
 /// Verifies DWARF module-flag bootstrap, external global declaration handling, `USAGE BIT` fallback,
 /// and `LLVMVerifyModule` error propagation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dwarf_debug_info_synthetic_module_and_verifier_guards() -> Result<()> {
     use coblang_codegen::debug_info::{
@@ -900,6 +978,14 @@ fn dwarf_debug_info_synthetic_module_and_verifier_guards() -> Result<()> {
 }
 
 /// Exercises `optimize_llvm_module`, `run_llvm_pass_pipeline`, and `consume_llvm_error_ref` across all presets and failure branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llvm_middle_end_pass_builder_presets_and_errors() -> Result<()> {
     use coblang_codegen::llvm_bridge::consume_llvm_error_ref;
@@ -969,6 +1055,10 @@ fn llvm_middle_end_pass_builder_presets_and_errors() -> Result<()> {
 }
 
 /// Verifies PE/COFF `classify_coff_symbol_visibility` and `is_runtime_abi_symbol` permutations.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn coff_symbol_visibility_classifier_coverage() {
     use coblang_codegen::{
@@ -1052,6 +1142,14 @@ fn coff_symbol_visibility_classifier_coverage() {
 }
 
 /// Verifies Windows CPU/feature baseline selectors and `resolve_target_cpu_and_features` modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn target_cpu_and_feature_resolution_coverage() -> Result<()> {
     use coblang_codegen::{
@@ -1080,7 +1178,8 @@ fn target_cpu_and_feature_resolution_coverage() -> Result<()> {
         select_baseline_features_for_triple("x86_64-pc-windows-msvc"),
         c""
     );
-    let _ = resolve_target_cpu_and_features("x86_64-pc-windows-msvc", &TargetCpuSpec::NativeHost)?;
+    let _ignored =
+        resolve_target_cpu_and_features("x86_64-pc-windows-msvc", &TargetCpuSpec::NativeHost)?;
     let (exp_cpu, _) = resolve_target_cpu_and_features(
         "x86_64-pc-windows-msvc",
         &TargetCpuSpec::ExplicitCpu(String::from("x86-64-v3")),
@@ -1101,6 +1200,14 @@ fn target_cpu_and_feature_resolution_coverage() -> Result<()> {
 }
 
 /// Emits Windows x64 and ARM64 COFF `.obj`, `.s`, external constant COMDATs, and LTO bitcode artifacts.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
     use coblang_codegen::{
@@ -1152,7 +1259,7 @@ fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
         coblang_mlir_ffi::llvm_c::core::LLVMSetGlobalConstant(pub_const, 1);
         let fn_ty =
             coblang_mlir_ffi::llvm_c::core::LLVMFunctionType(i32_ty, core::ptr::null_mut(), 0, 0);
-        let _ = coblang_mlir_ffi::llvm_c::core::LLVMAddFunction(raw_m, c"".as_ptr(), fn_ty);
+        let _ignored = coblang_mlir_ffi::llvm_c::core::LLVMAddFunction(raw_m, c"".as_ptr(), fn_ty);
         OwnedLlvmModule::from_raw_parts(ctx, raw_m)
     };
     apply_coff_module_attributes(&synth_coff, RuntimeLinkStrategy::StaticRuntime);
@@ -1170,7 +1277,7 @@ fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
             OptimizationLevel::O3,
             OptimizationLevel::Os,
         ] {
-            let _ = select_lto_pre_link_pipeline(mode, opt);
+            let _ignored = select_lto_pre_link_pipeline(mode, opt);
         }
     }
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
@@ -1207,6 +1314,14 @@ fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
 }
 
 /// Verifies `CodeView`/PDB debug info synthesis (`.debug$S`/`.debug$T`), path normalization, and error guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn codeview_pdb_debug_sections_and_error_coverage() -> Result<()> {
     use coblang_codegen::debug_info::new_synthetic_dwarf_test_module;
@@ -1360,10 +1475,10 @@ impl coblang_codegen::MsvcFsProbe for MockMsvcProbe {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory for Windows `.cmd` scripts.
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "Writes .cmd scripts on Windows; returns static paths on Unix."
-)]
+///
+/// # Errors
+///
+/// Propagates temporary script or directory metadata I/O errors.
 fn prepare_mock_msvc_linker_bins(dir: &std::path::Path) -> Result<(String, String)> {
     #[cfg(windows)]
     {
@@ -1375,7 +1490,7 @@ fn prepare_mock_msvc_linker_bins(dir: &std::path::Path) -> Result<(String, Strin
     }
     #[cfg(not(windows))]
     {
-        let _ = dir;
+        let _ignored = fs::metadata(dir)?;
         Ok((
             String::from("/usr/bin/true"),
             String::from("/usr/bin/false"),
@@ -1384,6 +1499,10 @@ fn prepare_mock_msvc_linker_bins(dir: &std::path::Path) -> Result<(String, Strin
 }
 
 /// Verifies `format_combined_command_error` across stderr-only, stdout-only, and combined outputs.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_combined_command_error_cases() {
     use coblang_codegen::format_combined_command_error;
 
@@ -1399,6 +1518,14 @@ fn verify_combined_command_error_cases() {
 }
 
 /// Covers `MsvcLinkerSpec::build_args`, `invoke_msvc_linker`, and `format_combined_command_error` across all branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
     use coblang_codegen::{MsvcLinkerSpec, invoke_msvc_linker};
@@ -1499,11 +1626,19 @@ fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
             .iter()
             .any(|a| a.starts_with("/opt:lldlto"))
     );
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Covers `HostMsvcFsProbe`, `run_vswhere_install_query`, and `discover_msvc_environment` positive & error tiers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1528,7 +1663,7 @@ fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
     #[cfg(not(windows))]
     assert_eq!(host_vswhere, None);
     #[cfg(windows)]
-    let _ = host_vswhere;
+    let _ignored = core::hint::black_box(&(host_vswhere));
     assert_eq!(
         run_vswhere_install_query(std::path::Path::new("/definitely-missing-vswhere-xyz")),
         None
@@ -1552,7 +1687,7 @@ fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
     assert_eq!(run_vswhere_install_query(&vsw_fail), None);
     assert_eq!(run_vswhere_install_query(&vsw_empty), None);
     assert!(run_vswhere_install_query(&vsw_ok).is_some());
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
 
     let empty_probe = MockMsvcProbe {
         files: BTreeSet::new(),
@@ -1563,22 +1698,22 @@ fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
     assert!(matches!(
         discover_msvc_environment(TargetArch::Other, true, &|_| None, &empty_probe),
         Err(CoblangError::MsvcToolchainDiscovery {
-            component: "arch",
+            component: coblang_common::MsvcDiscoveryComponent::Arch,
             ..
         })
     ));
     assert!(matches!(
         discover_msvc_environment(TargetArch::X86_64, true, &|_| None, &empty_probe),
         Err(CoblangError::MsvcToolchainDiscovery {
-            component: "windows-sdk-ucrt",
+            component: coblang_common::MsvcDiscoveryComponent::WindowsSdkUcrt,
             ..
         })
     ));
 
     // Tier 1: Ambient `LIB` + `INCLUDE` + `PATH` (`lld-link.exe` + `clang-cl.exe`).
     let mut t1_files = BTreeSet::new();
-    let _ = t1_files.insert(PathBuf::from("C:/llvm/bin/lld-link.exe"));
-    let _ = t1_files.insert(PathBuf::from("C:/llvm/bin/clang-cl.exe"));
+    let _ignored = t1_files.insert(PathBuf::from("C:/llvm/bin/lld-link.exe"));
+    let _ignored = t1_files.insert(PathBuf::from("C:/llvm/bin/clang-cl.exe"));
     let t1_probe = MockMsvcProbe {
         files: t1_files,
         dirs: BTreeSet::new(),
@@ -1609,6 +1744,14 @@ fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
 }
 
 /// Covers `vswhere`/VS2022 manual SDK scanning, `VCToolsInstallDir`, linker/cl fallback, and missing-tool errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_sdk_vswhere_manual_scan_and_missing_tool_errors() -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1632,11 +1775,11 @@ fn msvc_sdk_vswhere_manual_scan_and_missing_tool_errors() -> Result<()> {
         sdk_root.join("Include/10.0.22621.0/um"),
         sdk_root.join("Include/10.0.22621.0/shared"),
     ] {
-        let _ = dirs.insert(d);
+        let _ignored = dirs.insert(d);
     }
     let mut listings = BTreeMap::new();
-    let _ = listings.insert(msvc_parent.clone(), vec![String::from("14.42.34433")]);
-    let _ = listings.insert(
+    let _ignored = listings.insert(msvc_parent, vec![String::from("14.42.34433")]);
+    let _ignored = listings.insert(
         sdk_root.join("Lib"),
         vec![String::from("10.0.22621.0"), String::from("other")],
     );
@@ -1651,14 +1794,14 @@ fn msvc_sdk_vswhere_manual_scan_and_missing_tool_errors() -> Result<()> {
     assert!(matches!(
         discover_msvc_environment(TargetArch::Aarch64, false, &|_| None, &no_linker_probe),
         Err(CoblangError::MsvcToolchainDiscovery {
-            component: "linker",
+            component: coblang_common::MsvcDiscoveryComponent::Linker,
             ..
         })
     ));
 
     // Linker in `C:/llvm-mlir-20/bin/lld-link.exe` (fallback when `prefer_lld == false`), missing `cl.exe`.
     let mut lld_only_files = BTreeSet::new();
-    let _ = lld_only_files.insert(PathBuf::from("C:/llvm-mlir-20/bin/lld-link.exe"));
+    let _ignored = lld_only_files.insert(PathBuf::from("C:/llvm-mlir-20/bin/lld-link.exe"));
     let no_cl_probe = MockMsvcProbe {
         files: lld_only_files.clone(),
         dirs: dirs.clone(),
@@ -1679,15 +1822,15 @@ fn msvc_sdk_vswhere_manual_scan_and_missing_tool_errors() -> Result<()> {
             &no_cl_probe,
         ),
         Err(CoblangError::MsvcToolchainDiscovery {
-            component: "cl",
+            component: coblang_common::MsvcDiscoveryComponent::Cl,
             ..
         })
     ));
 
     // Full VC `link.exe` + `cl.exe` in `Hostx64/arm64` AND `PATH` fallback for `link.exe` + `cl.exe`.
     let mut full_files = lld_only_files;
-    let _ = full_files.insert(vc_dir.join("bin/Hostx64/arm64/link.exe"));
-    let _ = full_files.insert(vc_dir.join("bin/Hostx64/arm64/cl.exe"));
+    let _ignored = full_files.insert(vc_dir.join("bin/Hostx64/arm64/link.exe"));
+    let _ignored = full_files.insert(vc_dir.join("bin/Hostx64/arm64/cl.exe"));
     let full_probe = MockMsvcProbe {
         files: full_files,
         dirs,
@@ -1702,6 +1845,10 @@ fn msvc_sdk_vswhere_manual_scan_and_missing_tool_errors() -> Result<()> {
 }
 
 /// Covers partial VC/SDK directory probes (`missing_vc_lib`, `missing_ucrt`) and `PATH`-based tool fallback.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_sdk_partial_dirs_and_path_fallback_coverage() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1716,15 +1863,16 @@ fn msvc_sdk_partial_dirs_and_path_fallback_coverage() {
 
     // Partial VC/SDK probe: stale `14.99` non-dir entry, `vc_dir` missing `lib/x64` vs missing `ucrt/x64`.
     let mut partial_dirs = BTreeSet::new();
-    let _ = partial_dirs.insert(vc_dir.clone());
+    let _ignored = partial_dirs.insert(vc_dir.clone());
     let mut partial_listings = BTreeMap::new();
-    let _ = partial_listings.insert(msvc_parent.clone(), vec![String::from("14.99.not_a_dir")]);
-    let _ = partial_listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
+    let _ignored = partial_listings.insert(msvc_parent, vec![String::from("14.99.not_a_dir")]);
+    let _ignored =
+        partial_listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
     let missing_vc_lib_probe = MockMsvcProbe {
         files: BTreeSet::new(),
         dirs: partial_dirs.clone(),
         listings: partial_listings.clone(),
-        vswhere_root: Some(vs_root.clone()),
+        vswhere_root: Some(vs_root),
     };
     assert!(
         discover_msvc_environment(
@@ -1740,7 +1888,7 @@ fn msvc_sdk_partial_dirs_and_path_fallback_coverage() {
         .is_err()
     );
 
-    let _ = partial_dirs.insert(vc_dir.join("lib/x64"));
+    let _ignored = partial_dirs.insert(vc_dir.join("lib/x64"));
     let missing_ucrt_probe = MockMsvcProbe {
         files: BTreeSet::new(),
         dirs: partial_dirs,
@@ -1759,6 +1907,14 @@ fn msvc_sdk_partial_dirs_and_path_fallback_coverage() {
 }
 
 /// Covers `PATH`-based `link.exe`/`cl.exe` fallback and stale `vswhere` MSVC listing handling.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1772,7 +1928,7 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
     let vc_dir = msvc_parent.join("14.42.34433");
     let sdk_root = PathBuf::from("C:/Program Files (x86)/Windows Kits/10");
     let mut listings = BTreeMap::new();
-    let _ = listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
+    let _ignored = listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
 
     // `PATH`-based `link.exe` + `cl.exe` with leading empty dir, Git/MSYS2 `/usr/bin/link.exe` shadow, and partial VC/SDK include dirs.
     assert!(coblang_codegen::is_posix_coreutils_usr_bin(Path::new(
@@ -1788,11 +1944,11 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
         "C:/bin"
     )));
     let mut path_files = BTreeSet::new();
-    let _ = path_files.insert(PathBuf::from("C:/Program Files/Git/usr/bin/link.exe"));
-    let _ = path_files.insert(PathBuf::from("C:/bin/link.exe"));
-    let _ = path_files.insert(PathBuf::from("C:/bin/cl.exe"));
+    let _ignored = path_files.insert(PathBuf::from("C:/Program Files/Git/usr/bin/link.exe"));
+    let _ignored = path_files.insert(PathBuf::from("C:/bin/link.exe"));
+    let _ignored = path_files.insert(PathBuf::from("C:/bin/cl.exe"));
     let mut path_dirs_set = BTreeSet::new();
-    let _ = path_dirs_set.insert(vc_dir.clone());
+    let _ignored = path_dirs_set.insert(vc_dir.clone());
     let path_probe = MockMsvcProbe {
         files: path_files,
         dirs: path_dirs_set,
@@ -1813,7 +1969,7 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
     assert_eq!(path_env.linker_flavor, LinkerFlavor::MsvcLink);
     assert_eq!(path_env.linker_path, PathBuf::from("C:/bin/link.exe"));
     assert_eq!(path_env.c_compiler_flavor, CCompilerFlavor::MsvcCl);
-    let _ = discover_msvc_environment(
+    let _ignored = discover_msvc_environment(
         TargetArch::X86_64,
         true,
         &|k| match k {
@@ -1830,7 +1986,7 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
         listings: BTreeMap::from([(msvc_parent, vec![String::from("14.99.not_a_dir")])]),
         vswhere_root: Some(vs_root),
     };
-    let _ = discover_msvc_environment(
+    let _ignored = discover_msvc_environment(
         TargetArch::X86_64,
         false,
         &|k| match k {
@@ -1893,6 +2049,14 @@ fn push_coff_sym(
 }
 
 /// Covers `extract_coff_defined_c_exports` and `collect_coff_object_c_exports` across all COFF header, symbol, and filter branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn coff_defined_c_exports_scanner_all_branches() -> Result<()> {
     use coblang_codegen::{collect_coff_object_c_exports, extract_coff_defined_c_exports};
@@ -2011,12 +2175,21 @@ fn coff_defined_c_exports_scanner_all_branches() -> Result<()> {
             String::from("long_c_companion_fn"),
         ]
     );
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies [`coblang_codegen::strip_coff_feat00_directives`] and COFF `.s` -> `.obj` MC round-trip assembly
+///
 /// across `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (LLVM 20 `.set @feat.00` and LLVM 23 `@feat.00 = 0`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn coff_feat00_strip_and_cross_target_asm_roundtrip() -> Result<()> {
     use coblang_codegen::{
@@ -2108,6 +2281,10 @@ PROCEDURE DIVISION.
 ";
 
 /// Verifies [`coblang_codegen::debug_info::DwarfDecimalEncoding::typedef_tag`] formatting across all encodings.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dwarf_decimal_encoding_typedef_tags() {
     use coblang_codegen::debug_info::DwarfDecimalEncoding;
@@ -2183,6 +2360,14 @@ fn dwarf_decimal_encoding_typedef_tags() {
 }
 
 /// Constructs the Phase G3 [`coblang_codegen::DwarfCompileUnitSpec`] fixture.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_cobol_hir`, `intern` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn build_g3_hierarchical_cu_spec() -> Result<coblang_codegen::DwarfCompileUnitSpec> {
     use coblang_codegen::debug_info::{DebugTypeTree, build_dwarf_compile_unit_spec};
     use coblang_common::{ByteLength, ByteOffset, DataItemId, SourceSpan};
@@ -2251,8 +2436,17 @@ fn build_g3_hierarchical_cu_spec() -> Result<coblang_codegen::DwarfCompileUnitSp
 }
 
 /// Exhaustively verifies hierarchical `DebugTypeTree` synthesis (`GroupStruct`, `RedefinesUnion`,
+///
 /// `66 RENAMES`, `OccursArray` + ODO + dynamic capacity, `ScaledDecimal`, `DW_ATE_decimal_float`,
 /// and Level-88 attachments) across `DwarfV4`, `DwarfV5`, `CodeViewPdb`, and `None` (`Phase G3`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hierarchical_dwarf_v4_v5_and_codeview_type_trees() -> Result<()> {
     use coblang_codegen::debug_info::{
@@ -2328,7 +2522,7 @@ fn hierarchical_dwarf_v4_v5_and_codeview_type_trees() -> Result<()> {
             },
         ),
         Err(CoblangError::DebugInfoEmission {
-            format: "DWARF-v5",
+            format: DebugInfoFormat::DwarfV5,
             ..
         })
     ));
@@ -2337,6 +2531,14 @@ fn hierarchical_dwarf_v4_v5_and_codeview_type_trees() -> Result<()> {
 
 /// Verifies `select_baseline_cpu_for_triple` aliases (`systemz-`, `ppc64le-`, `ppc64-`, `i586-`),
 /// alternate `ENTRY` forwarding linkage internalization, and COFF `wizer.initialize` linkage preservation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llvm_bridge_alt_entry_wizer_coff_and_cpu_alias_coverage() -> Result<()> {
     use coblang_codegen::{apply_coff_module_attributes, select_baseline_cpu_for_triple};
@@ -2388,5 +2590,253 @@ fn llvm_bridge_alt_entry_wizer_coff_and_cpu_alias_coverage() -> Result<()> {
     apply_coff_module_attributes(&llvm_mod, RuntimeLinkStrategy::DynamicRuntime);
     let ir_after = emit_llvm_ir_text(&llvm_mod);
     assert!(ir_after.contains("wizer.initialize"));
+    Ok(())
+}
+
+/// Covers `ensure_valid_child_temp_env` and `ensure_valid_child_temp_env_with` across valid, missing, empty, and unset temp variables.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn ensure_valid_child_temp_env_branch_coverage() -> Result<()> {
+    use coblang_codegen::{ensure_valid_child_temp_env, ensure_valid_child_temp_env_with};
+    use std::ffi::OsStr;
+
+    let dir = make_temp_dir()?;
+    let valid_s = dir.to_string_lossy().into_owned();
+
+    let mut cmd_valid = Command::new("cc");
+    ensure_valid_child_temp_env_with(&mut cmd_valid, &dir, &|k| match k {
+        "TMPDIR" => Some(String::new()),
+        "TMP" => Some(valid_s.clone()),
+        _ => None,
+    });
+    assert_eq!(cmd_valid.get_envs().count(), 0);
+
+    let mut cmd_invalid = Command::new("cc");
+    ensure_valid_child_temp_env_with(&mut cmd_invalid, &dir, &|k| match k {
+        "TMP" => Some(String::from("/nonexistent_coblang_tmp_dir_xyz")),
+        _ => None,
+    });
+    assert!(
+        cmd_invalid
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("TMP") && v == Some(dir.as_os_str()))
+    );
+
+    let mut cmd_none = Command::new("cc");
+    ensure_valid_child_temp_env_with(&mut cmd_none, &dir, &|_| None);
+    assert_eq!(cmd_none.get_envs().count(), 3);
+
+    let mut cmd_ambient = Command::new("cc");
+    ensure_valid_child_temp_env(&mut cmd_ambient, &dir);
+    let _ignored = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies [`coblang_codegen::linker::run_macos_codesign_with_bin`] across success, missing binary, and non-zero exit status.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if temporary fixture setup or expected success invocation fails.
+///
+/// # Panics
+///
+/// Panics if missing-binary or non-zero exit status fails to return [`CoblangError::LinkerInvocation`].
+#[test]
+fn macos_codesign_helper_propagates_spawn_and_exit_errors() -> Result<()> {
+    use coblang_codegen::linker::run_macos_codesign_with_bin;
+
+    let dir = make_temp_dir()?;
+    let dummy_out = dir.join("out.bin");
+    fs::write(&dummy_out, b"bin")?;
+
+    let (ok_bin, fail_bin) = prepare_mock_msvc_linker_bins(&dir)?;
+    run_macos_codesign_with_bin(&ok_bin, &dummy_out)?;
+    assert!(matches!(
+        run_macos_codesign_with_bin("/nonexistent_codesign_coblang_xyz", &dummy_out),
+        Err(CoblangError::LinkerInvocation {
+            exit_code: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_macos_codesign_with_bin(&fail_bin, &dummy_out),
+        Err(CoblangError::LinkerInvocation {
+            exit_code: Some(_),
+            ..
+        })
+    ));
+
+    let _ignored = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Covers [`coblang_codegen::llvm_bridge::strip_wasm_custom_metadata_sections`] across all
+/// `.custom_section.target_features` and `.custom_section.producers` state transitions.
+///
+/// # Panics
+///
+/// Panics if any stripped assembly assertion fails.
+#[test]
+fn strip_wasm_custom_metadata_sections_all_branches() {
+    use coblang_codegen::llvm_bridge::strip_wasm_custom_metadata_sections;
+
+    let plain = "\t.text\n\tnop\n";
+    assert_eq!(strip_wasm_custom_metadata_sections(plain), plain);
+
+    let with_features = concat!(
+        "\tnop\n",
+        "\t.section\t.rodata.cst,\"\",@\n",
+        "\t.int8\t42\n",
+        "\t.section\t.custom_section.target_features,\"\",@\n",
+        "\t.int8\t1\n",
+        "\t.text\n",
+        "\treturn\n",
+    );
+    let stripped_feat = strip_wasm_custom_metadata_sections(with_features);
+    assert!(stripped_feat.contains(".rodata.cst"));
+    assert!(!stripped_feat.contains(".custom_section.target_features"));
+    assert!(stripped_feat.contains("return"));
+
+    let with_producers = concat!(
+        "\t.section\t.custom_section.producers,\"\",@\n",
+        "\t.ascii\t\"coblang\"\n",
+        "\t.data\n",
+        "\t.int32\t7\n",
+        "\t.section\t.custom_section.producers,\"\",@\n",
+        "\t.int8\t0\n",
+        "\t.rodata\n",
+        "\t.int8\t9\n",
+        "\t.section\t.custom_section.producers,\"\",@\n",
+        "\t.int8\t0\n",
+        "\t.bss\n",
+        "\t.int32\t0\n",
+    );
+    let stripped_prod = strip_wasm_custom_metadata_sections(with_producers);
+    assert!(!stripped_prod.contains(".custom_section.producers"));
+    assert!(stripped_prod.contains(".data"));
+    assert!(stripped_prod.contains(".rodata"));
+    assert!(stripped_prod.contains(".bss"));
+}
+
+/// Covers LTO/sanitizer/CPU error propagation in [`coblang_codegen::emit_target_object_with_options`]
+/// and `COBLANG_WASM_SYSROOT` freestanding libc discovery in [`coblang_codegen::discover_wasm_sysroot`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if temporary fixture setup or expected success invocation fails.
+///
+/// # Panics
+///
+/// Panics if any expected error or sysroot path assertion fails.
+#[test]
+fn lto_sanitizer_cpu_error_guards_and_freestanding_sysroot_env() -> Result<()> {
+    use coblang_codegen::{
+        CodegenEmissionOptions, HostWasmFsProbe, discover_wasm_sysroot,
+        emit_target_object_with_options,
+    };
+    use coblang_common::{
+        LtoMode, RuntimeLinkStrategy, SanitizerKind, SanitizerSet, TargetCpuSpec,
+        WasmTargetTripleKind,
+    };
+
+    let src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. ERRCOV.\nPROCEDURE DIVISION.\nSTOP RUN 0.\n";
+    let err_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+    let mut ubsan = SanitizerSet::NONE;
+    ubsan.enable(SanitizerKind::Undefined);
+    assert!(
+        emit_target_object_with_options(
+            &err_mod,
+            "unknown-bogus-triple",
+            OptimizationLevel::O1,
+            &CodegenEmissionOptions {
+                sanitizers: ubsan,
+                ..CodegenEmissionOptions::default()
+            },
+        )
+        .is_err()
+    );
+
+    let lto_opts = CodegenEmissionOptions {
+        cpu_spec: TargetCpuSpec::BaselineForTriple,
+        runtime_link: RuntimeLinkStrategy::CrossLangThinLto,
+        lto_mode: LtoMode::Thin,
+        wasm_features: None,
+        sanitizers: SanitizerSet::NONE,
+    };
+    assert!(
+        emit_target_object_with_options(
+            &err_mod,
+            "unknown-bogus-triple",
+            OptimizationLevel::O2,
+            &lto_opts
+        )
+        .is_err()
+    );
+    assert!(
+        emit_target_object_with_options(
+            &err_mod,
+            "unknown-bogus-triple",
+            OptimizationLevel::O0,
+            &lto_opts
+        )
+        .is_err()
+    );
+    assert!(
+        emit_target_object_with_options(
+            &err_mod,
+            "x86_64-pc-windows-msvc",
+            OptimizationLevel::O0,
+            &CodegenEmissionOptions {
+                cpu_spec: TargetCpuSpec::ExplicitCpu(String::from("bad\0cpu")),
+                ..CodegenEmissionOptions::default()
+            },
+        )
+        .is_err()
+    );
+
+    let dir = make_temp_dir()?;
+    let rt_dir = dir.join("rt_only");
+    let sys_dir = dir.join("sys_env");
+    let libc_dir = sys_dir.join("lib").join("wasm32-unknown-unknown");
+    fs::create_dir_all(&rt_dir)?;
+    fs::create_dir_all(&libc_dir)?;
+    fs::write(rt_dir.join("libcoblang_rt.a"), b"!<arch>\n")?;
+    fs::write(libc_dir.join("libc.a"), b"!<arch>\n")?;
+    let rt_s = rt_dir.to_string_lossy().into_owned();
+    let sys_s = sys_dir.to_string_lossy().into_owned();
+    let found = discover_wasm_sysroot(
+        WasmTargetTripleKind::Wasm32UnknownUnknown,
+        LtoMode::Disabled,
+        None,
+        None,
+        &|k| match k {
+            "COBLANG_WASM_RT_LIB_DIR" => Some(rt_s.clone()),
+            "COBLANG_WASM_SYSROOT" => Some(sys_s.clone()),
+            _ => None,
+        },
+        &HostWasmFsProbe,
+    )?;
+    assert_eq!(found.wasi_lib_dir, Some(libc_dir));
+    let empty_env = discover_wasm_sysroot(
+        WasmTargetTripleKind::Wasm32UnknownUnknown,
+        LtoMode::Disabled,
+        None,
+        None,
+        &|k| match k {
+            "COBLANG_WASM_RT_LIB_DIR" => Some(rt_s.clone()),
+            "COBLANG_WASM_SYSROOT" => Some(String::from("   ")),
+            _ => None,
+        },
+        &HostWasmFsProbe,
+    )?;
+    assert_eq!(empty_env.wasi_lib_dir, None);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

@@ -46,7 +46,7 @@ fn parse_with(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<D
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("fin.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -73,9 +73,10 @@ fn close_lexer_mod_directives_ident_and_expr_branches() -> Result<()> {
     let long_h = "F".repeat(17);
     let long_b = "1".repeat(65);
     let mut hp_gnu = gnu.clone();
-    hp_gnu
-        .feature_rules
-        .insert(String::from("hp-octal-literals"), FeatureDisposition::Ok);
+    hp_gnu.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::HpOctalLiterals,
+        FeatureDisposition::Ok,
+    );
     let lex_src = format!(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. LFIN.
@@ -93,8 +94,8 @@ PROCEDURE DIVISION.
     STOP RUN.
 "
     );
-    let _ = parse_with(&lex_src, SourceFormat::Free, &def_cfg)?;
-    let _ = parse_with(&lex_src, SourceFormat::Free, &hp_gnu)?;
+    let _ignored = parse_with(&lex_src, SourceFormat::Free, &def_cfg)?;
+    let _ignored = parse_with(&lex_src, SourceFormat::Free, &hp_gnu)?;
 
     let mut interner = SymbolInterner::new();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 256);
@@ -107,7 +108,7 @@ PROCEDURE DIVISION.
     };
     let mut gcos = gnu.clone();
     gcos.feature_rules.insert(
-        String::from("ebcdic-symbolic-characters"),
+        coblang_diag::FeatureRuleKey::EbcdicSymbolicCharacters,
         FeatureDisposition::Ok,
     );
     for pp_seq in [
@@ -130,12 +131,12 @@ PROCEDURE DIVISION.
             mk_pp(PpTokenKind::Period, ".", SpacingHint::Tight),
         ],
     ] {
-        let _ = lex_tokens(&pp_seq, eof_sp, &gcos, &mut interner, &mut sink)?;
+        let _ignored = lex_tokens(&pp_seq, eof_sp, &gcos, &mut interner, &mut sink)?;
     }
 
     // 2. word_directives: EQUATE non-reserved RHS ('NOTRES' is not a reserved word) & unreserve non-base word.
     let mem = InMemoryCopybookResolver::new();
-    let mut unres_gnu = gnu.clone();
+    let mut unres_gnu = gnu;
     unres_gnu
         .explicit_not_reserved_words
         .insert(String::from("CUSTOM-NONBASE"));
@@ -158,7 +159,7 @@ PROCEDURE DIVISION.
         span: eof_sp,
         listing_control: None,
     }];
-    let _ = parse_preprocessed_unit(&unit, &unres_gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, &unres_gnu, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -243,7 +244,7 @@ fn close_mod_and_stmt_listing_directive_tokens() -> Result<()> {
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
 
     let toks_title_eof = vec![
         mk_w(&mut interner, "PROGRAM-ID")?,
@@ -252,7 +253,7 @@ fn close_mod_and_stmt_listing_directive_tokens() -> Result<()> {
         dot,
         mk_w(&mut interner, "TITLE")?,
     ];
-    let _ = parse_tokens(&toks_title_eof, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&toks_title_eof, eof_sp, &gnu, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -266,7 +267,7 @@ fn close_stmt_diag_ident_and_expr_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
     let mut sub_cfg = gnu.clone();
     sub_cfg.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. SD2.
 OPTIONS. ENTRY-CONVENTION COBOL.
@@ -289,7 +290,7 @@ P2.
         &sub_cfg,
     )?;
 
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 FUNCTION-ID. FN1 AS 'fn1_ext' IS PROTOTYPE.
 ENVIRONMENT DIVISION.
@@ -349,7 +350,7 @@ DATA DIVISION.
 SELECT F1 OPTIONAL.
 ",
     ] {
-        let _ = parse_with(mini, SourceFormat::Free, &gnu)?;
+        let _ignored = parse_with(mini, SourceFormat::Free, &gnu)?;
     }
     Ok(())
 }
@@ -366,7 +367,7 @@ fn close_data_stmt_and_report_screen_branches() -> Result<()> {
     cob85_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
 
     // Unnamed section allowed under relaxed Cobol85 + PROCEDURE DIVISION missing before DECLARATIVES / SECTION.
-    let _ = parse_with(
+    let _ignored = parse_with(
         "IDENTIFICATION DIVISION.
 PROGRAM-ID. R85.
 PROCEDURE DIVISION.
@@ -377,7 +378,7 @@ STOP RUN.
         SourceFormat::Free,
         &cob85_rel,
     )?;
-    let _ = parse_with(
+    let _ignored = parse_with(
         "IDENTIFICATION DIVISION.
 PROGRAM-ID. ND1.
 DECLARATIVES.
@@ -388,7 +389,7 @@ END DECLARATIVES.
         SourceFormat::Free,
         &gnu,
     )?;
-    let _ = parse_with(
+    let _ignored = parse_with(
         "IDENTIFICATION DIVISION.
 PROGRAM-ID. NS1.
 S1 SECTION.
@@ -402,12 +403,12 @@ STOP RUN.
     // FILLER, 88 VALID / INVALID before VALUE, VALIDATE-STATUS non-literal target,
     // OCCURS + 2 / + . / ., PIC '9(' unclosed paren, unreserved VOLATILE, IBM relaxed BINARY-LONG,
     // missing period before WORKING-STORAGE SECTION on next line, REDEFINES + COMP-5.
-    let mut no_vol = gnu.clone();
+    let mut no_vol = gnu;
     no_vol
         .explicit_not_reserved_words
         .insert(String::from("VOLATILE"));
     no_vol.reserved_words.insert(String::from("FILE"));
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. DFIN.
 ENVIRONMENT DIVISION.
@@ -453,7 +454,7 @@ LOCAL-STORAGE SECTION.
     let mut ibm_rel = DialectConfig::for_dialect(Dialect::Ibm);
     ibm_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     ibm_rel.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-    let _ = parse_with(
+    let _ignored = parse_with(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. IBMR.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 B USAGE BINARY-LONG.\n",
         SourceFormat::Free,
         &ibm_rel,
@@ -469,7 +470,7 @@ LOCAL-STORAGE SECTION.
 #[test]
 fn close_stmt_verb_and_clause_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. SFIN.
 ENVIRONMENT DIVISION.
@@ -547,7 +548,7 @@ P1.
 #[test]
 fn close_report_screen_ms_and_color_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. RSFIN.
 DATA DIVISION.
@@ -616,14 +617,14 @@ fn close_remaining_edge_arms() -> Result<()> {
     // 1. ISO 2023 decode_bit_string invalid / >64-bit, Cobol85 empty Z"" dialect_rejected,
     // unclosed B", @OPTIONS-, and GCOS EBCDIC multi-segment / comma / unclosed-1char cases.
     let long_b = "1".repeat(65);
-    let _ = parse_with(
+    let _ignored = parse_with(
         &format!(
             "PROGRAM-ID. ISO23B.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 A PIC 1 VALUE B'2'.\n01 B PIC 1 VALUE B'{long_b}'.\n01 C PIC 1 VALUE B'101010101'.\n"
         ),
         SourceFormat::Free,
         &iso23,
     )?;
-    let _ = parse_with(
+    let _ignored = parse_with(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. C85Z.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 A PIC X VALUE Z''.\n",
         SourceFormat::Free,
         &cob85,
@@ -638,9 +639,9 @@ fn close_remaining_edge_arms() -> Result<()> {
         zone: MarginZone::AreaB,
         spacing,
     };
-    let mut gcos = gnu.clone();
+    let mut gcos = gnu;
     gcos.feature_rules.insert(
-        String::from("ebcdic-symbolic-characters"),
+        coblang_diag::FeatureRuleKey::EbcdicSymbolicCharacters,
         FeatureDisposition::Ok,
     );
     for seq in [
@@ -668,7 +669,7 @@ fn close_remaining_edge_arms() -> Result<()> {
             mk_pp(PpTokenKind::Word, "STOP", SpacingHint::Space),
         ],
     ] {
-        let _ = lex_tokens(&seq, eof_sp, &gcos, &mut interner, &mut sink)?;
+        let _ignored = lex_tokens(&seq, eof_sp, &gcos, &mut interner, &mut sink)?;
     }
     Ok(())
 }
@@ -683,7 +684,7 @@ fn close_makesyn_stdcall_and_implements_arms() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
 
     // 2. word_directives: $SET MAKESYN "STOP" = "NOTRES" and $SET ADDSYN "STOP" = "MYSTOP" ADDRSV "MYSTOP".
-    let _ = parse_with(
+    let _ignored = parse_with(
         "      $SET MAKESYN 'STOP' = 'NOTRES'\n      $SET ADDSYN 'STOP' = 'MYSTOP' ADDRSV 'MYSTOP'\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. WD2.\n",
         SourceFormat::Fixed,
         &gnu,
@@ -695,10 +696,11 @@ fn close_makesyn_stdcall_and_implements_arms() -> Result<()> {
     sd_cfg.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     sd_cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
     sd_cfg.bounds_checks.subscript = BoundCheckToggle::Disabled;
-    sd_cfg
-        .feature_rules
-        .insert(String::from("section-exit-check"), FeatureDisposition::Ok);
-    let _ = parse_with(
+    sd_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        FeatureDisposition::Ok,
+    );
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. SD3.
 DATA DIVISION.
@@ -729,7 +731,7 @@ S2 SECTION.
         "IDENTIFICATION DIVISION.\nCLASS-ID. CI2.\nOBJECT IMPLEMENTS IF1 DATA DIVISION.\nEND OBJECT.\nEND CLASS CI2.\n",
         "IDENTIFICATION DIVISION.\nFUNCTION-ID. F1.\nPROCEDURE FOO.\nFUNCTION-ID. F2.\nEND FUNCTION F2.\nEND FUNCTION F1.\n",
     ] {
-        let _ = parse_with(m_src, SourceFormat::Free, &gnu)?;
+        let _ignored = parse_with(m_src, SourceFormat::Free, &gnu)?;
     }
     Ok(())
 }
@@ -749,7 +751,7 @@ fn close_bare_intrinsic_and_repo_arms() -> Result<()> {
     sin_cfg.bare_intrinsics_set.insert(String::from("SIN"));
     sin_cfg.disabled_intrinsics.insert(String::from("COS"));
     sin_cfg.bare_intrinsics_set.insert(String::from("COS"));
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. EI1.
 AUTHOR. A. .
@@ -837,7 +839,7 @@ fn close_truncation_and_depth_limit_arms() -> Result<()> {
         "DATA DIVISION.\nCOMMUNICATION SECTION",
         "PROGRAM-ID. T8.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 A PIC X VALUE ALL NULL.\n01 B PIC X VALUE ALL 123.\n",
     ] {
-        let _ = parse_with(trunc, SourceFormat::Free, &sin_cfg)?;
+        let _ignored = parse_with(trunc, SourceFormat::Free, &sin_cfg)?;
     }
 
     // Depth limit failure inside ARR(ALL, ((1))) and inside DISPLAY ((1), 2) / (1, (2)).
@@ -864,7 +866,7 @@ fn close_truncation_and_depth_limit_arms() -> Result<()> {
         )?;
         let toks = lex_tokens(&unit.tokens, eof_sp, &gnu, &mut interner, &mut sink)?;
         for d in 0..=6 {
-            let _ = parse_tokens_with_limits(
+            let _ignored = parse_tokens_with_limits(
                 &toks,
                 eof_sp,
                 &gnu,
@@ -895,7 +897,7 @@ fn close_all_remaining_branches() -> Result<()> {
     let mut rel_implicit = DialectConfig::for_dialect(Dialect::Default);
     rel_implicit.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
     let w65 = "Z".repeat(65);
-    let _ = parse_with(
+    let _ignored = parse_with(
         &format!("PROGRAM-ID. RI.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 {w65} PIC X.\n"),
         SourceFormat::Free,
         &rel_implicit,
@@ -912,7 +914,7 @@ fn close_all_remaining_branches() -> Result<()> {
     };
     let mut gcos = gnu.clone();
     gcos.feature_rules.insert(
-        String::from("ebcdic-symbolic-characters"),
+        coblang_diag::FeatureRuleKey::EbcdicSymbolicCharacters,
         FeatureDisposition::Ok,
     );
     let pp_final = vec![
@@ -927,9 +929,9 @@ fn close_all_remaining_branches() -> Result<()> {
         mk_pp(PpTokenKind::SeparatorPunct, ";", SpacingHint::Tight),
         mk_pp(PpTokenKind::StringLiteral, "'x'", SpacingHint::Space),
     ];
-    let _ = lex_tokens(&pp_final, eof_sp, &gcos, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pp_final, eof_sp, &gcos, &mut interner, &mut sink)?;
 
-    let _ = parse_with(
+    let _ignored = parse_with(
         "      $SET ADDSYN 'STOP' = 'MYSTOP' REMOVE 'MYSTOP'\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. WD3.\n",
         SourceFormat::Fixed,
         &gnu,
@@ -953,7 +955,7 @@ fn close_all_remaining_branches() -> Result<()> {
         &mut sm,
         &mut sd_sink,
     )?;
-    let _ = parse_preprocessed_unit(&sd_unit, &gnu, &mut interner, &mut sd_sink)?;
+    let _ignored = parse_preprocessed_unit(&sd_unit, &gnu, &mut interner, &mut sd_sink)?;
     Ok(())
 }
 
@@ -1059,7 +1061,7 @@ fn close_non_eof_slices_and_acu_data_tail() -> Result<()> {
             mk_w(&mut interner, "Y")?,
         ],
     ] {
-        let _ = parse_tokens(&raw_toks, eof_sp, &gnu, &mut interner, &mut sink)?;
+        let _ignored = parse_tokens(&raw_toks, eof_sp, &gnu, &mut interner, &mut sink)?;
     }
     Ok(())
 }
@@ -1075,7 +1077,7 @@ fn close_cf1_unreserved_filler_and_division_headers() -> Result<()> {
     no_filler
         .explicit_not_reserved_words
         .insert(String::from("FILLER"));
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION FOO.
 PROGRAM-ID. CF1.
 IDENTIFICATION FOO.
@@ -1113,7 +1115,7 @@ fn close_acu_and_report_screen_stmt_tail() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
     acu.reserved_words.insert(String::from("BINARY-LONG"));
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. ACU2.
 ENVIRONMENT DIVISION.
@@ -1141,7 +1143,7 @@ WORKING-STORAGE SECTION.
         SourceFormat::Free,
         &acu,
     )?;
-    let _ = parse_with(
+    let _ignored = parse_with(
         "PROGRAM-ID. FDR.\nDATA DIVISION.\nFILE SECTION.\nFD F1 REPORT IS",
         SourceFormat::Free,
         &gnu,
@@ -1157,7 +1159,7 @@ WORKING-STORAGE SECTION.
 #[test]
 fn close_rsf2_report_screen_stmt_tail() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. RSF2.
 DATA DIVISION.
@@ -1222,7 +1224,7 @@ P1.
 #[test]
 fn close_rsf3_stmt_tail() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_with(
+    let _ignored = parse_with(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. RSF3.
 ENVIRONMENT DIVISION.
@@ -1307,7 +1309,7 @@ fn close_report_screen_trailing_comma_boundaries() -> Result<()> {
         "DATA DIVISION.\nSCREEN SECTION. , REPORT SECTION.",
         "DATA DIVISION.\nSCREEN SECTION. , PROCEDURE DIVISION.",
     ] {
-        let _ = parse_with(sec_eof, SourceFormat::Free, &gnu)?;
+        let _ignored = parse_with(sec_eof, SourceFormat::Free, &gnu)?;
     }
     Ok(())
 }

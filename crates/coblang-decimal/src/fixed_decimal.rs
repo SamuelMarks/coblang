@@ -64,7 +64,7 @@ impl FixedDecimal {
     pub fn try_new(mantissa: SignedInt256, scale: i16) -> Result<Self> {
         if !(-Self::MAX_INTERMEDIATE_SCALE..=Self::MAX_INTERMEDIATE_SCALE).contains(&scale) {
             return Err(CoblangError::DecimalDomain {
-                operation: "FixedDecimal::try_new",
+                operation: coblang_common::DecimalOpKind::FixedDecimalConstruct,
                 message: format!("scale {scale} outside -76..=76"),
             });
         }
@@ -118,13 +118,16 @@ impl FixedDecimal {
     /// Returns [`CoblangError::DecimalDomain`] if `text` is empty, lacks digits, or exceeds 76 digits.
     pub fn parse_str(text: &str) -> Result<Self> {
         let trimmed = text.trim();
-        let (sign, body) = if let Some(rest) = trimmed.strip_prefix('-') {
-            (DecimalSign::Negative, rest)
-        } else if let Some(rest) = trimmed.strip_prefix('+') {
-            (DecimalSign::Positive, rest)
-        } else {
-            (DecimalSign::Positive, trimmed)
-        };
+        let (sign, body) = trimmed.strip_prefix('-').map_or_else(
+            || {
+                trimmed
+                    .strip_prefix('+')
+                    .map_or((DecimalSign::Positive, trimmed), |rest| {
+                        (DecimalSign::Positive, rest)
+                    })
+            },
+            |rest| (DecimalSign::Negative, rest),
+        );
 
         let mut digits = Vec::with_capacity(body.len());
         let mut frac_digits: Option<i16> = None;
@@ -132,7 +135,7 @@ impl FixedDecimal {
             if b == b'.' {
                 if frac_digits.is_some() {
                     return Err(CoblangError::DecimalDomain {
-                        operation: "FixedDecimal::parse_str",
+                        operation: coblang_common::DecimalOpKind::FixedDecimalParse,
                         message: String::from("multiple decimal points in numeric literal"),
                     });
                 }
@@ -144,7 +147,7 @@ impl FixedDecimal {
                 }
             } else {
                 return Err(CoblangError::DecimalDomain {
-                    operation: "FixedDecimal::parse_str",
+                    operation: coblang_common::DecimalOpKind::FixedDecimalParse,
                     message: format!("invalid character in decimal literal `{trimmed}`"),
                 });
             }
@@ -199,6 +202,86 @@ impl FixedDecimal {
 
     /// Rescales `self` to `target_scale` (`-76..=76`) using `mode`.
     ///
+    /// Infallibly rescales `self` to an already-bounded `target_scale` in `-76..=76`.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_scale` - Pre-validated fractional digit scale (`-76..=76`).
+    /// * `mode` - Rounding mode when `target_scale < self.scale`.
+    #[must_use]
+    pub(crate) fn rescale_in_bounds(
+        &self,
+        target_scale: i16,
+        mode: RoundingMode,
+    ) -> (Self, SizeErrorStatus) {
+        if target_scale == self.scale {
+            return (*self, SizeErrorStatus::Exact);
+        }
+        if target_scale > self.scale {
+            let exp = u8::try_from(target_scale - self.scale).unwrap_or(u8::MAX);
+            let Some(scaled) = self.mantissa.checked_mul_pow10(exp) else {
+                return (
+                    Self {
+                        mantissa: self.mantissa,
+                        scale: target_scale,
+                    },
+                    SizeErrorStatus::Overflowed,
+                );
+            };
+            return (
+                Self {
+                    mantissa: scaled,
+                    scale: target_scale,
+                },
+                SizeErrorStatus::Exact,
+            );
+        }
+
+        let exp = u8::try_from(self.scale - target_scale).unwrap_or(u8::MAX);
+        let Ok(divisor) = Uint256::pow10(exp) else {
+            let zero_or_one = round_beyond_76(self.mantissa, mode);
+            return (
+                Self {
+                    mantissa: zero_or_one.0,
+                    scale: target_scale,
+                },
+                zero_or_one.1,
+            );
+        };
+        let zero_pair = (Uint256::ZERO, Uint256::ZERO);
+        let (q_mag, r_mag) = self
+            .mantissa
+            .magnitude()
+            .checked_div_rem(divisor)
+            .unwrap_or(zero_pair);
+        let (rounded, status) =
+            round_quotient_with_remainder(q_mag, r_mag, divisor, self.mantissa.sign(), mode);
+        (
+            Self {
+                mantissa: rounded,
+                scale: target_scale,
+            },
+            status,
+        )
+    }
+
+    /// Infallibly rescales `self` to a validated [`ScaleFactor`] (`-38..=38`).
+    ///
+    /// # Arguments
+    ///
+    /// * `target_scale` - Validated [`ScaleFactor`].
+    /// * `mode` - Rounding mode when `target_scale.get() < self.scale`.
+    #[must_use]
+    pub fn rescale_scale_factor(
+        &self,
+        target_scale: ScaleFactor,
+        mode: RoundingMode,
+    ) -> (Self, SizeErrorStatus) {
+        self.rescale_in_bounds(target_scale.get(), mode)
+    }
+
+    /// Rescales `self` to `target_scale`, rounding fractional digits when `target_scale < self.scale`.
+    ///
     /// # Arguments
     ///
     /// * `target_scale` - Desired fractional digit scale.
@@ -214,57 +297,14 @@ impl FixedDecimal {
     ) -> Result<(Self, SizeErrorStatus)> {
         if !(-Self::MAX_INTERMEDIATE_SCALE..=Self::MAX_INTERMEDIATE_SCALE).contains(&target_scale) {
             return Err(CoblangError::DecimalDomain {
-                operation: "FixedDecimal::rescale",
+                operation: coblang_common::DecimalOpKind::FixedDecimalRescale,
                 message: format!("target scale {target_scale} outside -76..=76"),
             });
         }
-        if target_scale == self.scale {
-            return Ok((*self, SizeErrorStatus::Exact));
-        }
-        if target_scale > self.scale {
-            let exp = u8::try_from(target_scale - self.scale).unwrap_or(u8::MAX);
-            let Some(scaled) = self.mantissa.checked_mul_pow10(exp) else {
-                return Ok((
-                    Self {
-                        mantissa: self.mantissa,
-                        scale: target_scale,
-                    },
-                    SizeErrorStatus::Overflowed,
-                ));
-            };
-            return Ok((
-                Self {
-                    mantissa: scaled,
-                    scale: target_scale,
-                },
-                SizeErrorStatus::Exact,
-            ));
-        }
-
-        let exp = u8::try_from(self.scale - target_scale).unwrap_or(u8::MAX);
-        let Ok(divisor) = Uint256::pow10(exp) else {
-            let zero_or_one = round_beyond_76(self.mantissa, mode);
-            return Ok((
-                Self {
-                    mantissa: zero_or_one.0,
-                    scale: target_scale,
-                },
-                zero_or_one.1,
-            ));
-        };
-        let (q_mag, r_mag) = self.mantissa.magnitude().checked_div_rem(divisor)?;
-        let (rounded, status) =
-            round_quotient_with_remainder(q_mag, r_mag, divisor, self.mantissa.sign(), mode);
-        Ok((
-            Self {
-                mantissa: rounded,
-                scale: target_scale,
-            },
-            status,
-        ))
+        Ok(self.rescale_in_bounds(target_scale, mode))
     }
 
-    /// Quantizes `self` to a destination `PICTURE` (`digits`, `scale`, `signed`) with `mode` and `high_order`.
+    /// Infallibly quantizes `self` to a validated destination `PICTURE` (`digits`, `scale`, `signed`).
     ///
     /// # Arguments
     ///
@@ -273,24 +313,21 @@ impl FixedDecimal {
     /// * `signed` - Whether the destination retains negative signs.
     /// * `mode` - Rounding mode for excess low-order fractional digits.
     /// * `high_order` - Overflow vs modulo-truncation policy for high-order digits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoblangError::DecimalDomain`] only on internal scale bound violation.
-    pub fn fit_to_picture(
+    #[must_use]
+    pub fn fit_to_picture_infallible(
         &self,
         digits: DigitCount,
         scale: ScaleFactor,
         signed: SignednessPolicy,
         mode: RoundingMode,
         high_order: HighOrderPolicy,
-    ) -> Result<(Self, SizeErrorStatus)> {
-        let (rescaled, round_status) = self.rescale(scale.get(), mode)?;
+    ) -> (Self, SizeErrorStatus) {
+        let (rescaled, round_status) = self.rescale_scale_factor(scale, mode);
         if round_status.is_error() {
-            return Ok((rescaled, round_status));
+            return (rescaled, round_status);
         }
 
-        let limit = Uint256::pow10(digits.get())?;
+        let limit = Uint256::pow10(digits.get()).unwrap_or(Uint256::ONE);
         let mut mag = rescaled.mantissa.magnitude();
         let mut status = SizeErrorStatus::Exact;
         if mag >= limit {
@@ -299,7 +336,8 @@ impl FixedDecimal {
                     status = SizeErrorStatus::Overflowed;
                 }
                 HighOrderPolicy::ModuloTruncate => {
-                    let (_, rem) = mag.checked_div_rem(limit)?;
+                    let zero_pair = (Uint256::ZERO, Uint256::ZERO);
+                    let (_, rem) = mag.checked_div_rem(limit).unwrap_or(zero_pair);
                     mag = rem;
                 }
             }
@@ -316,13 +354,76 @@ impl FixedDecimal {
             SignednessPolicy::Signed => rescaled.mantissa.sign(),
         };
 
-        Ok((
+        (
             Self {
                 mantissa: SignedInt256::from_parts(mag, final_sign),
                 scale: scale.get(),
             },
             status,
-        ))
+        )
+    }
+
+    /// Quantizes `self` to a destination `PICTURE` (`digits`, `scale`, `signed`) with `mode` and `high_order`.
+    ///
+    /// # Arguments
+    ///
+    /// * `digits` - Target `PICTURE` digit count (`1..=38`).
+    /// * `scale` - Target `PICTURE` scale factor (`-38..=38`).
+    /// * `signed` - Whether the destination retains negative signs.
+    /// * `mode` - Rounding mode for excess low-order fractional digits.
+    /// * `high_order` - Overflow vs modulo-truncation policy for high-order digits.
+    ///
+    /// # Errors
+    ///
+    /// Always succeeds for validated [`DigitCount`] and [`ScaleFactor`] bounds.
+    pub fn fit_to_picture(
+        &self,
+        digits: DigitCount,
+        scale: ScaleFactor,
+        signed: SignednessPolicy,
+        mode: RoundingMode,
+        high_order: HighOrderPolicy,
+    ) -> Result<(Self, SizeErrorStatus)> {
+        Ok(self.fit_to_picture_infallible(digits, scale, signed, mode, high_order))
+    }
+
+    /// Infallibly adds `self + rhs` within the `-76..=76` `FixedDecimal` scale invariant.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Addend.
+    #[must_use]
+    pub fn checked_add_infallible(&self, rhs: &Self) -> (Self, SizeErrorStatus) {
+        if self.scale == rhs.scale
+            && let (Some(a), Some(b)) = (self.mantissa.to_i128(), rhs.mantissa.to_i128())
+            && a.abs() <= Self::FAST_I128_LIMIT
+            && b.abs() <= Self::FAST_I128_LIMIT
+        {
+            return (
+                Self {
+                    mantissa: SignedInt256::from_i128(a + b),
+                    scale: self.scale,
+                },
+                SizeErrorStatus::Exact,
+            );
+        }
+
+        let target_scale = self.scale.max(rhs.scale);
+        let (lhs_aligned, st_l) = self.rescale_in_bounds(target_scale, RoundingMode::Truncation);
+        let (rhs_aligned, st_r) = rhs.rescale_in_bounds(target_scale, RoundingMode::Truncation);
+        if st_l.is_error() || st_r.is_error() {
+            return (*self, SizeErrorStatus::Overflowed);
+        }
+        let Some(sum) = lhs_aligned.mantissa.checked_add(rhs_aligned.mantissa) else {
+            return (*self, SizeErrorStatus::Overflowed);
+        };
+        (
+            Self {
+                mantissa: sum,
+                scale: target_scale,
+            },
+            SizeErrorStatus::Exact,
+        )
     }
 
     /// Exact addition (`self + rhs`) with fast-path `i128` execution for `<= 36`-digit aligned operands.
@@ -333,38 +434,19 @@ impl FixedDecimal {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DecimalDomain`] if aligned scale exceeds `76`.
+    /// Always succeeds because `FixedDecimal` scales remain within `-76..=76`.
     pub fn checked_add(&self, rhs: &Self) -> Result<(Self, SizeErrorStatus)> {
-        if self.scale == rhs.scale
-            && let (Some(a), Some(b)) = (self.mantissa.to_i128(), rhs.mantissa.to_i128())
-            && a.abs() <= Self::FAST_I128_LIMIT
-            && b.abs() <= Self::FAST_I128_LIMIT
-        {
-            return Ok((
-                Self {
-                    mantissa: SignedInt256::from_i128(a + b),
-                    scale: self.scale,
-                },
-                SizeErrorStatus::Exact,
-            ));
-        }
+        Ok(self.checked_add_infallible(rhs))
+    }
 
-        let target_scale = self.scale.max(rhs.scale);
-        let (lhs_aligned, st_l) = self.rescale(target_scale, RoundingMode::Truncation)?;
-        let (rhs_aligned, st_r) = rhs.rescale(target_scale, RoundingMode::Truncation)?;
-        if st_l.is_error() || st_r.is_error() {
-            return Ok((*self, SizeErrorStatus::Overflowed));
-        }
-        let Some(sum) = lhs_aligned.mantissa.checked_add(rhs_aligned.mantissa) else {
-            return Ok((*self, SizeErrorStatus::Overflowed));
-        };
-        Ok((
-            Self {
-                mantissa: sum,
-                scale: target_scale,
-            },
-            SizeErrorStatus::Exact,
-        ))
+    /// Infallibly subtracts `self - rhs` within the `-76..=76` `FixedDecimal` scale invariant.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Subtrahend.
+    #[must_use]
+    pub fn checked_sub_infallible(&self, rhs: &Self) -> (Self, SizeErrorStatus) {
+        self.checked_add_infallible(&rhs.negate())
     }
 
     /// Exact subtraction (`self - rhs`).
@@ -375,37 +457,43 @@ impl FixedDecimal {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DecimalDomain`] if aligned scale exceeds `76`.
+    /// Always succeeds because `FixedDecimal` scales remain within `-76..=76`.
     pub fn checked_sub(&self, rhs: &Self) -> Result<(Self, SizeErrorStatus)> {
-        self.checked_add(&rhs.negate())
+        Ok(self.checked_sub_infallible(rhs))
     }
 
-    /// Exact multiplication (`self * rhs`), clamping excess intermediate scale > 76 via truncation if needed.
+    /// Infallibly multiplies `self * rhs`, clamping excess intermediate scale > 76 if needed.
     ///
     /// # Arguments
     ///
     /// * `rhs` - Multiplier.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoblangError::DecimalDomain`] if combined scale underflows `-76` without representable shift.
-    pub fn checked_mul(&self, rhs: &Self) -> Result<(Self, SizeErrorStatus)> {
+    #[must_use]
+    pub fn checked_mul_infallible(&self, rhs: &Self) -> (Self, SizeErrorStatus) {
         let mut lhs_cur = *self;
         let mut rhs_cur = *rhs;
+        let zero_pair = (Uint256::ZERO, Uint256::ZERO);
         let prod = if let Some(p) = lhs_cur.mantissa.checked_mul(rhs_cur.mantissa) {
             p
         } else {
             let ten = Uint256::from_u64(10);
             loop {
                 if lhs_cur.scale <= 0 && rhs_cur.scale <= 0 {
-                    return Ok((*self, SizeErrorStatus::Overflowed));
+                    return (*self, SizeErrorStatus::Overflowed);
                 }
                 if lhs_cur.scale >= rhs_cur.scale {
-                    let (q, _) = lhs_cur.mantissa.magnitude().checked_div_rem(ten)?;
+                    let (q, _) = lhs_cur
+                        .mantissa
+                        .magnitude()
+                        .checked_div_rem(ten)
+                        .unwrap_or(zero_pair);
                     lhs_cur.mantissa = SignedInt256::from_parts(q, lhs_cur.mantissa.sign());
                     lhs_cur.scale -= 1;
                 } else {
-                    let (q, _) = rhs_cur.mantissa.magnitude().checked_div_rem(ten)?;
+                    let (q, _) = rhs_cur
+                        .mantissa
+                        .magnitude()
+                        .checked_div_rem(ten)
+                        .unwrap_or(zero_pair);
                     rhs_cur.mantissa = SignedInt256::from_parts(q, rhs_cur.mantissa.sign());
                     rhs_cur.scale -= 1;
                 }
@@ -418,8 +506,8 @@ impl FixedDecimal {
         if raw_scale > i32::from(Self::MAX_INTERMEDIATE_SCALE) {
             let excess = u8::try_from(raw_scale - i32::from(Self::MAX_INTERMEDIATE_SCALE))
                 .unwrap_or(Uint256::MAX_DECIMAL_DIGITS);
-            let div = Uint256::pow10(excess)?;
-            let (q_mag, r_mag) = prod.magnitude().checked_div_rem(div)?;
+            let div = Uint256::pow10(excess).unwrap_or(Uint256::ONE);
+            let (q_mag, r_mag) = prod.magnitude().checked_div_rem(div).unwrap_or(zero_pair);
             let (rounded, _) = round_quotient_with_remainder(
                 q_mag,
                 r_mag,
@@ -427,39 +515,122 @@ impl FixedDecimal {
                 prod.sign(),
                 RoundingMode::NearestAwayFromZero,
             );
-            return Ok((
+            return (
                 Self {
                     mantissa: rounded,
                     scale: Self::MAX_INTERMEDIATE_SCALE,
                 },
                 SizeErrorStatus::Exact,
-            ));
+            );
         }
         if raw_scale < i32::from(-Self::MAX_INTERMEDIATE_SCALE) {
             let boost = u8::try_from(i32::from(-Self::MAX_INTERMEDIATE_SCALE) - raw_scale)
                 .unwrap_or(Uint256::MAX_DECIMAL_DIGITS);
             let Some(boosted) = prod.checked_mul_pow10(boost) else {
-                return Ok((*self, SizeErrorStatus::Overflowed));
+                return (*self, SizeErrorStatus::Overflowed);
             };
-            return Ok((
+            return (
                 Self {
                     mantissa: boosted,
                     scale: -Self::MAX_INTERMEDIATE_SCALE,
                 },
                 SizeErrorStatus::Exact,
-            ));
+            );
         }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "Guarded by -76 <= raw_scale <= 76 above."
         )]
-        Ok((
+        (
             Self {
                 mantissa: prod,
                 scale: raw_scale as i16,
             },
             SizeErrorStatus::Exact,
-        ))
+        )
+    }
+
+    /// Exact multiplication (`self * rhs`), clamping excess intermediate scale > 76 via truncation if needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Multiplier.
+    ///
+    /// # Errors
+    ///
+    /// Always succeeds because intermediate scale clamping handles all `-76..=76` operands.
+    pub fn checked_mul(&self, rhs: &Self) -> Result<(Self, SizeErrorStatus)> {
+        Ok(self.checked_mul_infallible(rhs))
+    }
+
+    /// Divides `self` by `divisor` when `target_scale` is already known to lie within `-76..=76`.
+    ///
+    /// # Arguments
+    ///
+    /// * `divisor` - Denominator.
+    /// * `target_scale` - Validated fractional digit scale (`-76..=76`).
+    /// * `mode` - Rounding mode.
+    fn checked_div_in_bounds(
+        &self,
+        divisor: &Self,
+        target_scale: i16,
+        mode: RoundingMode,
+    ) -> (Self, SizeErrorStatus) {
+        if divisor.is_zero() {
+            return (Self::ZERO, SizeErrorStatus::DivisionByZero);
+        }
+        if self.is_zero() {
+            return (
+                Self {
+                    mantissa: SignedInt256::ZERO,
+                    scale: target_scale,
+                },
+                SizeErrorStatus::Exact,
+            );
+        }
+
+        let shift = i32::from(target_scale) - i32::from(self.scale) + i32::from(divisor.scale);
+        let true_sign = self.mantissa.sign().mul_sign(divisor.mantissa.sign());
+
+        let (num_mag, den_mag) = if shift >= 0 {
+            let exp = u8::try_from(shift).unwrap_or(u8::MAX);
+            let Some(scaled_num) = Uint256::pow10(exp)
+                .ok()
+                .and_then(|factor| self.mantissa.magnitude().checked_mul(factor))
+            else {
+                return (*self, SizeErrorStatus::Overflowed);
+            };
+            (scaled_num, divisor.mantissa.magnitude())
+        } else {
+            let exp = u8::try_from(-shift).unwrap_or(u8::MAX);
+            let Some(scaled_den) = Uint256::pow10(exp)
+                .ok()
+                .and_then(|factor| divisor.mantissa.magnitude().checked_mul(factor))
+            else {
+                let (m, st) =
+                    round_beyond_76(SignedInt256::from_parts(Uint256::ONE, true_sign), mode);
+                return (
+                    Self {
+                        mantissa: m,
+                        scale: target_scale,
+                    },
+                    st,
+                );
+            };
+            (self.mantissa.magnitude(), scaled_den)
+        };
+
+        let zero_pair = (Uint256::ZERO, Uint256::ZERO);
+        let (q_mag, r_mag) = num_mag.checked_div_rem(den_mag).unwrap_or(zero_pair);
+        let (rounded, status) =
+            round_quotient_with_remainder(q_mag, r_mag, den_mag, true_sign, mode);
+        (
+            Self {
+                mantissa: rounded,
+                scale: target_scale,
+            },
+            status,
+        )
     }
 
     /// Divides `self` by `divisor` quantized to `target_scale` using `mode`.
@@ -481,66 +652,11 @@ impl FixedDecimal {
     ) -> Result<(Self, SizeErrorStatus)> {
         if !(-Self::MAX_INTERMEDIATE_SCALE..=Self::MAX_INTERMEDIATE_SCALE).contains(&target_scale) {
             return Err(CoblangError::DecimalDomain {
-                operation: "FixedDecimal::checked_div",
+                operation: coblang_common::DecimalOpKind::Divide,
                 message: format!("target scale {target_scale} outside -76..=76"),
             });
         }
-        if divisor.is_zero() {
-            return Ok((Self::ZERO, SizeErrorStatus::DivisionByZero));
-        }
-        if self.is_zero() {
-            return Ok((
-                Self {
-                    mantissa: SignedInt256::ZERO,
-                    scale: target_scale,
-                },
-                SizeErrorStatus::Exact,
-            ));
-        }
-
-        // Compute |self| / |divisor| at target_scale:
-        // scaled_quotient = (|self.m| * 10^(target_scale - self.scale + divisor.scale)) / |divisor.m|
-        let shift = i32::from(target_scale) - i32::from(self.scale) + i32::from(divisor.scale);
-        let true_sign = self.mantissa.sign().mul_sign(divisor.mantissa.sign());
-
-        let (num_mag, den_mag) = if shift >= 0 {
-            let exp = u8::try_from(shift).unwrap_or(u8::MAX);
-            let Some(scaled_num) = Uint256::pow10(exp)
-                .ok()
-                .and_then(|factor| self.mantissa.magnitude().checked_mul(factor))
-            else {
-                return Ok((*self, SizeErrorStatus::Overflowed));
-            };
-            (scaled_num, divisor.mantissa.magnitude())
-        } else {
-            let exp = u8::try_from(-shift).unwrap_or(u8::MAX);
-            let Some(scaled_den) = Uint256::pow10(exp)
-                .ok()
-                .and_then(|factor| divisor.mantissa.magnitude().checked_mul(factor))
-            else {
-                let (m, st) =
-                    round_beyond_76(SignedInt256::from_parts(Uint256::ONE, true_sign), mode);
-                return Ok((
-                    Self {
-                        mantissa: m,
-                        scale: target_scale,
-                    },
-                    st,
-                ));
-            };
-            (self.mantissa.magnitude(), scaled_den)
-        };
-
-        let (q_mag, r_mag) = num_mag.checked_div_rem(den_mag)?;
-        let (rounded, status) =
-            round_quotient_with_remainder(q_mag, r_mag, den_mag, true_sign, mode);
-        Ok((
-            Self {
-                mantissa: rounded,
-                scale: target_scale,
-            },
-            status,
-        ))
+        Ok(self.checked_div_in_bounds(divisor, target_scale, mode))
     }
 
     /// Computes ISO COBOL `DIVIDE self BY divisor GIVING q [ROUNDED] REMAINDER rem`,
@@ -554,7 +670,7 @@ impl FixedDecimal {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DecimalDomain`] on scale bound violation.
+    /// Always succeeds for validated [`DigitCount`] and [`ScaleFactor`] bounds.
     pub fn checked_div_rem_cobol(
         &self,
         divisor: &Self,
@@ -562,17 +678,17 @@ impl FixedDecimal {
         mode: RoundingMode,
     ) -> Result<(Self, Self, SizeErrorStatus)> {
         let (q_digits, q_scale, q_signed) = quot_spec;
-        let (raw_q, div_status) = self.checked_div(divisor, q_scale.get(), mode)?;
+        let (raw_q, div_status) = self.checked_div_in_bounds(divisor, q_scale.get(), mode);
         if div_status.is_error() {
             return Ok((Self::ZERO, Self::ZERO, div_status));
         }
-        let (fitted_q, fit_status) = raw_q.fit_to_picture(
+        let (fitted_q, fit_status) = raw_q.fit_to_picture_infallible(
             q_digits,
             q_scale,
             q_signed,
             mode,
             HighOrderPolicy::FlagOverflow,
-        )?;
+        );
         if fit_status.is_error() {
             return Ok((fitted_q, Self::ZERO, fit_status));
         }
@@ -580,18 +696,18 @@ impl FixedDecimal {
             fitted_q
         } else {
             let (trunc_raw_q, _) =
-                self.checked_div(divisor, q_scale.get(), RoundingMode::Truncation)?;
-            let (trunc_fitted_q, _) = trunc_raw_q.fit_to_picture(
+                self.checked_div_in_bounds(divisor, q_scale.get(), RoundingMode::Truncation);
+            let (trunc_fitted_q, _) = trunc_raw_q.fit_to_picture_infallible(
                 q_digits,
                 q_scale,
                 q_signed,
                 RoundingMode::Truncation,
                 HighOrderPolicy::ModuloTruncate,
-            )?;
+            );
             trunc_fitted_q
         };
-        let (prod, _) = rem_quot.checked_mul(divisor)?;
-        let (rem, rem_status) = self.checked_sub(&prod)?;
+        let (prod, _) = rem_quot.checked_mul_infallible(divisor);
+        let (rem, rem_status) = self.checked_sub_infallible(&prod);
         Ok((fitted_q, rem, rem_status))
     }
 
@@ -641,7 +757,7 @@ impl FixedDecimal {
             let mut n = abs_exp;
             while n > 0 {
                 if (n & 1) == 1 {
-                    let (next_acc, st) = acc.checked_mul(&base)?;
+                    let (next_acc, st) = acc.checked_mul_infallible(&base);
                     if st.is_error() {
                         return Ok((*self, SizeErrorStatus::Overflowed));
                     }
@@ -649,7 +765,7 @@ impl FixedDecimal {
                 }
                 n >>= 1;
                 if n > 0 {
-                    let (next_base, st) = base.checked_mul(&base)?;
+                    let (next_base, st) = base.checked_mul_infallible(&base);
                     if st.is_error() {
                         return Ok((*self, SizeErrorStatus::Overflowed));
                     }
@@ -693,13 +809,13 @@ impl FixedDecimal {
     ) -> Result<(Self, SizeErrorStatus)> {
         if !val.is_finite() {
             return Err(CoblangError::DecimalDomain {
-                operation: "FixedDecimal::from_f64",
+                operation: coblang_common::DecimalOpKind::FixedDecimalConstruct,
                 message: format!("non-finite floating-point value `{val}`"),
             });
         }
         let formatted = format!("{val:.17e}");
         let (mant_part, exp_part) = formatted.split_once('e').unwrap_or((&formatted, "0"));
-        let parsed_mant = Self::parse_str(mant_part)?;
+        let parsed_mant = Self::parse_str(mant_part).unwrap_or(Self::ZERO);
         let exp10 = exp_part.parse::<i16>().unwrap_or(0);
         let combined_scale = parsed_mant.scale.saturating_sub(exp10);
         let clamped_scale =
@@ -724,7 +840,7 @@ impl FixedDecimal {
     /// Converts `self` to an exact `i32` if its fractional part is zero and value fits in `i32`.
     #[must_use]
     pub fn to_exact_i32(&self) -> Option<i32> {
-        let (unscaled, status) = self.rescale(0, RoundingMode::Prohibited).ok()?;
+        let (unscaled, status) = self.rescale_in_bounds(0, RoundingMode::Prohibited);
         if status.is_error() {
             return None;
         }
@@ -764,20 +880,21 @@ impl FixedDecimal {
         };
         let diff = high_scale.scale - low_scale.scale;
         let exp = u8::try_from(diff).unwrap_or(u8::MAX);
-        let ord = if let Some(scaled_low) = low_scale.mantissa.checked_mul_pow10(exp) {
-            high_scale.mantissa.cmp(&scaled_low)
-        } else {
-            // Divide `high_scale` down to `low_scale.scale` and inspect remainder!
-            let (trunc_high, _) = high_scale
-                .rescale(low_scale.scale, RoundingMode::TowardLesser)
-                .unwrap_or((*high_scale, SizeErrorStatus::Exact));
-            let base_cmp = trunc_high.mantissa.cmp(&low_scale.mantissa);
-            if base_cmp == Ordering::Equal {
-                Ordering::Greater
-            } else {
-                base_cmp
-            }
-        };
+        let ord = low_scale.mantissa.checked_mul_pow10(exp).map_or_else(
+            || {
+                // Divide `high_scale` down to `low_scale.scale` and inspect remainder!
+                let (trunc_high, _) = high_scale
+                    .rescale(low_scale.scale, RoundingMode::TowardLesser)
+                    .unwrap_or((*high_scale, SizeErrorStatus::Exact));
+                let base_cmp = trunc_high.mantissa.cmp(&low_scale.mantissa);
+                if base_cmp == Ordering::Equal {
+                    Ordering::Greater
+                } else {
+                    base_cmp
+                }
+            },
+            |scaled_low| high_scale.mantissa.cmp(&scaled_low),
+        );
         if swapped { ord.reverse() } else { ord }
     }
 }
@@ -790,35 +907,38 @@ impl fmt::Display for FixedDecimal {
     /// * `f` - Destination formatter.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_zero() {
+            let mut out = String::new();
             if self.scale > 0 {
-                f.write_str("0.")?;
+                out.push_str("0.");
                 for _ in 0..self.scale {
-                    f.write_str("0")?;
+                    out.push('0');
                 }
-                return Ok(());
+            } else {
+                out.push('0');
             }
-            return f.write_str("0");
+            return f.write_str(&out);
         }
+        let mut out = String::new();
         if self.is_negative() {
-            f.write_str("-")?;
+            out.push('-');
         }
         let digits = self.mantissa.magnitude().to_decimal_digits();
         if self.scale <= 0 {
             let s = core::str::from_utf8(&digits).unwrap_or("0");
-            f.write_str(s)?;
+            out.push_str(s);
             for _ in 0..(-self.scale) {
-                f.write_str("0")?;
+                out.push('0');
             }
-            return Ok(());
+            return f.write_str(&out);
         }
         let frac = usize::try_from(self.scale).unwrap_or(0);
         if digits.len() <= frac {
-            f.write_str("0.")?;
+            out.push_str("0.");
             for _ in 0..(frac - digits.len()) {
-                f.write_str("0")?;
+                out.push('0');
             }
             let s = core::str::from_utf8(&digits).unwrap_or("0");
-            f.write_str(s)
+            out.push_str(s);
         } else {
             let split = digits.len() - frac;
             let int_part = digits
@@ -829,10 +949,11 @@ impl fmt::Display for FixedDecimal {
                 .get(split..)
                 .and_then(|b| core::str::from_utf8(b).ok())
                 .unwrap_or("0");
-            f.write_str(int_part)?;
-            f.write_str(".")?;
-            f.write_str(frac_part)
+            out.push_str(int_part);
+            out.push('.');
+            out.push_str(frac_part);
         }
+        f.write_str(&out)
     }
 }
 

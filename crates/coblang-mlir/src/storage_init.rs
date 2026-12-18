@@ -67,7 +67,7 @@ pub enum RootInitStrategy {
 impl RootInitStrategy {
     /// Returns the inline byte slice for [`Self::StaticImage`], or `&[]` for `.bss`-backed strategies.
     #[must_use]
-    pub fn static_image_slice(&self) -> &[u8] {
+    pub const fn static_image_slice(&self) -> &[u8] {
         match self {
             Self::StaticImage(bytes) => bytes.as_slice(),
             Self::UniformFillBss { .. } | Self::DeferredBss { .. } => &[],
@@ -202,6 +202,7 @@ pub const fn required_type_alignment(ty: &HirType) -> u32 {
         | HirType::NumericEdited { .. }
         | HirType::Group { .. }
         | HirType::Utf8 { .. }
+        | HirType::Utf8Chars { .. }
         | HirType::Bit { .. } => 1,
         HirType::BinaryInt { byte_width, .. } => match *byte_width {
             1 => 1,
@@ -347,7 +348,7 @@ pub fn build_program_storage_plan_with_owners(
             &mut root_idx_by_id,
         )?;
 
-        let _ = plan.items.get_mut(item.id.as_u32() as usize).map(|slot| {
+        let _ignored = plan.items.get_mut(item.id.as_u32() as usize).map(|slot| {
             *slot = Some(ResolvedItemStorage {
                 root_storage_sym: root_sym,
                 root_id,
@@ -390,14 +391,16 @@ fn resolve_root_backing(
             external_name,
             case_mode,
         } => {
-            let resolved = match case_mode {
-                HirExternalCaseMode::CanonicalUpper => interner.resolve_canonical(external_name)?,
-                HirExternalCaseMode::ExactAlias => interner.resolve_original(external_name)?,
+            let res = match case_mode {
+                HirExternalCaseMode::CanonicalUpper => interner.resolve_canonical(external_name),
+                HirExternalCaseMode::ExactAlias => interner.resolve_original(external_name),
             };
-            Ok((
-                RootBackingKind::ExternalPointer,
-                Some(String::from(resolved)),
-            ))
+            res.map(|resolved| {
+                (
+                    RootBackingKind::ExternalPointer,
+                    Some(String::from(resolved)),
+                )
+            })
         }
         HirStorageSection::FileSection(fc_id) => {
             if let Some(coblang_hir::HirConnectorSharing::External { external_name }) =
@@ -458,7 +461,7 @@ fn upsert_storage_root(
         Ok(r_idx)
     } else {
         let r_idx = plan.roots.len();
-        let _ = root_idx_by_id.insert(root_id, r_idx);
+        let _ignored = root_idx_by_id.insert(root_id, r_idx);
         let is_rec_local = root_sec == HirStorageSection::LocalStorage
             && prog.recursivity == coblang_hir::HirRecursivity::Recursive
             && prog.nested.is_empty();
@@ -474,28 +477,30 @@ fn upsert_storage_root(
                     .get(up.item.as_u32() as usize)
                     .is_some_and(|ui| resolve_primary_root_id(ui, &prog.data_items) == root_id)
             });
-        let (backing, external_name) = if is_rec_local {
-            (RootBackingKind::IndirectBasePointer, None)
+        let backing_res = if is_rec_local {
+            Ok((RootBackingKind::IndirectBasePointer, None))
         } else if is_prog_returning_linkage {
-            (RootBackingKind::DirectBuffer, None)
+            Ok((RootBackingKind::DirectBuffer, None))
         } else {
-            resolve_root_backing(root_sec, &prog.files, interner)?
+            resolve_root_backing(root_sec, &prog.files, interner)
         };
-        let mut pointer_zero_offsets = Vec::new();
-        if matches!(item.ty, HirType::Pointer | HirType::ProgramPointer) {
-            collect_pointer_leaf_offsets(item_off, &item.dimensions, &mut pointer_zero_offsets);
-        }
-        plan.roots.push(RootStorageRecord {
-            sym_name: String::from(root_sym),
-            root_id,
-            backing,
-            external_name,
-            alignment: align,
-            byte_size: req_root_len.max(1),
-            pointer_zero_offsets,
-            init: RootInitStrategy::StaticImage(Vec::new()),
-        });
-        Ok(r_idx)
+        backing_res.map(|(backing, external_name)| {
+            let mut pointer_zero_offsets = Vec::new();
+            if matches!(item.ty, HirType::Pointer | HirType::ProgramPointer) {
+                collect_pointer_leaf_offsets(item_off, &item.dimensions, &mut pointer_zero_offsets);
+            }
+            plan.roots.push(RootStorageRecord {
+                sym_name: String::from(root_sym),
+                root_id,
+                backing,
+                external_name,
+                alignment: align,
+                byte_size: req_root_len.max(1),
+                pointer_zero_offsets,
+                init: RootInitStrategy::StaticImage(Vec::new()),
+            });
+            r_idx
+        })
     }
 }
 
@@ -677,7 +682,7 @@ fn populate_initial_root_images(
         if matches!(
             item.level,
             LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
-        ) || is_item_under_redefines(item, None, &prog.data_items)
+        ) || is_item_blocked_by_redefines_for_init(item, prog)
         {
             continue;
         }
@@ -727,6 +732,30 @@ fn populate_initial_root_images(
     Ok(())
 }
 
+/// Checks whether `item` is excluded from static `VALUE` initialization due to `REDEFINES`
+/// (allowing `COMMUNICATION SECTION` `01` record overlays of a `CD` root unless nested under an inner `REDEFINES`).
+///
+/// # Arguments
+///
+/// * `item` - Candidate [`HirDataItem`].
+/// * `prog` - Enclosing [`HirProgram`].
+#[must_use]
+fn is_item_blocked_by_redefines_for_init(item: &HirDataItem, prog: &HirProgram) -> bool {
+    let mut top = item;
+    while let Some(pid) = top.parent {
+        let Some(p) = prog.data_items.get(pid.as_u32() as usize) else {
+            break;
+        };
+        top = p;
+    }
+    if let Some(red_base) = top.redefines
+        && prog.comm_cds.iter().any(|c| c.cd_item == red_base)
+    {
+        return is_item_under_redefines(item, Some(top.id), &prog.data_items);
+    }
+    is_item_under_redefines(item, None, &prog.data_items)
+}
+
 /// Converts any [`RootBackingKind::DirectBuffer`] [`RootInitStrategy::StaticImage`] exceeding
 /// [`MIN_UNIFORM_FILL_BSS_BYTES`] whose bytes are 100% identical into [`RootInitStrategy::UniformFillBss`].
 ///
@@ -756,6 +785,7 @@ fn promote_uniform_static_images_to_bss(plan: &mut ProgramStoragePlan) {
 }
 
 /// Checks in $O(\text{items})$ time whether a `> 64 KiB` direct root (`root_id`) initializes every byte
+///
 /// in `0..root_byte_size` to a single uniform byte (e.g., `01 WS-TBL. 05 R OCCURS 50000 PIC X(80) VALUE SPACES.`),
 /// avoiding materializing tens of thousands of `RuntimeInitEntry` descriptors in `.rodata`.
 ///
@@ -827,7 +857,11 @@ fn try_classify_large_uniform_root_fill(
                     HirType::Pointer | HirType::ProgramPointer | HirType::Index
                 )
             {
-                encode_default_category_bytes(&mut sample, &spec.desc);
+                encode_default_category_bytes_for_endian(
+                    &mut sample,
+                    &spec.desc,
+                    prog.formatting.target_endianness,
+                );
             }
             if let Some(val) = &item.initial_value {
                 encode_const_for_program(val, &mut sample, &spec.desc, prog, interner)?;
@@ -884,16 +918,15 @@ fn apply_default_category_root_images(plan: &mut ProgramStoragePlan, prog: &HirP
             .flatten();
         if let Some(fb) = default_byte_opt {
             if matches!(item.ty, HirType::Index) {
-                let raw_idx = i64::from(i32::from_ne_bytes([fb; 4])).to_ne_bytes();
-                let _ = apply_across_dims(
+                let fill_val = i64::from(i32::from_be_bytes([fb; 4]));
+                let target_end = prog.formatting.target_endianness;
+                let _ignored = apply_across_dims(
                     init_bytes,
                     loc.base_byte_offset as usize,
                     loc.elem_byte_len as usize,
                     &item.dimensions,
                     |slice| {
-                        for (d, s) in slice.iter_mut().zip(raw_idx) {
-                            *d = s;
-                        }
+                        encode_target_index_bytes(fill_val, slice, target_end);
                         Ok(())
                     },
                 );
@@ -903,13 +936,14 @@ fn apply_default_category_root_images(plan: &mut ProgramStoragePlan, prog: &HirP
                 continue;
             }
         }
-        let _ = apply_across_dims(
+        let target_end = prog.formatting.target_endianness;
+        let _ignored = apply_across_dims(
             init_bytes,
             loc.base_byte_offset as usize,
             loc.elem_byte_len as usize,
             &item.dimensions,
             |slice| {
-                encode_default_category_bytes(slice, &loc.field_spec.desc);
+                encode_default_category_bytes_for_endian(slice, &loc.field_spec.desc, target_end);
                 Ok(())
             },
         );
@@ -936,19 +970,25 @@ fn build_root_startup_init_plan(
 ) -> Result<Vec<u8>> {
     let mut entries = Vec::new();
     let idx = root_id.as_u32() as usize;
-    for base_item in prog.data_items.get(idx..=idx).unwrap_or(&[]) {
-        collect_item_or_group_init_entries(base_item, &[], prog, interner, &mut entries)?;
-    }
     let default_mode = match (backing, prog.formatting.default_byte) {
         (RootBackingKind::DirectBuffer, Some(fb)) => DefaultInitMode::DefaultByteUnvalued(fb),
         _ => DefaultInitMode::IncludePointersAndBit,
     };
-    Ok(encode_init_plan(&DecodedInitPlan {
-        filler_policy: FillerPolicy::IncludeFiller,
-        to_value_mask: InitCategoryMask::ALL,
-        default_mode,
-        entries,
-    }))
+    prog.data_items
+        .get(idx..=idx)
+        .unwrap_or(&[])
+        .iter()
+        .try_for_each(|base_item| {
+            collect_item_or_group_init_entries(base_item, &[], prog, interner, &mut entries)
+        })
+        .map(|()| {
+            encode_init_plan(&DecodedInitPlan {
+                filler_policy: FillerPolicy::IncludeFiller,
+                to_value_mask: InitCategoryMask::ALL,
+                default_mode,
+                entries,
+            })
+        })
 }
 
 /// Appends the byte offsets of every 8-byte pointer element across `dims` into `out`.
@@ -1022,25 +1062,90 @@ where
     if let Some((first, rest)) = dims.split_first() {
         let count = first.max.clamp(1, 65_536) as usize;
         let stride = first.element_byte_stride as usize;
-        for idx in 0..count {
+        (0..count).try_for_each(|idx| {
             let sub_off = base_off.saturating_add(idx.saturating_mul(stride));
-            apply_across_dims_ref(buf, sub_off, elem_len, rest, writer)?;
-        }
-        Ok(())
+            apply_across_dims_ref(buf, sub_off, elem_len, rest, writer)
+        })
     } else {
         let end = base_off.saturating_add(elem_len);
-        let _ = buf.get_mut(base_off..end).map(&mut *writer).transpose()?;
-        Ok(())
+        buf.get_mut(base_off..end).map_or(Ok(()), writer)
     }
 }
 
-/// Writes default Working-Storage bytes (`SPACE` for alpha/edited, `0` for numeric, `0x00` for pointer/index) into `slice`.
+/// Encodes a signed 64-bit `INDEX` scalar into `slice` (`4`-byte `ILP32` or `8`-byte `LP64`) in `target_endianness`.
+///
+/// # Arguments
+///
+/// * `val` - Logical 1-based index value (`1` by default).
+/// * `slice` - Destination `4`-byte or `8`-byte element storage slice.
+/// * `target_endianness` - Target CPU native byte order.
+fn encode_target_index_bytes(
+    val: i64,
+    slice: &mut [u8],
+    target_endianness: coblang_common::TargetEndianness,
+) {
+    if slice.len() == 4 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Intentional 32-bit `ILP32` `INDEX` word width."
+        )]
+        let v32 = val as i32;
+        let bytes4 = if target_endianness.is_big_endian() {
+            v32.to_be_bytes()
+        } else {
+            v32.to_le_bytes()
+        };
+        slice.copy_from_slice(&bytes4);
+    } else {
+        let bytes8 = if target_endianness.is_big_endian() {
+            val.to_be_bytes()
+        } else {
+            val.to_le_bytes()
+        };
+        for (d, s) in slice.iter_mut().zip(bytes8) {
+            *d = s;
+        }
+    }
+}
+
+/// Reverses `slice` in place when `ty` uses target-native scalar endianness and `target_endianness` differs from the compiler host.
+///
+/// # Arguments
+///
+/// * `slice` - Encoded scalar bytes written in compiler-host endianness.
+/// * `ty` - Target [`HirType`].
+/// * `target_endianness` - Target CPU native byte order.
+pub(crate) fn adjust_host_encoded_native_scalar(
+    slice: &mut [u8],
+    ty: &HirType,
+    target_endianness: coblang_common::TargetEndianness,
+) {
+    if target_endianness != coblang_common::TargetEndianness::default()
+        && matches!(
+            ty,
+            HirType::BinaryInt {
+                endian: coblang_hir::BinaryEndianness::Native,
+                ..
+            } | HirType::FloatBinary { .. }
+                | HirType::FloatDecimal { .. }
+        )
+    {
+        slice.reverse();
+    }
+}
+
+/// Writes default Working-Storage bytes (`SPACE` for alpha/edited, `0` for numeric, `1` for index, `0x00` for pointer) into `slice`.
 ///
 /// # Arguments
 ///
 /// * `slice` - Target element storage slice.
 /// * `desc` - Field descriptor.
-fn encode_default_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc) {
+/// * `target_endianness` - Target CPU native byte order.
+fn encode_default_category_bytes_for_endian(
+    slice: &mut [u8],
+    desc: &MoveFieldDesc,
+    target_endianness: coblang_common::TargetEndianness,
+) {
     if crate::lower_m17::encode_default_m17_category_bytes(slice, desc) {
         return;
     }
@@ -1052,12 +1157,11 @@ fn encode_default_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc) {
             slice.fill(desc.overpunch.space_byte());
         }
         DataCategory::Numeric | DataCategory::NumericEdited => {
-            let _ = execute_move(MoveSource::Decimal(FixedDecimal::ZERO), slice, desc);
+            let _ignored = execute_move(MoveSource::Decimal(FixedDecimal::ZERO), slice, desc);
+            adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
         }
         DataCategory::Index => {
-            for (d, s) in slice.iter_mut().zip(1_i64.to_ne_bytes()) {
-                *d = s;
-            }
+            encode_target_index_bytes(1, slice, target_endianness);
         }
         _ => {
             slice.fill(0);
@@ -1065,7 +1169,7 @@ fn encode_default_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc) {
     }
 }
 
-/// Encodes an [`HirConstValue`] into `slice` according to `desc` (preserving `VALUE -0` on signed `ZonedDecimal`!).
+/// Encodes an [`HirConstValue`] into `slice` according to `desc` in the compiler host's byte order.
 ///
 /// # Arguments
 ///
@@ -1083,6 +1187,35 @@ pub fn encode_const_into_slice(
     desc: &MoveFieldDesc,
     interner: &SymbolInterner,
 ) -> Result<()> {
+    encode_const_into_slice_for_endian(
+        val,
+        slice,
+        desc,
+        coblang_common::TargetEndianness::default(),
+        interner,
+    )
+}
+
+/// Encodes an [`HirConstValue`] into `slice` according to `desc` and `target_endianness` (preserving `VALUE -0` on signed `ZonedDecimal`!).
+///
+/// # Arguments
+///
+/// * `val` - Constant `VALUE` payload.
+/// * `slice` - Mutable target element bytes.
+/// * `desc` - Field descriptor.
+/// * `target_endianness` - Target CPU native byte order.
+/// * `interner` - Symbol interner for literal text decoding.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if decimal literal parsing or target encoding fails.
+fn encode_const_into_slice_for_endian(
+    val: &HirConstValue,
+    slice: &mut [u8],
+    desc: &MoveFieldDesc,
+    target_endianness: coblang_common::TargetEndianness,
+    interner: &SymbolInterner,
+) -> Result<()> {
     match val {
         HirConstValue::Bytes(bytes) => {
             if matches!(
@@ -1092,7 +1225,9 @@ pub fn encode_const_into_slice(
                 copy_raw_space_padded(bytes, slice, desc.overpunch.space_byte());
                 return Ok(());
             }
-            execute_move(MoveSource::AlphanumericLiteral(bytes), slice, desc)
+            execute_move(MoveSource::AlphanumericLiteral(bytes), slice, desc).map(|()| {
+                adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
+            })
         }
         HirConstValue::NationalBytes(be_bytes) => {
             let le_bytes = coblang_rt_core::field_ops::swap_utf16be_to_le(be_bytes);
@@ -1102,7 +1237,9 @@ pub fn encode_const_into_slice(
             execute_move(MoveSource::Utf8Literal(u8_bytes), slice, desc)
         }
         HirConstValue::Figurative(fig) => {
-            execute_move(MoveSource::Figurative(fig.clone()), slice, desc)
+            execute_move(MoveSource::Figurative(fig.clone()), slice, desc).map(|()| {
+                adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
+            })
         }
         HirConstValue::Decimal { text, scale, sign } => {
             let raw_txt = interner.resolve_original(*text).unwrap_or("0").trim();
@@ -1120,17 +1257,21 @@ pub fn encode_const_into_slice(
             ) {
                 return coblang_pic::move_engine::encode_ascii_into_float_field(
                     &ascii, slice, &desc.ty,
-                );
+                )
+                .map(|()| {
+                    adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
+                });
             }
             if desc.ty == HirType::Index {
                 let iv = ascii.parse::<i64>().unwrap_or(1);
-                for (d, s) in slice.iter_mut().zip(iv.to_ne_bytes()) {
-                    *d = s;
-                }
+                encode_target_index_bytes(iv, slice, target_endianness);
                 return Ok(());
             }
-            let parsed_dec = FixedDecimal::parse_str(&ascii)?;
-            execute_move(MoveSource::Decimal(parsed_dec), slice, desc)
+            FixedDecimal::parse_str(&ascii).and_then(|parsed_dec| {
+                execute_move(MoveSource::Decimal(parsed_dec), slice, desc).map(|()| {
+                    adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
+                })
+            })
         }
         HirConstValue::Float(sym) => {
             let f_txt = interner.resolve_original(*sym).unwrap_or("0").trim();
@@ -1140,10 +1281,16 @@ pub fn encode_const_into_slice(
             ) {
                 return coblang_pic::move_engine::encode_ascii_into_float_field(
                     f_txt, slice, &desc.ty,
-                );
+                )
+                .map(|()| {
+                    adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
+                });
             }
-            let parsed_dec = parse_scientific_or_decimal(f_txt)?;
-            execute_move(MoveSource::Decimal(parsed_dec), slice, desc)
+            parse_scientific_or_decimal(f_txt).and_then(|parsed_dec| {
+                execute_move(MoveSource::Decimal(parsed_dec), slice, desc).map(|()| {
+                    adjust_host_encoded_native_scalar(slice, &desc.ty, target_endianness);
+                })
+            })
         }
     }
 }
@@ -1244,6 +1391,7 @@ pub fn build_serialized_init_plan(
 }
 
 /// Pre-encoded `INITIALIZE ... TO VALUE` plan associated with one outer table element offset.
+#[derive(Debug)]
 pub struct SubscriptedInitPlan {
     /// Byte offset of the outer subscripted element relative to the unsubscripted table base.
     pub rel_offset: u32,
@@ -1291,17 +1439,19 @@ pub fn enumerate_subscripted_init_plans(
     let mut coords_list = Vec::new();
     let mut scratch = Vec::with_capacity(outer_dims.len());
     collect_dim_coords(outer_dims, 0, &mut scratch, &mut coords_list);
-    let mut out = Vec::with_capacity(coords_list.len());
-    for (rel_off, coords) in coords_list {
-        let plan_bytes = build_serialized_init_plan_for_outer(
-            target, &coords, filler, value_mode, prog, interner,
-        )?;
-        out.push(SubscriptedInitPlan {
-            rel_offset: rel_off,
-            plan_bytes,
-        });
-    }
-    Ok((!out.is_empty()).then_some(out))
+    coords_list
+        .into_iter()
+        .map(|(rel_off, coords)| {
+            build_serialized_init_plan_for_outer(
+                target, &coords, filler, value_mode, prog, interner,
+            )
+            .map(|plan_bytes| SubscriptedInitPlan {
+                rel_offset: rel_off,
+                plan_bytes,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|out| (!out.is_empty()).then_some(out))
 }
 
 /// Returns `true` if `item_id` or any descendant of `item_id` has an entry in `prog.table_init_values`.
@@ -1332,32 +1482,18 @@ fn subtree_has_table_values(item_id: DataItemId, prog: &HirProgram) -> bool {
     false
 }
 
-/// Builds a serialized [`DecodedInitPlan`] for `target` at outer subscript coordinates `outer_coords`.
+/// Resolves `(FillerPolicy, InitCategoryMask, DefaultInitMode)` for an `INITIALIZE` plan.
 ///
 /// # Arguments
 ///
-/// * `target` - Resolved target [`HirPlace`].
-/// * `outer_coords` - Zero-based outer subscript coordinates (`len == target.subscripts.len()`).
 /// * `filler` - `WITH FILLER` inclusion policy.
 /// * `value_mode` - `TO VALUE` restoration policy.
-/// * `prog` - Enclosing [`HirProgram`].
-/// * `interner` - Symbol interner for literal text decoding.
-///
-/// # Errors
-///
-/// Propagates [`coblang_common::CoblangError`] if initial `VALUE` literal encoding fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Builds serialized INITIALIZE plans across refmod, dynamic ODO, and subordinate trees."
-)]
-fn build_serialized_init_plan_for_outer(
-    target: &HirPlace,
-    outer_coords: &[usize],
+/// * `default_byte` - Optional program-wide default unvalued storage byte.
+fn resolve_init_plan_policies(
     filler: HirInitFiller,
     value_mode: HirInitValueMode,
-    prog: &HirProgram,
-    interner: &SymbolInterner,
-) -> Result<Vec<u8>> {
+    default_byte: Option<u8>,
+) -> (FillerPolicy, InitCategoryMask, DefaultInitMode) {
     let filler_policy = match filler {
         HirInitFiller::ExcludeFiller => FillerPolicy::SkipFiller,
         HirInitFiller::IncludeFiller => FillerPolicy::IncludeFiller,
@@ -1374,78 +1510,41 @@ fn build_serialized_init_plan_for_outer(
             DefaultInitMode::ValueOnlySkipUnvalued
         }
         HirInitValueMode::DefaultCategory | HirInitValueMode::RestoreValueThenDefault => {
-            prog.formatting.default_byte.map_or(
+            default_byte.map_or(
                 DefaultInitMode::StandardCobol,
                 DefaultInitMode::DefaultByteForNonData,
             )
         }
     };
+    (filler_policy, to_value_mask, eff_default_mode)
+}
 
+/// Builds a single-entry serialized `DecodedInitPlan` for a reference-modified `INITIALIZE` target.
+///
+/// # Arguments
+///
+/// * `target` - Reference-modified target `HirPlace`.
+/// * `value_mode` - `TO VALUE` restoration policy.
+/// * `to_value_mask` - Category mask eligible for `VALUE` restoration.
+/// * `eff_default_mode` - Effective `DefaultInitMode` when `VALUE` bytes exist.
+/// * `prog` - Enclosing `HirProgram`.
+/// * `interner` - Symbol interner for literal text decoding.
+///
+/// # Errors
+///
+/// Propagates `CoblangError` if initial `VALUE` literal encoding fails.
+fn build_refmod_serialized_init_plan(
+    target: &HirPlace,
+    value_mode: HirInitValueMode,
+    to_value_mask: InitCategoryMask,
+    eff_default_mode: DefaultInitMode,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<Vec<u8>> {
     let base_item_opt = prog.data_items.get(target.item.as_u32() as usize);
-    if target.refmod.is_some() {
-        let mut spec = make_runtime_field_spec(target.effective_ty.clone(), prog.formatting);
-        let mut cap_len = target.effective_ty.static_byte_size().max(1);
-        let mut vb = None;
-        if value_mode != HirInitValueMode::DefaultCategory
-            && let Some(b_item) = base_item_opt
-            && let Some(gv) = &b_item.initial_value
-        {
-            let has_unb = prog
-                .data_items
-                .get((b_item.id.as_u32() as usize)..)
-                .unwrap_or(&[])
-                .iter()
-                .take_while(|cand| {
-                    cand.id == b_item.id || is_descendant_of(cand, b_item.id, &prog.data_items)
-                })
-                .any(|cand| cand.dimensions.iter().any(|d| d.max == u32::MAX));
-            cap_len = if has_unb {
-                65_536
-            } else {
-                b_item.total_byte_size.clamp(1, 65_536)
-            };
-            let mut g_buf = vec![spec.desc.overpunch.space_byte(); cap_len as usize];
-            spec.desc.ty = HirType::Group {
-                static_byte_len: cap_len,
-                odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
-            };
-            encode_const_for_program(gv, &mut g_buf, &spec.desc, prog, interner)?;
-            vb = Some(g_buf);
-        }
-        let has_vb = vb.is_some();
-        let entry = RuntimeInitEntry {
-            offset: 0,
-            dims: Vec::new(),
-            byte_len: cap_len,
-            desc: spec.desc,
-            filler: FillerMembership::NamedField,
-            redefines: RedefinesMembership::PrimaryStorage,
-            value_bytes: vb,
-        };
-        return Ok(encode_init_plan(&DecodedInitPlan {
-            filler_policy: FillerPolicy::IncludeFiller,
-            to_value_mask,
-            default_mode: if has_vb {
-                eff_default_mode
-            } else {
-                prog.formatting.default_byte.map_or(
-                    DefaultInitMode::StandardCobol,
-                    DefaultInitMode::DefaultByteForNonData,
-                )
-            },
-            entries: vec![entry],
-        }));
-    }
-
-    if value_mode != HirInitValueMode::DefaultCategory
+    let mut spec = make_runtime_field_spec(target.effective_ty.clone(), prog.formatting);
+    let vb_res: Result<(u32, Option<Vec<u8>>)> = if value_mode != HirInitValueMode::DefaultCategory
         && let Some(b_item) = base_item_opt
-        && matches!(
-            b_item.ty,
-            HirType::Group {
-                odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
-                ..
-            }
-        )
         && let Some(gv) = &b_item.initial_value
     {
         let has_unb = prog
@@ -1457,25 +1556,100 @@ fn build_serialized_init_plan_for_outer(
                 cand.id == b_item.id || is_descendant_of(cand, b_item.id, &prog.data_items)
             })
             .any(|cand| cand.dimensions.iter().any(|d| d.max == u32::MAX));
-        let cap_len = if has_unb {
+        let c_len = if has_unb {
             65_536
         } else {
             b_item.total_byte_size.clamp(1, 65_536)
         };
-        let mut spec = make_runtime_field_spec(
-            HirType::Group {
-                static_byte_len: cap_len,
-                odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+        let mut g_buf = vec![spec.desc.overpunch.space_byte(); c_len as usize];
+        spec.desc.ty = HirType::Group {
+            static_byte_len: c_len,
+            odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+        };
+        encode_const_for_program(gv, &mut g_buf, &spec.desc, prog, interner)
+            .map(|()| (c_len, Some(g_buf)))
+    } else {
+        Ok((target.effective_ty.static_byte_size().max(1), None))
+    };
+    vb_res.map(|(cap_len, vb)| {
+        let has_vb = vb.is_some();
+        let entry = RuntimeInitEntry {
+            offset: 0,
+            dims: Vec::new(),
+            byte_len: cap_len,
+            desc: spec.desc,
+            filler: FillerMembership::NamedField,
+            redefines: RedefinesMembership::PrimaryStorage,
+            value_bytes: vb,
+        };
+        encode_init_plan(&DecodedInitPlan {
+            filler_policy: FillerPolicy::IncludeFiller,
+            to_value_mask,
+            default_mode: if has_vb {
+                eff_default_mode
+            } else {
+                prog.formatting.default_byte.map_or(
+                    DefaultInitMode::StandardCobol,
+                    DefaultInitMode::DefaultByteForNonData,
+                )
             },
-            prog.formatting,
-        );
-        let mut g_buf = vec![spec.desc.overpunch.space_byte(); cap_len as usize];
-        encode_const_for_program(gv, &mut g_buf, &spec.desc, prog, interner)?;
+            entries: vec![entry],
+        })
+    })
+}
+
+/// Builds a single-entry serialized `DecodedInitPlan` for a dynamic-ODO `Group` item bearing a group `VALUE`.
+///
+/// # Arguments
+///
+/// * `b_item` - Target dynamic-ODO `HirDataItem`.
+/// * `gv` - Group-level initial `HirConstValue`.
+/// * `filler_policy` - Resolved `FillerPolicy`.
+/// * `to_value_mask` - Category mask eligible for `VALUE` restoration.
+/// * `eff_default_mode` - Effective `DefaultInitMode`.
+/// * `prog` - Enclosing `HirProgram`.
+/// * `interner` - Symbol interner for literal text decoding.
+///
+/// # Errors
+///
+/// Propagates `CoblangError` if encoding `gv` fails.
+fn build_dynamic_odo_group_init_plan(
+    b_item: &HirDataItem,
+    gv: &HirConstValue,
+    filler_policy: FillerPolicy,
+    to_value_mask: InitCategoryMask,
+    eff_default_mode: DefaultInitMode,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<Vec<u8>> {
+    let has_unb = prog
+        .data_items
+        .get((b_item.id.as_u32() as usize)..)
+        .unwrap_or(&[])
+        .iter()
+        .take_while(|cand| {
+            cand.id == b_item.id || is_descendant_of(cand, b_item.id, &prog.data_items)
+        })
+        .any(|cand| cand.dimensions.iter().any(|d| d.max == u32::MAX));
+    let cap_len = if has_unb {
+        65_536
+    } else {
+        b_item.total_byte_size.clamp(1, 65_536)
+    };
+    let mut spec = make_runtime_field_spec(
+        HirType::Group {
+            static_byte_len: cap_len,
+            odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+        },
+        prog.formatting,
+    );
+    let mut g_buf = vec![spec.desc.overpunch.space_byte(); cap_len as usize];
+    encode_const_for_program(gv, &mut g_buf, &spec.desc, prog, interner).map(|()| {
         spec.desc.ty = HirType::Group {
             static_byte_len: cap_len,
             odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
         };
-        return Ok(encode_init_plan(&DecodedInitPlan {
+        encode_init_plan(&DecodedInitPlan {
             filler_policy,
             to_value_mask,
             default_mode: eff_default_mode,
@@ -1488,21 +1662,92 @@ fn build_serialized_init_plan_for_outer(
                 redefines: RedefinesMembership::PrimaryStorage,
                 value_bytes: Some(g_buf),
             }],
-        }));
+        })
+    })
+}
+
+/// Builds a serialized [`DecodedInitPlan`] for `target` at outer subscript coordinates `outer_coords`.
+///
+/// # Arguments
+///
+/// * `target` - Resolved target [`HirPlace`].
+/// * `outer_coords` - Zero-based outer subscript coordinates (`len == target.subscripts.len()`).
+/// * `filler` - `WITH FILLER` inclusion policy.
+/// * `value_mode` - `TO VALUE` restoration policy.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `interner` - Symbol interner for literal text decoding.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if initial `VALUE` literal encoding fails.
+fn build_serialized_init_plan_for_outer(
+    target: &HirPlace,
+    outer_coords: &[usize],
+    filler: HirInitFiller,
+    value_mode: HirInitValueMode,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<Vec<u8>> {
+    let (filler_policy, to_value_mask, eff_default_mode) =
+        resolve_init_plan_policies(filler, value_mode, prog.formatting.default_byte);
+
+    if target.refmod.is_some() {
+        return build_refmod_serialized_init_plan(
+            target,
+            value_mode,
+            to_value_mask,
+            eff_default_mode,
+            prog,
+            interner,
+        );
+    }
+
+    let base_item_opt = prog.data_items.get(target.item.as_u32() as usize);
+    if value_mode != HirInitValueMode::DefaultCategory
+        && let Some(b_item) = base_item_opt
+        && matches!(
+            b_item.ty,
+            HirType::Group {
+                odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+                ..
+            }
+        )
+        && let Some(gv) = &b_item.initial_value
+    {
+        return build_dynamic_odo_group_init_plan(
+            b_item,
+            gv,
+            filler_policy,
+            to_value_mask,
+            eff_default_mode,
+            prog,
+            interner,
+        );
     }
 
     let mut entries = Vec::new();
     let idx = target.item.as_u32() as usize;
-    for base_item in prog.data_items.get(idx..=idx).unwrap_or(&[]) {
-        collect_item_or_group_init_entries(base_item, outer_coords, prog, interner, &mut entries)?;
-    }
-
-    Ok(encode_init_plan(&DecodedInitPlan {
-        filler_policy,
-        to_value_mask,
-        default_mode: eff_default_mode,
-        entries,
-    }))
+    prog.data_items
+        .get(idx..=idx)
+        .unwrap_or(&[])
+        .iter()
+        .try_for_each(|base_item| {
+            collect_item_or_group_init_entries(
+                base_item,
+                outer_coords,
+                prog,
+                interner,
+                &mut entries,
+            )
+        })
+        .map(|()| {
+            encode_init_plan(&DecodedInitPlan {
+                filler_policy,
+                to_value_mask,
+                default_mode: eff_default_mode,
+                entries,
+            })
+        })
 }
 
 /// Enumerates `(byte_offset, zero_based_coords)` across `dims` in row-major order.
@@ -1527,7 +1772,7 @@ fn collect_dim_coords(
                 .unwrap_or(0)
                 .saturating_mul(first.element_byte_stride);
             collect_dim_coords(rest, acc_off.saturating_add(step), cur_coords, out);
-            let _ = cur_coords.pop();
+            let _ignored = cur_coords.pop();
         }
     } else {
         out.push((acc_off, cur_coords.clone()));
@@ -1635,50 +1880,46 @@ fn collect_group_init_entries(
         }
         for dim in cand.dimensions.get(base_dim_depth..).unwrap_or(&[]) {
             if let Some(odo_id) = dim.depending_on {
-                let _ = odo_objects.insert(odo_id);
+                let _ignored = odo_objects.insert(odo_id);
             }
         }
     }
-    for cand in tail {
-        if matches!(
-            cand.level,
-            LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
-        ) {
-            continue;
-        }
-        if !is_descendant_of(cand, group_item.id, &prog.data_items) {
-            break;
-        }
-        if matches!(cand.ty, HirType::Group { .. }) {
-            continue;
-        }
-        let rel_off = cand
-            .byte_offset
-            .as_u32()
-            .saturating_sub(group_item.byte_offset.as_u32());
-        let filler = if cand.name.is_none() {
-            FillerMembership::FillerField
-        } else {
-            FillerMembership::NamedField
-        };
-        let redefines = if odo_objects.contains(&cand.id)
-            || is_item_under_redefines(cand, Some(group_item.id), &prog.data_items)
-        {
-            RedefinesMembership::RedefinesAlias
-        } else {
-            RedefinesMembership::PrimaryStorage
-        };
-        append_elementary_init_entries(
-            cand,
-            rel_off,
-            outer_coords,
-            (filler, redefines),
-            prog,
-            interner,
-            entries,
-        )?;
-    }
-    Ok(())
+    tail.iter()
+        .filter(|cand| {
+            !matches!(
+                cand.level,
+                LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
+            )
+        })
+        .take_while(|cand| is_descendant_of(cand, group_item.id, &prog.data_items))
+        .filter(|cand| !matches!(cand.ty, HirType::Group { .. }))
+        .try_for_each(|cand| {
+            let rel_off = cand
+                .byte_offset
+                .as_u32()
+                .saturating_sub(group_item.byte_offset.as_u32());
+            let filler = if cand.name.is_none() {
+                FillerMembership::FillerField
+            } else {
+                FillerMembership::NamedField
+            };
+            let redefines = if odo_objects.contains(&cand.id)
+                || is_item_under_redefines(cand, Some(group_item.id), &prog.data_items)
+            {
+                RedefinesMembership::RedefinesAlias
+            } else {
+                RedefinesMembership::PrimaryStorage
+            };
+            append_elementary_init_entries(
+                cand,
+                rel_off,
+                outer_coords,
+                (filler, redefines),
+                prog,
+                interner,
+                entries,
+            )
+        })
 }
 
 /// Appends one or more [`RuntimeInitEntry`] records for an elementary item (expanding per-occurrence `VALUES` lists when present).
@@ -1713,42 +1954,42 @@ fn append_elementary_init_entries(
         let mut coords_list = Vec::new();
         let mut scratch = Vec::with_capacity(inner_dims.len());
         collect_dim_coords(inner_dims, 0, &mut scratch, &mut coords_list);
-        for (inner_off, inner_coords) in coords_list {
-            let flat_idx = row_major_flat_index(&cand.dimensions, outer_coords, &inner_coords);
-            let vb = if let Some(v) = multi.get(flat_idx) {
-                let mut buf = vec![0_u8; elem_len as usize];
-                encode_const_for_program(v, &mut buf, &desc, prog, interner)?;
-                Some(buf)
-            } else {
-                None
-            };
-            entries.push(RuntimeInitEntry {
-                offset: rel_off.saturating_add(inner_off),
-                dims: Vec::new(),
-                byte_len: elem_len,
-                desc: desc.clone(),
-                filler,
-                redefines,
-                value_bytes: vb,
+        return coords_list
+            .into_iter()
+            .try_for_each(|(inner_off, inner_coords)| {
+                let flat_idx = row_major_flat_index(&cand.dimensions, outer_coords, &inner_coords);
+                let vb_res = multi.get(flat_idx).map_or(Ok(None), |v| {
+                    let mut buf = vec![0_u8; elem_len as usize];
+                    encode_const_for_program(v, &mut buf, &desc, prog, interner).map(|()| Some(buf))
+                });
+                vb_res.map(|vb| {
+                    entries.push(RuntimeInitEntry {
+                        offset: rel_off.saturating_add(inner_off),
+                        dims: Vec::new(),
+                        byte_len: elem_len,
+                        desc: desc.clone(),
+                        filler,
+                        redefines,
+                        value_bytes: vb,
+                    });
+                })
             });
-        }
-        return Ok(());
     }
-    let vb = encode_effective_init_value(cand, prog, elem_len as usize, &desc, interner)?;
-    let dims = inner_dims
-        .iter()
-        .map(|d| (d.max.max(1), d.element_byte_stride))
-        .collect();
-    entries.push(RuntimeInitEntry {
-        offset: rel_off,
-        dims,
-        byte_len: elem_len,
-        desc,
-        filler,
-        redefines,
-        value_bytes: vb,
-    });
-    Ok(())
+    encode_effective_init_value(cand, prog, elem_len as usize, &desc, interner).map(|vb| {
+        let dims = inner_dims
+            .iter()
+            .map(|d| (d.max.max(1), d.element_byte_stride))
+            .collect();
+        entries.push(RuntimeInitEntry {
+            offset: rel_off,
+            dims,
+            byte_len: elem_len,
+            desc,
+            filler,
+            redefines,
+            value_bytes: vb,
+        });
+    })
 }
 
 /// Returns `true` if `cand` has `ancestor_id` in its `parent` chain.
@@ -1799,8 +2040,7 @@ fn encode_effective_init_value(
     let all_items = &prog.data_items;
     if let Some(v) = &item.initial_value {
         let mut buf = vec![0_u8; elem_len];
-        encode_const_for_program(v, &mut buf, desc, prog, interner)?;
-        return Ok(Some(buf));
+        return encode_const_for_program(v, &mut buf, desc, prog, interner).map(|()| Some(buf));
     }
     let mut cur_p = item.parent;
     for _ in 0..all_items.len() {
@@ -1814,14 +2054,15 @@ fn encode_effective_init_value(
                 ..desc.clone()
             };
             let mut p_buf = vec![desc.overpunch.space_byte(); p_len];
-            encode_const_for_program(gv, &mut p_buf, &p_desc, prog, interner)?;
             let rel = (item
                 .byte_offset
                 .as_u32()
                 .saturating_sub(p_item.byte_offset.as_u32())) as usize;
-            return Ok(p_buf
-                .get(rel..rel.saturating_add(elem_len))
-                .map(<[u8]>::to_vec));
+            return encode_const_for_program(gv, &mut p_buf, &p_desc, prog, interner).map(|()| {
+                p_buf
+                    .get(rel..rel.saturating_add(elem_len))
+                    .map(<[u8]>::to_vec)
+            });
         }
         cur_p = p_item.parent;
     }
@@ -1855,11 +2096,8 @@ pub fn program_collation_extremes(prog: &HirProgram) -> Option<(u8, u8)> {
         .and_then(|idx| prog.alphabets.get(idx))?;
     let mut tbl = [0_u8; 256];
     for (i, slot) in tbl.iter_mut().enumerate() {
-        *slot = alpha
-            .ranks
-            .get(i)
-            .copied()
-            .unwrap_or(u8::try_from(i).unwrap_or(0));
+        let fallback_rank = u8::try_from(i).unwrap_or(0);
+        *slot = alpha.ranks.get(i).copied().unwrap_or(fallback_rank);
     }
     Some(
         coblang_rt_core::field_ops::collation_extreme_bytes_for_style(
@@ -1945,7 +2183,10 @@ fn encode_const_for_program(
         && let Some((low_b, high_b)) = program_collation_extremes(prog)
         && !matches!(
             desc.ty,
-            HirType::National { .. } | HirType::NationalEdited { .. } | HirType::Utf8 { .. }
+            HirType::National { .. }
+                | HirType::NationalEdited { .. }
+                | HirType::Utf8 { .. }
+                | HirType::Utf8Chars { .. }
         )
     {
         slice.fill(if *fig == coblang_hir::HirFigurative::LowValue {
@@ -1955,7 +2196,13 @@ fn encode_const_for_program(
         });
         return Ok(());
     }
-    encode_const_into_slice(val, slice, desc, interner)
+    encode_const_into_slice_for_endian(
+        val,
+        slice,
+        desc,
+        prog.formatting.target_endianness,
+        interner,
+    )
 }
 
 /// Serializes a [`DecodedTableSortPlan`] byte vector for an in-memory `HirStmt::SortTable` operation.
@@ -1969,10 +2216,8 @@ pub fn build_serialized_table_sort_plan(spec: &HirSortTableSpec, prog: &HirProgr
     let collating_ranks = spec.collating_ranks.as_ref().map(|ranks| {
         let mut tbl = [0_u8; 256];
         for (i, slot) in tbl.iter_mut().enumerate() {
-            *slot = ranks
-                .get(i)
-                .copied()
-                .unwrap_or(u8::try_from(i).unwrap_or(0));
+            let fallback_rank = u8::try_from(i).unwrap_or(0);
+            *slot = ranks.get(i).copied().unwrap_or(fallback_rank);
         }
         tbl
     });
@@ -2012,8 +2257,8 @@ mod tests {
         FloatBinaryWidth, FloatDecimalWidth, HirAlphabetTable, HirConstValue, HirDecimalSign,
         HirDisplayStyle, HirExpr, HirFigurative, HirInitFiller, HirInitValueMode,
         HirInternalCharset, HirPlace, HirProgram, HirProgramFormatting, HirRefMod,
-        HirSignConvention, HirSortDirection, HirSortTableKey, HirSortTableSpec, HirType,
-        JustifiedSpec, NumericSignSpec, PicEditOp, Signedness, TruncationPolicy,
+        HirSignConvention, HirSortDirection, HirSortTableKey, HirSortTableSpec, HirStorageSection,
+        HirType, JustifiedSpec, NumericSignSpec, PicEditOp, Signedness, TruncationPolicy,
     };
     use coblang_pic::{
         DefaultInitMode, FillerPolicy, InitCategoryMask, InspectDirection, InspectMatchKind,
@@ -2060,7 +2305,7 @@ mod tests {
     /// * `cond` - Condition that must hold.
     #[track_caller]
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Validated `DigitCount` helper.
@@ -2127,7 +2372,7 @@ mod tests {
                                 check_mask: ExceptionCheckMask::default(),
                                 span: it.span,
                             };
-                            let _ = build_serialized_init_plan_for_outer(
+                            let _ignored = build_serialized_init_plan_for_outer(
                                 &pl,
                                 &[],
                                 HirInitFiller::IncludeFiller,
@@ -2188,14 +2433,7 @@ mod tests {
         must(parse_scientific_or_decimal("1.25E+02").is_ok());
         must(parse_scientific_or_decimal("12.5").is_ok());
 
-        let fmt_iso = HirProgramFormatting {
-            decimal_char: b'.',
-            currency_symbol: '$',
-            sign_convention: HirSignConvention::AsciiGnu,
-            display_style: HirDisplayStyle::IsoPicWidth,
-            internal_charset: HirInternalCharset::Ascii,
-            default_byte: Some(b'@'),
-        };
+        let fmt_iso = iso_fmt();
         let mut ranks = Vec::with_capacity(256);
         let mut r = 2_u8;
         for idx in 0_u16..256_u16 {
@@ -2228,25 +2466,25 @@ mod tests {
 
             let mut sm = SourceMap::new();
             must(!is_udf_unit_in_source(prog_coll, &sm));
-            let _ = sm.add_file(
+            let _ignored = sm.add_file(
                 String::from("u1.cob"),
                 String::from("IDENTIFICATION DIVISION. FUNCTION-ID. F1."),
             );
             must(is_udf_unit_in_source(prog_coll, &sm));
             let mut sm2 = SourceMap::new();
-            let _ = sm2.add_file(
+            let _ignored = sm2.add_file(
                 String::from("u2.cob"),
                 String::from("FUNCTION-ID. F1. PROGRAM-ID. P1."),
             );
             must(is_udf_unit_in_source(prog_coll, &sm2));
             let mut sm3 = SourceMap::new();
-            let _ = sm3.add_file(
+            let _ignored = sm3.add_file(
                 String::from("u3.cob"),
                 String::from("PROGRAM-ID. P1. FUNCTION-ID. F1."),
             );
             must(!is_udf_unit_in_source(prog_coll, &sm3));
             let mut sm4 = SourceMap::new();
-            let _ = sm4.add_file(String::from("u4.cob"), String::from("é"));
+            let _ignored = sm4.add_file(String::from("u4.cob"), String::from("é"));
             prog_coll.span = SourceSpan::new(
                 FileId::new(0),
                 ByteOffset::new(1),
@@ -2259,19 +2497,8 @@ mod tests {
 
     /// Verifies `encode_const_into_slice` across edited, float, signed-zero, and sign-only constants.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Table-driven constant slice encoding matrix across edited, float, and sign conventions."
-    )]
     fn storage_init_const_encoding_slice_branches() {
-        let fmt_iso = HirProgramFormatting {
-            decimal_char: b'.',
-            currency_symbol: '$',
-            sign_convention: HirSignConvention::AsciiGnu,
-            display_style: HirDisplayStyle::IsoPicWidth,
-            internal_charset: HirInternalCharset::Ascii,
-            default_byte: Some(b'@'),
-        };
+        let fmt_iso = iso_fmt();
         let mut interner = SymbolInterner::new();
         let sym_float = interner.intern("2.5E1").unwrap_or(SymbolId::new(0));
         let sym_neg_zero = interner.intern("-0").unwrap_or(SymbolId::new(0));
@@ -2319,7 +2546,7 @@ mod tests {
         let mut b8 = [0_u8; 8];
         let mut b4 = [0_u8; 4];
         let mut b2 = [0_u8; 2];
-        let _ = encode_const_into_slice(
+        let _ignored = encode_const_into_slice(
             &HirConstValue::Bytes(b"AB".to_vec()),
             &mut b4,
             &ae_desc,
@@ -2336,17 +2563,17 @@ mod tests {
                 scale: ScaleFactor::ZERO,
                 sign: sgn,
             };
-            let _ = encode_const_into_slice(&cv, &mut b8, &f64_desc, &interner);
-            let _ = encode_const_into_slice(&cv, &mut b2, &z2_desc, &interner);
-            let _ = encode_const_into_slice(&cv, &mut b4, &jr_desc, &interner);
+            let _ignored = encode_const_into_slice(&cv, &mut b8, &f64_desc, &interner);
+            let _ignored = encode_const_into_slice(&cv, &mut b2, &z2_desc, &interner);
+            let _ignored = encode_const_into_slice(&cv, &mut b4, &jr_desc, &interner);
         }
-        let _ = encode_const_into_slice(
+        let _ignored = encode_const_into_slice(
             &HirConstValue::Float(sym_float),
             &mut b8,
             &f64_desc,
             &interner,
         );
-        let _ = encode_const_into_slice(
+        let _ignored = encode_const_into_slice(
             &HirConstValue::Float(sym_float),
             &mut b2,
             &z2_desc,
@@ -2359,7 +2586,7 @@ mod tests {
             HirSignConvention::EbcdicNative,
             HirSignConvention::MicroFocus,
         ] {
-            let _ = make_runtime_field_spec(
+            let _ignored = make_runtime_field_spec(
                 jr_desc.ty.clone(),
                 HirProgramFormatting {
                     sign_convention: sc,
@@ -2388,13 +2615,12 @@ mod tests {
             display_style: HirDisplayStyle::IsoPicWidth,
             internal_charset: HirInternalCharset::Ascii,
             default_byte: Some(b'@'),
+            target_endianness: coblang_common::TargetEndianness::Little,
         }
     }
 
-    /// Verifies `encode_const_for_program` figurative and collation-aware `VALUE` branches.
-    #[test]
-    fn storage_init_figurative_collation_program_branches() {
-        let fmt_iso = iso_fmt();
+    /// Builds a 256-entry custom collation rank vector placing `'A'` at rank `0` and `'9'` at rank `1`.
+    fn build_custom_a_9_collation_ranks() -> Vec<u8> {
         let mut ranks = Vec::with_capacity(256);
         let mut r = 2_u8;
         for idx in 0_u16..256_u16 {
@@ -2409,6 +2635,14 @@ mod tests {
                 cur
             });
         }
+        ranks
+    }
+
+    /// Verifies `encode_const_for_program` figurative and collation-aware `VALUE` branches.
+    #[test]
+    fn storage_init_figurative_collation_program_branches() {
+        let fmt_iso = iso_fmt();
+        let ranks = build_custom_a_9_collation_ranks();
         let (mut progs, interner) = make_min_progs(false);
         let z2_desc = make_runtime_field_spec(
             HirType::ZonedDecimal {
@@ -2449,7 +2683,7 @@ mod tests {
                 ranks: ranks.clone(),
             }];
             prog_coll.collating_sequence = None;
-            let _ = encode_const_for_program(
+            let _ignored = encode_const_for_program(
                 &HirConstValue::Figurative(HirFigurative::LowValue),
                 &mut b4,
                 &jr_desc,
@@ -2459,7 +2693,7 @@ mod tests {
             prog_coll.collating_sequence = Some(0);
             for sc in [HirSignConvention::AsciiGnu, HirSignConvention::IbmMainframe] {
                 prog_coll.formatting.sign_convention = sc;
-                let _ = encode_const_for_program(
+                let _ignored = encode_const_for_program(
                     &HirConstValue::Bytes(b"XY".to_vec()),
                     &mut b4,
                     &jr_desc,
@@ -2468,14 +2702,14 @@ mod tests {
                 );
             }
             prog_coll.formatting.sign_convention = HirSignConvention::AsciiGnu;
-            let _ = encode_const_for_program(
+            let _ignored = encode_const_for_program(
                 &HirConstValue::Figurative(HirFigurative::Space),
                 &mut b2,
                 &mf_z2_desc,
                 prog_coll,
                 &interner,
             );
-            let _ = encode_const_for_program(
+            let _ignored = encode_const_for_program(
                 &HirConstValue::Figurative(HirFigurative::LowValue),
                 &mut b2,
                 &nat_desc,
@@ -2489,9 +2723,12 @@ mod tests {
                 HirFigurative::Quote,
             ] {
                 let cv = HirConstValue::Figurative(fig);
-                let _ = encode_const_for_program(&cv, &mut b2, &z2_desc, prog_coll, &interner);
-                let _ = encode_const_for_program(&cv, &mut b2, &eb_z2_desc, prog_coll, &interner);
-                let _ = encode_const_for_program(&cv, &mut b4, &jr_desc, prog_coll, &interner);
+                let _ignored =
+                    encode_const_for_program(&cv, &mut b2, &z2_desc, prog_coll, &interner);
+                let _ignored =
+                    encode_const_for_program(&cv, &mut b2, &eb_z2_desc, prog_coll, &interner);
+                let _ignored =
+                    encode_const_for_program(&cv, &mut b4, &jr_desc, prog_coll, &interner);
             }
         }
     }
@@ -2515,7 +2752,7 @@ mod tests {
                 check_mask: ExceptionCheckMask::default(),
                 span: sp,
             };
-            let _ = enumerate_subscripted_init_plans(
+            let _ignored = enumerate_subscripted_init_plans(
                 &plain_pl,
                 HirInitFiller::IncludeFiller,
                 HirInitValueMode::RestoreValue,
@@ -2536,7 +2773,7 @@ mod tests {
                 HirInitValueMode::DefaultCategory,
                 HirInitValueMode::RestoreValue,
             ] {
-                let _ = enumerate_subscripted_init_plans(
+                let _ignored = enumerate_subscripted_init_plans(
                     &sub_pl,
                     HirInitFiller::IncludeFiller,
                     mode,
@@ -2544,33 +2781,28 @@ mod tests {
                     &interner,
                 );
             }
-            let _ = prog_coll.table_init_values.insert(
+            let _ignored = prog_coll.table_init_values.insert(
                 DataItemId::new(99),
                 vec![HirConstValue::Bytes(b"A".to_vec())],
             );
-            let _ = enumerate_subscripted_init_plans(
+            let _ignored = enumerate_subscripted_init_plans(
                 &sub_pl,
                 HirInitFiller::IncludeFiller,
                 HirInitValueMode::RestoreValue,
                 prog_coll,
                 &interner,
             );
-            for d0 in prog_coll
-                .data_items
-                .iter()
-                .take(1)
-                .cloned()
-                .collect::<Vec<_>>()
-            {
+            let first_items: Vec<_> = prog_coll.data_items.iter().take(1).cloned().collect();
+            for d0 in first_items {
                 let id0 = d0.id;
-                let _ = prog_coll
+                let _ignored = prog_coll
                     .table_init_values
                     .insert(id0, vec![HirConstValue::Bytes(b"A".to_vec())]);
                 let pl0 = HirPlace {
                     item: id0,
                     ..sub_pl.clone()
                 };
-                let _ = enumerate_subscripted_init_plans(
+                let _ignored = enumerate_subscripted_init_plans(
                     &pl0,
                     HirInitFiller::IncludeFiller,
                     HirInitValueMode::RestoreValue,
@@ -2587,8 +2819,8 @@ mod tests {
                 child_item.id = DataItemId::new(2);
                 child_item.parent = Some(id0);
                 prog_coll.data_items.push(child_item);
-                let _ = prog_coll.table_init_values.remove(&id0);
-                let _ = prog_coll.table_init_values.insert(
+                let _ignored = prog_coll.table_init_values.remove(&id0);
+                let _ignored = prog_coll.table_init_values.insert(
                     DataItemId::new(2),
                     vec![HirConstValue::Bytes(b"B".to_vec())],
                 );
@@ -2615,7 +2847,7 @@ mod tests {
                     sign: NumericSignSpec::Unsigned,
                     blank_zero: BlankZeroSpec::RetainZero,
                 };
-                let _ = prog_coll
+                let _ignored = prog_coll
                     .table_init_values
                     .insert(item0.id, vec![HirConstValue::Float(bad_sym)]);
             }
@@ -2686,6 +2918,81 @@ mod tests {
                 span: sp,
             };
             must(!build_serialized_table_sort_plan(&sort_spec, prog_coll).is_empty());
+        }
+        exercise_large_bss_and_comm_cd_plan_edges();
+    }
+
+    /// Exercises `ExternalWorkingStorage` unresolved-symbol errors, `> 64 KiB` `.bss` error arms, and `CD` `REDEFINES` init rules.
+    fn exercise_large_bss_and_comm_cd_plan_edges() {
+        let sp = test_span();
+        let (mut progs, mut interner) = make_min_progs(true);
+        let bad_sym = interner.intern("BAD_FLT").unwrap_or(SymbolId::new(0));
+        for prog_coll in progs.iter_mut().take(1) {
+            for item0 in prog_coll.data_items.iter_mut().take(1) {
+                item0.ty = HirType::ZonedDecimal {
+                    digits: dc(1),
+                    scale: ScaleFactor::ZERO,
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                };
+                item0.section = HirStorageSection::ExternalWorkingStorage {
+                    external_name: SymbolId::new(99_999),
+                    case_mode: coblang_hir::HirExternalCaseMode::CanonicalUpper,
+                };
+            }
+            must(
+                super::build_program_storage_plan(prog_coll, "P", &SourceMap::new(), &interner)
+                    .is_err(),
+            );
+            for item0 in prog_coll.data_items.iter_mut().take(1) {
+                item0.section = HirStorageSection::WorkingStorage;
+                item0.total_byte_size = 70_000;
+                item0.initial_value = Some(HirConstValue::Float(bad_sym));
+            }
+            must(
+                super::build_program_storage_plan(prog_coll, "P", &SourceMap::new(), &interner)
+                    .is_err(),
+            );
+            for item0 in prog_coll.data_items.iter_mut().take(1) {
+                item0.section = HirStorageSection::BasedStorage;
+            }
+            must(
+                super::build_program_storage_plan(prog_coll, "P", &SourceMap::new(), &interner)
+                    .is_err(),
+            );
+            let overlay_vec: Vec<_> = prog_coll.data_items.iter().take(1).cloned().collect();
+            for item0 in prog_coll.data_items.iter_mut().take(1) {
+                item0.section = HirStorageSection::WorkingStorage;
+                item0.total_byte_size = 12;
+                item0.ty = HirType::Alphanumeric {
+                    byte_len: 12,
+                    justified: JustifiedSpec::Left,
+                };
+                item0.initial_value = None;
+            }
+            for mut ov in overlay_vec {
+                ov.id = DataItemId::new(1);
+                ov.section = HirStorageSection::WorkingStorage;
+                ov.total_byte_size = 12;
+                ov.ty = HirType::Alphanumeric {
+                    byte_len: 12,
+                    justified: JustifiedSpec::Left,
+                };
+                ov.redefines = Some(DataItemId::new(0));
+                ov.initial_value = Some(HirConstValue::Bytes(b"CD-INIT".to_vec()));
+                prog_coll.data_items.push(ov);
+            }
+            prog_coll.comm_cds.push(coblang_hir::HirCommCd {
+                cd_item: DataItemId::new(0),
+                direction: coblang_hir::HirCommDirection::Input,
+                initial: coblang_hir::HirCommInitialMode::Standard,
+                dest_occurs: 1,
+                span: sp,
+            });
+            must(
+                super::build_program_storage_plan(prog_coll, "P", &SourceMap::new(), &interner)
+                    .is_ok(),
+            );
         }
     }
 
@@ -2791,12 +3098,8 @@ mod tests {
         must(compile_mlir(cob, &dcfg));
     }
 
-    /// Exercises `desc_codec` and `runtime_execute_move` `rlib` entrypoints.
+    /// Exercises `desc_codec` plan/collation/edit codecs and figurative collation moves on the `rlib`.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Exercises coblang-rt-core rlib union coverage across desc_codec, CompiledPicCache, and runtime_execute_move."
-    )]
     fn rt_core_rlib_desc_codec_and_move_union() {
         for mode in [
             DefaultInitMode::DefaultByteUnvalued(b'@'),
@@ -2848,8 +3151,15 @@ mod tests {
         must(decode_field_spec(&bz_ne).is_ok());
 
         let mut dst2 = [0_u8; 2];
-        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigHigh, &[], &[], &mut dst2, &coll);
-        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigLow, &[], &[], &mut dst2, &coll);
+        let _ignored =
+            runtime_execute_move(RuntimeMoveSourceKind::FigHigh, &[], &[], &mut dst2, &coll);
+        let _ignored =
+            runtime_execute_move(RuntimeMoveSourceKind::FigLow, &[], &[], &mut dst2, &coll);
+    }
+
+    /// Exercises `CompiledPicCache` and `with_tls_compiled_pic_cache` on the `rlib`.
+    #[test]
+    fn rt_core_rlib_compiled_pic_cache_union() {
         let mut rlib_cache = coblang_rt_core::desc_codec::CompiledPicCache::new();
         for len in 1_u32..=40 {
             let sp = encode_field_spec(&RuntimeFieldSpec {
@@ -2886,7 +3196,12 @@ mod tests {
             coblang_rt_core::desc_codec::with_tls_compiled_pic_cache(&[32_u8], &mut rlib_noop)
                 .is_err(),
         );
+    }
 
+    /// Exercises Micro Focus `ZonedDecimal` `FigSpace` and `DecimalAscii` scientific-notation moves on the `rlib`.
+    #[test]
+    fn rt_core_rlib_microfocus_decimal_ascii_move_union() {
+        let mut dst2 = [0_u8; 2];
         let mut mf_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
             digits: dc(2),
             scale: ScaleFactor::ZERO,
@@ -2898,8 +3213,9 @@ mod tests {
             desc: mf_desc,
             packed_sign_rule: PackedSignPolicy::Gnu,
         });
-        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut dst2, &mf_z2);
-        let _ = runtime_execute_move(
+        let _ignored =
+            runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut dst2, &mf_z2);
+        let _ignored = runtime_execute_move(
             RuntimeMoveSourceKind::DecimalAscii,
             b"1.5E1",
             &[],
@@ -2984,15 +3300,17 @@ mod tests {
         let mut b1 = [0_u8; 1];
         let mut dst2 = [0_u8; 2];
         let mut f8 = [0_u8; 8];
-        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigQuote, &[], &[], &mut b1, &eb_a1);
-        let _ = runtime_execute_move(
+        let _ignored =
+            runtime_execute_move(RuntimeMoveSourceKind::FigQuote, &[], &[], &mut b1, &eb_a1);
+        let _ignored = runtime_execute_move(
             RuntimeMoveSourceKind::DecimalAscii,
             b"1.5E1",
             &[],
             &mut f8,
             &f64_iso,
         );
-        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut dst2, &z2_u);
+        let _ignored =
+            runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut dst2, &z2_u);
 
         let eb_op = AlphaCmpOperand {
             kind: RuntimeMoveSourceKind::Field,
@@ -3009,9 +3327,9 @@ mod tests {
             bytes: b"",
             spec_bytes: &bad_bin,
         };
-        let _ = runtime_compare_alphanumeric_ex(&eb_op, &eb_op, RelCmpOp::Eq, None);
-        let _ = runtime_compare_alphanumeric_ex(&lit_op, &eb_op, RelCmpOp::Eq, None);
-        let _ = runtime_compare_alphanumeric_ex(&bad_op, &lit_op, RelCmpOp::Eq, None);
+        let _ignored = runtime_compare_alphanumeric_ex(&eb_op, &eb_op, RelCmpOp::Eq, None);
+        let _ignored = runtime_compare_alphanumeric_ex(&lit_op, &eb_op, RelCmpOp::Eq, None);
+        let _ignored = runtime_compare_alphanumeric_ex(&bad_op, &lit_op, RelCmpOp::Eq, None);
         for (lk, rk) in [
             (RuntimeMoveSourceKind::FigAll, RuntimeMoveSourceKind::Field),
             (RuntimeMoveSourceKind::Field, RuntimeMoveSourceKind::FigAll),
@@ -3027,7 +3345,7 @@ mod tests {
                 bytes: b"",
                 spec_bytes: &[],
             };
-            let _ = runtime_compare_alphanumeric_ex(&l, &r, RelCmpOp::Eq, None);
+            let _ignored = runtime_compare_alphanumeric_ex(&l, &r, RelCmpOp::Eq, None);
         }
     }
 
@@ -3064,7 +3382,7 @@ mod tests {
                 }],
             });
             let mut istag = coblang_rt_core::field_ops::InitStagingState::new();
-            let _ = istag.execute_plan(&mut b1, &iplan);
+            let _ignored = istag.execute_plan(&mut b1, &iplan);
         }
     }
 
@@ -3169,26 +3487,26 @@ mod tests {
         let f128_two = FloatBinary128::from_f64(2.5)
             .unwrap_or(FloatBinary128::ZERO)
             .to_ne_bytes();
-        let _ = st.push_field(&b64, &d64_s);
+        let _ignored = st.push_field(&b64, &d64_s);
         st.negate_top();
-        let _ = st.pop_decimal();
-        let _ = st.push_field(&f128_two, &f128_iso);
+        let _ignored = st.pop_decimal();
+        let _ignored = st.push_field(&f128_two, &f128_iso);
         st.negate_top();
-        let _ = st.pop_decimal();
-        let _ = st.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = st.pop_decimal();
+        let _ignored = st.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
         st.negate_top();
-        let _ = st.pop_decimal();
-        let _ = st.push_ascii(b"1E50");
+        let _ignored = st.pop_decimal();
+        let _ignored = st.push_ascii(b"1E50");
         st.negate_top();
-        let _ = st.push_ascii(b"1E100");
+        let _ignored = st.push_ascii(b"1E100");
         st.negate_top();
-        let _ = st.push_ascii(b"1.25E1");
+        let _ignored = st.push_ascii(b"1.25E1");
         st.negate_top();
-        let _ = st.pop_decimal();
-        let _ = st.push_field(&[], &z2_u);
-        let _ = st.push_field(b"12", &bz_ne);
-        let _ = st.push_field(b"\x01\x02", &z2_u);
-        let _ = st.push_field(b"00", &z2_s);
+        let _ignored = st.pop_decimal();
+        let _ignored = st.push_field(&[], &z2_u);
+        let _ignored = st.push_field(b"12", &bz_ne);
+        let _ignored = st.push_field(b"\x01\x02", &z2_u);
+        let _ignored = st.push_field(b"00", &z2_s);
     }
 
     /// Exercises `DecimalEvalStack` Osvs, float/decimal binops, and sticky error paths on the `rlib`.
@@ -3203,9 +3521,9 @@ mod tests {
         let mut st = DecimalEvalStack::new();
         st.set_arithmetic_mode(ArithmeticDialectMode::Osvs, 2, true);
         st.begin();
-        let _ = st.push_ascii(b"1");
-        let _ = st.push_ascii(b"3");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"1");
+        let _ignored = st.push_ascii(b"3");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
 
         for op in [
             DecimalArithOp::Add,
@@ -3215,44 +3533,44 @@ mod tests {
             DecimalArithOp::Pow,
         ] {
             st.begin();
-            let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
-            let _ = st.push_field(&b128_two, &d128_s);
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
+            let _ignored = st.push_field(&b128_two, &d128_s);
+            let _ignored = st.apply_binop(op);
             st.begin();
-            let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_gnu);
-            let _ = st.push_ascii(b"3");
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_field(&2.0_f64.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.push_ascii(b"3");
+            let _ignored = st.apply_binop(op);
             st.begin();
-            let _ = st.push_ascii(b"2E0");
-            let _ = st.push_ascii(b"3");
-            let _ = st.apply_binop(op);
+            let _ignored = st.push_ascii(b"2E0");
+            let _ignored = st.push_ascii(b"3");
+            let _ignored = st.apply_binop(op);
         }
         st.begin();
-        let _ = st.push_field(&b128_two, &d128_s);
-        let _ = st.push_field(&b128_two, &d128_s);
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_field(&b128_two, &d128_s);
+        let _ignored = st.push_field(&b128_two, &d128_s);
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
         for spec_err in [
             (d128_s.as_slice(), b128_two.as_slice()),
             (f64_gnu.as_slice(), &1.0_f64.to_ne_bytes()[..]),
             (f128_iso.as_slice(), &f128_two[..]),
         ] {
             st.begin();
-            let _ = st.push_field(spec_err.1, spec_err.0);
-            let _ = st.push_ascii(b"0");
-            let _ = st.apply_binop(DecimalArithOp::Div);
-            let _ = st.push_ascii(b"0");
-            let _ = st.apply_binop(DecimalArithOp::Div);
+            let _ignored = st.push_field(spec_err.1, spec_err.0);
+            let _ignored = st.push_ascii(b"0");
+            let _ignored = st.apply_binop(DecimalArithOp::Div);
+            let _ignored = st.push_ascii(b"0");
+            let _ignored = st.apply_binop(DecimalArithOp::Div);
         }
         st.begin();
-        let _ = st.push_ascii(b"1E0");
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
-        let _ = st.push_ascii(b"0");
-        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"1E0");
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.apply_binop(DecimalArithOp::Div);
         st.begin();
-        let _ = st.push_ascii(b"1E100");
-        let _ = st.push_ascii(b"2E0");
-        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ignored = st.push_ascii(b"1E100");
+        let _ignored = st.push_ascii(b"2E0");
+        let _ignored = st.apply_binop(DecimalArithOp::Add);
     }
 
     /// Exercises `DecimalEvalStack::store_top` `PackedIntByteCapacity` paths on the `rlib`.
@@ -3289,7 +3607,7 @@ mod tests {
             0_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0C,
         ];
         st.begin();
-        let _ = st.push_ascii(b"150");
+        let _ignored = st.push_ascii(b"150");
         for (buf, spec, pol) in [
             (
                 &mut p_pos[..],
@@ -3317,7 +3635,7 @@ mod tests {
                 HighOrderPolicy::ModuloTruncate,
             ),
         ] {
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 buf,
                 spec,
                 RoundingMode::Truncation,
@@ -3327,8 +3645,8 @@ mod tests {
         }
         for (lit, buf) in [(b"50".as_slice(), &mut p_pos), (b"-150", &mut p_neg)] {
             st.begin();
-            let _ = st.push_ascii(lit);
-            let _ = st.store_top(
+            let _ignored = st.push_ascii(lit);
+            let _ignored = st.store_top(
                 buf,
                 &p2_s,
                 RoundingMode::Truncation,
@@ -3337,8 +3655,8 @@ mod tests {
             );
         }
         st.begin();
-        let _ = st.push_ascii(b"-100");
-        let _ = st.store_top(
+        let _ignored = st.push_ascii(b"-100");
+        let _ignored = st.store_top(
             &mut dst2,
             &z2_s,
             RoundingMode::Truncation,
@@ -3379,15 +3697,15 @@ mod tests {
         let mut dst2 = [0_u8; 2];
         let mut st = DecimalEvalStack::new();
         st.begin();
-        let _ = st.push_field(&f128_two, &f128_iso);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&f128_two, &f128_iso);
+        let _ignored = st.store_top(
             &mut dst2,
             &z2_u,
             RoundingMode::Prohibited,
             HighOrderPolicy::FlagOverflow,
             NegZeroPolicy::NormalizePositiveZero,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut dst2,
             &z2_u,
             RoundingMode::NearestEven,
@@ -3403,7 +3721,7 @@ mod tests {
             (&mut b8[..], f64_iso.as_slice()),
             (&mut b16[..], f128_iso.as_slice()),
         ] {
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 buf,
                 spec,
                 RoundingMode::NearestEven,
@@ -3411,14 +3729,14 @@ mod tests {
                 NegZeroPolicy::NormalizePositiveZero,
             );
         }
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut b8,
             &d64_s,
             RoundingMode::Prohibited,
             HighOrderPolicy::FlagOverflow,
             NegZeroPolicy::NormalizePositiveZero,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut b16,
             &d128_s,
             RoundingMode::NearestEven,
@@ -3426,7 +3744,7 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         for spec in [&f32_iso, &f64_iso, &f128_iso, &d64_s, &d128_s, &bad_bin] {
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 &mut tiny,
                 spec,
                 RoundingMode::Prohibited,
@@ -3447,7 +3765,7 @@ mod tests {
         let mut b16 = [0_u8; 16];
         let mut dst2 = [0_u8; 2];
         let mut st = DecimalEvalStack::new();
-        let _ = st.push_field(&b128_huge, &d128_s);
+        let _ignored = st.push_field(&b128_huge, &d128_s);
         for (len, spec, pol) in [
             (4_usize, f32_iso.as_slice(), HighOrderPolicy::ModuloTruncate),
             (4, f32_iso.as_slice(), HighOrderPolicy::FlagOverflow),
@@ -3458,7 +3776,7 @@ mod tests {
             (2, z2_u.as_slice(), HighOrderPolicy::FlagOverflow),
         ] {
             let mut tmp = vec![b'0'; len];
-            let _ = st.store_top(
+            let _ignored = st.store_top(
                 &mut tmp,
                 spec,
                 RoundingMode::NearestEven,
@@ -3468,22 +3786,22 @@ mod tests {
         }
         let inf128 = FloatBinary128::from_ne_bytes((0x7FFF_u128 << 112).to_ne_bytes());
         st.begin();
-        let _ = st.push_field(&inf128.to_ne_bytes(), &f128_iso);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&inf128.to_ne_bytes(), &f128_iso);
+        let _ignored = st.store_top(
             &mut b16,
             &f128_iso,
             RoundingMode::NearestEven,
             HighOrderPolicy::FlagOverflow,
             NegZeroPolicy::NormalizePositiveZero,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut b16,
             &f128_iso,
             RoundingMode::NearestEven,
             HighOrderPolicy::ModuloTruncate,
             NegZeroPolicy::NormalizePositiveZero,
         );
-        let _ = st.store_top(
+        let _ignored = st.store_top(
             &mut dst2,
             &z2_u,
             RoundingMode::NearestEven,
@@ -3491,8 +3809,8 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         st.begin();
-        let _ = st.push_field(&f64::INFINITY.to_ne_bytes(), &f64_iso);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&f64::INFINITY.to_ne_bytes(), &f64_iso);
+        let _ignored = st.store_top(
             &mut dst2,
             &z2_u,
             RoundingMode::NearestEven,
@@ -3500,8 +3818,8 @@ mod tests {
             NegZeroPolicy::NormalizePositiveZero,
         );
         st.begin();
-        let _ = st.push_field(&[0xFF; 16], &d128_s);
-        let _ = st.store_top(
+        let _ignored = st.push_field(&[0xFF; 16], &d128_s);
+        let _ignored = st.store_top(
             &mut b8,
             &d64_s,
             RoundingMode::NearestEven,
@@ -3510,8 +3828,8 @@ mod tests {
         );
         for lit in [b"50".as_slice(), b"1.5", b"200"] {
             st.begin();
-            let _ = st.push_ascii(lit);
-            let _ = st.store_top(
+            let _ignored = st.push_ascii(lit);
+            let _ignored = st.store_top(
                 &mut dst2,
                 &z2_u,
                 RoundingMode::Prohibited,
@@ -3520,17 +3838,17 @@ mod tests {
             );
         }
         st.begin();
-        let _ = st.push_ascii(b"10");
-        let _ = st.push_field(&[0xFF; 16], &d128_s);
-        let _ = st.divide_remainder(
+        let _ignored = st.push_ascii(b"10");
+        let _ignored = st.push_field(&[0xFF; 16], &d128_s);
+        let _ignored = st.divide_remainder(
             (b"00", &z2_u, RoundingMode::Truncation),
             (b"00", &z2_u),
             HighOrderPolicy::FlagOverflow,
         );
         st.begin();
-        let _ = st.push_field(&[0xFF; 16], &d128_s);
-        let _ = st.push_ascii(b"2");
-        let _ = st.divide_remainder(
+        let _ignored = st.push_field(&[0xFF; 16], &d128_s);
+        let _ignored = st.push_ascii(b"2");
+        let _ignored = st.divide_remainder(
             (b"00", &z2_u, RoundingMode::Truncation),
             (b"00", &z2_u),
             HighOrderPolicy::FlagOverflow,
@@ -3564,37 +3882,37 @@ mod tests {
             (1.0_f64, 0.0_f64, RelCmpOp::Gt),
         ] {
             st.begin();
-            let _ = st.push_field(&lv.to_ne_bytes(), &f64_gnu);
-            let _ = st.push_field(&rv.to_ne_bytes(), &f64_gnu);
-            let _ = st.compare_top_two(op);
+            let _ignored = st.push_field(&lv.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.push_field(&rv.to_ne_bytes(), &f64_gnu);
+            let _ignored = st.compare_top_two(op);
         }
         st.begin();
-        let _ = st.push_field(b"  ", &z2_u);
-        let _ = st.push_ascii(b"0");
-        let _ = st.compare_top_two(RelCmpOp::Lt);
+        let _ignored = st.push_field(b"  ", &z2_u);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.compare_top_two(RelCmpOp::Lt);
         st.begin();
-        let _ = st.push_ascii(b"0");
-        let _ = st.push_field(b"  ", &z2_u);
-        let _ = st.compare_top_two(RelCmpOp::Gt);
+        let _ignored = st.push_ascii(b"0");
+        let _ignored = st.push_field(b"  ", &z2_u);
+        let _ignored = st.compare_top_two(RelCmpOp::Gt);
         st.begin();
-        let _ = st.push_field(b"  ", &z2_u);
-        let _ = st.push_field(b"05", &z2_u);
-        let _ = st.compare_top_two(RelCmpOp::Lt);
+        let _ignored = st.push_field(b"  ", &z2_u);
+        let _ignored = st.push_field(b"05", &z2_u);
+        let _ignored = st.compare_top_two(RelCmpOp::Lt);
         st.begin();
-        let _ = st.push_field(b"05", &z2_u);
-        let _ = st.push_field(b"  ", &z2_u);
-        let _ = st.compare_top_two(RelCmpOp::Gt);
+        let _ignored = st.push_field(b"05", &z2_u);
+        let _ignored = st.push_field(b"  ", &z2_u);
+        let _ignored = st.compare_top_two(RelCmpOp::Gt);
         st.begin();
-        let _ = st.push_ascii(b"1E1");
-        let _ = st.push_ascii(b"10");
-        let _ = st.compare_top_two(RelCmpOp::Eq);
+        let _ignored = st.push_ascii(b"1E1");
+        let _ignored = st.push_ascii(b"10");
+        let _ignored = st.compare_top_two(RelCmpOp::Eq);
 
         let mut disp = DisplayStagingBuffer::new();
-        let _ = disp.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
-        let _ = disp.push_field(&(-0.0_f32).to_ne_bytes(), &f32_iso);
-        let _ = disp.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
-        let _ = disp.push_field(&(-0.01_f64).to_ne_bytes(), &f64_iso);
-        let _ = disp.push_field(&f128_two, &f128_iso);
+        let _ignored = disp.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = disp.push_field(&(-0.0_f32).to_ne_bytes(), &f32_iso);
+        let _ignored = disp.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
+        let _ignored = disp.push_field(&(-0.01_f64).to_ne_bytes(), &f64_iso);
+        let _ignored = disp.push_field(&f128_two, &f128_iso);
         must(disp.push_field(&[0; 2], &f32_iso).is_err());
         must(disp.push_field(&[0; 2], &f64_iso).is_err());
         must(disp.push_field(&[0; 2], &f128_iso).is_err());
@@ -3605,7 +3923,7 @@ mod tests {
         must(disp.push_field(&inf128.to_ne_bytes(), &f128_iso).is_err());
 
         let mut sink = Vec::new();
-        let _ = evaluate_subscript_bound(
+        let _ignored = evaluate_subscript_bound(
             9,
             5,
             RuntimeBoundFailureMode::RecordOnly,
@@ -3623,7 +3941,7 @@ mod tests {
             (2, RefModLengthArg::ExplicitZeroAllowed(5)),
             (6, RefModLengthArg::Omitted),
         ] {
-            let _ = evaluate_refmod_bound(
+            let _ignored = evaluate_refmod_bound(
                 4,
                 off,
                 arg,
@@ -3718,7 +4036,7 @@ mod tests {
         );
         st10.inspect_push_tally_from_regs(0, InspectMatchKind::All);
         let mut u_t = *b"abab";
-        let _ = st10.inspect_exec_tally_replace(&mut u_t, Some(&u8_spec));
+        let _ignored = st10.inspect_exec_tally_replace(&mut u_t, Some(&u8_spec));
         st10.inspect_set_direction(InspectDirection::Backward);
         st10.inspect_set_window(
             InspectWindowEdge::After,
@@ -3732,7 +4050,7 @@ mod tests {
             InspectRegSlot::ByOrTo,
             StagedInspectOperand::Bytes(b"A".to_vec()),
         );
-        let _ = st10.inspect_exec_converting_from_regs(&mut u_t, Some(&u8_spec));
+        let _ignored = st10.inspect_exec_converting_from_regs(&mut u_t, Some(&u8_spec));
 
         let u8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 });
         must(CharUnitMode::from_desc(Some(&u8_desc)) == CharUnitMode::Utf8Scalars);
@@ -3960,7 +4278,7 @@ mod tests {
         let mut into_buf = [0_u8; 2];
         let mut delim_buf = [0_u8; 1];
         let mut p = 1_i64;
-        let _ = step_unicode_unstring(
+        let _ignored = step_unicode_unstring(
             &['A', 'B', ',', 'C'],
             &[(UnstringMatchMode::Single, vec![','])],
             &mut p,
@@ -3993,7 +4311,7 @@ mod tests {
         ] {
             let mut ptr_i = 1_i64;
             if use_d {
-                let _ = step_unicode_unstring(
+                let _ignored = step_unicode_unstring(
                     src,
                     &delims,
                     &mut ptr_i,
@@ -4001,7 +4319,7 @@ mod tests {
                     Some((&mut delim_buf, &bad_desc)),
                 );
             } else {
-                let _ = step_unicode_unstring(
+                let _ignored = step_unicode_unstring(
                     src,
                     &delims,
                     &mut ptr_i,
@@ -4011,9 +4329,9 @@ mod tests {
             }
         }
 
-        let _ = eval_collated_char(0, None);
-        let _ = eval_collated_char(257, None);
-        let _ = eval_collated_char(66, None);
+        let _ignored = eval_collated_char(0, None);
+        let _ignored = eval_collated_char(257, None);
+        let _ignored = eval_collated_char(66, None);
         let mut r_arr = [0_u8; 256];
         for (i, slot) in r_arr.iter_mut().enumerate() {
             *slot = if i == usize::from(b'Z') {
@@ -4024,23 +4342,122 @@ mod tests {
                 2
             };
         }
-        let _ = eval_collated_char(1, Some(&r_arr));
-        let _ = eval_collated_char(256, Some(&r_arr));
-        let _ = eval_collated_ord(b"", None);
-        let _ = eval_collated_ord(b"A", None);
-        let _ = eval_collated_ord(b"Z", Some(&r_arr));
-        let _ = compare_alphanumeric_with_ranks(b"A", b"A ", None, b' ');
-        let _ = compare_alphanumeric_with_ranks(b"AB", b"A", Some(&r_arr), b' ');
-        let _ = compare_alphanumeric_with_ranks(b"A", b"AB", Some(&r_arr), b' ');
-        let _ = eval_collated_ord_min(&[], None, b' ');
-        let _ = eval_collated_ord_max(&[], None, b' ');
+        let _ignored = eval_collated_char(1, Some(&r_arr));
+        let _ignored = eval_collated_char(256, Some(&r_arr));
+        let _ignored = eval_collated_ord(b"", None);
+        let _ignored = eval_collated_ord(b"A", None);
+        let _ignored = eval_collated_ord(b"Z", Some(&r_arr));
+        let _ignored = compare_alphanumeric_with_ranks(b"A", b"A ", None, b' ');
+        let _ignored = compare_alphanumeric_with_ranks(b"AB", b"A", Some(&r_arr), b' ');
+        let _ignored = compare_alphanumeric_with_ranks(b"A", b"AB", Some(&r_arr), b' ');
+        let _ignored = eval_collated_ord_min(&[], None, b' ');
+        let _ignored = eval_collated_ord_max(&[], None, b' ');
         let items: [&[u8]; 3] = [b"A", b"Z", b"A "];
-        let _ = eval_collated_ord_min(&items, Some(&r_arr), b' ');
-        let _ = eval_collated_ord_min(&items, None, b' ');
-        let _ = eval_collated_ord_min(&[b"Z", b"A"], None, b' ');
-        let _ = eval_collated_ord_max(&items, None, b' ');
-        let _ = eval_collated_ord_max(&items, Some(&r_arr), b' ');
-        let _ = eval_collated_ord_max(&[b"Z", b"A"], Some(&r_arr), b' ');
-        let _ = eval_collated_ord_max(&[b"Z", b"A"], None, b' ');
+        let _ignored = eval_collated_ord_min(&items, Some(&r_arr), b' ');
+        let _ignored = eval_collated_ord_min(&items, None, b' ');
+        let _ignored = eval_collated_ord_min(&[b"Z", b"A"], None, b' ');
+        let _ignored = eval_collated_ord_max(&items, None, b' ');
+        let _ignored = eval_collated_ord_max(&items, Some(&r_arr), b' ');
+        let _ignored = eval_collated_ord_max(&[b"Z", b"A"], Some(&r_arr), b' ');
+        let _ignored = eval_collated_ord_max(&[b"Z", b"A"], None, b' ');
+    }
+
+    /// Verifies cross-endian (`TargetEndianness::Big` vs `TargetEndianness::Little`) 4-byte/8-byte `Index`,
+    /// `COMP-5` (`BinaryEndianness::Native`), `FloatBinary`, and `FloatDecimal` compile-time initialization.
+    #[test]
+    fn storage_init_cross_target_big_and_little_endian_scalars() {
+        let mut interner = SymbolInterner::new();
+        let sym_num = interner.intern("305419896").unwrap_or(SymbolId::new(0));
+        let sym_flt = interner.intern("1.5E0").unwrap_or(SymbolId::new(0));
+        let mut idx4 = [0_u8; 4];
+        let mut idx8 = [0_u8; 8];
+        super::encode_target_index_bytes(7, &mut idx4, coblang_common::TargetEndianness::Big);
+        must(idx4 == [0, 0, 0, 7]);
+        super::encode_target_index_bytes(7, &mut idx4, coblang_common::TargetEndianness::Little);
+        must(idx4 == [7, 0, 0, 0]);
+        super::encode_target_index_bytes(7, &mut idx8, coblang_common::TargetEndianness::Big);
+        must(idx8 == [0, 0, 0, 0, 0, 0, 0, 7]);
+        super::encode_target_index_bytes(7, &mut idx8, coblang_common::TargetEndianness::Little);
+        must(idx8 == [7, 0, 0, 0, 0, 0, 0, 0]);
+
+        let comp5_ty = HirType::BinaryInt {
+            byte_width: 4,
+            digits: dc(9),
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        };
+        let f64_ty = HirType::FloatBinary {
+            width: FloatBinaryWidth::Bits64,
+        };
+        let d64_ty = HirType::FloatDecimal {
+            width: FloatDecimalWidth::Decimal64,
+        };
+        for target_end in [
+            coblang_common::TargetEndianness::Big,
+            coblang_common::TargetEndianness::Little,
+        ] {
+            let fmt = HirProgramFormatting {
+                target_endianness: target_end,
+                ..iso_fmt()
+            };
+            let c5_desc = make_runtime_field_spec(comp5_ty.clone(), fmt).desc;
+            let f64_desc = make_runtime_field_spec(f64_ty.clone(), fmt).desc;
+            let d64_desc = make_runtime_field_spec(d64_ty.clone(), fmt).desc;
+            let idx_desc = make_runtime_field_spec(HirType::Index, fmt).desc;
+            let mut b4 = [0_u8; 4];
+            let mut b8 = [0_u8; 8];
+            super::encode_default_category_bytes_for_endian(&mut b4, &c5_desc, target_end);
+            super::encode_default_category_bytes_for_endian(&mut b8, &idx_desc, target_end);
+            let dec_cv = HirConstValue::Decimal {
+                text: sym_num,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::Positive,
+            };
+            must(
+                super::encode_const_into_slice_for_endian(
+                    &dec_cv, &mut b4, &c5_desc, target_end, &interner,
+                )
+                .is_ok(),
+            );
+            if target_end.is_big_endian() {
+                must(b4 == 0x1234_5678_i32.to_be_bytes());
+            } else {
+                must(b4 == 0x1234_5678_i32.to_le_bytes());
+            }
+            must(
+                super::encode_const_into_slice_for_endian(
+                    &dec_cv, &mut b8, &idx_desc, target_end, &interner,
+                )
+                .is_ok(),
+            );
+            must(
+                super::encode_const_into_slice_for_endian(
+                    &dec_cv, &mut b8, &f64_desc, target_end, &interner,
+                )
+                .is_ok(),
+            );
+            must(
+                super::encode_const_into_slice_for_endian(
+                    &HirConstValue::Float(sym_flt),
+                    &mut b8,
+                    &d64_desc,
+                    target_end,
+                    &interner,
+                )
+                .is_ok(),
+            );
+            must(
+                super::encode_const_into_slice_for_endian(
+                    &HirConstValue::Float(sym_flt),
+                    &mut b4,
+                    &c5_desc,
+                    target_end,
+                    &interner,
+                )
+                .is_ok(),
+            );
+        }
     }
 }

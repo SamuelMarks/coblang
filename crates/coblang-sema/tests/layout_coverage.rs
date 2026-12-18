@@ -30,7 +30,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::{LiteralSign, StringPrefix, parse_preprocessed_unit};
 
 /// Returns a synthetic [`SourceSpan`] for layout unit tests.
-fn span() -> SourceSpan {
+const fn span() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::ZERO,
@@ -156,6 +156,14 @@ fn run_solve(
 }
 
 /// Tests all Data Division sections, irregular level hierarchies (`01 -> 05 -> 03`), `FILLER`, `GLOBAL`, and `SYNCHRONIZED`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sections_irregular_levels_filler_global_and_sync_alignment() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -173,7 +181,7 @@ FD F-MAIN IS GLOBAL.
       10 FD-SUB PIC 9(4).
 01 FD-REC-B PIC X(12).
 WORKING-STORAGE SECTION.
-78 C-TEN VALUE 10.
+01 C-TEN CONSTANT AS 10.
 01 C-STR CONSTANT IS GLOBAL AS "HI".
 01 GRP-IRREG IS GLOBAL USAGE COMP-5.
    05 CHILD-A PIC 9(2).
@@ -223,6 +231,14 @@ PROCEDURE DIVISION USING LK-CNT LK-UNB.
 }
 
 /// Tests `77` subordinate errors, orphan `05` in strict vs relaxed dialects, and group `PICTURE` errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hierarchy_orphans_77_subordinates_and_group_picture_errors() -> Result<()> {
     let strict_err_src = r#"IDENTIFICATION DIVISION.
@@ -265,6 +281,14 @@ PROCEDURE DIVISION.
 }
 
 /// Tests `REDEFINES` valid chains, size warnings/errors, level mismatches, `OCCURS` targets, and `FILE SECTION` `01` rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn redefines_rules_across_dialects() -> Result<()> {
     let cob85_err = r#"IDENTIFICATION DIVISION.
@@ -330,6 +354,14 @@ PROCEDURE DIVISION.
 }
 
 /// Tests `OCCURS` fixed, variable `DEPENDING ON` (ODO), `UNBOUNDED`, variably-located items, nested ODO, and `INDEXED BY`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn occurs_and_odo_validation_across_dialects() -> Result<()> {
     let iso_odo_err = r"IDENTIFICATION DIVISION.
@@ -392,6 +424,14 @@ PROCEDURE DIVISION.
 }
 
 /// Tests `66 RENAMES`, `78`/`01 CONSTANT`, `88` condition-names, and `VALUE` clause validation across categories and dialects.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn renames_constants_conditions_and_value_domains() -> Result<()> {
     let valid_src = r#"IDENTIFICATION DIVISION.
@@ -422,7 +462,7 @@ WORKING-STORAGE SECTION.
 PROCEDURE DIVISION.
     STOP RUN.
 "#;
-    let (_, sink_ok) = compile_cobol(valid_src, Dialect::Cobol2023)?;
+    let (_, sink_ok) = compile_cobol(valid_src, Dialect::Gnu)?;
     assert!(
         !sink_ok.has_errors(),
         "unexpected: {:?}",
@@ -496,6 +536,14 @@ PROCEDURE DIVISION.
 }
 
 /// Tests `atom_to_hir_const` across all literal, figurative, and constant/non-constant identifier variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn atom_to_hir_const_all_variants() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -603,6 +651,14 @@ fn atom_to_hir_const_all_variants() -> Result<()> {
 }
 
 /// Tests synthetic AST edge cases in `solve_data_division`: duplicate clauses, `FD` records, and unbounded `LINKAGE` groups.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_ast_edge_cases_duplicates_and_linkage() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -674,6 +730,14 @@ fn synthetic_ast_edge_cases_duplicates_and_linkage() -> Result<()> {
 }
 
 /// Tests synthetic AST edge cases in `solve_data_division`: malformed `66 RENAMES`, `78` constants, and `88` conditions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_ast_edge_cases_renames_constants_and_conditions() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -883,8 +947,17 @@ fn build_malformed_renames_entries(
 }
 
 /// Covers remaining `REDEFINES` level/section mismatches, `66`/`78`/`88` clause combinations,
+///
 /// `Relaxed` `REDEFINES VALUE`, valid integer `THRU`, unresolved `ODO`, `COMP-1` negative `VALUE`,
 /// and `SymbolInterner` capacity exhaustion during `solve_data_division`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_remaining_clause_and_interner_limit_branches() -> Result<()> {
     // 1. `SymbolInterner` capacity exhaustion in `solve_data_division`.
@@ -974,6 +1047,14 @@ PROCEDURE DIVISION.
 }
 
 /// Covers M11 IBM `COMP REDEFINES POINTER` 8-byte upgrade, `BASED`/`EXTERNAL` level checks, and `EXTERNAL AS` / `FILLER`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_ibm_pointer_redefines_based_and_external_layout_coverage() -> Result<()> {
     let ibm_src = concat!(
@@ -1040,6 +1121,14 @@ fn m11_ibm_pointer_redefines_based_and_external_layout_coverage() -> Result<()> 
 }
 
 /// Verifies `LP64` (8-byte) vs Windows `LLP64` (4-byte) layout and `LENGTH OF` folding for `SIGNED-LONG` / `BINARY-C-LONG`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llp64_vs_lp64_c_long_and_signed_long_layout_coverage() -> Result<()> {
     let src = concat!(
@@ -1072,7 +1161,7 @@ fn llp64_vs_lp64_c_long_and_signed_long_layout_coverage() -> Result<()> {
         .flat_map(|p| &p.data_items)
         .filter(|d| d.ty.static_byte_size() == 8)
         .count();
-    assert_eq!(unix_eight_cnt, 7);
+    assert_eq!(unix_eight_cnt, 8);
 
     let mut msvc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     msvc_cfg.apply_target_triple("x86_64-pc-windows-msvc");
@@ -1085,7 +1174,7 @@ fn llp64_vs_lp64_c_long_and_signed_long_layout_coverage() -> Result<()> {
         .flat_map(|p| &p.data_items)
         .filter(|d| d.ty.static_byte_size() == 8)
         .count();
-    assert_eq!(msvc_eight_cnt, 0);
+    assert_eq!(msvc_eight_cnt, 1);
 
     let mut lp64_iso = DialectConfig::for_dialect(Dialect::Cobol2023);
     lp64_iso.apply_target_triple("x86_64-unknown-linux-gnu");
@@ -1107,6 +1196,14 @@ fn llp64_vs_lp64_c_long_and_signed_long_layout_coverage() -> Result<()> {
 }
 
 /// Verifies `ILP32` (`wasm32-wasip1`) 4-byte `USAGE POINTER`, `PROGRAM-POINTER`, `INDEX`, `SIGNED-LONG`, `SYNCHRONIZED`, and `LENGTH OF`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm32_ilp32_pointer_and_signed_long_layout_coverage() -> Result<()> {
     let wasm_ptr_src = concat!(

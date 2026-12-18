@@ -100,11 +100,21 @@ impl PromotablePerformPlan {
     }
 }
 
+/// Local eligibility of a paragraph body prior to transitive callee closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LocalParaQualification {
+    /// Paragraph contains no `GO TO`, `ALTER`, `EXIT SECTION`, or unbounded `PERFORM` ops.
+    #[default]
+    Eligible,
+    /// Paragraph contains an op disqualifying direct `PERFORM` promotion.
+    Disqualified,
+}
+
 /// Local structural summary of a single `@__cobol_proc_<prog>_<pid>` body before transitive closure.
 #[derive(Debug, Default)]
 struct LocalParaSummary {
-    /// `true` when the paragraph contains `GO TO`, `ALTER`, `EXIT SECTION`, or unbounded `PERFORM`.
-    locally_disqualified: bool,
+    /// Local qualification status before checking transitive callees.
+    qualification: LocalParaQualification,
     /// `true` when the paragraph contains a multi-paragraph `PERFORM start THRU end` (`start < end`).
     has_multi_para_perform: bool,
     /// `true` when the paragraph contains loops, external/runtime calls, or `STOP RUN` preventing leaf `willreturn`.
@@ -130,14 +140,14 @@ pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan
         let sym = read_op_str_attr(op, "sym_name");
         if name_id.as_string_ref().as_str().unwrap_or("") == CobolOpKind::Storage.op_name() {
             if let Some(pair) = parse_prog_and_pid(&sym, ALTER_GLOBAL_PREFIX) {
-                let _ = altered_slots.insert(pair);
+                let _ignored = altered_slots.insert(pair);
             } else if let Some(prog) = sym.strip_prefix(OSVS_SLOTS_GLOBAL_PREFIX) {
-                let _ = osvs_slot_programs.insert(String::from(prog));
+                let _ignored = osvs_slot_programs.insert(String::from(prog));
             }
         } else if let Some((prog_sym, pid)) = parse_prog_and_pid(&sym, PROC_HELPER_PREFIX) {
             let mut summary = LocalParaSummary::default();
             inspect_op_regions_for_hazards(op, &mut summary);
-            let _ = local_paras.insert((prog_sym, pid), summary);
+            let _ignored = local_paras.insert((prog_sym, pid), summary);
         }
         cur = op.next_in_block();
     }
@@ -160,9 +170,9 @@ pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan
                 .get(&key)
                 .is_some_and(|s| !s.has_non_leaf_op && s.callees.is_empty())
             {
-                let _ = leaf_willreturn.insert(key.clone());
+                let _ignored = leaf_willreturn.insert(key.clone());
             }
-            let _ = promotable.insert(key);
+            let _ignored = promotable.insert(key);
         }
     }
 
@@ -201,7 +211,7 @@ pub fn run_promote_perform_pass<'ctx>(
             let sym = read_op_str_attr(op, "sym_name");
             let owning_prog = owning_program_symbol(&sym);
             let rewritten = rewrite_program_performs(ctx, op, &owning_prog, &plan);
-            let _ = out_module.body().append_operation(rewritten);
+            let _ignored = out_module.body().append_operation(rewritten);
         } else {
             clone_op_into_block(op, out_module.body(), &mut top_remap, &[]);
         }
@@ -232,6 +242,7 @@ pub(crate) fn is_tail_perform_attr(op: OperationRef<'_, '_>) -> bool {
 }
 
 /// Emits one or more structured `func.call @__cobol_proc_<prog>_<pid>() : () -> i32` calls + `GOBACK`
+///
 /// propagation (or direct `func.return %ret : i32` on the final callee when `is_tail`) for a promoted
 /// single-paragraph or bounded `PERFORM ... THRU` range (`Phase G8`).
 ///
@@ -283,7 +294,7 @@ fn emit_single_promoted_callee_call<'a, 'ctx>(
     );
     let ret_code = append_res0(cursor.current_block, call_op, cursor.zero_i32);
     if is_tail {
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(func::r#return(&[ret_code], loc));
         cursor.termination = BlockTermination::Terminated;
@@ -297,7 +308,7 @@ fn emit_single_promoted_callee_call<'a, 'ctx>(
 
     let goback_blk = cursor.region.append_block(Block::new(&[]));
     let cont_blk = cursor.region.append_block(Block::new(&[]));
-    let _ = cursor.current_block.append_operation(cf::cond_br(
+    let _ignored = cursor.current_block.append_operation(cf::cond_br(
         raw,
         did_terminate,
         &goback_blk,
@@ -317,7 +328,7 @@ fn emit_single_promoted_callee_call<'a, 'ctx>(
             ),
             cursor.zero_i32,
         );
-        let _ = goback_blk.append_operation(llvm::store(
+        let _ignored = goback_blk.append_operation(llvm::store(
             raw,
             neg_one,
             slot,
@@ -325,7 +336,7 @@ fn emit_single_promoted_callee_call<'a, 'ctx>(
             LoadStoreOptions::new(),
         ));
     }
-    let _ = goback_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
+    let _ignored = goback_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
 
     cursor.current_block = cont_blk;
     cursor.termination = BlockTermination::Open;
@@ -484,24 +495,26 @@ fn promotable_callee_for_op(
     if !read_op_str_attr(op, "target_prog").is_empty() {
         return None;
     }
-    let start = read_op_int_attr(op, "start_proc")?;
-    let end = read_op_int_attr(op, "end_proc")?;
-    if start < 0 || end < start || (end - start) >= MAX_PROMOTED_THRU_PARAS {
-        return None;
-    }
-    if start < end && plan.uses_osvs_slots(owning_prog) {
-        return None;
-    }
-    let start_pid = u32::try_from(start).ok()?;
-    let end_pid = u32::try_from(end).ok()?;
-    let mut syms = Vec::with_capacity(usize::try_from(end_pid - start_pid + 1).unwrap_or(1));
-    for pid in start_pid..=end_pid {
-        if !plan.is_promotable(owning_prog, pid) {
-            return None;
-        }
-        syms.push(format!("{PROC_HELPER_PREFIX}{owning_prog}_{pid}"));
-    }
-    Some(syms.join(","))
+    read_op_int_attr(op, "start_proc")
+        .zip(read_op_int_attr(op, "end_proc"))
+        .filter(|&(start, end)| {
+            start >= 0
+                && end >= start
+                && (end - start) < MAX_PROMOTED_THRU_PARAS
+                && !(start < end && plan.uses_osvs_slots(owning_prog))
+        })
+        .and_then(|(start, end)| u32::try_from(start).ok().zip(u32::try_from(end).ok()))
+        .and_then(|(start_pid, end_pid)| {
+            let cap = usize::try_from(end_pid - start_pid + 1).unwrap_or(1);
+            let mut syms = Vec::with_capacity(cap);
+            for pid in start_pid..=end_pid {
+                if !plan.is_promotable(owning_prog, pid) {
+                    return None;
+                }
+                syms.push(format!("{PROC_HELPER_PREFIX}{owning_prog}_{pid}"));
+            }
+            Some(syms.join(","))
+        })
 }
 
 /// Extracts `(prog_sym, pid)` from `<prefix><prog_sym>_<pid>` (rejecting `_entry` and `m11_` stubs).
@@ -511,16 +524,16 @@ fn promotable_callee_for_op(
 /// * `sym` - Candidate symbol string.
 /// * `prefix` - Expected prefix (`"__cobol_proc_"` or `"__cobol_alter_"`).
 fn parse_prog_and_pid(sym: &str, prefix: &str) -> Option<(String, u32)> {
-    let rest = sym.strip_prefix(prefix)?;
-    if rest.starts_with("m11_") {
-        return None;
-    }
-    let (prog, pid_str) = rest.rsplit_once('_')?;
-    if prog.is_empty() {
-        return None;
-    }
-    let pid = pid_str.parse::<u32>().ok()?;
-    Some((String::from(prog), pid))
+    sym.strip_prefix(prefix)
+        .filter(|rest| !rest.starts_with("m11_"))
+        .and_then(|rest| rest.rsplit_once('_'))
+        .filter(|(prog, _)| !prog.is_empty())
+        .and_then(|(prog, pid_str)| {
+            pid_str
+                .parse::<u32>()
+                .ok()
+                .map(|pid| (String::from(prog), pid))
+        })
 }
 
 /// Resolves the canonical owning program symbol for either `@<prog>` or `@__cobol_proc_<prog>_<suffix>`.
@@ -556,7 +569,7 @@ fn inspect_op_regions_for_hazards(op: OperationRef<'_, '_>, summary: &mut LocalP
                     || (cname == CobolOpKind::FlowExit.op_name()
                         && read_op_str_attr(child, "exit_kind") == "section")
                 {
-                    summary.locally_disqualified = true;
+                    summary.qualification = LocalParaQualification::Disqualified;
                     summary.has_non_leaf_op = true;
                 } else if cname == CobolOpKind::PerformRange.op_name() {
                     record_nested_perform(child, summary);
@@ -584,7 +597,7 @@ fn inspect_op_regions_for_hazards(op: OperationRef<'_, '_>, summary: &mut LocalP
 /// * `summary` - Mutable [`LocalParaSummary`].
 fn record_nested_perform(op: OperationRef<'_, '_>, summary: &mut LocalParaSummary) {
     if !read_op_str_attr(op, "target_prog").is_empty() {
-        summary.locally_disqualified = true;
+        summary.qualification = LocalParaQualification::Disqualified;
         return;
     }
     let s = read_op_int_attr(op, "start_proc").unwrap_or(-1);
@@ -598,10 +611,10 @@ fn record_nested_perform(op: OperationRef<'_, '_>, summary: &mut LocalParaSummar
             summary.has_multi_para_perform = true;
         }
         for pid in sp..=ep {
-            let _ = summary.callees.insert(pid);
+            let _ignored = summary.callees.insert(pid);
         }
     } else {
-        summary.locally_disqualified = true;
+        summary.qualification = LocalParaQualification::Disqualified;
     }
 }
 
@@ -628,7 +641,8 @@ fn is_para_transitively_safe(
         return false;
     }
     let safe = local_paras.get(&key).is_some_and(|summary| {
-        !(summary.locally_disqualified || (is_osvs && summary.has_multi_para_perform))
+        !(summary.qualification == LocalParaQualification::Disqualified
+            || (is_osvs && summary.has_multi_para_perform))
             && summary.callees.iter().all(|&callee_pid| {
                 is_para_transitively_safe(
                     prog_sym,
@@ -640,6 +654,6 @@ fn is_para_transitively_safe(
                 )
             })
     });
-    let _ = visiting.remove(&pid);
+    let _ignored = visiting.remove(&pid);
     safe
 }

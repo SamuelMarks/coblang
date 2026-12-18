@@ -3,7 +3,7 @@
 use core::ffi::c_void;
 use std::fmt::{self, Display, Formatter};
 use std::marker::PhantomData;
-use std::mem::forget;
+use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 
 use coblang_common::{CoblangError, Result};
@@ -268,7 +268,7 @@ impl Operation<'_> {
     #[must_use]
     pub const fn into_raw(self) -> MlirOperation {
         let raw = self.raw;
-        forget(self);
+        let _consumed = ManuallyDrop::new(self);
         raw
     }
 }
@@ -316,7 +316,7 @@ impl<'c> OperationMutLike<'c> for Operation<'c> {
     }
 
     /// Detaches `self` from any parent block and returns ownership.
-    fn remove_from_parent(self) -> Operation<'c> {
+    fn remove_from_parent(self) -> Self {
         #[expect(
             unsafe_code,
             reason = "Calls `mlirOperationRemoveFromParent` and returns owned `Operation`."
@@ -912,7 +912,7 @@ impl<'c> OperationBuilder<'c> {
         let raw = unsafe { mlirOperationCreate(&raw mut self.state) };
         if raw.ptr.is_null() {
             Err(CoblangError::MlirIrBuild {
-                construct: "OperationBuilder::build",
+                construct: coblang_common::MlirBuildConstruct::OperationBuilderBuild,
                 message: String::from("`mlirOperationCreate` failed result-type inference"),
             })
         } else {
@@ -953,7 +953,7 @@ fn raw_op_operand(raw_op: MlirOperation, index: usize) -> Result<MlirValue> {
     let count = usize::try_from(unsafe { mlirOperationGetNumOperands(raw_op) }).unwrap_or(0);
     if index >= count {
         return Err(CoblangError::MlirIrBuild {
-            construct: "OperationLike::operand",
+            construct: coblang_common::MlirBuildConstruct::OperationOperand,
             message: format!("operand index {index} out of bounds for count {count}"),
         });
     }
@@ -979,7 +979,7 @@ fn raw_op_result(raw_op: MlirOperation, index: usize) -> Result<MlirValue> {
     let count = usize::try_from(unsafe { mlirOperationGetNumResults(raw_op) }).unwrap_or(0);
     if index >= count {
         return Err(CoblangError::MlirIrBuild {
-            construct: "OperationLike::result",
+            construct: coblang_common::MlirBuildConstruct::OperationResult,
             message: format!("result index {index} out of bounds for count {count}"),
         });
     }
@@ -1005,7 +1005,7 @@ fn raw_op_region(raw_op: MlirOperation, index: usize) -> Result<MlirRegion> {
     let count = usize::try_from(unsafe { mlirOperationGetNumRegions(raw_op) }).unwrap_or(0);
     if index >= count {
         return Err(CoblangError::MlirIrBuild {
-            construct: "OperationLike::region",
+            construct: coblang_common::MlirBuildConstruct::OperationRegion,
             message: format!("region index {index} out of bounds for count {count}"),
         });
     }
@@ -1031,7 +1031,7 @@ fn raw_op_attribute<'c>(raw_op: MlirOperation, name: &str) -> Result<Attribute<'
     let raw = unsafe { mlirOperationGetAttributeByName(raw_op, MlirStringRef::from_str(name)) };
     if raw.ptr.is_null() {
         Err(CoblangError::MlirIrBuild {
-            construct: "OperationLike::attribute",
+            construct: coblang_common::MlirBuildConstruct::OperationAttribute,
             message: format!("missing attribute `{name}`"),
         })
     } else {

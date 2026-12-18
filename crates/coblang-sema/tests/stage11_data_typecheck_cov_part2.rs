@@ -18,8 +18,8 @@ use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
 };
 use coblang_sema::layout::{
-    SolvedDataLayout, SyncDialectRule, solve_data_division, solve_data_division_with_preload,
-    validate_any_numeric_picture,
+    DataLayoutEnv, SolvedDataLayout, SyncDialectRule, solve_data_division,
+    solve_data_division_with_preload, validate_any_numeric_picture,
 };
 use coblang_sema::{
     PictureContext, ResolvedSymbol, SymbolCandidate, SymbolTable, lower_compilation_group,
@@ -34,7 +34,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::{LiteralSign, StringPrefix, parse_preprocessed_unit};
 
 /// Returns a synthetic [`SourceSpan`] for layout unit tests.
-fn sp() -> SourceSpan {
+const fn sp() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::new(4),
@@ -154,6 +154,10 @@ fn solve_div(
 
 /// Covers `SyncDialectRule::from_dialect_config` all dialect/feature arms, `TYPEDEF` nested/self-referencing/77/level-48/alias/clause-errors,
 /// `SAME AS` dispatch, and `OCCURS` group sync alignment.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn layout_ibmcomp_and_typedef_expansion_branches() -> Result<()> {
     exercise_sync_dialect_rule_matrix();
@@ -207,23 +211,27 @@ LOCAL-STORAGE SECTION.
 PROCEDURE DIVISION.
     STOP RUN.
 "#;
-    let _ = compile_cobol_cfg(cob2023_td, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
+    let _ignored = compile_cobol_cfg(cob2023_td, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
     let mut ign_sync = DialectConfig::for_dialect(Dialect::Cobol2023);
     ign_sync.feature_rules.insert(
-        String::from("synchronized-clause"),
+        coblang_diag::FeatureRuleKey::SynchronizedClause,
         FeatureDisposition::Ignore,
     );
-    let _ = compile_cobol_cfg(cob2023_td, &ign_sync)?;
+    let _ignored = compile_cobol_cfg(cob2023_td, &ign_sync)?;
 
     exercise_typedef_dialect_and_error_edges()?;
     Ok(())
 }
 
 /// Exercises every branch of [`SyncDialectRule::from_dialect_config`].
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_sync_dialect_rule_matrix() {
     let mut d_ign = DialectConfig::for_dialect(Dialect::Gnu);
     d_ign.feature_rules.insert(
-        String::from("synchronized-clause"),
+        coblang_diag::FeatureRuleKey::SynchronizedClause,
         FeatureDisposition::Ignore,
     );
     assert_eq!(
@@ -232,27 +240,30 @@ fn exercise_sync_dialect_rule_matrix() {
     );
 
     let mut d_ibmcomp = DialectConfig::for_dialect(Dialect::Gnu);
-    d_ibmcomp
-        .feature_rules
-        .insert(String::from("ibmcomp"), FeatureDisposition::Ok);
+    d_ibmcomp.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Ibmcomp,
+        FeatureDisposition::Ok,
+    );
     assert_eq!(
         SyncDialectRule::from_dialect_config(&d_ibmcomp),
         SyncDialectRule::IbmDefault
     );
 
     let mut d_ibmsync_ok = DialectConfig::for_dialect(Dialect::Gnu);
-    d_ibmsync_ok
-        .feature_rules
-        .insert(String::from("ibm-sync"), FeatureDisposition::Ok);
+    d_ibmsync_ok.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::IbmSync,
+        FeatureDisposition::Ok,
+    );
     assert_eq!(
         SyncDialectRule::from_dialect_config(&d_ibmsync_ok),
         SyncDialectRule::IbmDefault
     );
 
     let mut d_ibmsync_err = DialectConfig::for_dialect(Dialect::Ibm);
-    d_ibmsync_err
-        .feature_rules
-        .insert(String::from("ibm-sync"), FeatureDisposition::Error);
+    d_ibmsync_err.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::IbmSync,
+        FeatureDisposition::Error,
+    );
     assert_eq!(
         SyncDialectRule::from_dialect_config(&d_ibmsync_err),
         SyncDialectRule::MicroFocus
@@ -294,20 +305,28 @@ fn exercise_typedef_dialect_and_error_edges() -> Result<()> {
     let s_x = interner.intern("X")?;
 
     let mut td_77 = entry(LevelNumber::Independent77, DataEntryName::Named(s_td));
-    td_77.flags.type_role = TypeRole::Typedef(None);
+    td_77.flags.type_role = TypeRole::Typedef {
+        base: None,
+        strength: coblang_syntax::ast::TypedefStrength::Weak,
+    };
     td_77.picture = Some((s_x, sp()));
     let sub_after_77_td = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
 
     let mut td_lvl5 = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
-    td_lvl5.flags.type_role = TypeRole::Typedef(None);
+    td_lvl5.flags.type_role = TypeRole::Typedef {
+        base: None,
+        strength: coblang_syntax::ast::TypedefStrength::Weak,
+    };
     td_lvl5.picture = Some((s_x, sp()));
 
     let mut td_bad_alias = entry(
         LevelNumber::Hierarchy(1),
         DataEntryName::Named(s_td_bad_alias),
     );
-    td_bad_alias.flags.type_role =
-        TypeRole::Typedef(Some((s_undef, TypeInstanceSyntax::UsageKeyword)));
+    td_bad_alias.flags.type_role = TypeRole::Typedef {
+        base: Some((s_undef, TypeInstanceSyntax::UsageKeyword)),
+        strength: coblang_syntax::ast::TypedefStrength::Weak,
+    };
 
     let mut u_inst = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_i1));
     u_inst.flags.type_role = TypeRole::TypeInstance {
@@ -325,7 +344,10 @@ fn exercise_typedef_dialect_and_error_edges() -> Result<()> {
     t_inst.usage = Some(UsageKind::Display);
 
     let mut top_48_grp_td = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_i3));
-    top_48_grp_td.flags.type_role = TypeRole::Typedef(None);
+    top_48_grp_td.flags.type_role = TypeRole::Typedef {
+        base: None,
+        strength: coblang_syntax::ast::TypedefStrength::Weak,
+    };
     let mut grp_ch = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
     grp_ch.picture = Some((s_x, sp()));
     let mut top_48_inst = entry(LevelNumber::Hierarchy(48), DataEntryName::Filler);
@@ -359,7 +381,7 @@ fn exercise_typedef_dialect_and_error_edges() -> Result<()> {
         dcfg.relaxed_syntax = mode;
         let mut symtab = SymbolTable::default();
         let sc = symtab.create_scope(None);
-        let _ = solve_div(
+        let _ignored = solve_div(
             &data,
             &dcfg,
             PictureContext::default(),
@@ -511,6 +533,14 @@ fn build_like_ws_entries(interner: &mut SymbolInterner) -> Result<(Vec<DataEntry
 
 /// Covers `TypeRole::Like` (`handle_like_entry` and `adjust_like_hir_type`) across levels `01`, `77`, and `05`,
 /// target categories (`Group`, `Alphanumeric`, `Alphabetic`, `ZonedDecimal`, `Pointer`), `GLOBAL`, and `REDEFINES`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_like_clause_all_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -655,6 +685,14 @@ fn build_pic_l_ws_entries(interner: &mut SymbolInterner) -> Result<Vec<DataEntry
 }
 
 /// Covers `validate_and_record_pic_l_entry`, `has_unparenthesized_pic_l`, and `pending_pic_l` resolution in `resolve_odo_targets`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_picture_l_and_depending_resolution_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -683,7 +721,7 @@ fn layout_picture_l_and_depending_resolution_branches() -> Result<()> {
         currency_symbol: 'L',
         ..PictureContext::default()
     };
-    let _ = solve_div(&data, &dcfg, cur_l, &mut symtab_l, sc_l, &mut interner)?;
+    let _ignored = solve_div(&data, &dcfg, cur_l, &mut symtab_l, sc_l, &mut interner)?;
     Ok(())
 }
 
@@ -761,8 +799,17 @@ fn build_all_group_usage_entries(
 }
 
 /// Covers all `canonical_group_usage_label` arms, `validate_group_usage_compatibility`, `FILLER` CRT STATUS,
+///
 /// `ANY LENGTH`/`DYNAMIC LENGTH`/`ANY NUMERIC` validation, preloaded `88` `RENAMES`, float ODO,
 /// negative `default_byte` `INDEXED BY`, and `PIC (...)` constant repetition edge cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_group_usages_any_length_renames88_and_pic_const_edges() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -819,6 +866,7 @@ fn layout_group_usages_any_length_renames88_and_pic_const_edges() -> Result<()> 
         total_byte_size: 1,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp(),
     });
@@ -834,15 +882,17 @@ fn layout_group_usages_any_length_renames88_and_pic_const_edges() -> Result<()> 
     let mut pol = WarningPolicy::new();
     pol.apply_cli_flag("-Wall")?;
     let mut sink = DiagnosticSink::new(pol, 600);
-    let _ = solve_data_division_with_preload(
+    let _ignored = solve_data_division_with_preload(
         preload,
         &data,
         sc,
         PictureContext::default(),
-        &dcfg,
-        &mut symtab,
-        &mut interner,
-        &mut sink,
+        DataLayoutEnv {
+            dialect: &dcfg,
+            symtab: &mut symtab,
+            interner: &mut interner,
+            sink: &mut sink,
+        },
     )?;
     assert!(sink.has_errors());
     exercise_renames_01_dialect_rules(&mut interner)?;
@@ -878,7 +928,7 @@ fn exercise_renames_01_dialect_rules(interner: &mut SymbolInterner) -> Result<()
     };
     let mut d_warn = DialectConfig::for_dialect(Dialect::Cobol2023);
     d_warn.feature_rules.insert(
-        String::from("renames-uncommon-levels"),
+        coblang_diag::FeatureRuleKey::RenamesUncommonLevels,
         FeatureDisposition::Warning,
     );
     for cfg in [
@@ -888,7 +938,7 @@ fn exercise_renames_01_dialect_rules(interner: &mut SymbolInterner) -> Result<()
     ] {
         let mut st = SymbolTable::default();
         let sc = st.create_scope(None);
-        let _ = solve_div(
+        let _ignored = solve_div(
             &data,
             &cfg,
             PictureContext::default(),
@@ -998,7 +1048,7 @@ fn append_special_roles_lengths_odo_and_pic_consts(
         meta: OccursSyntaxMeta::default(),
         span: sp(),
     });
-    let _ = &mut odo_host;
+    _ = &mut odo_host;
     ws.extend([flt_item, odo_host, odo_ch]);
 
     append_pic_const_repetition_edges(ws, pic_chr1, interner)?;
@@ -1081,8 +1131,17 @@ fn append_pic_const_repetition_edges(
 }
 
 /// Covers `78 VALUE` and `01 CONSTANT` compile-time expressions: `NEXT`, `START OF`, `FROM`, `LENGTH OF`,
+///
 /// open/closed static & variable targets, `is_layout_descendant`, `parse_truncated_i128`, left-to-right vs
 /// standard operator precedence, string `&` concatenation, and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn layout_constant_expressions_next_start_length_and_precedence() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1643,19 +1702,19 @@ fn exercise_const_length_dialect_dispositions(
 
     let mut rule_err = DialectConfig::for_dialect(Dialect::Gnu);
     rule_err.feature_rules.insert(
-        String::from("length-in-data-division"),
+        coblang_diag::FeatureRuleKey::LengthInDataDivision,
         FeatureDisposition::Error,
     );
     let mut rule_ok = DialectConfig::for_dialect(Dialect::Ibm);
     rule_ok.feature_rules.insert(
-        String::from("length-in-data-division"),
+        coblang_diag::FeatureRuleKey::LengthInDataDivision,
         FeatureDisposition::Ok,
     );
 
     for cfg in [&ibm_strict, &ibm_relaxed, &rule_err, &rule_ok] {
         let mut st = SymbolTable::default();
         let sc = st.create_scope(None);
-        let _ = solve_div(data, cfg, PictureContext::default(), &mut st, sc, interner)?;
+        let _ignored = solve_div(data, cfg, PictureContext::default(), &mut st, sc, interner)?;
     }
     Ok(())
 }

@@ -47,6 +47,14 @@ fn parse_data_src(src: &str) -> Result<(CompilationGroup, SymbolInterner, Diagno
 }
 
 /// Exercises `StorageLinkageFlags::default`, `FILE SECTION`, `FD`/`SD`, `RECORD`, `LINAGE`, `REPORTS`, and `CODE-SET`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn file_section_fd_sd_linage_and_record_size_coverage() -> Result<()> {
     let def_flags = StorageLinkageFlags::default();
@@ -143,6 +151,14 @@ fn file_section_fd_sd_linage_and_record_size_coverage() -> Result<()> {
 }
 
 /// Exercises display, packed/computational, and floating-point `UsageKind` representations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn data_entry_all_usages_coverage() -> Result<()> {
     let src = concat!(
@@ -185,6 +201,14 @@ fn data_entry_all_usages_coverage() -> Result<()> {
 }
 
 /// Exercises C/COBOL2023 sized binary, bit, index, pointer, object-reference, and invalid `USAGE` clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn data_entry_sized_binary_pointer_and_object_usages_coverage() -> Result<()> {
     let src = concat!(
@@ -244,6 +268,14 @@ fn data_entry_sized_binary_pointer_and_object_usages_coverage() -> Result<()> {
 }
 
 /// Exercises `REDEFINES`, `RENAMES`, `SIGN`, `SYNC`, `JUST`, `BLANK`, `CONSTANT`, `TYPEDEF`, and `OCCURS`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn data_entry_clauses_occurs_and_storage_flags_coverage() -> Result<()> {
     let src = concat!(
@@ -317,6 +349,14 @@ fn data_entry_clauses_occurs_and_storage_flags_coverage() -> Result<()> {
 }
 
 /// Exercises `LINKAGE SECTION`, `ANY LENGTH`, `VALUE` / `ALL` / figurative constants, and level-88 clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn data_entry_linkage_values_and_level_88_coverage() -> Result<()> {
     let src = concat!(
@@ -363,6 +403,14 @@ fn data_entry_linkage_values_and_level_88_coverage() -> Result<()> {
 }
 
 /// Exercises `REPORT SECTION` (`RD`, page limits, controls, and all seven `ReportGroupType` variants).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn report_section_rd_and_group_types_coverage() -> Result<()> {
     let src = concat!(
@@ -427,6 +475,14 @@ fn report_section_rd_and_group_types_coverage() -> Result<()> {
 }
 
 /// Exercises `SCREEN SECTION` item names, positioning, `FROM`/`TO`/`USING`, attributes, and error recovery.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn screen_section_full_coverage() -> Result<()> {
     let src = concat!(
@@ -458,6 +514,14 @@ fn screen_section_full_coverage() -> Result<()> {
 }
 
 /// Exercises `REPORT SECTION`, `SCREEN SECTION`, and `DATA DIVISION` exits on `EOF`, `PROCEDURE`, `FACTORY`, `OBJECT`, nested programs, and `END PROGRAM`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn data_division_section_and_unit_boundary_exits() -> Result<()> {
     // 1. FILE SECTION and REPORT SECTION exiting on EOF, plus CONTROL without `+` before `.` and before `PAGE`.

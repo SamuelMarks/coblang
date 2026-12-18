@@ -105,7 +105,7 @@ impl Diagnostic {
     /// * `span` - Optional primary [`SourceSpan`].
     /// * `message` - Primary diagnostic message.
     #[must_use]
-    pub fn error(code: DiagnosticCode, span: Option<SourceSpan>, message: String) -> Self {
+    pub const fn error(code: DiagnosticCode, span: Option<SourceSpan>, message: String) -> Self {
         Self {
             severity: DiagnosticSeverity::Error,
             code,
@@ -125,7 +125,7 @@ impl Diagnostic {
     /// * `span` - Optional primary [`SourceSpan`].
     /// * `message` - Primary diagnostic message.
     #[must_use]
-    pub fn warning(
+    pub const fn warning(
         code: DiagnosticCode,
         group: WarningGroup,
         span: Option<SourceSpan>,
@@ -373,7 +373,7 @@ impl DiagnosticSink {
             )?;
             if let Some(span) = diag.primary_span {
                 for (call_loc, kind) in source_map.unwind_expansion_chain(span)? {
-                    let _ = write!(
+                    let _ignored = write!(
                         out,
                         "{}: note: {}{LF}",
                         call_loc.to_header_prefix(),
@@ -417,14 +417,14 @@ fn render_single_line(
 ) -> Result<()> {
     if let Some(sp) = span {
         let loc = source_map.resolve_span(sp)?;
-        let _ = write!(
+        let _ignored = write!(
             out,
             "{}: {}: {message}{LF}",
             loc.to_header_prefix(),
             severity.as_str()
         );
     } else {
-        let _ = write!(out, "coblang: {}: {message}{LF}", severity.as_str());
+        let _ignored = write!(out, "coblang: {}: {message}{LF}", severity.as_str());
     }
     Ok(())
 }
@@ -435,6 +435,10 @@ mod tests {
     use super::*;
 
     /// Exercises [`DiagnosticSink::emit_syntax_with_relaxation`] and [`DiagnosticSink::downgrade_errors_since`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn relaxation_and_downgrade_branches() {
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 16);

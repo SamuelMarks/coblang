@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs workspace unit/integration tests, 2,527-test conformance ratchet, and 100% branch coverage.
+# Runs workspace unit/integration tests, 2,586-test zero-XFAIL/zero-SKIP conformance ratchet, and 100% branch/region coverage.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,6 +38,10 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             "llvm-cov",
             "--workspace",
             "--branch",
+            "--include-build-script",
+            "--include-ffi",
+            "--ignore-filename-regex",
+            r"(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)",
             "--quiet",
             "--json",
             "--summary-only",
@@ -50,7 +54,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         report = json.load(fh)
 
 totals = report["data"][0]["totals"]
-for metric in ("functions", "lines", "branches"):
+for metric in ("functions", "lines", "branches", "regions"):
     info = totals[metric]
     count = info["count"]
     covered = info["covered"]
@@ -65,7 +69,7 @@ for metric in ("functions", "lines", "branches"):
         sys.exit(1)
 PY
 
-echo "==> [3/3] Running 2,527-test conformance suite ratchet..."
+echo "==> [3/3] Running 2,586-test conformance suite ratchet (0 XFAIL / 0 SKIP)..."
 cargo build --quiet --locked -p coblang-rt-abi --lib
-cargo build --quiet --locked -p coblang-scaffold-driver --bin cobcrun-shim
-cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 16
+cargo build --quiet --locked -p coblang-scaffold-driver --bin coblang --bin cobc-shim --bin cobcrun-shim
+cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j 16

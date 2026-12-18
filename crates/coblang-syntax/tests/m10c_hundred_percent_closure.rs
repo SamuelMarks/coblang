@@ -47,7 +47,7 @@ fn run_parse(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<Di
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("hp.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -56,6 +56,10 @@ fn run_parse(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<Di
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn close_ast_and_lexer_100() -> Result<()> {
     let sp1 = SourceSpan::new(
@@ -88,7 +92,7 @@ fn close_ast_and_lexer_100() -> Result<()> {
     let mut rel_gnu = gnu.clone();
     rel_gnu.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let alnum35 = format!("1{}", "A".repeat(35));
-    let _ = run_parse(
+    let _ignored = run_parse(
         &format!(
             "PROGRAM-ID. L35.
 PROCEDURE DIVISION.
@@ -108,7 +112,7 @@ STOP RUN.
         zone: MarginZone::AreaB,
         spacing,
     };
-    let _ = lex_tokens(
+    let _ignored = lex_tokens(
         &[
             mk_pp(PpTokenKind::Word, "+@OPTIONS-A", SpacingHint::Space),
             mk_pp(PpTokenKind::Word, "DECIMAL-POINT", SpacingHint::Newline),
@@ -176,7 +180,7 @@ IF (+) CONTINUE END-IF.
 IF + .
 IF +",
     ] {
-        let _ = run_parse(s, SourceFormat::Free, &gnu)?;
+        let _ignored = run_parse(s, SourceFormat::Free, &gnu)?;
     }
     Ok(())
 }
@@ -198,7 +202,7 @@ fn close_data_division_100() -> Result<()> {
     let mut c85_fmt = gnu.clone();
     c85_fmt.format_variant = SourceFormatVariant::Cobol85;
 
-    let _ = run_parse(
+    let _ignored = run_parse(
         "       PROGRAM-ID. DC85.
        DATA DIVISION.
        WORKING-STORAGE SECTION.
@@ -208,14 +212,14 @@ fn close_data_division_100() -> Result<()> {
         SourceFormat::Fixed,
         &c85_fmt,
     )?;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "PROGRAM-ID. D0.
 WORKING-STORAGE FOO.
 ",
         SourceFormat::Free,
         &gnu,
     )?;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "PROGRAM-ID. DF.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -224,7 +228,7 @@ WORKING-STORAGE SECTION.
         SourceFormat::Free,
         &no_file_res,
     )?;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "PROGRAM-ID. D14.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -233,7 +237,7 @@ WORKING-STORAGE SECTION.
         SourceFormat::Free,
         &iso14,
     )?;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "PROGRAM-ID. DACU.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -246,7 +250,7 @@ WORKING-STORAGE SECTION.
         SourceFormat::Free,
         &acu,
     )?;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "PROGRAM-ID. DIBM.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -257,7 +261,7 @@ WORKING-STORAGE SECTION.
     )?;
 
     let big41 = "9".repeat(41);
-    let _ = run_parse(
+    let _ignored = run_parse(
         &format!(
             r"PROGRAM-ID. DALL.
 ENVIRONMENT DIVISION.
@@ -349,11 +353,11 @@ fn close_stmt_tokens_and_relaxed_variants_100() -> Result<()> {
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&toks, eof_sp, &gnu, &mut interner, &mut sink)?;
 
     let mut rel_gnu = gnu;
     rel_gnu.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "PROGRAM-ID. RELEVAL.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
@@ -367,7 +371,7 @@ EVALUATE N WHEN 1 END-EVALUATE.
 
     let mut cob85_rel = DialectConfig::for_dialect(Dialect::Cobol85);
     cob85_rel.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-    let _ = run_parse(
+    let _ignored = run_parse(
         "IDENTIFICATION DIVISION.
 PROGRAM-ID. C85P.
 DATA DIVISION.
@@ -390,7 +394,7 @@ PERFORM VARYING I FROM 1 UNTIL I > 2 CONTINUE END-PERFORM.
 #[test]
 fn close_stmt_division_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_parse(
+    let _ignored = run_parse(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. S100.
 ENVIRONMENT DIVISION.
@@ -479,7 +483,7 @@ P3.
 #[test]
 fn close_report_section_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_parse(
+    let _ignored = run_parse(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. RPT100.
 DATA DIVISION.
@@ -530,7 +534,7 @@ fn close_screen_and_tui_100() -> Result<()> {
     let mut col_reg = gnu.clone();
     col_reg.custom_registers.insert(String::from("COL"));
 
-    let _ = run_parse(
+    let _ignored = run_parse(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. SCRCOL.
 DATA DIVISION.
@@ -547,7 +551,7 @@ PROCEDURE DIVISION.
         &col_reg,
     )?;
 
-    let _ = run_parse(
+    let _ignored = run_parse(
         r"IDENTIFICATION DIVISION.
 PROGRAM-ID. SCR100.
 DATA DIVISION.

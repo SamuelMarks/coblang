@@ -203,6 +203,71 @@ pub struct RelativeSlotJournal {
     slot_before_images: BTreeMap<u64, Vec<u8>>,
 }
 
+/// Low-level file target port used by [`RelativeSlotJournal::rollback_with_target`].
+pub trait RelativeRollbackTarget {
+    /// Positions the write cursor to `offset` bytes from the start of the file.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Zero-based byte offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] if seeking fails.
+    fn seek_start(&mut self, offset: u64) -> coblang_common::Result<u64>;
+
+    /// Writes `bytes` at the current cursor position.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Pre-mutation slot image bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] if writing fails.
+    fn write_slot(&mut self, bytes: &[u8]) -> coblang_common::Result<()>;
+
+    /// Truncates or sets the file length to `len` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - Original committed byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] if truncating fails.
+    fn truncate_len(&mut self, len: u64) -> coblang_common::Result<()>;
+}
+
+impl RelativeRollbackTarget for std::fs::File {
+    /// Seeks `self` to `SeekFrom::Start(offset)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Zero-based byte offset.
+    fn seek_start(&mut self, offset: u64) -> coblang_common::Result<u64> {
+        self.seek(SeekFrom::Start(offset)).map_err(CoblangError::Io)
+    }
+
+    /// Writes `bytes` via [`Write::write_all`].
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Pre-mutation slot image bytes.
+    fn write_slot(&mut self, bytes: &[u8]) -> coblang_common::Result<()> {
+        self.write_all(bytes).map_err(CoblangError::Io)
+    }
+
+    /// Resizes `self` via [`std::fs::File::set_len`].
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - Original committed byte length.
+    fn truncate_len(&mut self, len: u64) -> coblang_common::Result<()> {
+        self.set_len(len).map_err(CoblangError::Io)
+    }
+}
+
 impl RelativeSlotJournal {
     /// Creates a new shared empty [`RelativeSlotJournal`].
     #[must_use]
@@ -229,6 +294,34 @@ impl RelativeSlotJournal {
         self.slot_before_images.clear();
     }
 
+    /// Replays all logged slot before-images onto `target` and truncates newly appended slots.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - Mutable [`RelativeRollbackTarget`] receiving restored slot images.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] if seeking, writing, or truncating `target` fails.
+    pub fn rollback_with_target(
+        &mut self,
+        target: &mut dyn RelativeRollbackTarget,
+    ) -> coblang_common::Result<bool> {
+        let Some(orig_len) = self.original_byte_len.take() else {
+            return Ok(false);
+        };
+        let stride = self.slot_stride as u64;
+        let images = std::mem::take(&mut self.slot_before_images);
+        self.slot_stride = 0;
+        for (slot_num, raw_bytes) in images.into_iter().rev() {
+            let offset = slot_num.saturating_sub(1).saturating_mul(stride);
+            let _ignored = target.seek_start(offset)?;
+            target.write_slot(&raw_bytes)?;
+        }
+        target.truncate_len(orig_len)?;
+        Ok(true)
+    }
+
     /// Replays all logged slot before-images onto `path` and truncates newly appended slots (`O(dirty_slots)` `ROLLBACK`).
     ///
     /// # Arguments
@@ -239,21 +332,17 @@ impl RelativeSlotJournal {
     ///
     /// Returns [`CoblangError::Io`] if opening, seeking, writing, or truncating `path` fails.
     pub fn rollback_on_path(&mut self, path: &Path) -> coblang_common::Result<bool> {
-        let Some(orig_len) = self.original_byte_len.take() else {
+        if !self.is_active() {
             return Ok(false);
-        };
-        let stride = self.slot_stride as u64;
-        let images = std::mem::take(&mut self.slot_before_images);
-        self.slot_stride = 0;
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        for (slot_num, raw_bytes) in images.into_iter().rev() {
-            let offset = slot_num.saturating_sub(1).saturating_mul(stride);
-            file.seek(SeekFrom::Start(offset))?;
-            file.write_all(&raw_bytes)?;
         }
-        file.set_len(orig_len)?;
-        file.flush()?;
-        Ok(true)
+        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => f,
+            Err(err) => {
+                self.commit_checkpoint();
+                return Err(CoblangError::Io(err));
+            }
+        };
+        self.rollback_with_target(&mut file)
     }
 }
 
@@ -1044,7 +1133,7 @@ impl RelativeFileEngine {
                 .record_status(FileStatusKind::Success00)
                 .as_bytes(),
             Err(CoblangError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self
+                let _ignored = self
                     .state
                     .record_status(FileStatusKind::SuccessOptionalFile05);
                 policy.missing_status_bytes()
@@ -1148,6 +1237,10 @@ const fn empty_read_outcome(status: FileStatusCode) -> RelativeReadOutcome {
 ///
 /// * `stream` - Open slot stream.
 /// * `stride` - Fixed slot stride in bytes.
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn total_slot_count(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1167,16 +1260,19 @@ fn total_slot_count(
 /// * `stream` - Open slot stream.
 /// * `stride` - Fixed slot stride in bytes.
 /// * `slot_num` - One-based slot index.
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn read_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
     slot_num: u64,
 ) -> Result<DecodedSlot, SlotOpError> {
-    let off_opt = (slot_num - 1).checked_mul(stride as u64);
-    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
+    let offset = (slot_num - 1).saturating_mul(stride as u64);
     stream.seek_pos(SeekFrom::Start(offset))?;
     let mut raw = vec![0_u8; stride];
-    let _ = read_up_to_full(stream, &mut raw)?;
+    let _ignored = read_up_to_full(stream, &mut raw)?;
     let flag = raw.first().copied().unwrap_or(SLOT_EMPTY);
     match flag {
         SLOT_EMPTY => Ok(DecodedSlot::Empty),
@@ -1205,6 +1301,10 @@ fn read_slot(
 /// * `stream` - Open slot stream.
 /// * `stride` - Fixed slot stride.
 /// * `raw_key` - One-based target slot (`>= 1`).
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn read_occupied_slot_or_not_found(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1229,6 +1329,10 @@ fn read_occupied_slot_or_not_found(
 ///
 /// * `stream` - Open slot stream.
 /// * `stride` - Fixed slot stride in bytes.
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn highest_occupied_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1252,6 +1356,10 @@ fn highest_occupied_slot(
 /// * `stride` - Fixed slot stride in bytes.
 /// * `relation` - Relational operator.
 /// * `raw_key` - Requested key.
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn find_start_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1310,6 +1418,10 @@ fn find_start_slot(
 /// * `stride` - Fixed slot stride in bytes.
 /// * `fpi` - Current [`RelativeFpi`].
 /// * `direction` - Traversal [`ReadDirection`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn scan_next_occupied(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1345,6 +1457,10 @@ fn scan_next_occupied(
 /// * `total` - Total physical slot count.
 /// * `cur` - Current 1-based anchor slot (`0` when scanning from before slot 1).
 /// * `direction` - Traversal [`ReadDirection`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn scan_after_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1367,7 +1483,6 @@ fn scan_after_slot(
                 }
                 s += 1;
             }
-            Ok(None)
         }
         ReadDirection::Previous => {
             let mut s = cur.saturating_sub(1).min(total);
@@ -1383,9 +1498,9 @@ fn scan_after_slot(
                 }
                 s -= 1;
             }
-            Ok(None)
         }
     }
+    Ok(None)
 }
 
 /// Bundles parameters for [`apply_read_locks`].
@@ -1486,6 +1601,10 @@ fn materialize_slot_payload(
 /// * `stride` - Fixed slot stride in bytes.
 /// * `slot_num` - One-based slot index about to be modified.
 /// * `journal` - Optional shared [`RelativeSlotJournal`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn record_slot_before_image_if_needed(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1506,15 +1625,14 @@ fn record_slot_before_image_if_needed(
         guard.slot_stride = stride;
         len
     };
-    let Some(offset) = slot_num.saturating_sub(1).checked_mul(stride as u64) else {
-        return Ok(());
-    };
+    let offset = slot_num.saturating_sub(1).saturating_mul(stride as u64);
     if offset < orig_len && !guard.slot_before_images.contains_key(&slot_num) {
         stream.seek_pos(SeekFrom::Start(offset))?;
         let mut buf = vec![0_u8; stride];
         let got = read_up_to_full(stream, &mut buf)?;
         buf.truncate(got);
         guard.slot_before_images.insert(slot_num, buf);
+        drop(guard);
     }
     Ok(())
 }
@@ -1529,6 +1647,10 @@ fn record_slot_before_image_if_needed(
 /// * `raw_key` - Target 1-based slot.
 /// * `record` - Record payload bytes.
 /// * `journal` - Optional shared [`RelativeSlotJournal`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn write_new_keyed_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1556,6 +1678,10 @@ fn write_new_keyed_slot(
 /// * `target_slot` - Target 1-based slot.
 /// * `record` - Replacement record payload bytes.
 /// * `journal` - Optional shared [`RelativeSlotJournal`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn overwrite_existing_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1578,6 +1704,10 @@ fn overwrite_existing_slot(
 /// * `stride` - Fixed slot stride in bytes.
 /// * `target_slot` - Target 1-based slot.
 /// * `journal` - Optional shared [`RelativeSlotJournal`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn delete_existing_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1600,6 +1730,10 @@ fn delete_existing_slot(
 /// * `slot_num` - One-based slot index (`>= 1`).
 /// * `record` - Validated record payload bytes (`<= max_bytes`).
 /// * `journal` - Optional shared [`RelativeSlotJournal`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn write_occupied_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1608,11 +1742,12 @@ fn write_occupied_slot(
     record: &[u8],
     journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
+    let off_opt = (slot_num - 1).checked_mul(stride as u64);
+    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
     record_slot_before_image_if_needed(stream, stride, slot_num, journal)?;
     let total = total_slot_count(stream, stride)?;
     if slot_num > total + 1 {
-        let end_opt = total.checked_mul(stride as u64);
-        let end_off = end_opt.ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
+        let end_off = total.saturating_mul(stride as u64);
         stream.seek_pos(SeekFrom::Start(end_off))?;
         let empty_slot = vec![SLOT_EMPTY; stride];
         let gap_count = slot_num - total - 1;
@@ -1621,8 +1756,6 @@ fn write_occupied_slot(
         }
     }
 
-    let off_opt = (slot_num - 1).checked_mul(stride as u64);
-    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
     stream.seek_pos(SeekFrom::Start(offset))?;
 
     let copy_len = record.len().min(max_bytes);
@@ -1645,6 +1778,10 @@ fn write_occupied_slot(
 /// * `stride` - Fixed slot stride in bytes.
 /// * `slot_num` - One-based slot index (`>= 1`).
 /// * `journal` - Optional shared [`RelativeSlotJournal`].
+///
+/// # Errors
+///
+/// Returns `Err(SlotOpError)` when validation, decoding, or execution fails.
 fn clear_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
@@ -1652,8 +1789,7 @@ fn clear_slot(
     journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
     record_slot_before_image_if_needed(stream, stride, slot_num, journal)?;
-    let off_opt = (slot_num - 1).checked_mul(stride as u64);
-    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
+    let offset = (slot_num - 1).saturating_mul(stride as u64);
     stream.seek_pos(SeekFrom::Start(offset))?;
     let empty_buf = vec![SLOT_EMPTY; stride];
     stream.write_bytes(&empty_buf)?;

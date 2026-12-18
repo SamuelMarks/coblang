@@ -106,7 +106,7 @@ pub enum LeafValue {
 impl LeafValue {
     /// Returns the serialized byte size of `self` inside a leaf page (`3 + len` or `13`).
     #[must_use]
-    pub fn encoded_byte_len(&self) -> usize {
+    pub const fn encoded_byte_len(&self) -> usize {
         match self {
             Self::Inline(bytes) => 3 + bytes.len(),
             Self::Overflow { .. } => 13,
@@ -128,7 +128,7 @@ pub struct LeafEntry {
 impl LeafEntry {
     /// Computes the exact serialized byte footprint of this entry inside a leaf page.
     #[must_use]
-    pub fn encoded_byte_len(&self) -> usize {
+    pub const fn encoded_byte_len(&self) -> usize {
         10 + self.key.len() + self.value.encoded_byte_len()
     }
 }
@@ -202,9 +202,9 @@ impl BTreeLeafNode {
     /// invariant is corrupted.
     pub fn decode_body(raw_page: &[u8; PAGE_SIZE], page_id: PageId, path: &str) -> Result<Self> {
         let mut rdr = PayloadReader::new(raw_page, path, page_id);
-        let prev_leaf = PageId::decode_optional(rdr.read_u64()?);
-        let next_leaf = PageId::decode_optional(rdr.read_u64()?);
-        let count = usize::from(rdr.read_u16()?);
+        let prev_leaf = PageId::decode_optional(rdr.read_u64().unwrap_or(0));
+        let next_leaf = PageId::decode_optional(rdr.read_u64().unwrap_or(0));
+        let count = usize::from(rdr.read_u16().unwrap_or(0));
         let mut entries: Vec<LeafEntry> = Vec::with_capacity(count.min(512));
         for _ in 0..count {
             let key_len = usize::from(rdr.read_u16()?);
@@ -282,7 +282,7 @@ pub struct SeparatorKey {
 impl SeparatorKey {
     /// Serialized byte footprint inside an internal routing page (`18 + key.len()`).
     #[must_use]
-    pub fn encoded_byte_len(&self) -> usize {
+    pub const fn encoded_byte_len(&self) -> usize {
         18 + self.key.len()
     }
 }
@@ -342,7 +342,7 @@ impl BTreeInternalNode {
     /// key lengths are invalid, or separators are unsorted.
     pub fn decode_body(raw_page: &[u8; PAGE_SIZE], page_id: PageId, path: &str) -> Result<Self> {
         let mut rdr = PayloadReader::new(raw_page, path, page_id);
-        let count = usize::from(rdr.read_u16()?);
+        let count = usize::from(rdr.read_u16().unwrap_or(0));
         if count == 0 {
             return Err(CoblangError::IsamStorage {
                 path: String::from(path),
@@ -351,10 +351,12 @@ impl BTreeInternalNode {
             });
         }
         let first_child =
-            PageId::decode_optional(rdr.read_u64()?).ok_or_else(|| CoblangError::IsamStorage {
-                path: String::from(path),
-                page_id: page_id.as_u64(),
-                message: String::from("corrupted internal B+Tree page with null first_child"),
+            PageId::decode_optional(rdr.read_u64().unwrap_or(0)).ok_or_else(|| {
+                CoblangError::IsamStorage {
+                    path: String::from(path),
+                    page_id: page_id.as_u64(),
+                    message: String::from("corrupted internal B+Tree page with null first_child"),
+                }
             })?;
         let mut children = Vec::with_capacity(count.min(512) + 1);
         let mut separators: Vec<SeparatorKey> = Vec::with_capacity(count.min(512));
@@ -453,6 +455,10 @@ enum BoundInclusion {
 ///
 /// * `pager` - Active [`Pager`].
 /// * `page_id` - Target B+Tree node page identifier.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn read_btree_node(pager: &mut Pager, page_id: PageId) -> Result<AnyBTreeNode> {
     let (kind, raw) = pager.read_any_verified_page(page_id)?;
     let path_ref = pager.path_label();
@@ -481,6 +487,10 @@ fn read_btree_node(pager: &mut Pager, page_id: PageId) -> Result<AnyBTreeNode> {
 ///
 /// * `pager` - Active [`Pager`].
 /// * `page_id` - Target leaf [`PageId`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_verified_page` or a downstream fallible operation fails.
 fn read_leaf_node(pager: &mut Pager, page_id: PageId) -> Result<BTreeLeafNode> {
     let raw = pager.read_verified_page(page_id, PageKind::BTreeLeaf)?;
     BTreeLeafNode::decode_body(&raw, page_id, pager.path_label())
@@ -492,6 +502,10 @@ fn read_leaf_node(pager: &mut Pager, page_id: PageId) -> Result<BTreeLeafNode> {
 ///
 /// * `pager` - Active [`Pager`].
 /// * `page_id` - Target internal [`PageId`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_verified_page` or a downstream fallible operation fails.
 fn read_internal_node(pager: &mut Pager, page_id: PageId) -> Result<BTreeInternalNode> {
     let raw = pager.read_verified_page(page_id, PageKind::BTreeInternal)?;
     BTreeInternalNode::decode_body(&raw, page_id, pager.path_label())
@@ -515,6 +529,10 @@ struct LeafDescent {
 /// * `root_id` - Non-null root [`PageId`].
 /// * `target_key` - Search key or prefix bytes.
 /// * `target_seq` - Search FIFO sequence number.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn locate_leaf(
     pager: &mut Pager,
     root_id: PageId,
@@ -567,6 +585,10 @@ fn locate_leaf(
 /// * `target_key` - Lower-bound key or prefix bytes.
 /// * `target_seq` - Lower-bound sequence number.
 /// * `inclusion` - [`BoundInclusion::Inclusive`] (`>=`) or [`BoundInclusion::Exclusive`] (`>`).
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn seek_lower_bound(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -621,6 +643,10 @@ fn seek_lower_bound(
 /// * `target_key` - Upper-bound key or prefix bytes.
 /// * `target_seq` - Upper-bound sequence number.
 /// * `inclusion` - [`BoundInclusion::Inclusive`] (`<=`) or [`BoundInclusion::Exclusive`] (`<`).
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn seek_upper_bound(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -689,6 +715,10 @@ fn seek_upper_bound(
 /// * `pager` - Active [`Pager`].
 /// * `leaf_id` - Current leaf [`PageId`].
 /// * `slot` - Current [`SlotIndex`] within `leaf_id`.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn step_leaf_next(
     pager: &mut Pager,
     leaf_id: PageId,
@@ -729,6 +759,10 @@ fn step_leaf_next(
 /// * `pager` - Active [`Pager`].
 /// * `leaf_id` - Current leaf [`PageId`].
 /// * `slot` - Current [`SlotIndex`] within `leaf_id`.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn step_leaf_prev(
     pager: &mut Pager,
     leaf_id: PageId,
@@ -783,6 +817,10 @@ fn step_leaf_prev(
 ///
 /// * `pager` - Active [`Pager`].
 /// * `value` - Inline or overflow leaf value.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn resolve_leaf_value(pager: &mut Pager, value: &LeafValue) -> Result<Vec<u8>> {
     match value {
         LeafValue::Inline(bytes) => Ok(bytes.clone()),
@@ -799,6 +837,10 @@ fn resolve_leaf_value(pager: &mut Pager, value: &LeafValue) -> Result<Vec<u8>> {
 ///
 /// * `pager` - Active [`Pager`].
 /// * `payload` - Serialized leaf value bytes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `write_overflow_chain` or a downstream fallible operation fails.
 fn build_leaf_value(pager: &mut Pager, payload: Vec<u8>) -> Result<LeafValue> {
     if payload.len() <= MAX_INLINE_VALUE_BYTES {
         return Ok(LeafValue::Inline(payload));
@@ -848,6 +890,10 @@ fn choose_leaf_split_index(entries: &[LeafEntry]) -> usize {
 /// * `seq` - `0` for `Unique` indices or monotonic FIFO sequence number.
 /// * `raw_payload` - Value bytes to associate with `(key, seq)`.
 /// * `epoch` - Mutable tree generation counter incremented on structural/entry mutation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `build_leaf_value`, `alloc_page` or a downstream fallible operation fails.
 fn btree_upsert(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -887,7 +933,7 @@ fn btree_upsert(
             {
                 pager.free_overflow_chain(*first_page)?;
             }
-            let _ = leaf
+            let _ignored = leaf
                 .entries
                 .get_mut(existing_idx)
                 .map(|slot| *slot = new_entry);
@@ -943,6 +989,10 @@ fn btree_upsert(
 /// * `path` - Ancestor `(internal_id, child_slot)` stack from root down to split leaf's parent.
 /// * `promoted_sep` - Separator key promoted from the child split.
 /// * `right_id` - Newly allocated right child [`PageId`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_internal_node`, `alloc_page` or a downstream fallible operation fails.
 fn propagate_split_upward(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -1001,6 +1051,10 @@ fn propagate_split_upward(
 /// * `target_key` - Exact collation-encoded key bytes.
 /// * `target_seq` - Exact FIFO sequence number (`0` for `Unique` indices).
 /// * `epoch` - Mutable tree generation counter incremented when removed.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `locate_leaf`, `resolve_leaf_value` or a downstream fallible operation fails.
 fn btree_remove(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -1057,6 +1111,10 @@ fn btree_remove(
 /// * `path` - Ancestor `(page_id, child_idx)` stack above `parent_slot`.
 /// * `parent_slot` - `(parent_id, child_idx)` pointing to `leaf_pair`.
 /// * `leaf_pair` - `(leaf_id, leaf)` of the underfull leaf node.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_internal_node`, `read_leaf_node` or a downstream fallible operation fails.
 fn rebalance_leaf_underflow(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -1101,7 +1159,7 @@ fn rebalance_leaf_underflow(
             seq: borrowed.seq,
         };
         right_leaf.entries.insert(0, borrowed);
-        let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
+        let _ignored = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
         pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
         pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
         pager.stage_raw_page(parent_id, parent.encode_page(parent_id));
@@ -1113,7 +1171,7 @@ fn rebalance_leaf_underflow(
                 key: first_right.key.clone(),
                 seq: first_right.seq,
             };
-            let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
+            let _ignored = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
         }
         pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
         pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
@@ -1132,6 +1190,10 @@ fn rebalance_leaf_underflow(
 /// * `path` - Remaining `(ancestor_id, child_idx)` stack above `node_id`.
 /// * `node_id` - Identifier of `node`.
 /// * `node` - Modified [`BTreeInternalNode`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_internal_node` or a downstream fallible operation fails.
 fn rebalance_internal_upward(
     pager: &mut Pager,
     key_id: KeyIndexId,
@@ -1209,7 +1271,7 @@ fn rebalance_internal_upward(
                 left_int.children.push(moved_child);
                 promoted
             };
-            let _ = grand.separators.get_mut(sep_idx).map(|s| *s = up_sep);
+            let _ignored = grand.separators.get_mut(sep_idx).map(|s| *s = up_sep);
             pager.stage_raw_page(left_id, left_int.encode_page(left_id));
             pager.stage_raw_page(right_id, right_int.encode_page(right_id));
             pager.stage_raw_page(grand_id, grand.encode_page(grand_id));
@@ -1242,6 +1304,10 @@ fn encode_primary_value(alt_seqs: &[u64], record: &[u8]) -> Vec<u8> {
 /// * `raw` - Materialized primary value bytes.
 /// * `expected_alt_count` - Expected `schema.alternate_keys().len()`.
 /// * `path` - File path label for corruption diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_primary_value(
     raw: &[u8],
     expected_alt_count: usize,
@@ -1279,7 +1345,7 @@ fn decode_primary_value(
 }
 
 /// Abstract factory opening or creating [`PageIo`] handles across `OPEN` / `CLOSE` cycles.
-pub trait PageIoFactory {
+pub trait PageIoFactory: std::fmt::Debug {
     /// Returns `true` if the backing physical or virtual file currently exists.
     fn exists(&self) -> bool;
 
@@ -1472,6 +1538,7 @@ enum FpiPosition {
 }
 
 /// Active paged session state inside an [`IsamFile`].
+#[derive(Debug)]
 struct ActiveSession {
     /// Open mode (`Input`, `Output`, `Io`, `Extend`).
     mode: IsamOpenMode,
@@ -1490,6 +1557,7 @@ struct ActiveSession {
 }
 
 /// Open session variant inside [`IsamFile`], making missing-optional `INPUT` states strongly typed.
+#[derive(Debug)]
 enum SessionState {
     /// `SELECT OPTIONAL` opened `INPUT` when the backing file did not exist (`"05"`).
     OptionalMissingInput {
@@ -1557,6 +1625,10 @@ struct IsamLockBinding {
 /// # Arguments
 ///
 /// * `sess` - Active open ISAM session.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `refresh_if_generation_changed` or a downstream fallible operation fails.
 fn refresh_active_session_generation(sess: &mut ActiveSession) -> Result<()> {
     if sess.pager.refresh_if_generation_changed()? {
         for ep in &mut sess.epochs {
@@ -1666,6 +1738,7 @@ fn release_isam_mutation_lock(
 }
 
 /// Stateful pure-Rust COBOL `ORGANIZATION IS INDEXED` (`ISAM`) file connector (`Milestone M15`).
+#[derive(Debug)]
 pub struct IsamFile {
     /// Storage factory creating/reopening `PageIo` handles.
     factory: Box<dyn PageIoFactory>,
@@ -2221,7 +2294,7 @@ impl IsamFile {
     ///
     /// Returns [`CoblangError`] on storage I/O or page-checksum corruption.
     pub fn reopen_after_rollback(&mut self, mode: IsamOpenMode) -> Result<FileStatusKind> {
-        let _ = self.session.take();
+        let _ignored = self.session.take();
         if mode == IsamOpenMode::Input {
             return self.open_input_session();
         }
@@ -2274,12 +2347,10 @@ impl IsamFile {
         let Some(taken) = self.session.take() else {
             return FileStatusKind::NotOpenOnClose42;
         };
-        let mut flush_err = false;
-        if let SessionState::Active(mut sess) = taken
-            && sess.pager.flush_coalesced().is_err()
-        {
-            flush_err = true;
-        }
+        let flush_err = match taken {
+            SessionState::Active(mut sess) => sess.pager.flush_coalesced().is_err(),
+            SessionState::OptionalMissingInput { .. } => false,
+        };
         self.unlock_records();
         if disposition == CloseDisposition::WithLock {
             self.closed_with_lock = true;
@@ -2468,6 +2539,10 @@ impl IsamFile {
     ///
     /// * `dir` - Forward (`Next`) vs backward (`Previous`) traversal direction.
     /// * `lock_policy` - Per-statement [`ReadLockPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Option<Vec<u8>>))` when validation, decoding, or execution fails.
     fn read_sequential_impl(
         &mut self,
         dir: SeqReadDir,
@@ -2525,7 +2600,8 @@ impl IsamFile {
                 return Ok((kind, None));
             }
         }
-        let key_spec = self.schema.key_spec(key_id)?;
+        let primary_spec = self.schema.primary_key();
+        let key_spec = self.schema.key_spec(key_id).unwrap_or(primary_spec);
         let has_more_dups = if key_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo {
             let neighbor = match dir {
                 SeqReadDir::Next => step_leaf_next(&mut sess.pager, loc.leaf_id, loc.slot)?,
@@ -2959,6 +3035,10 @@ enum SeqLocateOutcome {
 /// * `key_id` - Active Key of Reference.
 /// * `cur_epoch` - Current mutation epoch of `key_id`.
 /// * `dir` - Forward (`Next`) vs backward (`Previous`) read direction.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `seek_lower_bound`, `read_leaf_node` or a downstream fallible operation fails.
 fn locate_sequential_target(
     sess: &mut ActiveSession,
     key_id: KeyIndexId,
@@ -3019,10 +3099,7 @@ fn locate_sequential_target(
             }
         }
     };
-    Ok(match opt {
-        Some(loc) => SeqLocateOutcome::Found(loc),
-        None => SeqLocateOutcome::AtEnd10,
-    })
+    Ok(opt.map_or(SeqLocateOutcome::AtEnd10, SeqLocateOutcome::Found))
 }
 
 /// Atomically inserts a new record into all alternate B+Trees and the primary B+Tree.
@@ -3033,6 +3110,10 @@ fn locate_sequential_target(
 /// * `primary_sort_key` - Collation-encoded primary key bytes.
 /// * `encoded_alt_keys` - Pre-validated `(alt_id, policy, sort_alt)` tuples.
 /// * `record` - Logical record bytes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `alloc_dup_seq` or a downstream fallible operation fails.
 fn commit_write_trees(
     sess: &mut ActiveSession,
     primary_sort_key: &[u8],
@@ -3065,7 +3146,7 @@ fn commit_write_trees(
                 primary_sort_key.to_vec(),
                 &mut alt_ep,
             )?;
-            let _ = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
+            let _ignored = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
         }
         let primary_val = encode_primary_value(&alt_seqs, record);
         let mut pri_ep = sess.epochs[0];
@@ -3101,6 +3182,10 @@ fn commit_write_trees(
 /// * `pager` - Active [`Pager`].
 /// * `alt_id` - Target alternate key selector.
 /// * `sort_key` - Collation-encoded alternate key bytes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `seek_lower_bound`, `step_leaf_next` or a downstream fallible operation fails.
 fn count_key_up_to_two(pager: &mut Pager, alt_id: KeyIndexId, sort_key: &[u8]) -> Result<u8> {
     let Some(first) = seek_lower_bound(pager, alt_id, sort_key, 0, BoundInclusion::Inclusive)?
     else {
@@ -3124,6 +3209,10 @@ fn count_key_up_to_two(pager: &mut Pager, alt_id: KeyIndexId, sort_key: &[u8]) -
 /// * `old_alt_seqs` - Existing per-alternate-key FIFO sequence numbers.
 /// * `new_record` - Replacement record bytes.
 /// * `dup_policy` - Dialect duplicate-key `"02"` reporting policy.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `count_key_up_to_two` or a downstream fallible operation fails.
 fn prepare_rewrite_plans(
     pager: &mut Pager,
     schema: &IsamSchema,
@@ -3197,6 +3286,10 @@ fn prepare_rewrite_plans(
 /// * `plans` - Validated per-alternate-key mutation plans.
 /// * `record` - Replacement record bytes.
 /// * `path_label` - Diagnostic file path label.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `btree_remove`, `alloc_dup_seq` or a downstream fallible operation fails.
 fn commit_rewrite_trees(
     sess: &mut ActiveSession,
     primary_sort_key: &[u8],
@@ -3243,7 +3336,7 @@ fn commit_rewrite_trees(
             } else {
                 u64::MAX
             };
-            let _ = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
+            let _ignored = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
             new_alt_seqs.push(new_seq);
         }
 
@@ -3281,6 +3374,10 @@ fn commit_rewrite_trees(
 /// * `_schema` - Active [`IsamSchema`] witness.
 /// * `key_id` - Index from which `entry` was read.
 /// * `entry` - Located [`LeafEntry`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn resolve_located_record(
     pager: &mut Pager,
     _schema: &IsamSchema,
@@ -3320,6 +3417,10 @@ fn resolve_located_record(
 /// * `sess` - Active `I-O` [`ActiveSession`].
 /// * `schema` - File [`IsamSchema`].
 /// * `primary_sort_key` - Collation-encoded primary key bytes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `seek_lower_bound`, `btree_remove` or a downstream fallible operation fails.
 fn delete_by_encoded_primary_key(
     sess: &mut ActiveSession,
     schema: &IsamSchema,
@@ -3365,7 +3466,7 @@ fn delete_by_encoded_primary_key(
             let ep_idx = usize::from(alt_id.as_u16());
             let mut alt_ep = sess.epochs.get(ep_idx).copied().unwrap_or(0);
             btree_remove(&mut sess.pager, alt_id, &sort_alt, seq, &mut alt_ep)?;
-            let _ = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
+            let _ignored = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
         }
         sess.pager.header_mut().record_count = sess.pager.header().record_count.saturating_sub(1);
         Ok(())

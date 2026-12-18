@@ -22,6 +22,10 @@ use coblang_scaffold_driver::{LinkBindingMode, execute_compiler_driver_typed};
 static DRV_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a unique temporary directory for driver tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_temp_dir() -> Result<PathBuf> {
     let id = DRV_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-msvc-drv-{}-{id}", std::process::id()));
@@ -39,6 +43,14 @@ fn svec(raw: &[&str]) -> Vec<String> {
 }
 
 /// Covers `--target=`, `-gdwarf`/`-gcodeview`/`-g0`, `-march=`/`-mcpu=`, `-flto*`, and `-fuse-ld=*` parsing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn parsed_driver_invocation_msvc_target_debug_cpu_and_lto_flags() -> Result<()> {
     let p1 = parse_driver_args(
@@ -135,6 +147,14 @@ fn parsed_driver_invocation_msvc_target_debug_cpu_and_lto_flags() -> Result<()> 
 }
 
 /// Covers `is_prebuilt_link_input`, `build_msvc_cl_companion_args`, `format_portable_ctor_shim_c_source`, and `prepend_dir_to_search_path`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
     for ext_in in ["a.o", "a.OBJ", "a.a", "a.lib", "a.so", "a.dylib", "a.DLL"] {
@@ -200,7 +220,7 @@ fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
         true,
         &[(String::from("p.cob"), 12)],
         Some("my_fh"),
-        true,
+        coblang_scaffold_driver::pipeline::ImplicitInitRegistration::Enabled,
     );
     assert!(shim_c.contains(".CRT$XCU"));
     assert!(shim_c.contains("/include:__coblang_ctor_ptr"));
@@ -389,6 +409,14 @@ fn verify_native_windows_msvc_c_call_and_errors(
 }
 
 /// Cross-compiles a COBOL source to a Windows x64 COFF `.obj` (and `ThinLTO` bitcode `.obj`) via `--target=x86_64-pc-windows-msvc`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
     let dir = make_temp_dir()?;
@@ -452,6 +480,6 @@ fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
     #[cfg(windows)]
     verify_native_windows_msvc_link_and_job_exec(&dir)?;
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

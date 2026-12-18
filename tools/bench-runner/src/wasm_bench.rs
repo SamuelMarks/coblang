@@ -80,14 +80,27 @@ pub fn resolve_wasm_toolchain(
     );
     let wasmtime_bin = match mode {
         CompilerAvailabilityMode::Disabled => return Ok(ResolvedWasmToolchain::Inactive),
-        CompilerAvailabilityMode::Required => {
-            env.resolve_binary("wasmtime", "wasmtime", wt_override.as_deref(), fs)?
-        }
+        CompilerAvailabilityMode::Required => env.resolve_binary(
+            coblang_common::BenchmarkToolRole::Wasmtime,
+            "wasmtime",
+            wt_override.as_deref(),
+            fs,
+        )?,
         CompilerAvailabilityMode::AutoDetect => {
             if wt_override.is_some() {
-                env.resolve_binary("wasmtime", "wasmtime", wt_override.as_deref(), fs)?
+                env.resolve_binary(
+                    coblang_common::BenchmarkToolRole::Wasmtime,
+                    "wasmtime",
+                    wt_override.as_deref(),
+                    fs,
+                )?
             } else {
-                let Ok(found) = env.resolve_binary("wasmtime", "wasmtime", None, fs) else {
+                let Ok(found) = env.resolve_binary(
+                    coblang_common::BenchmarkToolRole::Wasmtime,
+                    "wasmtime",
+                    None,
+                    fs,
+                ) else {
                     return Ok(ResolvedWasmToolchain::Inactive);
                 };
                 found
@@ -104,13 +117,13 @@ pub fn resolve_wasm_toolchain(
     };
     let Ok(banner) = run_checked_stdout(&ver_spec, "wasmtime", runner) else {
         return Err(CoblangError::BenchmarkToolMissing {
-            tool: String::from("wasmtime"),
+            tool: coblang_common::BenchmarkToolRole::Wasmtime,
             reason: format!("failed to execute `{} --version`", wasmtime_bin.display()),
         });
     };
     if banner.trim().is_empty() {
         return Err(CoblangError::BenchmarkToolMissing {
-            tool: String::from("wasmtime"),
+            tool: coblang_common::BenchmarkToolRole::Wasmtime,
             reason: format!(
                 "`{} --version` produced empty output",
                 wasmtime_bin.display()
@@ -121,7 +134,12 @@ pub fn resolve_wasm_toolchain(
     let opt_override =
         env.resolve_oracle_override_for_os("COBLANG_WASM_OPT", None, crate::HOST_OS_FAMILY);
     let has_wasm_opt = env
-        .resolve_binary("wasm-opt", "wasm-opt", opt_override.as_deref(), fs)
+        .resolve_binary(
+            coblang_common::BenchmarkToolRole::WasmOpt,
+            "wasm-opt",
+            opt_override.as_deref(),
+            fs,
+        )
         .is_ok();
     Ok(ResolvedWasmToolchain::Active {
         wasmtime_bin,
@@ -160,6 +178,7 @@ pub fn build_wasmtime_bench_run_args(artifact_name: &str, precompiled_aot: bool)
 }
 
 /// Shared execution inputs passed to [`measure_wasm_workload`].
+#[derive(Debug)]
 pub struct WasmBenchContext<'a> {
     /// Validated benchmark CLI options.
     pub args: &'a BenchmarkCliArgs,
@@ -331,7 +350,7 @@ fn compile_and_probe_wasm_jit(
         env: wctx.subproc_env.to_vec(),
         timeout: wctx.args.timeout,
     };
-    let _ = run_checked_stdout(&cmp_spec, wasm_name, wctx.runner)?;
+    let _ignored = run_checked_stdout(&cmp_spec, wasm_name, wctx.runner)?;
     let raw_bytes = wctx.fs.read_bytes(&slot_dir.join(wasm_name))?;
     let run_spec = BenchCommandSpec {
         program: wctx.wasmtime_bin.to_path_buf(),
@@ -415,7 +434,7 @@ fn probe_wasm_o3_jit_and_aot(
         env: wctx.subproc_env.to_vec(),
         timeout: wctx.args.timeout,
     };
-    let _ = run_checked_stdout(&aot_cmp, "coblang_wasm_o3.cwasm", wctx.runner)?;
+    let _ignored = run_checked_stdout(&aot_cmp, "coblang_wasm_o3.cwasm", wctx.runner)?;
     let cwasm_raw = wctx.fs.read_bytes(&o3_dir.join("coblang_wasm_o3.cwasm"))?;
     let cwasm_bytes = ByteSize::from_raw(u64::try_from(cwasm_raw.len()).unwrap_or(u64::MAX));
 
@@ -529,7 +548,7 @@ fn run_wasm_hyperfine(
         env: wctx.subproc_env.to_vec(),
         timeout: wctx.args.timeout,
     };
-    let _ = run_checked_stdout(&spec, json_name, wctx.runner)?;
+    let _ignored = run_checked_stdout(&spec, json_name, wctx.runner)?;
     let raw_json = wctx.fs.read_to_string(&json_path)?;
     parse_hyperfine_json(&json_path.display().to_string(), &raw_json)
 }

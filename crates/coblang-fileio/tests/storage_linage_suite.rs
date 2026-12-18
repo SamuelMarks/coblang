@@ -31,11 +31,19 @@ fn unique_temp_path(stem: &str) -> PathBuf {
 }
 
 /// Exercises every [`StorageOpenRequest`] and [`RandomAccessStream`] operation on [`OsFileSystem`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn os_filesystem_all_open_modes_and_stream_ops() -> Result<()> {
     let mut os = OsFileSystem;
     let path = unique_temp_path("os_ops");
-    let _ = std::fs::remove_file(&path);
+    let _ignored = std::fs::remove_file(&path);
 
     assert_eq!(os.path_exists(&path), FilePresence::Absent);
     assert!(os.open_stream(&path, StorageOpenRequest::ReadOnly).is_err());
@@ -89,6 +97,14 @@ fn os_filesystem_all_open_modes_and_stream_ops() -> Result<()> {
 }
 
 /// Exercises [`InMemoryFileSystem`], [`InMemoryStream`], read-only paths, seeks, and fault injection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn in_memory_filesystem_all_modes_seeks_and_faults() -> Result<()> {
     let mut fs = InMemoryFileSystem::new();
@@ -131,7 +147,7 @@ fn in_memory_filesystem_all_modes_seeks_and_faults() -> Result<()> {
         rw.flush_bytes()?;
         #[cfg(target_pointer_width = "64")]
         {
-            let _ = rw.seek_pos(SeekFrom::Start(usize::MAX as u64))?;
+            let _ignored = rw.seek_pos(SeekFrom::Start(usize::MAX as u64))?;
             assert!(rw.write_bytes(b"AB").is_err());
         }
     }
@@ -180,6 +196,10 @@ fn in_memory_filesystem_all_modes_seeks_and_faults() -> Result<()> {
 }
 
 /// Exercises all file-sharing (`"61"`) and record-locking (`"51"`) paths in [`FileLockRegistry`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn file_lock_registry_sharing_and_record_locks() {
     let reg = FileLockRegistry::new();
@@ -260,6 +280,14 @@ fn file_lock_registry_sharing_and_record_locks() {
 }
 
 /// Exercises [`LinageParams`] validation and [`LinagePaginationState`] `BEFORE`/`AFTER` & `EOP` rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn linage_pagination_before_after_footing_overflow_and_dynamic_relatch() -> Result<()> {
     assert!(LinageParams::try_new(0, None, 0, 0).is_err());
@@ -337,6 +365,14 @@ fn linage_pagination_before_after_footing_overflow_and_dynamic_relatch() -> Resu
 }
 
 /// Exercises `BEFORE ADVANCING` (`0`, `n`, overflow, `PAGE`) and `AFTER ADVANCING PAGE` (`FOOTING AT 1`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_linage_before_and_page_variants() -> Result<()> {
     let p_foot1 = LinageParams::try_new(3, Some(1), 0, 0)?;
     let (mut st, _) = LinagePaginationState::open_page(p_foot1);
@@ -411,7 +447,7 @@ fn verify_linage_before_and_page_variants() -> Result<()> {
     );
     assert_eq!(bp_after_text.page_overflow, PageOverflowOutcome::WithinPage);
 
-    let _ = st2.write_record(b"END", AdvancingSpec::NoneRaw);
+    let _ignored = st2.write_record(b"END", AdvancingSpec::NoneRaw);
     assert_eq!(st2.finish_on_close(), vec![0x0A]);
     Ok(())
 }
@@ -478,6 +514,14 @@ impl OsRecordLockPort for MockRecordLockPort {
 }
 
 /// Exercises `OsRecordLockPort`, cross-process `"51"` contention, and `CoblangError::OsRecordLock` fault branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn mock_os_record_lock_port_contention_and_fault_injection() -> Result<()> {
     let mock = Arc::new(MockRecordLockPort::default());
@@ -548,6 +592,14 @@ fn mock_os_record_lock_port_contention_and_fault_injection() -> Result<()> {
 }
 
 /// Exercises `RelativeSlotJournal` slot-level delta undo logging, commit checkpointing, and `O(dirty_slots)` rollback.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_slot_journal_delta_commit_and_rollback() -> Result<()> {
     let path = unique_temp_path("rel_slot_journal");
@@ -652,11 +704,19 @@ fn relative_slot_journal_delta_commit_and_rollback() -> Result<()> {
         eng.close(CloseDisposition::Normal),
         FileStatusKind::Success00.code()
     );
-    let _ = std::fs::remove_file(&path);
+    let _ignored = std::fs::remove_file(&path);
     Ok(())
 }
 
 /// Exercises `RelativeSlotJournal::commit_checkpoint` clearing active delta undo state.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_slot_journal_commit_checkpoint() -> Result<()> {
     let path = unique_temp_path("rel_slot_commit");
@@ -707,7 +767,7 @@ fn relative_slot_journal_commit_checkpoint() -> Result<()> {
         eng.close(CloseDisposition::Normal),
         FileStatusKind::Success00.code()
     );
-    let _ = std::fs::remove_file(&path);
+    let _ignored = std::fs::remove_file(&path);
     Ok(())
 }
 
@@ -735,7 +795,7 @@ impl coblang_fileio::RandomAccessStream for NearMaxSlotStream {
     ///
     /// * `buf` - Source byte slice.
     fn write_bytes(&mut self, buf: &[u8]) -> Result<()> {
-        let _ = buf;
+        _ = buf;
         Ok(())
     }
 
@@ -769,7 +829,7 @@ impl StorageBackend for NearMaxSlotBackend {
     ///
     /// * `path` - Queried file path.
     fn path_exists(&self, path: &Path) -> FilePresence {
-        let _ = path;
+        _ = path;
         FilePresence::Present
     }
 
@@ -784,7 +844,7 @@ impl StorageBackend for NearMaxSlotBackend {
         path: &Path,
         request: StorageOpenRequest,
     ) -> Result<Box<dyn coblang_fileio::RandomAccessStream>> {
-        let _ = (path, request);
+        _ = (path, request);
         Ok(Box::new(NearMaxSlotStream))
     }
 
@@ -794,13 +854,21 @@ impl StorageBackend for NearMaxSlotBackend {
     ///
     /// * `path` - Target path.
     fn remove_path(&mut self, path: &Path) -> Result<()> {
-        let _ = path;
+        _ = path;
         Ok(())
     }
 }
 
 /// Exercises the `checked_mul` `u64` overflow guard inside `record_slot_before_image_if_needed`
 /// when `RelativeSlotJournal` is active near `u64::MAX` byte length.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_slot_journal_near_u64_max_offset_overflow_guard() -> Result<()> {
     let rec_len = RecordByteLen::try_new(5)?;
@@ -865,7 +933,7 @@ impl OsRecordLockPort for ConcurrentRewriteLockPort {
         let mut os_fs = OsFileSystem;
         let mut stream =
             os_fs.open_stream(&self.target_path, StorageOpenRequest::ReadWriteExisting)?;
-        let _ = stream.seek_pos(SeekFrom::Start(5))?;
+        let _ignored = stream.seek_pos(SeekFrom::Start(5))?;
         stream.write_bytes(b"000CX")?;
         stream.flush_bytes()?;
         Ok(RecordLockAttempt::Granted)
@@ -884,10 +952,18 @@ impl OsRecordLockPort for ConcurrentRewriteLockPort {
 
 /// Verifies that `RelativeFileEngine::read_random` with `WithLock` propagates `"51"` when atomic
 /// `acquire_record_lock` contends and refreshes slot payload bytes after acquiring the lock.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_read_with_lock_atomic_contention_and_post_lock_payload_refresh() -> Result<()> {
     let vpath = unique_temp_path("rel_toctou");
-    let _ = std::fs::remove_file(&vpath);
+    let _ignored = std::fs::remove_file(&vpath);
     let rec_len = RecordByteLen::try_new(5)?;
     let port = Arc::new(ConcurrentRewriteLockPort {
         target_path: vpath.clone(),
@@ -922,6 +998,6 @@ fn relative_read_with_lock_atomic_contention_and_post_lock_payload_refresh() -> 
     assert_eq!(refreshed.status.as_str(), "00");
     assert_eq!(refreshed.record.as_deref(), Some(b"000CX".as_slice()));
     assert_eq!(eng.close(CloseDisposition::Normal).as_str(), "00");
-    let _ = std::fs::remove_file(&vpath);
+    let _ignored = std::fs::remove_file(&vpath);
     Ok(())
 }

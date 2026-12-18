@@ -276,7 +276,7 @@ fn read_m4_bracketed(
     }
     Err(CoblangError::ImportParse {
         source_file: String::from(source_file),
-        line: start_line as usize,
+        line: coblang_common::LineNumber::from_one_based_clamped(start_line as usize),
         message: String::from("unterminated M4 `[` block"),
     })
 }
@@ -360,7 +360,7 @@ fn read_m4_arg_list(
 
     Err(CoblangError::ImportParse {
         source_file: String::from(source_file),
-        line: start_line as usize,
+        line: coblang_common::LineNumber::from_one_based_clamped(start_line as usize),
         message: String::from("unterminated M4 `(` argument list"),
     })
 }
@@ -467,7 +467,9 @@ pub fn import_autotest_file(
     } else {
         format!("{prelude}\u{000a}{body}")
     };
-    let templates = load_sibling_cob_templates(at_path.parent().unwrap_or(Path::new(".")))?;
+    let dot = Path::new(".");
+    let parent_dir = at_path.parent().unwrap_or(dot);
+    let templates = load_sibling_cob_templates(parent_dir)?;
     let calls = parse_m4_calls(&full, upstream_rel)?;
     build_manifests_from_calls(&calls, file_stem, upstream_rel, &templates)
 }
@@ -482,19 +484,24 @@ pub fn import_autotest_file(
 ///
 /// Propagates directory or template file read errors.
 fn load_sibling_cob_templates(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "cob") {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            map.insert(name, std::fs::read_to_string(&path)?);
-        }
-    }
-    Ok(map)
+    std::fs::read_dir(dir)
+        .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+        .map_err(CoblangError::from)
+        .and_then(|entries| {
+            let mut map = BTreeMap::new();
+            for entry in entries {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "cob") {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    map.insert(name, std::fs::read_to_string(&path)?);
+                }
+            }
+            Ok(map)
+        })
 }
 
 /// Mutable builder state for an active `AT_SETUP ... AT_CLEANUP` group.
@@ -554,7 +561,7 @@ fn build_manifests_from_calls(
             if active.is_some() {
                 return Err(CoblangError::ImportParse {
                     source_file: String::from(upstream_rel),
-                    line: call.line as usize,
+                    line: coblang_common::LineNumber::from_one_based_clamped(call.line as usize),
                     message: String::from("nested AT_SETUP before AT_CLEANUP"),
                 });
             }
@@ -585,7 +592,7 @@ fn build_manifests_from_calls(
             let Some(group) = active.take() else {
                 return Err(CoblangError::ImportParse {
                     source_file: String::from(upstream_rel),
-                    line: call.line as usize,
+                    line: coblang_common::LineNumber::from_one_based_clamped(call.line as usize),
                     message: String::from("AT_CLEANUP without matching AT_SETUP"),
                 });
             };
@@ -601,7 +608,7 @@ fn build_manifests_from_calls(
     if let Some(unclosed) = active {
         return Err(CoblangError::ImportParse {
             source_file: String::from(upstream_rel),
-            line: unclosed.line as usize,
+            line: coblang_common::LineNumber::from_one_based_clamped(unclosed.line as usize),
             message: String::from("unterminated AT_SETUP at end of file"),
         });
     }
@@ -831,6 +838,8 @@ fn translate_shell_line(
             stderr_arg,
         );
         group.steps.push(step);
+    } else if head == "mkdir" {
+        apply_mkdir_tokens(group, tokens.get(1..).unwrap_or(&[]));
     } else if head == "sed" {
         apply_sed_template(group, tokens.get(1..).unwrap_or(&[]));
     } else if head == "cat"
@@ -846,6 +855,29 @@ fn translate_shell_line(
         && let (Some(ref_arg), Some(target_arg)) = (tokens.get(1), tokens.get(2))
     {
         append_diff_file_expectation(group, ref_arg, target_arg);
+    }
+}
+
+/// Materializes `<dir>/.keep` workspace files for `mkdir [-p] <dir>...` shell commands.
+///
+/// # Arguments
+///
+/// * `group` - Active group builder.
+/// * `rest` - Arguments following `mkdir`.
+fn apply_mkdir_tokens(group: &mut SetupGroupBuilder<'_>, rest: &[String]) {
+    for dir_tok in rest.iter().filter(|t| !t.starts_with('-')) {
+        let clean_dir = dir_tok.trim_start_matches("./").trim_end_matches('/');
+        if !clean_dir.is_empty() {
+            let wf = WorkspaceFile {
+                relative_path: format!("{clean_dir}/.keep"),
+                contents: Vec::new(),
+            };
+            if group.steps.is_empty() {
+                group.files.push(wf);
+            } else {
+                group.steps.push(TestStep::WriteFile(wf));
+            }
+        }
     }
 }
 
@@ -1072,11 +1104,11 @@ fn build_cobc_step(
             "-E" => mode = CompilationMode::PreprocessOnly,
             "-S" => mode = CompilationMode::EmitAssembly,
             "-fsyntax-only" => mode = CompilationMode::SyntaxOnly,
-            "-free" | "-F" => format = SourceFormat::Free,
-            "-fixed" => format = SourceFormat::Fixed,
+            "-free" | "--free" | "-F" => format = SourceFormat::Free,
+            "-fixed" | "--fixed" => format = SourceFormat::Fixed,
             "-o" => {
                 if let Some(v) = rest.get(i + 1) {
-                    output = v.trim_start_matches("./").to_string();
+                    output = normalize_autotest_artifact_token(v);
                     i += 1;
                 }
             }
@@ -1092,7 +1124,7 @@ fn build_cobc_step(
                     i += 1;
                 }
             }
-            "-std" | "--tlines" | "-tlines" | "-t" | "-T" | "--copy" | "-copy" => {
+            "-std" | "--tlines" | "-tlines" | "-t" | "-T" | "--copy" | "-copy" | "-D" | "-K" => {
                 if let Some(v) = rest.get(i + 1) {
                     apply_two_arg_cobc_flag(tok, v, &mut dialect, &mut raw_flags);
                     i += 1;
@@ -1116,15 +1148,7 @@ fn build_cobc_step(
         group.xfail_reason = Some(String::from("driver CLI or dynamic shell source check"));
         return None;
     }
-    if output.is_empty() && mode == CompilationMode::BuildExecutable {
-        let first_src = sources.first().map_or("prog.cob", String::as_str);
-        let first_stem = Path::new(first_src)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("prog");
-        output = String::from(first_stem);
-        group.known_files.insert(output.clone());
-    }
+    finalize_cobc_step_output(group, mode, expected_code, &sources, &mut output);
 
     let diags = extract_cobc_expected_diagnostics(stderr_arg);
     Some(TestStep::CompileCobol(CompileCobolSpec {
@@ -1147,6 +1171,44 @@ fn build_cobc_step(
         prune_patterns: Vec::new(),
         env,
     }))
+}
+
+/// Derives default `-x` / `-c` output filenames when `-o` was omitted and records produced artifacts in `group.known_files`.
+///
+/// # Arguments
+///
+/// * `group` - Active group builder.
+/// * `mode` - Resolved [`CompilationMode`].
+/// * `expected_code` - Expected compiler exit status.
+/// * `sources` - Filtered input source/object filenames.
+/// * `output` - Mutable output filename slot.
+fn finalize_cobc_step_output(
+    group: &mut SetupGroupBuilder<'_>,
+    mode: CompilationMode,
+    expected_code: i32,
+    sources: &[String],
+    output: &mut String,
+) {
+    if output.is_empty()
+        && matches!(
+            mode,
+            CompilationMode::BuildExecutable | CompilationMode::CompileObject
+        )
+    {
+        let first_src = sources.first().map_or("prog.cob", String::as_str);
+        let first_stem = Path::new(first_src)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("prog");
+        *output = if mode == CompilationMode::CompileObject {
+            format!("{first_stem}.o")
+        } else {
+            String::from(first_stem)
+        };
+    }
+    if expected_code == 0 && !output.is_empty() {
+        group.known_files.insert(output.clone());
+    }
 }
 
 /// Applies two-token `cobc` flags (`-std <val>`, `--tlines <n>`, `-t <path>`, `--copy <book>`).
@@ -1183,9 +1245,27 @@ fn apply_two_arg_cobc_flag(
         "--tlines" | "-tlines" => raw_flags.push(format!("--tlines={val}")),
         "-t" => raw_flags.push(format!("-t={val}")),
         "-T" => raw_flags.push(format!("-T={val}")),
-        // Caller matches `"-std" | "--tlines" | "-tlines" | "-t" | "-T" | "--copy" | "-copy"`.
+        "-D" => raw_flags.push(format!("-D{val}")),
+        "-K" => raw_flags.push(format!("-K={val}")),
+        // Caller matches `"-std" | "--tlines" | "-tlines" | "-t" | "-T" | "--copy" | "-copy" | "-D" | "-K"`.
         _ => raw_flags.push(format!("--copy={val}")),
     }
+}
+
+/// Normalizes Autotest `$COB_OBJECT_EXT`, `$COB_MODULE_EXT`, and `$COB_EXE_EXT` suffixes on compiler inputs/outputs.
+///
+/// # Arguments
+///
+/// * `raw` - Raw token from an Autotest shell command.
+#[must_use]
+fn normalize_autotest_artifact_token(raw: &str) -> String {
+    raw.trim_start_matches("./")
+        .replace(".$COB_OBJECT_EXT", ".o")
+        .replace(".${COB_OBJECT_EXT}", ".o")
+        .replace(".$COB_MODULE_EXT", ".so")
+        .replace(".${COB_MODULE_EXT}", ".so")
+        .replace("$COB_EXE_EXT", "")
+        .replace("${COB_EXE_EXT}", "")
 }
 
 /// Classifies attached `-std=...`, `-I...`, `-W*`/`-f*` flags, or positional source filenames.
@@ -1245,7 +1325,7 @@ fn classify_cobc_extra_token(
             raw_flags.push(String::from(tok));
         }
     } else {
-        sources.push(tok.trim_start_matches("./").to_string());
+        sources.push(normalize_autotest_artifact_token(tok));
     }
 }
 
@@ -1545,8 +1625,10 @@ pub fn import_gnucobol_tree(gnucobol_tests_root: &Path) -> Result<GnuCobolImport
     let src_dir = gnucobol_tests_root.join("testsuite.src");
     let mut at_files = Vec::new();
     let mut cob_files = Vec::new();
-    for entry in std::fs::read_dir(&src_dir)? {
-        let p = entry?.path();
+    for entry in
+        std::fs::read_dir(&src_dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>)?
+    {
+        let p = entry.path();
         if p.extension().is_some_and(|e| e == "at") {
             at_files.push(p);
         } else if p.extension().is_some_and(|e| e == "cob") {

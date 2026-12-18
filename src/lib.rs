@@ -25,20 +25,24 @@ pub use bounds::{
     WasmMemoryPages,
 };
 pub use domain::{
-    CCompilerFlavor, Capability, CodepageId, CompilationMode, DebugInfoFormat, DiagnosticSeverity,
-    Dialect, DriverFlavor, FeatureTag, FileLockBatchHint, LinkerFlavor, LlvmPassPipelinePreset,
-    LlvmToolchainVersion, LtoMode, MsvcCrtLinkage, NistModule, OptimizationLevel, PointerByteWidth,
-    RuntimeLinkStrategy, SanitizerKind, SanitizerSet, SourceFormat, StandardEra,
-    StorageLinkageScope, SuiteId, TargetArch, TargetCpuSpec, TargetDataModel, TargetEndianness,
-    TargetObjectFormat, TargetOsFamily, TestOutcome, TextEncoding, WasmExecutionModel,
-    WasmFeatureProfile, WasmFeatureSet, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind,
+    BenchmarkRegressionMetric, BenchmarkToolRole, CCompilerFlavor, Capability, CodepageId,
+    CompilationMode, DebugInfoFormat, DecimalOpKind, DiagnosticSeverity, Dialect, DriverFlavor,
+    ExecStatementKind, FeatureTag, FileLockBatchHint, HirConstructKind, LinkerFlavor,
+    LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode, LtoPipelineStage, MarkupFormatKind,
+    MlirBuildConstruct, MlirVerifyStage, MsvcCrtLinkage, MsvcDiscoveryComponent, NistModule,
+    OptimizationLevel, PointerByteWidth, RuntimeLinkStrategy, SanitizerKind, SanitizerSet,
+    SourceFormat, SsrangeMode, StandardEra, StorageLinkageScope, SuiteId, TargetArch,
+    TargetCpuSpec, TargetDataModel, TargetEndianness, TargetObjectFormat, TargetOsFamily,
+    TestOutcome, TextEncoding, WasmComponentStage, WasmExecutionModel, WasmFeatureProfile,
+    WasmFeatureSet, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind, WitConstructKind,
 };
 pub use error::{CoblangError, Result};
 pub use host_clock::{
-    DEFAULT_FREESTANDING_UNIX_SECS, HostUnixClockFn, current_process_id_or_sandbox,
-    current_unix_timestamp_utc, next_freestanding_fallback_timestamp, register_host_unix_clock,
-    reset_freestanding_fallback_counter, resolve_wasm_temp_dir_with,
-    set_static_unix_clock_override, temp_dir_or_wasi_fallback,
+    DEFAULT_FREESTANDING_UNIX_SECS, HostEnvLookupFn, HostUnixClockFn,
+    current_process_id_or_sandbox, current_unix_timestamp_utc, host_env_var,
+    next_freestanding_fallback_timestamp, register_host_env_lookup, register_host_unix_clock,
+    reset_freestanding_fallback_counter, resolve_wasm_temp_dir_with, resolve_wasm_virtual_pid,
+    set_static_unix_clock_override, set_wasm_virtual_pid_override, temp_dir_or_wasi_fallback,
 };
 pub use ids::{
     DataItemId, ExpansionId, FileConnectorId, FileId, ProcedureId, ProgramUnitId, ReportId,

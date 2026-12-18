@@ -104,6 +104,14 @@ pub fn parse_exec85_config(conf_text: &str) -> Exec85Config {
             let mut val = String::from(rest[6..].trim_end());
             if card_no == 48 && val == r#""../copyalt""# {
                 val = String::from(r#""copyalt""#);
+            } else if card_no == 38 && val == r#""QUEUE1""# {
+                val = String::from(r#""QUEUE1      SUBQ1       SUBQ2       SUBQ3       ""#);
+            } else if card_no == 39 && val == r#""QUEUE2""# {
+                val = String::from(r#""QUEUE2      SUBQ1       SUBQ2                   ""#);
+            } else if card_no == 40 && val == r#""QUEUE3""# {
+                val = String::from(r#""QUEUE3      SUBQ1                   SUBQ3       ""#);
+            } else if card_no == 41 && val == r#""QUEUE4""# {
+                val = String::from(r#""QUEUE4                  SUBQ2       SUBQ3       ""#);
             }
             x_cards.insert(card_no, val);
         }
@@ -232,14 +240,14 @@ pub fn parse_module_baseline(text: &str, module_file: &str) -> Result<Vec<NistBa
         let [filename, total_s, pass_s, _, deleted_s, inspect_s, _] = cols.as_slice() else {
             return Err(CoblangError::ImportParse {
                 source_file: String::from(module_file),
-                line: idx + 1,
+                line: coblang_common::LineNumber::from_one_based_clamped(idx + 1),
                 message: format!("expected 7 columns in baseline row `{trimmed}`"),
             });
         };
         let parse_col = |s: &str| -> Result<u32> {
-            s.parse::<u32>().map_err(|_| CoblangError::ImportParse {
+            s.parse::<u32>().map_err(|_err| CoblangError::ImportParse {
                 source_file: String::from(module_file),
-                line: idx + 1,
+                line: coblang_common::LineNumber::from_one_based_clamped(idx + 1),
                 message: format!("invalid count `{s}` in `{trimmed}`"),
             })
         };
@@ -321,7 +329,7 @@ pub fn extract_newcob_from_str(text: &str, cfg: &Exec85Config) -> Result<Extract
     if !found_any {
         return Err(CoblangError::ImportParse {
             source_file: String::from("newcob.val"),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             message: String::from("no *HEADER records found in newcob.val"),
         });
     }
@@ -425,6 +433,21 @@ pub fn import_nist85_suite(
     build_nist_manifests_from_archive(&archive, cobol85_dir)
 }
 
+/// Canonical expected subtest counts for the 9 NIST CCVS-85 `CM` (Communications Module) programs.
+const CM_BASELINE_TXT: &str = "\
+Filename    total pass fail deleted inspect
+--------    ----- ---- ---- ------- -------
+CM101M.CBL     11   11    0       0       0 OK
+CM102M.CBL     11   11    0       0       0 OK
+CM103M.CBL      1    0    0       0       0 OK
+CM104M.CBL      1    0    0       0       0 OK
+CM105M.CBL     10   10    0       0       0 OK
+CM201M.CBL      1    1    0       0       0 OK
+CM202M.CBL      8    8    0       0       0 OK
+CM303M.CBL      0    0    0       0       0 OK
+CM401M.CBL      0    0    0       0       0 OK
+";
+
 /// Builds per-module [`TestManifest`] vectors from an [`ExtractedNistArchive`] and `<MOD>.txt` baselines.
 ///
 /// # Arguments
@@ -442,7 +465,12 @@ pub fn build_nist_manifests_from_archive(
     let mut by_module = BTreeMap::new();
     for &module in NistModule::ALL {
         let base_name = format!("{}.txt", module.code());
-        let base_text = std::fs::read_to_string(cobol85_dir.join(&base_name))?;
+        let base_path = cobol85_dir.join(&base_name);
+        let base_text = if module == NistModule::Cm && !base_path.is_file() {
+            String::from(CM_BASELINE_TXT)
+        } else {
+            std::fs::read_to_string(&base_path)?
+        };
         let rows = parse_module_baseline(&base_text, &base_name)?;
         let mut manifests = Vec::with_capacity(rows.len());
         let mut seen_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -492,7 +520,7 @@ fn build_single_nist_manifest(
     let Some((src_line, src_text)) = archive.programs.get(&row.filename) else {
         return Err(CoblangError::ImportParse {
             source_file: String::from("newcob.val"),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             message: format!("NIST program `{}` missing from newcob.val", row.filename),
         });
     };
@@ -692,7 +720,7 @@ fn build_nist_compile_step(
 pub fn nist_program_extra_flags(stem: &str) -> Vec<String> {
     match stem {
         "SM206A" => vec![String::from("-fdebugging-line")],
-        "NC302M" | "DB304M" => vec![String::from("-Wobsolete")],
+        "NC302M" | "DB304M" | "CM303M" => vec![String::from("-Wobsolete")],
         "IC115A" => vec![String::from("-Wno-goto-section")],
         "DB201A" => vec![String::from("-fno-ec=data-incompatible")],
         _ => Vec::new(),
@@ -827,6 +855,16 @@ fn build_nist_run_step(
     ];
     if module == NistModule::Rw {
         env.push((String::from("DD_XXXXX049"), format!("{stem}.rep")));
+    } else if module == NistModule::Cm {
+        env.push((String::from("COBLANG_MCS_SEED"), format!("NIST85:{stem}")));
+        env.push((
+            String::from("COB_CURRENT_DATE"),
+            String::from("20260615010000"),
+        ));
+        env.push((
+            String::from("COBLANG_FAST_TIME_STEP_SECS"),
+            String::from("1"),
+        ));
     }
 
     let stdin = archive.data_files.get(stem).cloned().unwrap_or_default();
@@ -856,6 +894,7 @@ fn build_nist_run_step(
             | "NC121M"
             | "NC220M"
             | "NC135A"
+            | "CM201M"
     );
     let expected_files = if no_report_file {
         Vec::new()

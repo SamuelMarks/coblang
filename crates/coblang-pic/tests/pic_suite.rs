@@ -18,6 +18,14 @@ use coblang_pic::{
 };
 
 /// Verifies `format_numeric_edited` across `Z`, `*`, `$$`, `++`, `--`, `+`, `-`, `CR`, `DB`, `B`, `0`, `/`, `,`, `.`, `V`, `P`, and `BLANK WHEN ZERO`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn numeric_editing_all_opcodes_and_zero_rules() -> Result<()> {
     let d6 = DigitCount::try_new(6)?;
@@ -98,6 +106,14 @@ fn numeric_editing_all_opcodes_and_zero_rules() -> Result<()> {
 }
 
 /// Verifies check-protection `*` zero suppression and `RetainZero` comma suppression.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn numeric_editing_asterisk_and_retain_zero() -> Result<()> {
     let ops_all_ast = [
         PicEditOp::ZeroSuppressAsterisk,
@@ -143,6 +159,14 @@ fn numeric_editing_asterisk_and_retain_zero() -> Result<()> {
 }
 
 /// Verifies `++`, `--`, fixed `+`/`-`/`DB`/`$`, `B`/`0`/`/` before and after significance, `BLANK WHEN ZERO`, and flush-at-end.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `format_numeric_edited` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn numeric_editing_signs_and_insertions() -> Result<()> {
     let d3 = DigitCount::try_new(3)?;
     let sc0 = ScaleFactor::ZERO;
@@ -248,6 +272,14 @@ fn numeric_editing_signs_and_insertions() -> Result<()> {
 }
 
 /// Verifies alphanumeric, alphanumeric-edited, national UTF-16LE, national-edited, and `de_edit_to_decimal`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn alpha_national_editing_and_de_editing() -> Result<()> {
     assert_eq!(
@@ -354,6 +386,14 @@ fn alpha_national_editing_and_de_editing() -> Result<()> {
 }
 
 /// Verifies `execute_move`, `execute_move_overlapping`, `decode_numeric_field`, and `format_field_for_display` across all categories.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_engine_all_categories_and_overlap() -> Result<()> {
     let grp_desc = MoveFieldDesc::standard_gnu(HirType::Group {
@@ -453,6 +493,14 @@ fn move_engine_all_categories_and_overlap() -> Result<()> {
 ///
 /// * `z3_desc` - 3-digit signed zoned descriptor.
 /// * `z3_buf` - Populated `"123"` zoned buffer.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `execute_move` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn move_engine_numeric_float_national_and_display(
     z3_desc: &MoveFieldDesc,
     z3_buf: &[u8],
@@ -575,6 +623,14 @@ fn move_engine_numeric_float_national_and_display(
 /// * `sc0` - Zero scale.
 /// * `nat_desc` - National field descriptor (used to test non-numeric decode rejection).
 /// * `nat_buf` - National field bytes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `format_field_for_display`, `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn move_engine_all_numeric_and_pointer_variants(
     d3: DigitCount,
     sc0: ScaleFactor,
@@ -607,13 +663,13 @@ fn move_engine_all_numeric_and_pointer_variants(
         };
         let mut zb = vec![0_u8; len];
         execute_move(MoveSource::Figurative(HirFigurative::Zero), &mut zb, &zd)?;
-        let _ = format_field_for_display(&zb, &zd)?;
+        let _ignored = format_field_for_display(&zb, &zd)?;
         execute_move(
             MoveSource::Figurative(HirFigurative::All(b"5".to_vec())),
             &mut zb,
             &zd,
         )?;
-        let _ = format_field_for_display(&zb, &zd)?;
+        let _ignored = format_field_for_display(&zb, &zd)?;
     }
     let u_zd = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
         digits: d3,
@@ -672,6 +728,10 @@ fn move_engine_all_numeric_and_pointer_variants(
 ///
 /// * `d3` - 3-digit count.
 /// * `sc0` - Zero scale.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `format_field_for_display` or a downstream fallible operation fails.
 fn move_engine_packed_binary_float_and_pointers(d3: DigitCount, sc0: ScaleFactor) -> Result<()> {
     for (sign, comp6) in [
         (Signedness::Signed, Comp6Mode::StandardComp3),
@@ -690,7 +750,7 @@ fn move_engine_packed_binary_float_and_pointers(d3: DigitCount, sc0: ScaleFactor
             &mut pb,
             &pd,
         )?;
-        let _ = format_field_for_display(&pb, &pd)?;
+        let _ignored = format_field_for_display(&pb, &pd)?;
     }
 
     for bw in [1_u8, 2, 3, 4, 6, 8, 16] {
@@ -719,7 +779,7 @@ fn move_engine_packed_binary_float_and_pointers(d3: DigitCount, sc0: ScaleFactor
         });
         let mut bb = vec![0_u8; usize::from(bw)];
         execute_move(MoveSource::Decimal(FixedDecimal::from_i64(7)), &mut bb, &bd)?;
-        let _ = format_field_for_display(&bb, &bd)?;
+        let _ignored = format_field_for_display(&bb, &bd)?;
         if bw == 2 {
             let bd_full = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
                 byte_width: 2,
@@ -729,7 +789,7 @@ fn move_engine_packed_binary_float_and_pointers(d3: DigitCount, sc0: ScaleFactor
                 endian,
                 trunc: TruncationPolicy::FullBinaryRange,
             });
-            let _ = format_field_for_display(&bb, &bd_full)?;
+            let _ignored = format_field_for_display(&bb, &bd_full)?;
         }
     }
 
@@ -737,6 +797,14 @@ fn move_engine_packed_binary_float_and_pointers(d3: DigitCount, sc0: ScaleFactor
 }
 
 /// Exercises `FloatBinary`, `FloatDecimal`, `Index`, `Bit`, `Pointer`, `ProgramPointer`, and `ObjectRef` moves.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_numeric_field`, `format_field_for_display` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn move_engine_floats_and_pointers() -> Result<()> {
     for (ty, len) in [
         (
@@ -778,8 +846,8 @@ fn move_engine_floats_and_pointers() -> Result<()> {
             &mut fb,
             &fd,
         )?;
-        let _ = decode_numeric_field(&fb, &fd)?;
-        let _ = format_field_for_display(&fb, &fd)?;
+        let _ignored = decode_numeric_field(&fb, &fd)?;
+        let _ignored = format_field_for_display(&fb, &fd)?;
         if len >= 8 || matches!(fd.ty, HirType::FloatBinary { .. }) {
             assert!(decode_numeric_field(&[0_u8; 1], &fd).is_err());
         }
@@ -811,12 +879,16 @@ fn move_engine_floats_and_pointers() -> Result<()> {
         execute_move(MoveSource::Figurative(HirFigurative::Null), &mut pb, &pd)?;
         execute_move(MoveSource::AlphanumericLiteral(b"12345678"), &mut pb, &pd)?;
         execute_move(MoveSource::Decimal(FixedDecimal::from_i64(9)), &mut pb, &pd)?;
-        let _ = format_field_for_display(&pb, &pd)?;
+        let _ignored = format_field_for_display(&pb, &pd)?;
     }
     Ok(())
 }
 
 /// Verifies `InitCategoryMask` bitset construction across all 13 `DataCategory` variants.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_init_category_mask() {
     let mut full = InitCategoryMask::NONE;
     for cat in [
@@ -843,6 +915,14 @@ fn verify_init_category_mask() {
 }
 
 /// Verifies `execute_initialize` across `SkipFiller`/`IncludeFiller`, `is_redefined`, `REPLACING`, `TO VALUE`, and `DEFAULT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn initialize_engine_all_clauses_and_categories() -> Result<()> {
     verify_init_category_mask();
@@ -947,6 +1027,14 @@ fn initialize_engine_all_clauses_and_categories() -> Result<()> {
 
 /// Verifies `InitCategoryMask` bit conversions, `NumericEdited` `INITIALIZE`, `store_decimal_to_field` `FlagOverflow`,
 /// and `GnuPrettyWidth` P-scaled binary display formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn move_engine_overflow_and_pretty_display_coverage() -> Result<()> {
     use coblang_decimal::{HighOrderPolicy, SizeErrorStatus};
@@ -1043,15 +1131,23 @@ fn move_engine_overflow_and_pretty_display_coverage() -> Result<()> {
         let b2 = 5_u16.to_ne_bytes();
         assert_eq!(format_field_for_display(&b2, &pretty_bin)?, b"00005");
     }
-    let _ = (
+    let _ignored = core::hint::black_box(&(
         HighOrderPolicy::FlagOverflow,
         SizeErrorStatus::Exact,
         store_decimal_to_field,
-    );
+    ));
     Ok(())
 }
 
 /// Verifies `GnuHardwareWidth` formatting on `5`..`7`-byte binaries and `P`-scaled integer-to-alpha moves.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hardware_width_display_and_p_scaled_alpha_move_coverage() -> Result<()> {
     use coblang_hir::HirDisplayStyle;
@@ -1102,6 +1198,14 @@ fn hardware_width_display_and_p_scaled_alpha_move_coverage() -> Result<()> {
 }
 
 /// Verifies `store_decimal_to_field` `FlagOverflow` preservation and `check_field_is_numeric`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn store_decimal_overflow_and_numeric_class_check_coverage() -> Result<()> {
     use coblang_decimal::{HighOrderPolicy, SizeErrorStatus};
@@ -1207,6 +1311,14 @@ fn store_decimal_overflow_and_numeric_class_check_coverage() -> Result<()> {
 }
 
 /// Verifies `GnuPrettyWidth` vs `IsoPicWidth` negative-zero `COMP-3` truncation and `MicroFocus` odd-digit `COMP-6` checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn packed_neg_zero_and_mf_comp6_numeric_coverage() -> Result<()> {
     use coblang_decimal::{HighOrderPolicy, PackedSignPolicy};
@@ -1259,6 +1371,14 @@ fn packed_neg_zero_and_mf_comp6_numeric_coverage() -> Result<()> {
 }
 
 /// Verifies `check_field_is_numeric` across zoned, packed, binary, and alphanumeric fields.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn numeric_class_check_coverage() -> Result<()> {
     use coblang_decimal::PackedSignPolicy;
@@ -1307,6 +1427,14 @@ fn numeric_class_check_coverage() -> Result<()> {
 }
 
 /// Verifies `encode_zoned_negative_zero` and `is_zoned_negative_zero` across dialects.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn zoned_negative_zero_dialects_coverage() -> Result<()> {
     use coblang_decimal::OverpunchDialect;
@@ -1385,6 +1513,14 @@ fn zoned_negative_zero_dialects_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `execute_string` and `normalize_display_operand_bytes` across all branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_string_engine_coverage() -> Result<()> {
     use coblang_pic::{
@@ -1415,7 +1551,7 @@ fn m10_string_engine_coverage() -> Result<()> {
             sign,
             blank_zero: BlankZeroSpec::RetainZero,
         });
-        let _ = normalize_display_operand_bytes(b"p1", Some(&zd));
+        let _ignored = normalize_display_operand_bytes(b"p1", Some(&zd));
     }
 
     let mut dst = *b"......";
@@ -1473,6 +1609,14 @@ fn m10_string_engine_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `execute_unstring` pointer bounds and un-delimited fixed-width splitting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_unstring_undelimited_coverage() -> Result<()> {
     use coblang_pic::{StringFlowOutcome, UnstringIntoSlot, execute_unstring};
@@ -1529,6 +1673,14 @@ fn m10_unstring_undelimited_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `execute_unstring` with `Single` / `AllRepeated` delimiters, `DELIMITER IN`, and `COUNT IN`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_unstring_delimited_coverage() -> Result<()> {
     use coblang_pic::{
@@ -1618,6 +1770,10 @@ fn m10_unstring_delimited_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `execute_inspect_tallying` across all qualifiers and window bounds.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_inspect_tallying_coverage() {
     use coblang_pic::InspectMatchKind::{All, Characters, First, Leading, Trailing};
@@ -1662,10 +1818,14 @@ fn m10_inspect_tallying_coverage() {
     ];
     let t2 = *b"A000BC000Z";
     execute_inspect_tallying(&t2, None, &clauses, &mut deltas);
-    assert_eq!((deltas[0], deltas[1], deltas[2]), (1, 1, 6));
+    assert_eq!(deltas, [1, 1, 6]);
 }
 
 /// Exercises M10 `execute_inspect_replacing` across all qualifiers (`Leading`, `Trailing`, `First`, `All`, `Characters`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_inspect_replacing_coverage() {
     use coblang_pic::{
@@ -1737,6 +1897,14 @@ fn m10_inspect_replacing_coverage() {
 }
 
 /// Exercises M10 `execute_inspect_converting` and zoned overpunch sign detach/restore across all 4 dialects.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_inspect_converting_and_zoned_coverage() -> Result<()> {
     use coblang_pic::{
@@ -1816,6 +1984,14 @@ fn m10_inspect_converting_and_zoned_coverage() -> Result<()> {
 }
 
 /// Verifies `HirType::Bit` (`PIC 1(n)`), `HirType::Index`, and `HirType::ObjectRef` move, decode, overflow, and display branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn usage_bit_and_index_move_arith_display_coverage() -> Result<()> {
     use coblang_decimal::{HighOrderPolicy, RoundingMode, SizeErrorStatus};
@@ -1909,7 +2085,7 @@ fn usage_bit_and_index_move_arith_display_coverage() -> Result<()> {
         &bit8_desc,
     )?;
     assert_eq!(b8, [b'"']);
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(200),
         &mut b8,
         &bit8_desc,
@@ -1921,6 +2097,14 @@ fn usage_bit_and_index_move_arith_display_coverage() -> Result<()> {
 }
 
 /// Verifies empty `HirType::Bit` buffers and `HirType::Index` display formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn usage_bit_empty_and_index_display_coverage() -> Result<()> {
     use coblang_decimal::{HighOrderPolicy, RoundingMode};
@@ -1928,14 +2112,14 @@ fn usage_bit_empty_and_index_display_coverage() -> Result<()> {
 
     let bit4_desc = MoveFieldDesc::standard_gnu(HirType::Bit { bit_len: 4 });
     let mut empty_bit: [u8; 0] = [];
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(1),
         &mut empty_bit,
         &bit4_desc,
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
     )?;
-    let _ = format_field_for_display(&empty_bit, &bit4_desc)?;
+    let _ignored = format_field_for_display(&empty_bit, &bit4_desc)?;
 
     let idx_desc = MoveFieldDesc::standard_gnu(HirType::Index);
     let idx_bytes = 7_i64.to_ne_bytes();
@@ -1952,6 +2136,14 @@ fn usage_bit_empty_and_index_display_coverage() -> Result<()> {
 
 /// Verifies `OverpunchDialect::EbcdicIbm`, `HirType::Utf8`, and `MoveSource::NationalLiteralUtf16Le`
 /// across `decode_numeric_field`, `format_field_for_display`, and `execute_move`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ebcdic_utf8_and_national_literal_move_and_display_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2061,6 +2253,14 @@ fn ebcdic_utf8_and_national_literal_move_and_display_coverage() -> Result<()> {
 }
 
 /// Verifies `NationalLiteralUtf16Le` / `Utf8Literal` moves into `National` and `EbcdicIbm` `NumericEdited` stores.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ebcdic_numeric_edited_and_national_literal_targets_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2098,7 +2298,7 @@ fn ebcdic_numeric_edited_and_national_literal_targets_coverage() -> Result<()> {
     });
     ebcdic_ned.overpunch = OverpunchDialect::EbcdicIbm;
     let mut ned_buf = [0_u8; 2];
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &FixedDecimal::from_i64(42),
         &mut ned_buf,
         &ebcdic_ned,
@@ -2119,6 +2319,10 @@ fn ebcdic_numeric_edited_and_national_literal_targets_coverage() -> Result<()> {
 }
 
 /// Verifies 32-byte chunked SIMD-friendly `count_byte_chunked_32` and `replace_byte_chunked_32` across chunks and remainders.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn chunked_32_byte_inspect_count_and_replace_coverage() {
     use coblang_pic::{count_byte_chunked_32, replace_byte_chunked_32};
@@ -2165,6 +2369,10 @@ fn chunked_32_byte_inspect_count_and_replace_coverage() {
 
 /// Verifies 16-byte (`WASM simd128`) chunked `INSPECT`, ASCII case-folding, and uniform-byte helpers
 /// across sub-chunk, exact-chunk, and multi-chunk-plus-remainder buffers.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn chunked_16_byte_simd128_inspect_case_and_uniform_helpers() {
     use coblang_pic::{

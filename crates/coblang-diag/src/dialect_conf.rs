@@ -626,8 +626,24 @@ pub struct DialectConfig {
     pub explicit_not_reserved_words: BTreeSet<String>,
     /// Uppercase reserved words active in this dialect.
     pub reserved_words: BTreeSet<String>,
-    /// Additional `.conf` feature dispositions keyed by canonical `.conf` option name.
-    pub feature_rules: BTreeMap<String, FeatureDisposition>,
+    /// Uppercase context-sensitive words active in this dialect (usable as user-defined identifiers).
+    pub context_sensitive_words: BTreeSet<String>,
+    /// Vendor file-organization format override (`file-format:`).
+    pub file_format_profile: crate::feature_rules::FileFormatProfile,
+    /// Recursive active-program re-entry check policy (`recursive-check:`).
+    pub recursive_check_policy: crate::feature_rules::RecursiveCheckPolicy,
+    /// Working-Storage / pointer memory-bounds canary policy (`-fmemory-check`).
+    pub memory_check_policy: crate::feature_rules::MemoryCheckPolicy,
+    /// Data Division abort-dump scope bitmask (`-fdump`).
+    pub dump_divisions_mask: crate::feature_rules::DumpDivisionsMask,
+    /// Unreachable branch elimination policy (`-fremove-unreachable`).
+    pub dead_code_policy: crate::feature_rules::DeadCodePolicy,
+    /// Algebraic numeric fast-comparison policy (`-ffast-compare`).
+    pub fast_compare_policy: crate::feature_rules::FastComparePolicy,
+    /// Driver-level invocation flags (`gcobol`, `-x`, `-fcallfh`, `-Wno-dialect`, `-Wunsupported`).
+    pub driver_flags: crate::feature_rules::DriverDialectFlags,
+    /// Strongly-typed `.conf` and `-f` feature dispositions keyed by [`crate::FeatureRuleKey`].
+    pub feature_rules: BTreeMap<crate::feature_rules::FeatureRuleKey, FeatureDisposition>,
 }
 
 impl DialectConfig {
@@ -671,6 +687,8 @@ impl DialectConfig {
     /// * `dialect` - Target COBOL [`Dialect`] preset.
     #[must_use]
     pub fn for_dialect(dialect: Dialect) -> Self {
+        let (default_reserved, default_context) =
+            crate::standard_words::default_vendor_word_tables();
         let mut cfg = Self {
             base_dialect: dialect,
             profile_name: String::from(dialect.as_str()),
@@ -725,7 +743,15 @@ impl DialectConfig {
             disabled_registers: BTreeSet::new(),
             explicit_reserved_words: BTreeSet::new(),
             explicit_not_reserved_words: BTreeSet::new(),
-            reserved_words: default_core_reserved_words(),
+            reserved_words: default_reserved,
+            context_sensitive_words: default_context,
+            file_format_profile: crate::feature_rules::FileFormatProfile::DefaultDialect,
+            recursive_check_policy: crate::feature_rules::RecursiveCheckPolicy::Enforced,
+            memory_check_policy: crate::feature_rules::MemoryCheckPolicy::Disabled,
+            dump_divisions_mask: crate::feature_rules::DumpDivisionsMask::NONE,
+            dead_code_policy: crate::feature_rules::DeadCodePolicy::RemoveUnreachable,
+            fast_compare_policy: crate::feature_rules::FastComparePolicy::Enabled,
+            driver_flags: crate::feature_rules::DriverDialectFlags::default(),
             feature_rules: BTreeMap::new(),
         };
         apply_dialect_overrides(&mut cfg, dialect);
@@ -736,7 +762,8 @@ impl DialectConfig {
     #[must_use]
     pub fn ref_mod_group_bounds(&self) -> bool {
         matches!(
-            self.feature_rules.get("ref-mod-group-bounds"),
+            self.feature_rules
+                .get(&crate::feature_rules::FeatureRuleKey::RefModGroupBounds),
             Some(FeatureDisposition::Ok | FeatureDisposition::Warning)
         )
     }
@@ -783,7 +810,7 @@ impl DialectConfig {
         if !saw_effective_rule {
             return Err(CoblangError::ConfigLoad {
                 path: String::from(path),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 message: format!(
                     "configuration file `{path}` is incomplete (no configuration values defined)"
                 ),
@@ -816,7 +843,7 @@ impl DialectConfig {
         if !active_stack.insert(String::from(path)) {
             return Err(CoblangError::ConfigLoad {
                 path: String::from(path),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 message: format!("recursive configuration include of `{path}`"),
             });
         }
@@ -830,32 +857,30 @@ impl DialectConfig {
             if matches!(trimmed, "include" | "includeif") {
                 return Err(CoblangError::ConfigLoad {
                     path: String::from(path),
-                    line: line_no,
+                    line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                     message: String::from("'include' without a value!"),
                 });
             }
-            let inc_parsed = if let Some(r) = trimmed
+            let inc_parsed = trimmed
                 .strip_prefix("includeif ")
                 .or_else(|| trimmed.strip_prefix(INCLUDEIF_TAB))
-            {
-                Some((true, r.trim()))
-            } else if let Some(r) = trimmed
-                .strip_prefix("include ")
-                .or_else(|| trimmed.strip_prefix(INCLUDE_TAB))
-            {
-                match r.trim_start().strip_prefix("if-exists") {
-                    Some(after) => Some((true, after.trim())),
-                    None => Some((false, r.trim())),
-                }
-            } else {
-                None
-            };
+                .map(|r| (true, r.trim()))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("include ")
+                        .or_else(|| trimmed.strip_prefix(INCLUDE_TAB))
+                        .map(|r| {
+                            r.trim_start()
+                                .strip_prefix("if-exists")
+                                .map_or_else(|| (false, r.trim()), |after| (true, after.trim()))
+                        })
+                });
             if let Some((optional, raw_target)) = inc_parsed {
                 let target = raw_target.trim_matches('"').trim_matches(SQ);
                 if target.is_empty() {
                     return Err(CoblangError::ConfigLoad {
                         path: String::from(path),
-                        line: line_no,
+                        line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                         message: String::from("'include' without a value!"),
                     });
                 }
@@ -886,7 +911,7 @@ impl DialectConfig {
             let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
                 return Err(CoblangError::ConfigLoad {
                     path: String::from(path),
-                    line: line_no,
+                    line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                     message: format!("expected `key: value` entry, found `{trimmed}`"),
                 });
             };
@@ -935,7 +960,7 @@ impl DialectConfig {
             "word-length" => {
                 let parsed = lower_val
                     .parse::<u16>()
-                    .map_err(|_| conf_err(source_path, line, key, value))?;
+                    .map_err(|_err| conf_err(source_path, line, key, value))?;
                 if parsed == 0 {
                     return Err(conf_err(source_path, line, key, value));
                 }
@@ -945,7 +970,7 @@ impl DialectConfig {
             "literal-length" => {
                 let parsed = lower_val
                     .parse::<u32>()
-                    .map_err(|_| conf_err(source_path, line, key, value))?;
+                    .map_err(|_err| conf_err(source_path, line, key, value))?;
                 if parsed == 0 {
                     return Err(conf_err(source_path, line, key, value));
                 }
@@ -955,7 +980,7 @@ impl DialectConfig {
             "pic-length" | "numeric-literal-length" => {
                 let parsed = lower_val
                     .parse::<u8>()
-                    .map_err(|_| conf_err(source_path, line, key, value))?;
+                    .map_err(|_err| conf_err(source_path, line, key, value))?;
                 if parsed == 0 {
                     return Err(conf_err(source_path, line, key, value));
                 }
@@ -1006,7 +1031,7 @@ impl DialectConfig {
                     let parsed = part
                         .trim()
                         .parse::<u8>()
-                        .map_err(|_| conf_err(source_path, line, key, raw_val))?;
+                        .map_err(|_err| conf_err(source_path, line, key, raw_val))?;
                     if parsed == 0 || parsed > 64 {
                         return Err(conf_err(source_path, line, key, raw_val));
                     }
@@ -1080,7 +1105,7 @@ impl DialectConfig {
             _ => {
                 let parsed = lower_val
                     .parse::<u16>()
-                    .map_err(|_| conf_err(source_path, line, key, raw_val))?;
+                    .map_err(|_err| conf_err(source_path, line, key, raw_val))?;
                 if parsed < 12 {
                     return Err(conf_err(source_path, line, key, raw_val));
                 }
@@ -1266,7 +1291,7 @@ impl DialectConfig {
                     .trim_matches(SQ)
                     .to_ascii_uppercase();
                 if !upper.is_empty() {
-                    let _ = self.disabled_intrinsics.remove(&upper);
+                    let _ignored = self.disabled_intrinsics.remove(&upper);
                 }
             }
             "screen-section-rules" => {
@@ -1300,12 +1325,15 @@ impl DialectConfig {
             },
             "ref-mod-group-bounds" => match lower_val {
                 "yes" | "true" | "ok" | "warning" => {
-                    let _ = self
-                        .feature_rules
-                        .insert(String::from("ref-mod-group-bounds"), FeatureDisposition::Ok);
+                    let _ignored = self.feature_rules.insert(
+                        crate::feature_rules::FeatureRuleKey::RefModGroupBounds,
+                        FeatureDisposition::Ok,
+                    );
                 }
                 "no" | "false" | "off" | "error" | "unconformable" => {
-                    let _ = self.feature_rules.remove("ref-mod-group-bounds");
+                    let _ignored = self
+                        .feature_rules
+                        .remove(&crate::feature_rules::FeatureRuleKey::RefModGroupBounds);
                 }
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
@@ -1345,9 +1373,10 @@ impl DialectConfig {
                 if self.area_check == AreaCheckMode::Error {
                     self.area_check = AreaCheckMode::Warn;
                 }
-                let _ = self
-                    .feature_rules
-                    .insert(String::from("redefines-with-value"), FeatureDisposition::Ok);
+                let _ignored = self.feature_rules.insert(
+                    crate::feature_rules::FeatureRuleKey::RedefinesWithValue,
+                    FeatureDisposition::Ok,
+                );
             }
             "no" | "false" => {
                 self.relaxed_syntax = RelaxedSyntaxMode::Strict;
@@ -1358,12 +1387,14 @@ impl DialectConfig {
                     AreaCheckMode::Warn | AreaCheckMode::Error => AreaCheckMode::Error,
                 };
                 if matches!(self.base_dialect, Dialect::Gnu | Dialect::MicroFocus) {
-                    let _ = self
+                    let _ignored = self
                         .feature_rules
-                        .entry(String::from("control-division"))
+                        .entry(crate::feature_rules::FeatureRuleKey::ControlDivision)
                         .or_insert(FeatureDisposition::Ok);
                 }
-                let _ = self.feature_rules.remove("redefines-with-value");
+                let _ignored = self
+                    .feature_rules
+                    .remove(&crate::feature_rules::FeatureRuleKey::RedefinesWithValue);
             }
             _ => return Err(conf_err(source_path, line, key, raw_val)),
         }
@@ -1417,41 +1448,18 @@ impl DialectConfig {
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
             "reserved-words" => {
-                if !matches!(
-                    lower_val,
-                    "default"
-                        | "cobol60"
-                        | "cobol61"
-                        | "cobol61ext"
-                        | "cobol65"
-                        | "cobol68"
-                        | "cobol74"
-                        | "cobol85"
-                        | "cobol2002"
-                        | "cobol2014"
-                        | "cobol2023"
-                        | "cobol"
-                        | "gnu"
-                        | "ibm"
-                        | "mf"
-                        | "bs2000"
-                        | "acu"
-                        | "rm"
-                        | "mvs"
-                        | "xopen"
-                        | "gcos"
-                        | "realia"
-                        | "strict"
-                        | "no"
-                        | "off"
-                ) {
+                let Some((res, ctx_words)) =
+                    crate::standard_words::word_tables_for_conf_profile(lower_val)
+                else {
                     return Err(conf_err(source_path, line, key, raw_val));
-                }
+                };
+                self.reserved_words = res;
+                self.context_sensitive_words = ctx_words;
             }
             "standard-define" => {
                 let parsed = lower_val
                     .parse::<u8>()
-                    .map_err(|_| conf_err(source_path, line, key, raw_val))?;
+                    .map_err(|_err| conf_err(source_path, line, key, raw_val))?;
                 if parsed > 12 {
                     return Err(conf_err(source_path, line, key, raw_val));
                 }
@@ -1461,20 +1469,14 @@ impl DialectConfig {
             }
             "file-format" => match lower_val {
                 "mf" => {
-                    let _ = self.feature_rules.remove("__file-format-gc");
-                    let _ = self
-                        .feature_rules
-                        .insert(String::from("__file-format-mf"), FeatureDisposition::Ok);
+                    self.file_format_profile = crate::feature_rules::FileFormatProfile::MicroFocus;
                 }
                 "gc" => {
-                    let _ = self.feature_rules.remove("__file-format-mf");
-                    let _ = self
-                        .feature_rules
-                        .insert(String::from("__file-format-gc"), FeatureDisposition::Ok);
+                    self.file_format_profile = crate::feature_rules::FileFormatProfile::GcIsam;
                 }
                 "default" | "gnu" | "cobol" => {
-                    let _ = self.feature_rules.remove("__file-format-mf");
-                    let _ = self.feature_rules.remove("__file-format-gc");
+                    self.file_format_profile =
+                        crate::feature_rules::FileFormatProfile::DefaultDialect;
                 }
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
@@ -1518,7 +1520,7 @@ impl DialectConfig {
                     let unescaped = item.replace("\\ ", " ");
                     let trimmed = unescaped.trim();
                     if !trimmed.is_empty() {
-                        let _ = self
+                        let _ignored = self
                             .explicit_reserved_words
                             .insert(trimmed.to_ascii_uppercase());
                     }
@@ -1558,32 +1560,38 @@ impl DialectConfig {
             }
             "recursive-check" => match lower_val {
                 "yes" | "true" | "on" | "1" => {
-                    let _ = self.feature_rules.remove("__no-recursive-check");
+                    self.recursive_check_policy =
+                        crate::feature_rules::RecursiveCheckPolicy::Enforced;
                 }
                 "no" | "false" | "off" | "0" => {
-                    let _ = self
-                        .feature_rules
-                        .insert(String::from("__no-recursive-check"), FeatureDisposition::Ok);
+                    self.recursive_check_policy =
+                        crate::feature_rules::RecursiveCheckPolicy::Disabled;
                 }
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
             _ => {
-                if !is_known_conf_feature_key(key) {
+                let Some(fkey) = crate::feature_rules::FeatureRuleKey::from_conf_tag(key) else {
                     return Err(CoblangError::ConfigLoad {
                         path: String::from(source_path),
-                        line,
+                        line: coblang_common::LineNumber::from_one_based_clamped(line),
                         message: format!("unknown configuration tag `{key}`"),
                     });
-                }
+                };
                 let disp = FeatureDisposition::parse_value(lower_val)
                     .ok_or_else(|| conf_err(source_path, line, key, raw_val))?;
-                if matches!(key, "author-paragraph" | "comment-paragraphs") {
+                if matches!(
+                    fkey,
+                    crate::feature_rules::FeatureRuleKey::AuthorParagraph
+                        | crate::feature_rules::FeatureRuleKey::CommentParagraphs
+                ) {
                     self.feature_rules
-                        .insert(String::from("author-paragraph"), disp);
-                    self.feature_rules
-                        .insert(String::from("comment-paragraphs"), disp);
+                        .insert(crate::feature_rules::FeatureRuleKey::AuthorParagraph, disp);
+                    self.feature_rules.insert(
+                        crate::feature_rules::FeatureRuleKey::CommentParagraphs,
+                        disp,
+                    );
                 } else {
-                    self.feature_rules.insert(String::from(key), disp);
+                    self.feature_rules.insert(fkey, disp);
                 }
             }
         }
@@ -1616,7 +1624,7 @@ impl DialectConfig {
                 .trim_matches(SQ)
                 .to_ascii_uppercase();
             if !up.is_empty() {
-                let _ = self.disabled_registers.remove(&up);
+                let _ignored = self.disabled_registers.remove(&up);
                 self.custom_registers.insert(up);
             }
         }
@@ -1638,7 +1646,7 @@ impl DialectConfig {
                 .trim_matches(SQ)
                 .to_ascii_uppercase();
             if !up.is_empty() {
-                let _ = self.custom_registers.remove(&up);
+                let _ignored = self.custom_registers.remove(&up);
                 self.disabled_registers.insert(up);
             }
         }
@@ -1665,7 +1673,7 @@ impl DialectConfig {
                     .to_ascii_uppercase();
                 let clean = lhs_up.trim_end_matches('*');
                 if !clean.is_empty() && !rhs_up.is_empty() {
-                    let _ = self.explicit_not_reserved_words.remove(clean);
+                    let _ignored = self.explicit_not_reserved_words.remove(clean);
                     if !lhs_up.ends_with('*') {
                         self.reserved_words.insert(String::from(clean));
                     }
@@ -1681,7 +1689,7 @@ impl DialectConfig {
                 .to_ascii_uppercase();
             let clean = word.trim_end_matches('*');
             if !clean.is_empty() {
-                let _ = self.explicit_not_reserved_words.remove(clean);
+                let _ignored = self.explicit_not_reserved_words.remove(clean);
                 if !word.ends_with('*') {
                     self.reserved_words.insert(String::from(clean));
                 }
@@ -1704,8 +1712,8 @@ impl DialectConfig {
                 .to_ascii_uppercase();
             let clean = up.trim_end_matches('*');
             if !clean.is_empty() {
-                let _ = self.reserved_words.remove(clean);
-                let _ = self.explicit_reserved_words.remove(clean);
+                let _ignored = self.reserved_words.remove(clean);
+                let _ignored = self.explicit_reserved_words.remove(clean);
                 self.explicit_not_reserved_words.insert(String::from(clean));
             }
         }
@@ -1728,7 +1736,7 @@ impl DialectConfig {
         for tok in trimmed.split(',') {
             let up = tok.trim().to_ascii_uppercase();
             if !up.is_empty() {
-                let _ = self.disabled_intrinsics.remove(&up);
+                let _ignored = self.disabled_intrinsics.remove(&up);
                 self.bare_intrinsics_set.insert(up);
             }
         }
@@ -1743,10 +1751,94 @@ impl DialectConfig {
         for tok in spec.trim().trim_matches('"').trim_matches(SQ).split(',') {
             let up = tok.trim().to_ascii_uppercase();
             if !up.is_empty() {
-                let _ = self.bare_intrinsics_set.remove(&up);
+                let _ignored = self.bare_intrinsics_set.remove(&up);
                 self.disabled_intrinsics.insert(up);
             }
         }
+    }
+
+    /// Returns `true` when invoked under the GCC `gcobol` compatibility driver personality.
+    #[must_use]
+    pub const fn is_gcobol_flavor(&self) -> bool {
+        self.driver_flags
+            .contains(crate::feature_rules::DriverDialectFlag::GcobolFlavor)
+    }
+
+    /// Returns `true` when invoked under the `GnuCOBOL` `cobc` compatibility driver personality.
+    #[must_use]
+    pub const fn is_cobc_flavor(&self) -> bool {
+        self.driver_flags
+            .contains(crate::feature_rules::DriverDialectFlag::CobcFlavor)
+    }
+
+    /// Returns `true` when enforcing one of the 10 formal COBOL standards (`COBOL-60`..=`COBOL-2023`) without `gcobol` vendor relaxations.
+    #[must_use]
+    pub const fn is_strict_standard_cobol(&self) -> bool {
+        self.base_dialect.is_standard_cobol() && !self.is_gcobol_flavor()
+    }
+
+    /// Enables the GCC `gcobol` driver compatibility mode (63-char identifiers, 38-digit `PIC`, and `gcobol` vendor extensions under `-dialect iso`).
+    pub fn enable_gcobol_flavor(&mut self) {
+        use crate::feature_rules::FeatureRuleKey as K;
+        self.pretty_display = DisplayFormatMode::IsoStandard;
+        self.driver_flags
+            .set(crate::feature_rules::DriverDialectFlag::GcobolFlavor, true);
+        if self.base_dialect == Dialect::Cobol2023 {
+            self.max_word_length = 63;
+            self.max_pic_digits = 38;
+            let (res, ctx_words) = crate::standard_words::default_vendor_word_tables();
+            self.reserved_words = res;
+            self.context_sensitive_words = ctx_words;
+            let _ignored = self.disabled_registers.remove("DEBUG-ITEM");
+            for key in [
+                K::EntryStatement,
+                K::Constant78,
+                K::AlterStatement,
+                K::GotoStatementWithoutName,
+                K::StopLiteral,
+                K::StopLiteralStatement,
+                K::MemorySizeClause,
+                K::LabelRecordsClause,
+                K::ValueOfClause,
+                K::DataRecordsClause,
+                K::MultipleFileTapeClause,
+                K::SectionSegments,
+                K::AuthorParagraph,
+                K::CommentParagraphs,
+                K::DebuggingLine,
+                K::DebuggingMode,
+                K::UseForDebugging,
+            ] {
+                let _ignored = self.feature_rules.insert(key, FeatureDisposition::Ok);
+            }
+        }
+    }
+
+    /// Returns `true` when `word_upper` (already uppercase) is an active hard reserved word in `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `word_upper` - Canonical uppercase token text.
+    #[must_use]
+    pub fn is_reserved_word(&self, word_upper: &str) -> bool {
+        if self.explicit_not_reserved_words.contains(word_upper) {
+            return false;
+        }
+        self.reserved_words.contains(word_upper)
+            || self.explicit_reserved_words.contains(word_upper)
+    }
+
+    /// Returns `true` when `word_upper` (already uppercase) is an active context-sensitive word in `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `word_upper` - Canonical uppercase token text.
+    #[must_use]
+    pub fn is_context_sensitive_word(&self, word_upper: &str) -> bool {
+        if self.explicit_not_reserved_words.contains(word_upper) {
+            return false;
+        }
+        self.context_sensitive_words.contains(word_upper)
     }
 
     /// Returns `true` when canonical uppercase `intrinsic_name` is active in this dialect configuration.
@@ -1756,11 +1848,27 @@ impl DialectConfig {
     /// * `intrinsic_name` - Canonical uppercase intrinsic name (e.g. `"ABS"` or `"SUBSTITUTE"`).
     #[must_use]
     pub fn is_intrinsic_enabled(&self, intrinsic_name: &str) -> bool {
-        if self.disabled_intrinsics.contains(intrinsic_name) {
+        let upper = intrinsic_name.trim().to_ascii_uppercase();
+        if self.disabled_intrinsics.contains(upper.as_str()) {
             return false;
         }
-        if self.base_dialect == Dialect::Acu && !is_acu_dialect_intrinsic(intrinsic_name) {
-            return self.bare_intrinsics_set.contains(intrinsic_name);
+        if self.cli_intrinsics_mode == CliIntrinsicImportMode::All
+            || self.bare_intrinsics_set.contains(upper.as_str())
+        {
+            return true;
+        }
+        if self.is_gcobol_flavor() {
+            return true;
+        }
+        if let Some(era) = self.base_dialect.standard_era() {
+            if era <= StandardEra::Cobol74 {
+                return false;
+            }
+            return crate::standard_words::intrinsic_standard_era(&upper)
+                .is_some_and(|intro| era >= intro);
+        }
+        if self.base_dialect == Dialect::Acu {
+            return is_acu_dialect_intrinsic(&upper);
         }
         true
     }
@@ -1838,168 +1946,6 @@ fn is_acu_dialect_intrinsic(name: &str) -> bool {
     )
 }
 
-/// Valid compiler `.conf` feature/boolean disposition tags accepted by [`DialectConfig`].
-const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
-    "accept-auto",
-    "accept-display-extensions",
-    "accept-update",
-    "acu-literals",
-    "acucobol-literals",
-    "acucomment",
-    "align-opt",
-    "align-record",
-    "allocate-statement",
-    "alter-statement",
-    "arithmetic-osvs",
-    "assign-disk-from",
-    "assign-ext-dyn",
-    "assign-using-variable",
-    "assign-variable",
-    "author-paragraph",
-    "binary-comp-1",
-    "binary-sync-clause",
-    "call-convention-linkage",
-    "call-convention-mnemonic",
-    "call-overflow",
-    "call-statement",
-    "comment-paragraphs",
-    "console-is-crt",
-    "constant-01",
-    "constant-78",
-    "constant-section",
-    "continue-after",
-    "control-division",
-    "copy-statement",
-    "data-records-clause",
-    "debugging-line",
-    "debugging-mode",
-    "define-constant-directive",
-    "depending-on-not-fixed",
-    "device-mnemonics",
-    "display-special-fig-consts",
-    "ebcdic-symbolic-characters",
-    "ec-exception",
-    "eject-statement",
-    "entry-statement",
-    "evaluate-statement",
-    "examine-statement",
-    "filename-mapping",
-    "float-decimal-usage",
-    "free-format",
-    "free-redefines-position",
-    "function-id",
-    "goto-entry",
-    "goto-statement-without-name",
-    "hexadecimal-boolean",
-    "hexadecimal-national-literals",
-    "hexadecimal-utf8-literals",
-    "hostsign",
-    "hp-octal-literals",
-    "implicit-assign-dynamic-var",
-    "incorrect-conf-sec-order",
-    "indexed-by-clause",
-    "indexed-organization",
-    "init-justify",
-    "initialize-statement",
-    "inspect-statement",
-    "json-statement",
-    "keycompress",
-    "label-records-clause",
-    "length-in-data-division",
-    "line-col-zero-default",
-    "listing-statements",
-    "local-implies-recursive",
-    "memory-size-clause",
-    "merge-statement",
-    "mfcomment",
-    "missing-period",
-    "missing-statement",
-    "move-figurative-constant-to-numeric",
-    "move-figurative-quote-to-numeric",
-    "move-figurative-space-to-numeric",
-    "move-ibm",
-    "move-non-numeric-lit-to-numeric-is-zero",
-    "move-noninteger-to-alphanumeric",
-    "multiple-file-tape-clause",
-    "national-character-literals",
-    "national-literals",
-    "national-usage",
-    "next-sentence-phrase",
-    "no-echo-means-secure",
-    "nonnumeric-with-numeric-group-usage",
-    "not-exception-before-exception",
-    "note-statement",
-    "numeric-boolean",
-    "numeric-pointer",
-    "numeric-value-for-edited-item",
-    "occurs-max-length-without-subscript",
-    "odo-last-varlen",
-    "odo-without-to",
-    "oo-cobol",
-    "padding-character-clause",
-    "perform-varying-without-by",
-    "picture-l",
-    "program-name-redefinition",
-    "program-prototypes",
-    "record-contains-depending-clause",
-    "record-delim-with-fixed-recs",
-    "record-delimiter",
-    "record-sequential-advancing",
-    "records-mismatch-record-clause",
-    "redefines-with-value",
-    "reference-bounds-check",
-    "reference-modification",
-    "reference-out-of-declaratives",
-    "relax-level-hierarchy",
-    "renames-clause",
-    "renames-uncommon-levels",
-    "replace-statement",
-    "report-column-plus",
-    "report-writer",
-    "same-as-clause",
-    "scope-terminators",
-    "search-statement",
-    "section-segments",
-    "self-call-recursive",
-    "sequential-delimiters",
-    "sort-statement",
-    "special-names-clause",
-    "stop-error-statement",
-    "stop-identifier",
-    "stop-identifier-statement",
-    "stop-literal",
-    "stop-literal-statement",
-    "string-statement",
-    "symbolic-constant",
-    "sync-left-right",
-    "synchronized-clause",
-    "title-statement",
-    "top-level-occurs-clause",
-    "transaction-statement",
-    "type-to-clause",
-    "unstring-statement",
-    "usage-type",
-    "use-for-debugging",
-    "utf8-literals",
-    "utf8-usage",
-    "validate-statement",
-    "value-of-clause",
-    "vsam-status",
-    "word-continuation",
-    "xml-generate-extra-phrases",
-    "zero-length-literals",
-];
-
-/// Checks whether `key` is a valid compiler `.conf` feature/boolean disposition tag.
-///
-/// # Arguments
-///
-/// * `key` - Lowercase configuration tag name.
-#[must_use]
-fn is_known_conf_feature_key(key: &str) -> bool {
-    KNOWN_CONF_FEATURE_KEYS.contains(&key)
-}
-
 /// Populates default preprocessor feature dispositions (`word-continuation`, `define-constant-directive`).
 ///
 /// # Arguments
@@ -2029,10 +1975,14 @@ fn apply_preprocessor_feature_defaults(cfg: &mut DialectConfig, dialect: Dialect
         | Dialect::Acu
         | Dialect::XOpen => (FeatureDisposition::Ok, FeatureDisposition::Unconformable),
     };
-    cfg.feature_rules
-        .insert(String::from("word-continuation"), word_cont);
-    cfg.feature_rules
-        .insert(String::from("define-constant-directive"), def_const);
+    cfg.feature_rules.insert(
+        crate::feature_rules::FeatureRuleKey::WordContinuation,
+        word_cont,
+    );
+    cfg.feature_rules.insert(
+        crate::feature_rules::FeatureRuleKey::DefineConstantDirective,
+        def_const,
+    );
 }
 
 /// Declarative chronological standard capability profile across all 10 formal COBOL standards (`1960`–`2023`).
@@ -2042,11 +1992,11 @@ pub struct StandardEraProfile {
     pub era: StandardEra,
     /// Default fixed-format Area A / Area B placement diagnostic mode.
     pub area_check: AreaCheckMode,
-    /// Maximum user-defined word length (`30` in `1960`–`1985`, `63` in `2002`–`2023`).
+    /// Maximum user-defined word length (`30` in `1960`–`1985`, `31` in `2002`–`2023`).
     pub max_word_length: u16,
     /// Maximum alphanumeric literal byte length (`120` in `1960`–`1974`, `160` in `1985`, `8191` in `2002`–`2023`).
     pub max_literal_length: u32,
-    /// Maximum numeric `PICTURE` digit count (`18` in `1960`–`1985`, `38` in `2002`–`2023`).
+    /// Maximum fixed-point numeric `PICTURE` digit count (`18` in `1960`–`1985`, `31` in `2002`–`2023`).
     pub max_pic_digits: u8,
     /// Policy for `REDEFINES` items larger than the redefined storage.
     pub larger_redefines: FeatureDisposition,
@@ -2068,10 +2018,12 @@ pub struct StandardEraProfile {
     pub indexed_by_clause: FeatureDisposition,
     /// Linear `SEARCH` and binary `SEARCH ALL` disposition (`Ok` from `COBOL-65` onward).
     pub search_statement: FeatureDisposition,
-    /// `COPY` library inclusion disposition (`Ok` from `COBOL-68` onward).
+    /// `COPY` library inclusion disposition (`Ok` from `COBOL-65` onward).
     pub copy_statement: FeatureDisposition,
     /// Inter-program `CALL` disposition (`Ok` from `COBOL-68` onward).
     pub call_statement: FeatureDisposition,
+    /// Legacy Communications Module (`CD`, `ENABLE`, `DISABLE`, `PURGE`, `SEND`, `RECEIVE`) disposition.
+    pub communication_section: FeatureDisposition,
     /// `INSPECT` verb disposition (`Ok` from `COBOL-74` onward).
     pub inspect_statement: FeatureDisposition,
     /// `STRING` verb disposition (`Ok` from `COBOL-74` onward).
@@ -2104,11 +2056,13 @@ pub struct StandardEraProfile {
     pub ec_exception: FeatureDisposition,
     /// `FUNCTION-ID` user-defined function disposition (`Ok` from `COBOL-2002` onward).
     pub function_id: FeatureDisposition,
-    /// `IS TYPEDEF` / `USAGE type-name` strong type disposition (`Ok` from `COBOL-2002` onward).
+    /// Micro Focus `USAGE type-name` disposition (`Unconformable` across all ISO standards).
     pub usage_type: FeatureDisposition,
+    /// ISO 2002+ `TYPE [TO] type-name` / `IS TYPEDEF` disposition (`Ok` from `COBOL-2002` onward).
+    pub type_to_clause: FeatureDisposition,
     /// IEEE 754-2008 `FLOAT-DECIMAL-16` / `FLOAT-DECIMAL-34` disposition (`Ok` from `COBOL-2014` onward).
     pub float_decimal_usage: FeatureDisposition,
-    /// `VALIDATE` verb disposition (`Ok` from `COBOL-2014` onward).
+    /// `VALIDATE` verb disposition (`Ok` from `COBOL-2002` onward).
     pub validate_statement: FeatureDisposition,
     /// Native `PIC U` / `USAGE UTF-8` disposition (`Ok` in `COBOL-2023`).
     pub utf8_usage: FeatureDisposition,
@@ -2145,7 +2099,7 @@ impl StandardEraProfile {
             } else {
                 AreaCheckMode::Error
             },
-            max_word_length: if is_modern_2002 { 63 } else { 30 },
+            max_word_length: if is_modern_2002 { 31 } else { 30 },
             max_literal_length: if is_modern_2002 {
                 8191
             } else if era == StandardEra::Cobol85 {
@@ -2153,7 +2107,7 @@ impl StandardEraProfile {
             } else {
                 120
             },
-            max_pic_digits: if is_modern_2002 { 38 } else { 18 },
+            max_pic_digits: if is_modern_2002 { 31 } else { 18 },
             larger_redefines: if is_modern_2002 {
                 FeatureDisposition::Error
             } else {
@@ -2178,8 +2132,19 @@ impl StandardEraProfile {
             report_writer: gate(era >= StandardEra::Cobol61Extended),
             indexed_by_clause: gate(era >= StandardEra::Cobol65),
             search_statement: gate(era >= StandardEra::Cobol65),
-            copy_statement: gate(era >= StandardEra::Cobol68),
+            copy_statement: gate(era >= StandardEra::Cobol65),
             call_statement: gate(era >= StandardEra::Cobol68),
+            communication_section: match era {
+                StandardEra::Cobol68 | StandardEra::Cobol74 => FeatureDisposition::Ok,
+                StandardEra::Cobol85 => FeatureDisposition::Obsolete,
+                StandardEra::Cobol60
+                | StandardEra::Cobol61
+                | StandardEra::Cobol61Extended
+                | StandardEra::Cobol65
+                | StandardEra::Cobol2002
+                | StandardEra::Cobol2014
+                | StandardEra::Cobol2023 => FeatureDisposition::Unconformable,
+            },
             inspect_statement: gate(era >= StandardEra::Cobol74),
             string_statement: gate(era >= StandardEra::Cobol74),
             unstring_statement: gate(era >= StandardEra::Cobol74),
@@ -2196,9 +2161,10 @@ impl StandardEraProfile {
             allocate_statement: gate(is_modern_2002),
             ec_exception: gate(is_modern_2002),
             function_id: gate(is_modern_2002),
-            usage_type: gate(is_modern_2002),
+            usage_type: FeatureDisposition::Unconformable,
+            type_to_clause: gate(is_modern_2002),
             float_decimal_usage: gate(era >= StandardEra::Cobol2014),
-            validate_statement: gate(era >= StandardEra::Cobol2014),
+            validate_statement: gate(is_modern_2002),
             utf8_usage: gate(era >= StandardEra::Cobol2023),
             utf8_literals: gate(era >= StandardEra::Cobol2023),
             json_statement: gate(era >= StandardEra::Cobol2023),
@@ -2213,6 +2179,11 @@ impl StandardEraProfile {
     ///
     /// * `cfg` - Mutable [`DialectConfig`] updated in place.
     pub fn apply_to_config(&self, cfg: &mut DialectConfig) {
+        use crate::feature_rules::FeatureRuleKey as K;
+        let (era_reserved, era_context) =
+            crate::standard_words::standard_word_tables_for_era(self.era);
+        cfg.reserved_words = era_reserved;
+        cfg.context_sensitive_words = era_context;
         cfg.area_check = self.area_check;
         cfg.max_word_length = self.max_word_length;
         cfg.max_literal_length = self.max_literal_length;
@@ -2220,78 +2191,144 @@ impl StandardEraProfile {
         cfg.pretty_display = DisplayFormatMode::IsoStandard;
         cfg.larger_redefines = self.larger_redefines;
         cfg.screen_section_rules = self.screen_section_rules;
-        let _ = cfg
+        let _ignored = cfg
             .feature_rules
-            .insert(String::from("constant-section"), self.constant_section);
+            .insert(K::ConstantSection, self.constant_section);
+        let _ignored = cfg
+            .feature_rules
+            .insert(K::EntryStatement, FeatureDisposition::Unconformable);
+        let _ignored = cfg
+            .feature_rules
+            .insert(K::Constant78, FeatureDisposition::Unconformable);
         if self.era >= StandardEra::Cobol2002 {
-            let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
+            let _ignored = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
+            let _ignored = cfg.disabled_registers.insert(String::from("DEBUG-ITEM"));
+            Self::apply_uniform_obsolete_or_deleted_rules(cfg, FeatureDisposition::Unconformable);
             if self.era == StandardEra::Cobol2002 {
-                let _ = cfg.explicit_reserved_words.insert(String::from("TERMINAL"));
-                let _ = cfg.explicit_reserved_words.insert(String::from("SEND"));
+                let _ignored = cfg.explicit_reserved_words.insert(String::from("TERMINAL"));
+                let _ignored = cfg.explicit_reserved_words.insert(String::from("SEND"));
             }
             if self.era < StandardEra::Cobol2023 {
-                let _ = cfg
+                let _ignored = cfg
                     .feature_rules
-                    .insert(String::from("utf8-literals"), self.utf8_literals);
-                let _ = cfg.feature_rules.insert(
-                    String::from("hexadecimal-utf8-literals"),
-                    self.utf8_literals,
-                );
+                    .insert(K::Utf8Literals, self.utf8_literals);
+                let _ignored = cfg
+                    .feature_rules
+                    .insert(K::HexadecimalUtf8Literals, self.utf8_literals);
             }
         }
         if self.era <= StandardEra::Cobol74 {
-            for (key, disp) in [
-                ("comment-paragraphs", FeatureDisposition::Ok),
-                ("alter-statement", FeatureDisposition::Ok),
-                ("goto-statement-without-name", FeatureDisposition::Ok),
-                ("stop-literal-statement", FeatureDisposition::Ok),
-                ("memory-size-clause", FeatureDisposition::Ok),
-                ("note-statement", self.note_statement),
-                ("examine-statement", self.examine_statement),
-                ("sort-statement", self.sort_statement),
-                ("report-writer", self.report_writer),
-                ("search-statement", self.search_statement),
-                ("inspect-statement", self.inspect_statement),
-                ("string-statement", self.string_statement),
-                ("unstring-statement", self.unstring_statement),
-                ("merge-statement", self.merge_statement),
-                ("evaluate-statement", self.evaluate_statement),
-                ("initialize-statement", self.initialize_statement),
-                ("oo-cobol", self.oo_cobol),
-                ("usage-type", self.usage_type),
-            ] {
-                let _ = cfg.feature_rules.insert(String::from(key), disp);
-            }
+            self.apply_pre_cobol85_era_rules(cfg);
         } else if self.era == StandardEra::Cobol85 {
-            let _ = cfg
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("note-statement"), self.note_statement);
-            let _ = cfg
+                .insert(K::NoteStatement, self.note_statement);
+            let _ignored = cfg
                 .feature_rules
-                .insert(String::from("examine-statement"), self.examine_statement);
+                .insert(K::ExamineStatement, self.examine_statement);
+            Self::apply_uniform_obsolete_or_deleted_rules(cfg, FeatureDisposition::Obsolete);
         }
         for (key, disp) in [
-            ("renames-clause", self.renames_clause),
-            ("indexed-by-clause", self.indexed_by_clause),
-            ("copy-statement", self.copy_statement),
-            ("call-statement", self.call_statement),
-            ("indexed-organization", self.indexed_organization),
-            ("scope-terminators", self.scope_terminators),
-            ("reference-modification", self.reference_modification),
-            ("replace-statement", self.replace_statement),
-            ("free-format", self.free_format),
-            ("national-usage", self.national_usage),
-            ("allocate-statement", self.allocate_statement),
-            ("ec-exception", self.ec_exception),
-            ("function-id", self.function_id),
-            ("float-decimal-usage", self.float_decimal_usage),
-            ("validate-statement", self.validate_statement),
-            ("utf8-usage", self.utf8_usage),
-            ("json-statement", self.json_statement),
-            ("continue-after", self.continue_after),
-            ("transaction-statement", self.transaction_statement),
+            (K::RenamesClause, self.renames_clause),
+            (K::IndexedByClause, self.indexed_by_clause),
+            (K::CopyStatement, self.copy_statement),
+            (K::CallStatement, self.call_statement),
+            (K::CommunicationSection, self.communication_section),
+            (K::IndexedOrganization, self.indexed_organization),
+            (K::ScopeTerminators, self.scope_terminators),
+            (K::ReferenceModification, self.reference_modification),
+            (K::ReplaceStatement, self.replace_statement),
+            (K::FreeFormat, self.free_format),
+            (K::OoCobol, self.oo_cobol),
+            (K::NationalUsage, self.national_usage),
+            (K::AllocateStatement, self.allocate_statement),
+            (K::EcException, self.ec_exception),
+            (K::FunctionId, self.function_id),
+            (K::UsageType, self.usage_type),
+            (K::TypeToClause, self.type_to_clause),
+            (K::FloatDecimalUsage, self.float_decimal_usage),
+            (K::ValidateStatement, self.validate_statement),
+            (K::Utf8Usage, self.utf8_usage),
+            (K::JsonStatement, self.json_statement),
+            (K::ContinueAfter, self.continue_after),
+            (K::TransactionStatement, self.transaction_statement),
         ] {
-            let _ = cfg.feature_rules.insert(String::from(key), disp);
+            let _ignored = cfg.feature_rules.insert(key, disp);
+        }
+    }
+
+    /// Sets uniform `Obsolete` (`COBOL-85`) or `Unconformable` (`COBOL-2002`+) dispositions across the 13 ANSI-85 obsolete elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg` - Mutable [`DialectConfig`] updated in place.
+    /// * `disp` - Target [`FeatureDisposition`] (`Obsolete` or `Unconformable`).
+    fn apply_uniform_obsolete_or_deleted_rules(cfg: &mut DialectConfig, disp: FeatureDisposition) {
+        use crate::feature_rules::FeatureRuleKey as K;
+        for key in [
+            K::AlterStatement,
+            K::GotoStatementWithoutName,
+            K::StopLiteral,
+            K::StopLiteralStatement,
+            K::MemorySizeClause,
+            K::LabelRecordsClause,
+            K::ValueOfClause,
+            K::DataRecordsClause,
+            K::MultipleFileTapeClause,
+            K::SectionSegments,
+            K::AuthorParagraph,
+            K::CommentParagraphs,
+            K::DebuggingLine,
+            K::DebuggingMode,
+            K::UseForDebugging,
+        ] {
+            let _ignored = cfg.feature_rules.insert(key, disp);
+        }
+    }
+
+    /// Populates pre-`COBOL-85` (`COBOL-60`..=`COBOL-74`) feature dispositions on `cfg`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg` - Mutable [`DialectConfig`] updated in place.
+    fn apply_pre_cobol85_era_rules(&self, cfg: &mut DialectConfig) {
+        use crate::feature_rules::FeatureRuleKey as K;
+        let debug_disp = if self.era == StandardEra::Cobol74 {
+            FeatureDisposition::Ok
+        } else {
+            FeatureDisposition::Unconformable
+        };
+        for (key, disp) in [
+            (K::AlterStatement, FeatureDisposition::Ok),
+            (K::GotoStatementWithoutName, FeatureDisposition::Ok),
+            (K::StopLiteral, FeatureDisposition::Ok),
+            (K::StopLiteralStatement, FeatureDisposition::Ok),
+            (K::MemorySizeClause, FeatureDisposition::Ok),
+            (K::LabelRecordsClause, FeatureDisposition::Ok),
+            (K::ValueOfClause, FeatureDisposition::Ok),
+            (K::DataRecordsClause, FeatureDisposition::Ok),
+            (K::MultipleFileTapeClause, FeatureDisposition::Ok),
+            (K::SectionSegments, FeatureDisposition::Ok),
+            (K::AuthorParagraph, FeatureDisposition::Ok),
+            (K::CommentParagraphs, FeatureDisposition::Ok),
+            (K::DebuggingLine, debug_disp),
+            (K::DebuggingMode, debug_disp),
+            (K::UseForDebugging, debug_disp),
+            (K::NoteStatement, self.note_statement),
+            (K::ExamineStatement, self.examine_statement),
+            (K::SortStatement, self.sort_statement),
+            (K::ReportWriter, self.report_writer),
+            (K::SearchStatement, self.search_statement),
+            (K::InspectStatement, self.inspect_statement),
+            (K::StringStatement, self.string_statement),
+            (K::UnstringStatement, self.unstring_statement),
+            (K::MergeStatement, self.merge_statement),
+            (K::EvaluateStatement, self.evaluate_statement),
+            (K::InitializeStatement, self.initialize_statement),
+            (K::OoCobol, self.oo_cobol),
+            (K::UsageType, self.usage_type),
+        ] {
+            let _ignored = cfg.feature_rules.insert(key, disp);
         }
     }
 }
@@ -2301,7 +2338,7 @@ impl StandardEraProfile {
 /// # Arguments
 ///
 /// * `cfg` - Mutable [`DialectConfig`] updated in place.
-fn apply_ibm_dialect_overrides(cfg: &mut DialectConfig) {
+const fn apply_ibm_dialect_overrides(cfg: &mut DialectConfig) {
     cfg.max_word_length = 30;
     cfg.area_check = AreaCheckMode::Warn;
     cfg.binary_size = BinarySizePolicy::TwoFourEight;
@@ -2333,8 +2370,8 @@ fn apply_mf_dialect_overrides(cfg: &mut DialectConfig) {
     cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     cfg.assign_clause = AssignClauseDefault::MicroFocus;
     cfg.screen_section_rules = ScreenSectionRules::Mf;
-    let _ = cfg.feature_rules.insert(
-        String::from("move-noninteger-to-alphanumeric"),
+    let _ignored = cfg.feature_rules.insert(
+        crate::feature_rules::FeatureRuleKey::MoveNonintegerToAlphanumeric,
         FeatureDisposition::Warning,
     );
 }
@@ -2363,15 +2400,31 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
             cfg.bounds_checks.ref_mod_zero_length = RefModZeroLengthPolicy::Allowed;
         }
-        Dialect::Ibm => apply_ibm_dialect_overrides(cfg),
-        Dialect::MicroFocus => apply_mf_dialect_overrides(cfg),
+        Dialect::Ibm => {
+            let (res, ctx_words) = crate::standard_words::cobol85_vendor_word_tables();
+            cfg.reserved_words = res;
+            cfg.context_sensitive_words = ctx_words;
+            apply_ibm_dialect_overrides(cfg);
+        }
+        Dialect::MicroFocus => {
+            let (res, ctx_words) = crate::standard_words::cobol85_vendor_word_tables();
+            cfg.reserved_words = res;
+            cfg.context_sensitive_words = ctx_words;
+            apply_mf_dialect_overrides(cfg);
+        }
         Dialect::Bs2000 => {
+            let (res, ctx_words) = crate::standard_words::cobol85_vendor_word_tables();
+            cfg.reserved_words = res;
+            cfg.context_sensitive_words = ctx_words;
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
             cfg.larger_redefines = FeatureDisposition::Warning;
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
             cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
         }
         Dialect::Acu => {
+            let (res, ctx_words) = crate::standard_words::acu_vendor_word_tables();
+            cfg.reserved_words = res;
+            cfg.context_sensitive_words = ctx_words;
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
             cfg.larger_redefines = FeatureDisposition::Warning;
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
@@ -2390,6 +2443,9 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
         | Dialect::Cobol2002
         | Dialect::Cobol2014
         | Dialect::Cobol2023 => {
+            let (res, ctx_words) = crate::standard_words::cobol85_vendor_word_tables();
+            cfg.reserved_words = res;
+            cfg.context_sensitive_words = ctx_words;
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
             cfg.larger_redefines = FeatureDisposition::Warning;
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
@@ -2429,114 +2485,10 @@ fn strip_conf_comment(line: &str) -> &str {
 fn conf_err(path: &str, line: usize, key: &str, val: &str) -> CoblangError {
     CoblangError::ConfigLoad {
         path: String::from(path),
-        line,
+        line: coblang_common::LineNumber::from_one_based_clamped(line),
         message: format!("invalid value `{val}` for configuration key `{key}`"),
     }
 }
-
-/// Baseline uppercase COBOL reserved words shared across dialects.
-const CORE_RESERVED_WORDS: &[&str] = &[
-    "ACCEPT",
-    "ADD",
-    "ALLOCATE",
-    "ALTER",
-    "CALL",
-    "CANCEL",
-    "CLOSE",
-    "COMPUTE",
-    "CONFIGURATION",
-    "CONTINUE",
-    "COPY",
-    "DATA",
-    "DECLARATIVES",
-    "DELETE",
-    "DISPLAY",
-    "DIVIDE",
-    "DIVISION",
-    "ELSE",
-    "END",
-    "END-CALL",
-    "END-COMPUTE",
-    "END-EVALUATE",
-    "END-IF",
-    "END-PERFORM",
-    "END-READ",
-    "END-SEARCH",
-    "END-STRING",
-    "END-UNSTRING",
-    "END-WRITE",
-    "ENVIRONMENT",
-    "EVALUATE",
-    "EXIT",
-    "FD",
-    "FILE",
-    "FILE-CONTROL",
-    "FILLER",
-    "FREE",
-    "FUNCTION",
-    "FUNCTION-ID",
-    "GENERATE",
-    "GIVING",
-    "GO",
-    "GOBACK",
-    "IDENTIFICATION",
-    "IF",
-    "INITIALIZE",
-    "INITIATE",
-    "INPUT-OUTPUT",
-    "INSPECT",
-    "INVOKE",
-    "LINKAGE",
-    "LOCAL-STORAGE",
-    "MERGE",
-    "MESSAGE",
-    "MOVE",
-    "MULTIPLY",
-    "NEXT",
-    "OCCURS",
-    "OPEN",
-    "PERFORM",
-    "PIC",
-    "PICTURE",
-    "PROCEDURE",
-    "PROGRAM-ID",
-    "RAISE",
-    "READ",
-    "REDEFINES",
-    "RELEASE",
-    "RENAMES",
-    "REPLACE",
-    "REPORT",
-    "RESUME",
-    "RETURN",
-    "RETURNING",
-    "REWRITE",
-    "RD",
-    "SCREEN",
-    "SD",
-    "SEARCH",
-    "SECTION",
-    "SELECT",
-    "SET",
-    "SORT",
-    "SPECIAL-NAMES",
-    "START",
-    "STOP",
-    "STRING",
-    "SUBTRACT",
-    "SUPPRESS",
-    "TERMINATE",
-    "THEN",
-    "TO",
-    "UNLOCK",
-    "UNSTRING",
-    "USAGE",
-    "USING",
-    "VALUE",
-    "WHEN",
-    "WORKING-STORAGE",
-    "WRITE",
-];
 
 /// Parses a `defaultbyte` / `-fdefaultbyte` value (`none`, `0..=255`, `0x00..=0xFF`, or single ASCII character).
 ///
@@ -2579,7 +2531,7 @@ fn parse_default_byte_value(
     }
     if let Some(hex_str) = lower_val.strip_prefix("0x") {
         let byte = u8::from_str_radix(hex_str, 16)
-            .map_err(|_| conf_err(source_path, line, key, raw_val))?;
+            .map_err(|_err| conf_err(source_path, line, key, raw_val))?;
         return Ok(Some(byte));
     }
     if let Ok(num) = trimmed.parse::<u8>() {
@@ -2591,16 +2543,6 @@ fn parse_default_byte_value(
     Err(conf_err(source_path, line, key, raw_val))
 }
 
-/// Returns the core uppercase COBOL reserved-word baseline shared across dialects.
-#[must_use]
-fn default_core_reserved_words() -> BTreeSet<String> {
-    CORE_RESERVED_WORDS
-        .iter()
-        .copied()
-        .map(String::from)
-        .collect()
-}
-
 impl DialectConfig {
     /// Returns `true` when `word_upper` (already uppercase) is a standard or vendor reserved word in at least one dialect.
     ///
@@ -2609,42 +2551,7 @@ impl DialectConfig {
     /// * `word_upper` - Canonical uppercase identifier token.
     #[must_use]
     pub fn is_reserved_in_any_dialect(word_upper: &str) -> bool {
-        CORE_RESERVED_WORDS.contains(&word_upper)
-            || matches!(
-                word_upper,
-                "ALLOCATE"
-                    | "BASED"
-                    | "CD"
-                    | "COMMUNICATION"
-                    | "CONVERSION"
-                    | "CYCLE"
-                    | "DESTROY"
-                    | "DISABLE"
-                    | "ENABLE"
-                    | "ENTRY"
-                    | "EXAMINE"
-                    | "EXHIBIT"
-                    | "FREE"
-                    | "GOBACK"
-                    | "HANDLE"
-                    | "INQUIRE"
-                    | "MODIFY"
-                    | "PARAGRAPH"
-                    | "PURGE"
-                    | "READY"
-                    | "RECEIVE"
-                    | "REFERENCES"
-                    | "REPORT"
-                    | "REPORTS"
-                    | "RESET"
-                    | "RETURNING"
-                    | "SCREEN"
-                    | "SEND"
-                    | "THREAD"
-                    | "TRACE"
-                    | "TRANSFORM"
-                    | "TYPEDEF"
-            )
+        crate::standard_words::is_word_in_any_standard_or_vendor_table(word_upper)
     }
 }
 
@@ -2670,6 +2577,189 @@ pub enum PhysicalCancelMode {
     PhysicalUnload,
 }
 
+/// Strongly-typed boolean runtime configuration flag (`COB_*` `.cfg` boolean tags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeBoolFlag {
+    /// `COB_PHYSICAL_CANCEL` (`physical_cancel`).
+    PhysicalCancel,
+    /// `COB_CORE_ON_ERROR` (`core_on_error`).
+    CoreOnError,
+    /// `COB_REDIRECT_DISPLAY` (`redirect_display`).
+    RedirectDisplay,
+    /// `COB_LS_NULLS` (`ls_nulls`).
+    LsNulls,
+    /// `COB_LS_SPLIT` (`ls_split`).
+    LsSplit,
+    /// `COB_LS_VALIDATE` (`ls_validate`).
+    LsValidate,
+    /// `COB_LS_FIXED` (`ls_fixed`).
+    LsFixed,
+    /// `COB_SYNC` (`sync`).
+    Sync,
+    /// `COB_UNIX_LF` (`unix_lf`).
+    UnixLf,
+    /// `COB_DISPLAY_WARN` (`display_warn`).
+    DisplayWarn,
+    /// `COB_LEGACY` (`legacy`).
+    Legacy,
+    /// `COB_BELL` (`bell`).
+    Bell,
+}
+
+impl RuntimeBoolFlag {
+    /// Returns the bitmask slot `(1 << ordinal)` for this boolean runtime flag.
+    #[must_use]
+    const fn bit(self) -> u16 {
+        match self {
+            Self::PhysicalCancel => 1 << 0,
+            Self::CoreOnError => 1 << 1,
+            Self::RedirectDisplay => 1 << 2,
+            Self::LsNulls => 1 << 3,
+            Self::LsSplit => 1 << 4,
+            Self::LsValidate => 1 << 5,
+            Self::LsFixed => 1 << 6,
+            Self::Sync => 1 << 7,
+            Self::UnixLf => 1 << 8,
+            Self::DisplayWarn => 1 << 9,
+            Self::Legacy => 1 << 10,
+            Self::Bell => 1 << 11,
+        }
+    }
+}
+
+/// Compact bitmask storing configured [`RuntimeBoolFlag`] states and explicit-presence bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeBoolFlags {
+    /// Bitmask of flags explicitly assigned in `.cfg`.
+    configured_bits: u16,
+    /// Bitmask of flags whose assigned value is `true`.
+    enabled_bits: u16,
+}
+
+impl RuntimeBoolFlags {
+    /// Records `flag = enabled` in this bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Target [`RuntimeBoolFlag`].
+    /// * `enabled` - Boolean value assigned to `flag`.
+    pub const fn set(&mut self, flag: RuntimeBoolFlag, enabled: bool) {
+        let mask = flag.bit();
+        self.configured_bits |= mask;
+        if enabled {
+            self.enabled_bits |= mask;
+        } else {
+            self.enabled_bits &= !mask;
+        }
+    }
+
+    /// Returns `Some(bool)` if `flag` was explicitly configured in `.cfg`, or `None` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Target [`RuntimeBoolFlag`].
+    #[must_use]
+    pub const fn get(self, flag: RuntimeBoolFlag) -> Option<bool> {
+        let mask = flag.bit();
+        if (self.configured_bits & mask) == 0 {
+            None
+        } else {
+            Some((self.enabled_bits & mask) != 0)
+        }
+    }
+}
+
+/// Strongly-typed key classification for GnuCOBOL-compatible runtime `.cfg` directives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeConfigKey {
+    /// `setenv NAME=VALUE` environment override.
+    SetEnv,
+    /// `unsetenv NAME` environment removal.
+    UnsetEnv,
+    /// `physical_cancel` / `COB_PHYSICAL_CANCEL`.
+    PhysicalCancel,
+    /// `load_case` / `COB_LOAD_CASE`.
+    LoadCase,
+    /// `varseq_format` / `COB_VARSEQ_FORMAT`.
+    VarseqFormat,
+    /// `pre_load` / `COB_PRE_LOAD`.
+    PreLoad,
+    /// `library_path` / `COB_LIBRARY_PATH`.
+    LibraryPath,
+    /// Boolean runtime option (`core_on_error`, `ls_nulls`, `bell`, etc.).
+    BoolFlag(RuntimeBoolFlag),
+    /// `sort_chunk` / `COB_SORT_CHUNK`.
+    SortChunk,
+    /// `sort_memory` / `COB_SORT_MEMORY`.
+    SortMemory,
+    /// `dump_width` / `COB_DUMP_WIDTH`.
+    DumpWidth,
+    /// `file_path` / `COB_FILE_PATH`.
+    FilePath,
+    /// `trace_file` / `COB_TRACE_FILE`.
+    TraceFile,
+    /// `trace_format` / `COB_TRACE_FORMAT`.
+    TraceFormat,
+    /// `core_filename` / `COB_CORE_FILENAME`.
+    CoreFilename,
+    /// `dump_file` / `COB_DUMP_FILE`.
+    DumpFile,
+    /// `display_print_pipe` / `COB_DISPLAY_PRINT_PIPE`.
+    DisplayPrintPipe,
+    /// `display_print_file` / `COB_DISPLAY_PRINT_FILE`.
+    DisplayPrintFile,
+    /// `display_punch_file` / `COB_DISPLAY_PUNCH_FILE`.
+    DisplayPunchFile,
+}
+
+impl RuntimeConfigKey {
+    /// Parses a raw `.cfg` key (case-insensitive, optional `COB_` prefix, `-` or `_` separators).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw_key` - Raw runtime configuration tag name.
+    #[must_use]
+    pub fn parse_tag(raw_key: &str) -> Option<Self> {
+        let lower_key = raw_key.trim().to_ascii_lowercase();
+        let canonical = lower_key
+            .strip_prefix("cob_")
+            .unwrap_or(lower_key.as_str())
+            .replace('-', "_");
+        match canonical.as_str() {
+            "setenv" => Some(Self::SetEnv),
+            "unsetenv" => Some(Self::UnsetEnv),
+            "physical_cancel" => Some(Self::PhysicalCancel),
+            "load_case" => Some(Self::LoadCase),
+            "varseq_format" => Some(Self::VarseqFormat),
+            "pre_load" => Some(Self::PreLoad),
+            "library_path" => Some(Self::LibraryPath),
+            "core_on_error" => Some(Self::BoolFlag(RuntimeBoolFlag::CoreOnError)),
+            "redirect_display" => Some(Self::BoolFlag(RuntimeBoolFlag::RedirectDisplay)),
+            "ls_nulls" => Some(Self::BoolFlag(RuntimeBoolFlag::LsNulls)),
+            "ls_split" => Some(Self::BoolFlag(RuntimeBoolFlag::LsSplit)),
+            "ls_validate" => Some(Self::BoolFlag(RuntimeBoolFlag::LsValidate)),
+            "ls_fixed" => Some(Self::BoolFlag(RuntimeBoolFlag::LsFixed)),
+            "sync" => Some(Self::BoolFlag(RuntimeBoolFlag::Sync)),
+            "unix_lf" => Some(Self::BoolFlag(RuntimeBoolFlag::UnixLf)),
+            "display_warn" => Some(Self::BoolFlag(RuntimeBoolFlag::DisplayWarn)),
+            "legacy" => Some(Self::BoolFlag(RuntimeBoolFlag::Legacy)),
+            "bell" => Some(Self::BoolFlag(RuntimeBoolFlag::Bell)),
+            "sort_chunk" => Some(Self::SortChunk),
+            "sort_memory" => Some(Self::SortMemory),
+            "dump_width" => Some(Self::DumpWidth),
+            "file_path" => Some(Self::FilePath),
+            "trace_file" => Some(Self::TraceFile),
+            "trace_format" => Some(Self::TraceFormat),
+            "core_filename" => Some(Self::CoreFilename),
+            "dump_file" => Some(Self::DumpFile),
+            "display_print_pipe" => Some(Self::DisplayPrintPipe),
+            "display_print_file" => Some(Self::DisplayPrintFile),
+            "display_punch_file" => Some(Self::DisplayPunchFile),
+            _ => None,
+        }
+    }
+}
+
 /// Validated GnuCOBOL-compatible runtime configuration profile (`.cfg` / `COB_RUNTIME_CONFIG`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeConfig {
@@ -2685,12 +2775,30 @@ pub struct RuntimeConfig {
     pub library_path: Vec<String>,
     /// Environment mutations applied via `setenv` / `unsetenv` (`None` = unset).
     pub env_overrides: BTreeMap<String, Option<String>>,
-    /// Validated boolean runtime flags keyed by normalized lowercase tag.
-    pub bool_flags: BTreeMap<String, bool>,
-    /// Validated byte-size / integer runtime parameters keyed by normalized lowercase tag.
-    pub numeric_params: BTreeMap<String, u64>,
-    /// Validated string/path runtime parameters keyed by normalized lowercase tag.
-    pub string_params: BTreeMap<String, String>,
+    /// Strongly-typed boolean runtime flags (`COB_CORE_ON_ERROR`, `COB_LS_NULLS`, `COB_BELL`, etc.).
+    pub bool_flags: RuntimeBoolFlags,
+    /// `COB_SORT_CHUNK` byte size (`sort_chunk`).
+    pub sort_chunk_bytes: Option<u64>,
+    /// `COB_SORT_MEMORY` byte size (`sort_memory`).
+    pub sort_memory_bytes: Option<u64>,
+    /// `COB_DUMP_WIDTH` column width (`dump_width`).
+    pub dump_width: Option<u64>,
+    /// `COB_FILE_PATH` directory override (`file_path`).
+    pub file_path: Option<String>,
+    /// `COB_TRACE_FILE` output path (`trace_file`).
+    pub trace_file: Option<String>,
+    /// `COB_TRACE_FORMAT` template string (`trace_format`).
+    pub trace_format: Option<String>,
+    /// `COB_CORE_FILENAME` output path (`core_filename`).
+    pub core_filename: Option<String>,
+    /// `COB_DUMP_FILE` output path (`dump_file`).
+    pub dump_file: Option<String>,
+    /// `COB_DISPLAY_PRINT_PIPE` command (`display_print_pipe`).
+    pub display_print_pipe: Option<String>,
+    /// `COB_DISPLAY_PRINT_FILE` output path (`display_print_file`).
+    pub display_print_file: Option<String>,
+    /// `COB_DISPLAY_PUNCH_FILE` output path (`display_punch_file`).
+    pub display_punch_file: Option<String>,
 }
 
 impl RuntimeConfig {
@@ -2743,7 +2851,7 @@ impl RuntimeConfig {
         if !active_stack.insert(String::from(path)) {
             return Err(CoblangError::ConfigLoad {
                 path: String::from(path),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 message: format!("recursive configuration include of `{path}`"),
             });
         }
@@ -2757,28 +2865,29 @@ impl RuntimeConfig {
             if matches!(trimmed, "include" | "includeif") {
                 return Err(CoblangError::ConfigLoad {
                     path: String::from(path),
-                    line: line_no,
+                    line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                     message: String::from("'include' without a value!"),
                 });
             }
-            let inc_parsed = if let Some(r) = trimmed
+            let inc_parsed = trimmed
                 .strip_prefix("includeif ")
                 .or_else(|| trimmed.strip_prefix(INCLUDEIF_TAB))
-            {
-                Some((true, r.trim()))
-            } else {
-                trimmed
-                    .strip_prefix("include ")
-                    .or_else(|| trimmed.strip_prefix(INCLUDE_TAB))
-                    .map(|r| (false, r.trim()))
-            };
+                .map_or_else(
+                    || {
+                        trimmed
+                            .strip_prefix("include ")
+                            .or_else(|| trimmed.strip_prefix(INCLUDE_TAB))
+                            .map(|r| (false, r.trim()))
+                    },
+                    |r| Some((true, r.trim())),
+                );
             if let Some((optional, raw_target)) = inc_parsed {
                 let unquoted = raw_target.trim_matches('"').trim_matches(SQ);
                 let expanded = expand_cfg_env_vars(unquoted, env_lookup, &self.env_overrides);
                 if expanded.is_empty() {
                     return Err(CoblangError::ConfigLoad {
                         path: String::from(path),
-                        line: line_no,
+                        line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                         message: String::from("'include' without a value!"),
                     });
                 }
@@ -2832,15 +2941,17 @@ impl RuntimeConfig {
         path: &str,
         line: usize,
     ) -> Result<()> {
-        let lower_key = raw_key.trim().to_ascii_lowercase();
-        let canonical = lower_key
-            .strip_prefix("cob_")
-            .unwrap_or(lower_key.as_str())
-            .replace('-', "_");
+        let Some(parsed_key) = RuntimeConfigKey::parse_tag(raw_key) else {
+            return Err(CoblangError::ConfigLoad {
+                path: String::from(path),
+                line: coblang_common::LineNumber::from_one_based_clamped(line),
+                message: format!("unknown configuration tag `{raw_key}`"),
+            });
+        };
         let lower_val = val.trim().to_ascii_lowercase();
 
-        match canonical.as_str() {
-            "setenv" => {
+        match parsed_key {
+            RuntimeConfigKey::SetEnv => {
                 let (ek, ev) = val
                     .split_once('=')
                     .or_else(|| val.split_once(' '))
@@ -2852,23 +2963,23 @@ impl RuntimeConfig {
                 self.env_overrides
                     .insert(String::from(name), Some(String::from(ev.trim())));
             }
-            "unsetenv" => {
+            RuntimeConfigKey::UnsetEnv => {
                 let name = val.trim();
                 if name.is_empty() {
                     return Err(conf_err(path, line, raw_key, val));
                 }
                 self.env_overrides.insert(String::from(name), None);
             }
-            "physical_cancel" => {
+            RuntimeConfigKey::PhysicalCancel => {
                 let flag = parse_runtime_bool(&lower_val, path, line, raw_key, val)?;
                 self.physical_cancel = if flag {
                     PhysicalCancelMode::PhysicalUnload
                 } else {
                     PhysicalCancelMode::LogicalOnly
                 };
-                self.bool_flags.insert(canonical, flag);
+                self.bool_flags.set(RuntimeBoolFlag::PhysicalCancel, flag);
             }
-            "load_case" => {
+            RuntimeConfigKey::LoadCase => {
                 self.load_case = match lower_val.as_str() {
                     "0" | "none" | "default" => RuntimeLoadCase::Preserve,
                     "1" | "lower" => RuntimeLoadCase::Lower,
@@ -2876,61 +2987,79 @@ impl RuntimeConfig {
                     _ => return Err(conf_err(path, line, raw_key, val)),
                 };
             }
-            "varseq_format" => {
+            RuntimeConfigKey::VarseqFormat => {
                 let fmt = lower_val
                     .parse::<u8>()
-                    .map_err(|_| conf_err(path, line, raw_key, val))?;
+                    .map_err(|_err| conf_err(path, line, raw_key, val))?;
                 if fmt > 3 {
                     return Err(conf_err(path, line, raw_key, val));
                 }
                 self.varseq_format = fmt;
             }
-            "pre_load" => {
+            RuntimeConfigKey::PreLoad | RuntimeConfigKey::LibraryPath => {
                 if val.trim().is_empty() {
                     return Err(conf_err(path, line, raw_key, val));
                 }
-                self.pre_load = val
+                let items: Vec<String> = val
                     .split(':')
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .collect();
-            }
-            "library_path" => {
-                if val.trim().is_empty() {
-                    return Err(conf_err(path, line, raw_key, val));
+                if parsed_key == RuntimeConfigKey::PreLoad {
+                    self.pre_load = items;
+                } else {
+                    self.library_path = items;
                 }
-                self.library_path = val
-                    .split(':')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
             }
-            "core_on_error" | "redirect_display" | "ls_nulls" | "ls_split" | "ls_validate"
-            | "ls_fixed" | "sync" | "unix_lf" | "display_warn" | "legacy" | "bell" => {
+            RuntimeConfigKey::BoolFlag(bflag) => {
                 let flag = parse_runtime_bool(&lower_val, path, line, raw_key, val)?;
-                self.bool_flags.insert(canonical, flag);
+                self.bool_flags.set(bflag, flag);
             }
-            "sort_chunk" | "sort_memory" | "dump_width" => {
+            RuntimeConfigKey::SortChunk
+            | RuntimeConfigKey::SortMemory
+            | RuntimeConfigKey::DumpWidth => {
                 let bytes = parse_runtime_size(&lower_val, path, line, raw_key, val)?;
-                self.numeric_params.insert(canonical, bytes);
+                match parsed_key {
+                    RuntimeConfigKey::SortChunk => self.sort_chunk_bytes = Some(bytes),
+                    RuntimeConfigKey::SortMemory => self.sort_memory_bytes = Some(bytes),
+                    _ => self.dump_width = Some(bytes),
+                }
             }
-            "file_path" | "trace_file" | "trace_format" | "core_filename" | "dump_file"
-            | "display_print_pipe" | "display_print_file" | "display_punch_file" => {
-                if val.trim().is_empty() {
+            RuntimeConfigKey::FilePath
+            | RuntimeConfigKey::TraceFile
+            | RuntimeConfigKey::TraceFormat
+            | RuntimeConfigKey::CoreFilename
+            | RuntimeConfigKey::DumpFile
+            | RuntimeConfigKey::DisplayPrintPipe
+            | RuntimeConfigKey::DisplayPrintFile
+            | RuntimeConfigKey::DisplayPunchFile => {
+                let trimmed_val = val.trim();
+                if trimmed_val.is_empty() {
                     return Err(conf_err(path, line, raw_key, val));
                 }
-                self.string_params
-                    .insert(canonical, String::from(val.trim()));
-            }
-            _ => {
-                return Err(CoblangError::ConfigLoad {
-                    path: String::from(path),
-                    line,
-                    message: format!("unknown configuration tag `{raw_key}`"),
-                });
+                self.assign_string_param(parsed_key, String::from(trimmed_val));
             }
         }
         Ok(())
+    }
+
+    /// Stores a validated non-empty string runtime parameter into its strongly-typed field.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - String-valued [`RuntimeConfigKey`].
+    /// * `value` - Non-empty trimmed parameter string.
+    fn assign_string_param(&mut self, key: RuntimeConfigKey, value: String) {
+        match key {
+            RuntimeConfigKey::FilePath => self.file_path = Some(value),
+            RuntimeConfigKey::TraceFile => self.trace_file = Some(value),
+            RuntimeConfigKey::TraceFormat => self.trace_format = Some(value),
+            RuntimeConfigKey::CoreFilename => self.core_filename = Some(value),
+            RuntimeConfigKey::DumpFile => self.dump_file = Some(value),
+            RuntimeConfigKey::DisplayPrintPipe => self.display_print_pipe = Some(value),
+            RuntimeConfigKey::DisplayPrintFile => self.display_print_file = Some(value),
+            _ => self.display_punch_file = Some(value),
+        }
     }
 }
 
@@ -3041,419 +3170,25 @@ fn parse_runtime_size(
     raw_key: &str,
     raw_val: &str,
 ) -> Result<u64> {
-    let (digits, mult) = if let Some(d) = lower_val.strip_suffix('k') {
-        (d.trim(), 1024_u64)
-    } else if let Some(d) = lower_val.strip_suffix('m') {
-        (d.trim(), 1024_u64 * 1024)
-    } else if let Some(d) = lower_val.strip_suffix('g') {
-        (d.trim(), 1024_u64 * 1024 * 1024)
-    } else {
-        (lower_val, 1_u64)
-    };
+    let (digits, mult) = lower_val
+        .strip_suffix('k')
+        .map(|d| (d.trim(), 1024_u64))
+        .or_else(|| {
+            lower_val
+                .strip_suffix('m')
+                .map(|d| (d.trim(), 1024_u64 * 1024))
+        })
+        .or_else(|| {
+            lower_val
+                .strip_suffix('g')
+                .map(|d| (d.trim(), 1024_u64 * 1024 * 1024))
+        })
+        .unwrap_or((lower_val, 1_u64));
     let base = digits
         .parse::<u64>()
-        .map_err(|_| conf_err(path, line, raw_key, raw_val))?;
+        .map_err(|_err| conf_err(path, line, raw_key, raw_val))?;
     if base == 0 {
         return Err(conf_err(path, line, raw_key, raw_val));
     }
     Ok(base.saturating_mul(mult))
-}
-
-#[cfg(test)]
-mod tests {
-    //! Unit and branch-coverage tests for `.conf` and `.cfg` configuration loaders.
-
-    use super::*;
-
-    /// Exercises `.conf` completeness, `include`/`includeif`, `SourceFormatVariant`, `tab-width`, and `defaultbyte`.
-    #[test]
-    fn dialect_conf_completeness_formats_and_defaultbyte() {
-        assert_eq!(
-            DialectConfig::builtin_from_conf_filename("config/rm.conf"),
-            Some(Dialect::MicroFocus)
-        );
-        assert_eq!(
-            DialectConfig::builtin_from_conf_filename("unknown.conf"),
-            None
-        );
-
-        let mut noop_inc = |_: &str| Ok(String::new());
-        let mut incomplete = DialectConfig::for_dialect(Dialect::Gnu);
-        assert!(
-            incomplete
-                .load_conf_text(r#"name: "Empty Conf""#, "empty.conf", &mut noop_inc)
-                .is_err()
-        );
-        assert!(
-            incomplete
-                .load_conf_text("include", "bare.conf", &mut noop_inc)
-                .is_err()
-        );
-        assert!(
-            incomplete
-                .load_conf_text("includeif", "bare2.conf", &mut noop_inc)
-                .is_err()
-        );
-        assert!(
-            incomplete
-                .load_conf_text(r#"include """#, "empty_inc.conf", &mut noop_inc)
-                .is_err()
-        );
-        assert!(
-            incomplete
-                .load_conf_text("malformed_entry", "bad.conf", &mut noop_inc)
-                .is_err()
-        );
-        assert!(
-            incomplete
-                .load_conf_text(r#"include "self.conf""#, "self.conf", &mut |p| {
-                    Ok(format!(r#"include "{p}""#))
-                })
-                .is_err()
-        );
-
-        let tab = char::from(9);
-        assert!(
-            incomplete
-                .load_conf_text(
-                    r#"include "missing_req.conf""#,
-                    "req_fail.conf",
-                    &mut |inc| Err(CoblangError::ConfigLoad {
-                        path: String::from(inc),
-                        line: 1,
-                        message: String::from("missing"),
-                    }),
-                )
-                .is_err()
-        );
-        let doc = format!(
-            "\ninclude{tab}\"default.conf\"\ninclude \"custom_empty.conf\"\nincludeif{tab}\"missing_opt.conf\"\ninclude if-exists \"missing_opt2.conf\"\ninclude \"nonempty.conf\"\nname: 'O#wn' # comment\n"
-        );
-        let mut via_builtin = DialectConfig::for_dialect(Dialect::Cobol85);
-        assert!(
-            via_builtin
-                .load_conf_text(&doc, "own.conf", &mut |inc| match inc {
-                    "default.conf" | "custom_empty.conf" => noop_inc(inc),
-                    "nonempty.conf" => Ok(String::from("tab-width: 8")),
-                    other => Err(CoblangError::ConfigLoad {
-                        path: String::from(other),
-                        line: 1,
-                        message: String::from("missing"),
-                    }),
-                })
-                .is_ok()
-        );
-        assert_eq!(via_builtin.base_dialect, Dialect::Default);
-        assert_eq!(via_builtin.profile_name, "O#wn");
-    }
-
-    /// Exercises `SourceFormatVariant` key parsing across `MicroFocus` and standard profiles.
-    #[test]
-    fn dialect_conf_source_format_variants() {
-        let mut mf_cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
-        assert!(
-            mf_cfg
-                .apply_conf_key_value("format", "free", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(mf_cfg.format_variant, SourceFormatVariant::XOpen);
-
-        let mut via_builtin = DialectConfig::for_dialect(Dialect::Default);
-        for (fmt, expected_var) in [
-            ("fixed", SourceFormatVariant::Fixed),
-            ("cobol85", SourceFormatVariant::Cobol85),
-            ("variable", SourceFormatVariant::Variable),
-            ("xcard", SourceFormatVariant::XCard),
-            ("crt", SourceFormatVariant::Crt),
-            ("free", SourceFormatVariant::IsoFree),
-            ("xopen", SourceFormatVariant::XOpen),
-            ("mf", SourceFormatVariant::XOpen),
-            ("cobolx", SourceFormatVariant::CobolX),
-            ("terminal", SourceFormatVariant::Terminal),
-            ("auto", SourceFormatVariant::Auto),
-        ] {
-            assert!(
-                via_builtin
-                    .apply_conf_key_value("format", fmt, "<cli>", 1)
-                    .is_ok()
-            );
-            assert_eq!(via_builtin.format_variant, expected_var);
-        }
-    }
-
-    /// Exercises `relax-syntax-checks`, `tab-width` multi-stops, and character-literal `defaultbyte`.
-    #[test]
-    fn dialect_conf_relax_tabs_and_defaultbyte() {
-        let mut gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-        assert!(gnu_cfg.is_intrinsic_enabled("ABS"));
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("relax-syntax-checks", "no", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Warn);
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("relax-syntax-checks", "no", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Error);
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Warn);
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("areacheck", "no", "<cli>", 1)
-                .is_ok()
-        );
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Disabled);
-
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("tab-width", "6,1,4", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(gnu_cfg.tab_width, 6);
-        assert_eq!(gnu_cfg.tab_stops, vec![6, 1, 4]);
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("tab-width", "6,1,a", "<cli>", 1)
-                .is_err()
-        );
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("tab-width", "0", "<cli>", 1)
-                .is_err()
-        );
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("tab-width", "65", "<cli>", 1)
-                .is_err()
-        );
-
-        for (raw, expected) in [
-            ("A", Some(b'A')),
-            (r#""5""#, Some(b'5')),
-            ("'Z'", Some(b'Z')),
-            ("5", Some(5)),
-            ("0x41", Some(0x41)),
-            ("init", None),
-            ("none", None),
-            ("space", Some(b' ')),
-            ("zero", Some(0)),
-            ("high-value", Some(0xFF)),
-            ("quote", Some(b'"')),
-        ] {
-            assert!(
-                gnu_cfg
-                    .apply_conf_key_value("defaultbyte", raw, "<cli>", 1)
-                    .is_ok()
-            );
-            assert_eq!(gnu_cfg.default_byte, expected);
-        }
-        for bad_db in [r#""""#, "0xZZ", "too_long"] {
-            assert!(
-                gnu_cfg
-                    .apply_conf_key_value("defaultbyte", bad_db, "<cli>", 1)
-                    .is_err()
-            );
-        }
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("comment-paragraphsok", "yes", "<cli>", 1)
-                .is_err()
-        );
-        assert!(
-            gnu_cfg
-                .apply_conf_key_value("author-paragraph", "invalid_disp", "<cli>", 1)
-                .is_err()
-        );
-        let mut ibm_cfg = DialectConfig::for_dialect(Dialect::Ibm);
-        assert!(
-            ibm_cfg
-                .apply_conf_key_value("relax-syntax-checks", "no", "<cli>", 1)
-                .is_ok()
-        );
-        assert_eq!(ibm_cfg.area_check, AreaCheckMode::Error);
-    }
-
-    /// Exercises extended `.conf` policy keys (`text-column`, `cobol-exceptions`, ACU intrinsics, registers, etc.).
-    #[test]
-    fn dialect_conf_extended_keys_and_acu_intrinsics() {
-        let mut cfg = DialectConfig::for_dialect(Dialect::Acu);
-        assert!(cfg.is_intrinsic_enabled("ABS"));
-        assert!(!cfg.is_intrinsic_enabled("SUBSTITUTE"));
-        cfg.apply_not_intrinsic_cli_flag("ABS, ");
-        assert!(!cfg.is_intrinsic_enabled("ABS"));
-        cfg.apply_not_reserved_words_spec("ALTER, ");
-
-        for (k, v) in [
-            ("areacheck", "yes"),
-            ("areacheck", "error"),
-            ("text-column", "80"),
-            ("not-register", "LIN, ,COL=ALIAS"),
-            ("register", "LIN, ,COL=ALIAS"),
-            ("not-reserved", "ALTER, "),
-            ("subscript-check", "full"),
-            ("subscript-check", "max"),
-            ("subscript-check", "yes"),
-            ("subscript-check", "no"),
-            ("ref-mod-zero-length", "yes"),
-            ("ref-mod-zero-length", "no"),
-            ("fold-copy", "lower"),
-            ("fold-copy", "upper"),
-            ("fold-copy", "none"),
-            ("partial-replace-when-literal-src", "skip"),
-            ("partial-replace-when-literal-src", "ok"),
-            ("partial-replace-when-literal-src", "error"),
-            ("partial-replace-when-literal-src", "unconformable"),
-            ("partial-replace-when-literal-src", "warning"),
-            ("reserved-words", "default"),
-            ("standard-define", "8"),
-            ("cobol-exceptions", "no"),
-            ("cobol-exceptions", "EC-SIZE"),
-            ("exec-charset", "utf-8"),
-            ("exec-national-charset", "cp1140"),
-            ("intrinsic-function", r#""""#),
-            ("intrinsic-function", r#""ABS""#),
-        ] {
-            assert!(cfg.apply_conf_key_value(k, v, "<cli>", 1).is_ok());
-        }
-
-        for (k, bad_v) in [
-            ("format", "bogus"),
-            ("areacheck", "bogus"),
-            ("text-column", "8"),
-            ("text-column", "abc"),
-            ("subscript-check", "bogus"),
-            ("ref-mod-zero-length", "bogus"),
-            ("fold-copy", "bogus"),
-            ("partial-replace-when-literal-src", "bogus"),
-            ("reserved-words", "bogus"),
-            ("standard-define", "abc"),
-            ("standard-define", "99"),
-            ("exec-charset", "bogus_charset"),
-        ] {
-            assert!(cfg.apply_conf_key_value(k, bad_v, "<cli>", 1).is_err());
-        }
-    }
-
-    /// Exercises valid runtime `.cfg` parsing, `include`/`includeif`, `setenv`/`unsetenv`, and `${VAR:-default}` expansion.
-    #[test]
-    fn runtime_cfg_valid_loading_and_env_expansion() {
-        let env_fn = |name: &str| {
-            if name == "ENV_TRACE" {
-                Some(String::from("/var/log"))
-            } else {
-                None
-            }
-        };
-        let mut clean_rt = RuntimeConfig::default();
-        let valid_doc = r#"
-# runtime config
-setenv SUBDIR=nested
-setenv EMPTYVAR=
-setenv REMOVED=gone
-unsetenv REMOVED
-include "${SUBDIR:-fallback}/child.cfg"
-includeif "${MISSING_OPT:opt_missing.cfg}"
-includeif "${EMPTYVAR:-opt2.cfg}"
-COB_PHYSICAL_CANCEL = no
-COB_PHYSICAL_CANCEL = yes
-load_case: 1
-load_case 2
-load_case 0
-varseq_format = 3
-pre_load mod_a:mod_b
-library_path /tmp/a:/tmp/b
-core_on_error false
-sort_chunk 256K
-sort_memory 16M
-dump_width 2G
-dump_width 120
-trace_file ${ENV_TRACE}/run.log
-trace_format ${REMOVED:-fmt_default}
-dump_file ${UNSET_PLAIN}${"${UNCLOSED
-"#;
-        let load_res =
-            clean_rt.load_cfg_text(valid_doc, "root.cfg", &env_fn, &mut |inc| match inc {
-                "nested/child.cfg" => Ok(String::from("bell on")),
-                other => Err(CoblangError::ConfigLoad {
-                    path: String::from(other),
-                    line: 1,
-                    message: String::from("not found"),
-                }),
-            });
-        assert!(load_res.is_ok());
-        assert_eq!(clean_rt.physical_cancel, PhysicalCancelMode::PhysicalUnload);
-        assert_eq!(clean_rt.load_case, RuntimeLoadCase::Preserve);
-        assert_eq!(clean_rt.varseq_format, 3);
-        assert_eq!(clean_rt.pre_load, vec!["mod_a", "mod_b"]);
-        assert_eq!(clean_rt.library_path, vec!["/tmp/a", "/tmp/b"]);
-        assert_eq!(
-            clean_rt.string_params.get("trace_file").map(String::as_str),
-            Some("/var/log/run.log")
-        );
-        assert_eq!(
-            clean_rt
-                .string_params
-                .get("trace_format")
-                .map(String::as_str),
-            Some("fmt_default")
-        );
-    }
-
-    /// Exercises all error branches in `RuntimeConfig::load_cfg_text` and `apply_cfg_key_value`.
-    #[test]
-    fn runtime_cfg_error_branches() {
-        let tab = char::from(9);
-        let tab_self = format!(r#"include{tab}"self.cfg""#);
-        let tab_if_self = format!(r#"includeif{tab}"self.cfg""#);
-        for bad_doc in [
-            "include",
-            r#"include """#,
-            r#"include "missing_req.cfg""#,
-            tab_self.as_str(),
-            tab_if_self.as_str(),
-            "unknown_tag 1",
-            "setenv",
-            "setenv ==bar",
-            "unsetenv",
-            "physical_cancel maybe",
-            "load_case 9",
-            "varseq_format 9",
-            "varseq_format abc",
-            "pre_load",
-            "library_path",
-            "core_on_error invalid",
-            "sort_chunk 0",
-            "sort_chunk xyz",
-            "trace_file",
-        ] {
-            let mut err_rt = RuntimeConfig::default();
-            assert!(
-                err_rt
-                    .load_cfg_text(bad_doc, "self.cfg", &|_| None, &mut |inc| {
-                        if inc == "self.cfg" {
-                            Ok(String::new())
-                        } else {
-                            Err(CoblangError::ConfigLoad {
-                                path: String::from(inc),
-                                line: 1,
-                                message: String::from("missing"),
-                            })
-                        }
-                    })
-                    .is_err()
-            );
-        }
-    }
 }

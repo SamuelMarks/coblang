@@ -34,11 +34,12 @@ use coblang_wasm::{
     ProcessWasmComponentToolRunner, WasmArtifactFormat, WasmComponentToolExit,
     WasmComponentToolPort, WasmExternalKind, WasmFuncSignature, WasmSectionKind, WasmValType,
     WitDocumentOptions, coblang_wasm_check_source, coblang_wasm_emit_wit,
-    coblang_wasm_inspect_layout_json, coblang_wasm_preprocess, discover_wasi_p2_adapter,
-    discover_wasm_tools, discover_wasm_tools_with_candidates, generate_js_ts_glue,
-    generate_js_ts_glue_for_hir, generate_wit_for_hir, package_wasip2_component,
-    render_hir_layout_json, run_coblang_wasm_cli, sanitize_cobol_ident_to_wit,
-    validate_and_profile_wasm_bytes, validate_and_profile_wasm_file, write_js_ts_glue_files,
+    coblang_wasm_inspect_layout_json, coblang_wasm_preprocess, collect_wasm_tools_cache_dirs,
+    discover_wasi_p2_adapter, discover_wasm_tools, discover_wasm_tools_with_candidates,
+    generate_js_ts_glue, generate_js_ts_glue_for_hir, generate_wit_for_hir,
+    package_wasip2_component, render_hir_layout_json, run_coblang_wasm_cli,
+    sanitize_cobol_ident_to_wit, validate_and_profile_wasm_bytes, validate_and_profile_wasm_file,
+    write_js_ts_glue_files,
 };
 
 /// Appends a section `(id, payload)` onto `buf` with a single-byte LEB128 length.
@@ -60,19 +61,23 @@ fn push_section(buf: &mut Vec<u8>, sec_id: u8, payload: &[u8]) {
 /// # Arguments
 ///
 /// * `tag` - Test-specific subdirectory suffix.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_scratch_dir(tag: &str) -> Result<PathBuf> {
     let base = std::env::temp_dir()
         .join("coblang-wasm-suite")
         .join(format!("{}-{tag}", std::process::id()));
     if base.exists() {
-        let _ = fs::remove_dir_all(&base);
+        let _ignored = fs::remove_dir_all(&base);
     }
     fs::create_dir_all(&base)?;
     Ok(base)
 }
 
 /// Constructs a dummy zero-length [`SourceSpan`].
-fn dummy_span() -> SourceSpan {
+const fn dummy_span() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::ZERO,
@@ -92,6 +97,7 @@ fn make_empty_hir_program(name: SymbolId) -> HirProgram {
         scope: ScopeId::new(0),
         name,
         formatting: HirProgramFormatting::default(),
+        arithmetic_mode: coblang_hir::HirArithmeticMode::Native,
         perform_style: HirPerformStyle::IsoStack,
         segment_limit: 50,
         odo_slide: HirOdoSlideMode::FixedOffsets,
@@ -107,6 +113,7 @@ fn make_empty_hir_program(name: SymbolId) -> HirProgram {
         pic_l_depending: BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
+        comm_cds: Vec::new(),
         report_plans: Vec::new(),
         screen_plans: Vec::new(),
         screen_special_regs: HirScreenSpecialRegs::default(),
@@ -128,7 +135,7 @@ fn make_empty_hir_program(name: SymbolId) -> HirProgram {
 /// * `id` - Numeric item ID.
 /// * `name` - Optional symbol handle.
 /// * `ty` - Resolved [`HirType`].
-fn make_linkage_item(id: u32, name: Option<SymbolId>, ty: HirType) -> HirDataItem {
+const fn make_linkage_item(id: u32, name: Option<SymbolId>, ty: HirType) -> HirDataItem {
     let size = ty.static_byte_size();
     HirDataItem {
         id: DataItemId::new(id),
@@ -143,6 +150,7 @@ fn make_linkage_item(id: u32, name: Option<SymbolId>, ty: HirType) -> HirDataIte
         total_byte_size: size,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: dummy_span(),
     }
@@ -153,7 +161,7 @@ fn make_linkage_item(id: u32, name: Option<SymbolId>, ty: HirType) -> HirDataIte
 /// # Arguments
 ///
 /// * `id` - Target `DataItemId` integer.
-fn make_using_param(id: u32) -> HirUsingParam {
+const fn make_using_param(id: u32) -> HirUsingParam {
     HirUsingParam {
         source: HirParamSource::Using,
         mode: HirPassingMode::ByReference,
@@ -165,6 +173,14 @@ fn make_using_param(id: u32) -> HirUsingParam {
 }
 
 /// Verifies `WasmValType`, `WasmExternalKind`, `WasmSectionKind`, and Core/Component binary parsing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_binary_valid_core_and_component_profiles() -> Result<()> {
     let all_opcodes = [
@@ -272,11 +288,15 @@ fn wasm_binary_valid_core_and_component_profiles() -> Result<()> {
     let comp_sum = validate_and_profile_wasm_bytes("comp.wasm", &comp)?;
     assert_eq!(comp_sum.format, WasmArtifactFormat::ComponentModel);
     assert_eq!(comp_sum.sections.len(), 1);
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies every malformed-binary error branch in `wasm_binary.rs`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_binary_malformed_rejection_branches() {
     assert!(validate_and_profile_wasm_file(Path::new("/nonexistent/coblang/nope.wasm")).is_err());
@@ -352,6 +372,14 @@ fn wasm_binary_malformed_rejection_branches() {
 }
 
 /// Verifies COBOL `LINKAGE` -> `.wit` generation from full COBOL source across `ILP32` and `LP64`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wit_generator_from_cobol_source() -> Result<()> {
     assert_eq!(
@@ -445,6 +473,10 @@ END PROGRAM PAYROLL-ENGINE.
 /// # Arguments
 ///
 /// * `interner` - Mutable symbol interner.
+///
+/// # Errors
+///
+/// Returns `Err(HirFunction))` when validation, decoding, or execution fails.
 fn build_wide_synthetic_udf(interner: &mut SymbolInterner) -> Result<(SymbolId, HirFunction)> {
     let udf_sym = interner.intern("RECORD")?;
     let dup_sym = interner.intern("DUP-ARG")?;
@@ -540,6 +572,14 @@ fn build_wide_synthetic_udf(interner: &mut SymbolInterner) -> Result<(SymbolId, 
 }
 
 /// Verifies synthetic `int128`/`uint128`, nested `AltEntry`, deduplication, and WIT error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wit_generator_synthetic_hir_and_errors() -> Result<()> {
     let mut interner = SymbolInterner::default();
@@ -639,6 +679,14 @@ fn wit_generator_synthetic_hir_and_errors() -> Result<()> {
 }
 
 /// Verifies `.mjs` and `.d.ts` generation, identifier sanitization, and filesystem error handling.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ts_bindgen_generation_and_io_branches() -> Result<()> {
     assert!(generate_js_ts_glue(&JsGlueGenOptions::for_stem("   ")).is_err());
@@ -751,7 +799,154 @@ fn ts_bindgen_generation_and_io_branches() -> Result<()> {
     fs::create_dir_all(dir_dts.join("plain.d.ts"))?;
     assert!(write_js_ts_glue_files(&plain_glue, &dir_dts).is_err());
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies 100% `TSDoc`/`JSDoc` emission plus JS identifier and WASM export validation/escaping.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn ts_bindgen_validation_escaping_and_tsdoc() -> Result<()> {
+    for bad_js in ["", "1bad", "bad-name"] {
+        let mut opts = JsGlueGenOptions::for_stem("v");
+        opts.exported_entries.push(JsGlueExportedEntry {
+            wasm_export_name: String::from("OK_EXP"),
+            js_method_name: String::from(bad_js),
+            arity: 0,
+        });
+        assert!(generate_js_ts_glue(&opts).is_err());
+    }
+    for bad_wasm in ["   ", "BAD\0EXP"] {
+        let mut opts = JsGlueGenOptions::for_stem("v");
+        opts.exported_entries.push(JsGlueExportedEntry {
+            wasm_export_name: String::from(bad_wasm),
+            js_method_name: String::from("_$valid9"),
+            arity: 1,
+        });
+        assert!(generate_js_ts_glue(&opts).is_err());
+    }
+
+    let mut esc_opts = JsGlueGenOptions::for_stem("escaped");
+    esc_opts.default_wasm_filename = String::from("dir\\q\"a\nb\rc\t.wasm");
+    esc_opts.exported_entries.push(JsGlueExportedEntry {
+        wasm_export_name: String::from("EXP\\\"1\n\r\t"),
+        js_method_name: String::from("$escapedEntry_1"),
+        arity: 2,
+    });
+    let esc_glue = generate_js_ts_glue(&esc_opts)?;
+    assert!(esc_glue.mjs_source.contains("@fileoverview"));
+    assert!(
+        esc_glue
+            .mjs_source
+            .contains("dir\\\\q\\\"a\\nb\\rc\\t.wasm")
+    );
+    assert!(esc_glue.dts_source.contains("@fileoverview"));
+    assert!(
+        esc_glue
+            .dts_source
+            .contains("export type CoblangGuestPtr =")
+    );
+    assert!(
+        esc_glue
+            .dts_source
+            .contains("export interface CoblangWasmExports")
+    );
+    assert!(esc_glue.dts_source.contains("vfs?: MemoryVfs | undefined;"));
+    assert!(esc_glue.dts_source.contains("@param arg0 -"));
+    assert!(
+        esc_glue
+            .dts_source
+            .contains("@returns Signed 32-bit `RETURN-CODE`.")
+    );
+    Ok(())
+}
+
+/// Verifies strict `tsc` (`--exactOptionalPropertyTypes --noUncheckedIndexedAccess --checkJs`)
+/// and 100.00% `node --test --experimental-test-coverage` line/branch/function coverage on generated `.mjs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn ts_bindgen_strict_tsc_and_node_100_coverage() -> Result<()> {
+    let mut cov_opts = JsGlueGenOptions::for_stem("cov_sample");
+    cov_opts.has_wizer_initialize = true;
+    cov_opts.exported_entries.push(JsGlueExportedEntry {
+        wasm_export_name: String::from("CALC_TAX"),
+        js_method_name: String::from("calcTax"),
+        arity: 1,
+    });
+    let cov_glue = generate_js_ts_glue(&cov_opts)?;
+    let dir = make_scratch_dir("ts_cov")?;
+    let (mjs_p, _dts_p) = write_js_ts_glue_files(&cov_glue, &dir)?;
+    let standalone_mjs = dir.join("cov_sample_standalone.mjs");
+    fs::copy(&mjs_p, &standalone_mjs)?;
+    let consumer_ts = dir.join("consumer.ts");
+    fs::write(
+        &consumer_ts,
+        "import { MemoryVfs, instantiateCoblangModule, type CoblangInstantiateOptions, type CoblangGuestPtr } from \"./cov_sample.js\";\n\
+         export async function useGlue(src: Uint8Array): Promise<number> {\n\
+           const opts: CoblangInstantiateOptions = { vfs: new MemoryVfs(), args: undefined, env: { K: \"1\", U: undefined } };\n\
+           const inst = await instantiateCoblangModule(src, opts);\n\
+           const p: CoblangGuestPtr = inst.alloc(8);\n\
+           const rc = inst.calcTax(p);\n\
+           inst.dealloc(p, 8);\n\
+           return rc;\n\
+         }\n",
+    )?;
+
+    if Command::new("tsc").arg("--version").output().is_ok() {
+        let tsc_out = Command::new("tsc")
+            .args([
+                "--noEmit",
+                "--strict",
+                "--exactOptionalPropertyTypes",
+                "--noUncheckedIndexedAccess",
+                "--allowJs",
+                "--checkJs",
+                "--target",
+                "es2022",
+                "--module",
+                "node16",
+                "--moduleResolution",
+                "node16",
+            ])
+            .arg(&standalone_mjs)
+            .arg(&consumer_ts)
+            .output()?;
+        assert!(tsc_out.status.success());
+    }
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let harness_mjs = repo_root.join("scripts/test_wasm_js_glue.mjs");
+    if Command::new("node").arg("--version").output().is_ok() {
+        let node_out = Command::new("node")
+            .env("COBLANG_TEST_GLUE_MJS", &standalone_mjs)
+            .args([
+                "--test",
+                "--experimental-test-coverage",
+                "--test-coverage-lines=100",
+                "--test-coverage-branches=100",
+                "--test-coverage-functions=100",
+                "--test-coverage-exclude=**/test_wasm_js_glue.mjs",
+            ])
+            .arg(&harness_mjs)
+            .output()?;
+        assert!(node_out.status.success());
+    }
+
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -769,7 +964,7 @@ impl ScriptedComponentRunner {
     /// # Arguments
     ///
     /// * `outcomes` - Ordered scripted results.
-    fn new(outcomes: Vec<Result<WasmComponentToolExit>>) -> Self {
+    const fn new(outcomes: Vec<Result<WasmComponentToolExit>>) -> Self {
         Self {
             outcomes: RefCell::new(outcomes),
             recorded_args: RefCell::new(Vec::new()),
@@ -800,6 +995,14 @@ impl WasmComponentToolPort for ScriptedComponentRunner {
 }
 
 /// Verifies `component.rs` `wasm-tools` discovery, adapter lookup, and `ProcessWasmComponentToolRunner`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn component_packager_discovery_branches() -> Result<()> {
     assert_eq!(
@@ -833,7 +1036,7 @@ fn component_packager_discovery_branches() -> Result<()> {
 
     assert_eq!(discover_wasm_tools(Some(&fake_tool))?, fake_tool);
     assert!(discover_wasm_tools(Some(&dir.join("missing-tool"))).is_err());
-    let _ = discover_wasm_tools(None);
+    let _ignored = discover_wasm_tools(None);
     assert_eq!(
         discover_wasm_tools_with_candidates(None, Some(&env_tool), &[])?,
         env_tool
@@ -851,6 +1054,11 @@ fn component_packager_discovery_branches() -> Result<()> {
         dir.join("win_bin").join("wasm-tools.exe")
     );
     assert!(discover_wasm_tools_with_candidates(None, None, &[dir.join("empty")]).is_err());
+
+    let nested_tools_sub = dir.join(".wasm-cache").join("wasm-tools").join("v1");
+    fs::create_dir_all(&nested_tools_sub)?;
+    assert_eq!(collect_wasm_tools_cache_dirs(&[]).len(), 2);
+    assert!(collect_wasm_tools_cache_dirs(&[dir.as_path()]).contains(&nested_tools_sub));
 
     let sysroot = dir.join("sysroot");
     let adapter_dir = sysroot
@@ -882,11 +1090,19 @@ fn component_packager_discovery_branches() -> Result<()> {
         discover_wasi_p2_adapter(ComponentAdapterFlavor::Reactor, None, Some(&sysroot)).is_err()
     );
     assert!(discover_wasi_p2_adapter(ComponentAdapterFlavor::Reactor, None, None).is_err());
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `package_wasip2_component` pass-through, `wit-embed`, `component-new`, and failure cleanup stages.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn component_packager_pipeline_stages() -> Result<()> {
     let dir = make_scratch_dir("component_pipe")?;
@@ -897,6 +1113,8 @@ fn component_packager_pipeline_stages() -> Result<()> {
     fs::create_dir_all(&adapter_dir)?;
     let cmd_adapter = adapter_dir.join(ComponentAdapterFlavor::Command.canonical_filename());
     fs::write(&cmd_adapter, b"\0asm\x01\x00\x00\x00")?;
+    let reactor_adapter = adapter_dir.join(ComponentAdapterFlavor::Reactor.canonical_filename());
+    fs::write(&reactor_adapter, b"\0asm\x01\x00\x00\x00")?;
 
     let comp_in = dir.join("already_comp.wasm");
     fs::write(&comp_in, b"\0asm\x0d\x00\x01\x00")?;
@@ -961,8 +1179,10 @@ fn component_packager_pipeline_stages() -> Result<()> {
         built_comp
     );
     assert_eq!(runner_ok.recorded_args.borrow().len(), 2);
+
+    verify_hybrid_wasip2_core_reactor_selection(&dir, &wasi_core, &full_spec, &ok_exit)?;
     passthrough_spec.wit_path = Some(wit_path);
-    let _ = package_wasip2_component(
+    let _ignored = package_wasip2_component(
         &passthrough_spec,
         &ScriptedComponentRunner::new(vec![Ok(ok_exit.clone()), Ok(ok_exit.clone())]),
     )?;
@@ -980,11 +1200,68 @@ fn component_packager_pipeline_stages() -> Result<()> {
         )
         .is_err()
     );
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies `package_wasip2_component` selects the reactor adapter when a hybrid `WASIp2` core module
+/// already exports `wasi:cli/run@0.2.*#run`.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary test directory.
+/// * `wasi_core` - Baseline `WASIp1`-importing core module bytes.
+/// * `full_spec` - Baseline [`ComponentPackageSpec`].
+/// * `ok_exit` - Scripted `0`-exit tool output.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `write`, `package_wasip2_component` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+fn verify_hybrid_wasip2_core_reactor_selection(
+    dir: &Path,
+    wasi_core: &[u8],
+    full_spec: &ComponentPackageSpec,
+    ok_exit: &WasmComponentToolExit,
+) -> Result<()> {
+    let mut hybrid_p2_core = wasi_core.to_vec();
+    push_section(&mut hybrid_p2_core, 3, &[1, 0]);
+    push_section(
+        &mut hybrid_p2_core,
+        7,
+        b"\x01\x17wasi:cli/run@0.2.12#run\x00\x01",
+    );
+    push_section(&mut hybrid_p2_core, 10, &[1, 2, 0, 0x0B]);
+    let hybrid_p2_path = dir.join("hybrid_p2.wasm");
+    fs::write(&hybrid_p2_path, &hybrid_p2_core)?;
+    let hybrid_spec = ComponentPackageSpec {
+        core_wasm_path: hybrid_p2_path,
+        wit_path: None,
+        wit_world: None,
+        ..full_spec.clone()
+    };
+    let hybrid_runner = ScriptedComponentRunner::new(vec![Ok(ok_exit.clone())]);
+    let _ignored = package_wasip2_component(&hybrid_spec, &hybrid_runner)?;
+    assert!(
+        hybrid_runner
+            .recorded_args
+            .borrow()
+            .first()
+            .is_some_and(|row| row
+                .iter()
+                .any(|a| a.to_string_lossy().contains("reactor.wasm")))
+    );
     Ok(())
 }
 
 /// Verifies `package_wasip2_component` pure-core (non-WASI) wrapping and explicit adapter override branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn component_packager_pure_core_and_explicit_adapter_branches() -> Result<()> {
     let dir = make_scratch_dir("component_pure")?;
@@ -1014,14 +1291,15 @@ fn component_packager_pure_core_and_explicit_adapter_branches() -> Result<()> {
         explicit_wasm_tools_bin: Some(fake_tool),
         wasm_sysroot_dir: None,
     };
-    let _ = package_wasip2_component(
+    let _ignored = package_wasip2_component(
         &pure_spec,
         &ScriptedComponentRunner::new(vec![Ok(ok_exit.clone()), Ok(ok_exit.clone())]),
     )?;
     pure_spec.wit_path = None;
     pure_spec.explicit_adapter_path = Some(cmd_adapter);
-    let _ = package_wasip2_component(&pure_spec, &ScriptedComponentRunner::new(vec![Ok(ok_exit)]))?;
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored =
+        package_wasip2_component(&pure_spec, &ScriptedComponentRunner::new(vec![Ok(ok_exit)]))?;
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -1085,6 +1363,14 @@ END PROGRAM INNER-CHILD.\n\
 END PROGRAM OUTER-PROG.\n";
 
 /// Verifies `playground_sdk.rs` in-memory compiler frontend APIs and JSON layout rendering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn playground_sdk_in_memory_apis() -> Result<()> {
     let check_rep = coblang_wasm_check_source(
@@ -1184,6 +1470,14 @@ fn playground_sdk_in_memory_apis() -> Result<()> {
 }
 
 /// Verifies `run_coblang_wasm_cli` across all subcommands and executes the `coblang-wasm` binary.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn playground_sdk_cli_subcommands_and_binary() -> Result<()> {
     let sema_err_src = ">>SOURCE FORMAT IS FREE\nIDENTIFICATION DIVISION.\nPROGRAM-ID. SEMA-BAD.\nPROCEDURE DIVISION.\n    MOVE NO-SUCH-VAR TO ALSO-MISSING.\n";
@@ -1266,6 +1560,7 @@ fn playground_sdk_cli_subcommands_and_binary() -> Result<()> {
     assert_eq!(run_cli(&["preprocess", &bomb_str]), 1);
     assert_eq!(run_cli(&["layout-json", &v_str]), 0);
     assert_eq!(run_cli(&["layout-json", &b_str]), 1);
+    assert_eq!(run_cli(&["layout-json", &bomb_str]), 1);
     assert_eq!(run_cli(&["emit-wit", &v_str]), 0);
     assert_eq!(run_cli(&["emit-wit", &b_str]), 1);
     assert_eq!(run_cli(&["emit-js-glue", &v_str]), 0);
@@ -1282,6 +1577,378 @@ fn playground_sdk_cli_subcommands_and_binary() -> Result<()> {
         .args(["check", "--free", &v_str])
         .status()?;
     assert!(bin_status.success());
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies every interior byte-truncation boundary across Custom, Type, Import, Function, Memory, and Export sections.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if the complete baseline sections unexpectedly fail validation.
+///
+/// # Panics
+///
+/// Panics if any truncated WebAssembly section payload unexpectedly passes validation.
+#[test]
+fn wasm_binary_section_truncation_every_byte_boundary() -> Result<()> {
+    let custom_payload: &[u8] = b"\x04name";
+    let type_payload: &[u8] = &[1, 0x60, 1, 0x7F, 1, 0x7F];
+    let import_payload: &[u8] = concat!(
+        "\x05",
+        "\x01m\x01f\x00\x00",
+        "\x01m\x01t\x01\x70\x00\x01",
+        "\x01m\x01n\x02\x01\x01\x02",
+        "\x01m\x01g\x03\x7f\x00",
+        "\x01m\x01e\x04\x00\x00",
+    )
+    .as_bytes();
+    let func_payload: &[u8] = &[1, 0];
+    let mem_payload: &[u8] = &[1, 0, 1];
+    let export_payload: &[u8] = b"\x01\x01x\x03\x00";
+
+    let mut full = Vec::from(b"\0asm\x01\x00\x00\x00".as_slice());
+    push_section(&mut full, 0, custom_payload);
+    push_section(&mut full, 1, type_payload);
+    push_section(&mut full, 2, import_payload);
+    push_section(&mut full, 3, func_payload);
+    push_section(&mut full, 7, export_payload);
+    let _summary = validate_and_profile_wasm_bytes("full_ok.wasm", &full)?;
+
+    for (sec_id, payload) in [
+        (0_u8, custom_payload),
+        (1_u8, type_payload),
+        (2_u8, import_payload),
+        (3_u8, func_payload),
+        (5_u8, mem_payload),
+        (7_u8, export_payload),
+    ] {
+        for cut in 0..payload.len() {
+            let Some(prefix) = payload.get(..cut) else {
+                continue;
+            };
+            let mut buf = Vec::from(b"\0asm\x01\x00\x00\x00".as_slice());
+            if sec_id == 3 {
+                push_section(&mut buf, 1, type_payload);
+            }
+            push_section(&mut buf, sec_id, prefix);
+            assert!(
+                validate_and_profile_wasm_bytes("trunc.wasm", &buf).is_err(),
+                "expected section {sec_id} truncated at {cut} to fail"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies world, UDF, and alternate-entry identifier error propagation paths in `wit_gen.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any malformed synthetic HIR unit unexpectedly succeeds in WIT generation.
+#[test]
+fn wit_generator_remaining_error_propagation_paths() -> Result<()> {
+    let mut interner = SymbolInterner::default();
+    let ok_sym = interner.intern("OK-PROG")?;
+    let bad_sym = interner.intern("---")?;
+    let ok_prog = make_empty_hir_program(ok_sym);
+    let ok_hir = ResolvedHirModule(HirModule {
+        programs: vec![ok_prog.clone()],
+        ..HirModule::default()
+    });
+    assert!(
+        generate_wit_for_hir(
+            &ok_hir,
+            &interner,
+            &WitDocumentOptions {
+                world_name_override: Some(String::from("---")),
+                ..WitDocumentOptions::default()
+            },
+        )
+        .is_err()
+    );
+
+    let bad_world_hir = ResolvedHirModule(HirModule {
+        programs: vec![make_empty_hir_program(bad_sym)],
+        ..HirModule::default()
+    });
+    assert!(
+        generate_wit_for_hir(&bad_world_hir, &interner, &WitDocumentOptions::default()).is_err()
+    );
+
+    let bad_udf_hir = ResolvedHirModule(HirModule {
+        programs: vec![ok_prog.clone()],
+        functions: vec![HirFunction {
+            name: bad_sym,
+            external_name: bad_sym,
+            body: make_empty_hir_program(bad_sym),
+        }],
+        ..HirModule::default()
+    });
+    assert!(generate_wit_for_hir(&bad_udf_hir, &interner, &WitDocumentOptions::default()).is_err());
+
+    let mut bad_entry_prog = ok_prog;
+    bad_entry_prog
+        .entry_statements
+        .push(HirStmt::AltEntry(Box::new(HirAltEntrySpec {
+            entry_name: bad_sym,
+            using_params: Vec::new(),
+            span: dummy_span(),
+        })));
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![bad_entry_prog],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Verifies `USING` parameter and `RETURNING` item error propagation paths in `wit_gen.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any malformed parameter or return item unexpectedly succeeds in WIT generation.
+#[test]
+fn wit_generator_param_and_return_error_propagation_paths() -> Result<()> {
+    let mut interner = SymbolInterner::default();
+    let ok_sym = interner.intern("OK-PROG")?;
+    let bad_sym = interner.intern("---")?;
+    let grp_ty = HirType::Group {
+        static_byte_len: 4,
+        odo_presence: DynamicOdoPresence::StaticSize,
+    };
+    let ok_prog = make_empty_hir_program(ok_sym);
+
+    let mut bad_param_prog = ok_prog.clone();
+    bad_param_prog
+        .data_items
+        .push(make_linkage_item(1, Some(bad_sym), HirType::Pointer));
+    bad_param_prog.using_params = vec![make_using_param(1)];
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![bad_param_prog],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+
+    let mut missing_child_grp = make_linkage_item(1, Some(ok_sym), grp_ty.clone());
+    missing_child_grp.children = vec![DataItemId::new(999)];
+    let mut bad_grp_param_prog = ok_prog.clone();
+    bad_grp_param_prog.data_items.push(missing_child_grp);
+    bad_grp_param_prog.using_params = vec![make_using_param(1)];
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![bad_grp_param_prog],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+
+    let mut missing_ret_prog = ok_prog.clone();
+    missing_ret_prog.returning_item = Some(DataItemId::new(999));
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![missing_ret_prog],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+
+    let mut bad_ret_grp_prog = ok_prog;
+    bad_ret_grp_prog
+        .data_items
+        .push(make_linkage_item(1, Some(bad_sym), grp_ty));
+    bad_ret_grp_prog.returning_item = Some(DataItemId::new(1));
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![bad_ret_grp_prog],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Verifies nested group-field error propagation in `wit_gen.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any malformed nested group unexpectedly succeeds in WIT generation.
+#[test]
+fn wit_nested_group_field_error_propagation() -> Result<()> {
+    let mut interner = SymbolInterner::default();
+    let ok_sym = interner.intern("OK-GRP")?;
+    let bad_sym = interner.intern("---")?;
+    let grp_ty = HirType::Group {
+        static_byte_len: 4,
+        odo_presence: DynamicOdoPresence::StaticSize,
+    };
+
+    let mut p_bad_field = make_empty_hir_program(ok_sym);
+    let mut outer1 = make_linkage_item(1, Some(ok_sym), grp_ty.clone());
+    outer1.children = vec![DataItemId::new(2)];
+    p_bad_field.data_items.push(outer1);
+    p_bad_field
+        .data_items
+        .push(make_linkage_item(2, Some(bad_sym), HirType::Pointer));
+    p_bad_field.using_params = vec![make_using_param(1)];
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![p_bad_field],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+
+    let mut p_bad_subgrp = make_empty_hir_program(ok_sym);
+    let mut outer2 = make_linkage_item(1, Some(ok_sym), grp_ty.clone());
+    outer2.children = vec![DataItemId::new(2)];
+    let mut inner2 = make_linkage_item(2, Some(ok_sym), grp_ty);
+    inner2.children = vec![DataItemId::new(999)];
+    p_bad_subgrp.data_items.push(outer2);
+    p_bad_subgrp.data_items.push(inner2);
+    p_bad_subgrp.using_params = vec![make_using_param(1)];
+    assert!(
+        generate_wit_for_hir(
+            &ResolvedHirModule(HirModule {
+                programs: vec![p_bad_subgrp],
+                ..HirModule::default()
+            }),
+            &interner,
+            &WitDocumentOptions::default(),
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Verifies native `wasi:cli/run` with explicit adapter and remaining error propagation in `component.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if fixture creation or expected component packaging fails.
+///
+/// # Panics
+///
+/// Panics if any expected error path unexpectedly succeeds.
+#[test]
+fn component_packager_edge_branches() -> Result<()> {
+    let dir = make_scratch_dir("component_edges")?;
+    let fake_tool = dir.join("wasm-tools");
+    fs::write(&fake_tool, b"stub")?;
+    let explicit_adapter = dir.join("custom_adapter.wasm");
+    fs::write(&explicit_adapter, b"\0asm\x01\x00\x00\x00")?;
+    let comp_in = dir.join("comp.wasm");
+    fs::write(&comp_in, b"\0asm\x0d\x00\x01\x00")?;
+    let wit_file = dir.join("demo.wit");
+    fs::write(
+        &wit_file,
+        b"package coblang:generated@0.1.0;\nworld demo {}\n",
+    )?;
+
+    let mut p2_core = Vec::from(b"\0asm\x01\x00\x00\x00".as_slice());
+    push_section(&mut p2_core, 1, &[1, 0x60, 0, 0]);
+    push_section(&mut p2_core, 3, &[1, 0]);
+    push_section(&mut p2_core, 7, b"\x01\x12wasi:cli/run@0.2.0\x00\x00");
+    let p2_core_path = dir.join("p2_core.wasm");
+    fs::write(&p2_core_path, &p2_core)?;
+
+    let noop = ScriptedComponentRunner::new(Vec::new());
+    let mut base_spec = ComponentPackageSpec {
+        core_wasm_path: p2_core_path,
+        output_component_path: dir.join("out.wasm"),
+        wit_path: None,
+        wit_world: None,
+        adapter_flavor: ComponentAdapterFlavor::Command,
+        explicit_adapter_path: Some(explicit_adapter),
+        explicit_wasm_tools_bin: Some(fake_tool),
+        wasm_sysroot_dir: None,
+    };
+    let _built = package_wasip2_component(&base_spec, &noop)?;
+
+    assert!(
+        package_wasip2_component(
+            &ComponentPackageSpec {
+                core_wasm_path: dir.join("missing_core.wasm"),
+                ..base_spec.clone()
+            },
+            &noop,
+        )
+        .is_err()
+    );
+    assert!(
+        package_wasip2_component(
+            &ComponentPackageSpec {
+                core_wasm_path: comp_in,
+                output_component_path: dir.join("missing_sub/out.wasm"),
+                ..base_spec.clone()
+            },
+            &noop,
+        )
+        .is_err()
+    );
+    assert!(
+        package_wasip2_component(
+            &ComponentPackageSpec {
+                explicit_adapter_path: Some(dir.join("missing_adapter.wasm")),
+                ..base_spec.clone()
+            },
+            &noop,
+        )
+        .is_err()
+    );
+
+    let fail_embed = ScriptedComponentRunner::new(vec![Err(CoblangError::InvalidCli {
+        message: String::from("spawn fail embed"),
+    })]);
+    base_spec.wit_path = Some(wit_file);
+    assert!(package_wasip2_component(&base_spec, &fail_embed).is_err());
+
+    let fail_new = ScriptedComponentRunner::new(vec![Err(CoblangError::InvalidCli {
+        message: String::from("spawn fail new"),
+    })]);
+    base_spec.wit_path = None;
+    assert!(package_wasip2_component(&base_spec, &fail_new).is_err());
+
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

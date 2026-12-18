@@ -53,6 +53,10 @@ fn make_pp_unit(src: &str) -> Result<PreprocessedUnit> {
 /// # Errors
 ///
 /// Returns [`CoblangError`] if preprocessing or parsing fails with an internal resource/domain error.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_terminates_under_10ms(src: &str) -> Result<(CompilationGroup, DiagnosticSink)> {
     let unit = make_pp_unit(src)?;
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -75,6 +79,14 @@ fn assert_terminates_under_10ms(src: &str) -> Result<(CompilationGroup, Diagnost
 }
 
 /// Verifies all required OOM / non-advancing cursor regression cases terminate in <10ms with bounded AST size.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn oom_and_cursor_progress_regression_cases() -> Result<()> {
     // 1. Non-identifier `-` operator in MOVE target list (`MOVE LOW-VALUES TO 'A'-'B'.`).
@@ -95,7 +107,7 @@ fn oom_and_cursor_progress_regression_cases() -> Result<()> {
     let (g3, s3) =
         assert_terminates_under_10ms("PROGRAM-ID. R3.\nPROCEDURE DIVISION.\nACCEPT ( , 10) A.\n")?;
     assert_eq!(g3.units.len(), 1);
-    let _ = s3.error_count();
+    let _ignored = s3.error_count();
 
     // 3. Unclosed `(` before `.` in subscripts, refmod, inline invoke, and FUNCTION call.
     for unclosed in [
@@ -144,6 +156,10 @@ fn oom_and_cursor_progress_regression_cases() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`CoblangError`] if preprocessing fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_trips_parser_limit(
     src: &str,
     limits: ParserLimits,
@@ -166,6 +182,10 @@ fn assert_trips_parser_limit(
 }
 
 /// Exercises `ParseSteps` and `ParseRecursionDepth` across expressions, tuples, conditions, statements, and nested units.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn parser_limits_steps_and_expr_cond_stmt_recursion_depth() -> Result<()> {
     assert_trips_parser_limit(
@@ -220,6 +240,10 @@ fn parser_limits_steps_and_expr_cond_stmt_recursion_depth() -> Result<()> {
 }
 
 /// Exercises `ParseRecursionDepth` inside subscripts, reference modifications, inline invokes, `FUNCTION` calls, and `ACCEPT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn parser_limits_subscript_refmod_invoke_and_call_recursion_depth() -> Result<()> {
     for paren_case in [
@@ -263,7 +287,7 @@ fn run_interner_capacity_sweep(samples: &[&str]) -> Result<()> {
         for cap in 0..8 {
             let mut int_lex = SymbolInterner::with_limit(cap);
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-            let _ = lex_tokens(&unit.tokens, eof_span, &dialect, &mut int_lex, &mut sink);
+            let _ignored = lex_tokens(&unit.tokens, eof_span, &dialect, &mut int_lex, &mut sink);
         }
         let mut full_int = SymbolInterner::new();
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
@@ -274,7 +298,7 @@ fn run_interner_capacity_sweep(samples: &[&str]) -> Result<()> {
             let mut capped_int = SymbolInterner::with_limit(cap);
             let toks_capped =
                 lex_tokens(&unit.tokens, eof_span, &dialect, &mut capped_int, &mut sink)?;
-            let _ = parse_tokens_with_limits(
+            let _ignored = parse_tokens_with_limits(
                 &toks_capped,
                 eof_span,
                 &dialect,
@@ -283,12 +307,16 @@ fn run_interner_capacity_sweep(samples: &[&str]) -> Result<()> {
                 &mut sink,
             );
         }
-        let _ = toks.len();
+        let _ignored = toks.len();
     }
     Ok(())
 }
 
 /// Exercises `SymbolInterner::with_limit` exhaustion across lexical modes and compilation-unit identification headers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn symbol_interner_capacity_exhaustion_lexer_and_headers() -> Result<()> {
     let samples = [
@@ -307,6 +335,10 @@ fn symbol_interner_capacity_exhaustion_lexer_and_headers() -> Result<()> {
 }
 
 /// Exercises `SymbolInterner::with_limit` exhaustion across environment, data, procedure verbs, and fallback expressions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn symbol_interner_capacity_exhaustion_divisions_and_verbs() -> Result<()> {
     let samples = [
@@ -384,7 +416,7 @@ fn sweep_program_steps_and_depths(src: &str) -> Result<()> {
 
     for depth in 0..=8 {
         let mut d_sink = DiagnosticSink::new(WarningPolicy::new(), 500);
-        let _ = parse_tokens_with_limits(
+        let _ignored = parse_tokens_with_limits(
             &toks,
             eof_span,
             &dialect,
@@ -412,6 +444,10 @@ fn sweep_program_steps_and_depths(src: &str) -> Result<()> {
 }
 
 /// Runs step and recursion-depth sweeps across all Data Division sections, declaratives, expressions, and conditions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn exhaustive_step_and_depth_sweep_data_and_exprs() -> Result<()> {
     let src = concat!(
@@ -461,6 +497,10 @@ fn exhaustive_step_and_depth_sweep_data_and_exprs() -> Result<()> {
 }
 
 /// Runs step and recursion-depth sweeps across `ACCEPT` through `INVOKE` Procedure Division verbs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn exhaustive_step_and_depth_sweep_verbs_part_one() -> Result<()> {
     let src = concat!(
@@ -496,6 +536,10 @@ fn exhaustive_step_and_depth_sweep_verbs_part_one() -> Result<()> {
 }
 
 /// Runs step and recursion-depth sweeps across `JSON` through `XML` Procedure Division verbs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn exhaustive_step_and_depth_sweep_verbs_part_two() -> Result<()> {
     let src = concat!(
@@ -537,6 +581,10 @@ fn exhaustive_step_and_depth_sweep_verbs_part_two() -> Result<()> {
 }
 
 /// Runs step and recursion-depth sweeps across `FUNCTION-ID`, `CLASS-ID`, `FACTORY`, `OBJECT`, `METHOD-ID`, and `INTERFACE-ID`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn exhaustive_step_and_depth_sweep_oo_and_functions() -> Result<()> {
     let src = concat!(
@@ -588,6 +636,10 @@ fn exhaustive_step_and_depth_sweep_oo_and_functions() -> Result<()> {
 }
 
 /// Exercises `SymbolInterner::with_limit` and step/depth sweeps across 10C dialect literals, communication, validate, report/screen, and markup clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn symbol_interner_and_step_depth_sweep_m10c_extensions() -> Result<()> {
     let interner_samples = [

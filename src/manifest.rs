@@ -108,12 +108,12 @@ impl OutputMatcher {
             "norm" => Ok(Self::NormalizedLines(hex_decode_utf8(payload, line)?)),
             "ccvs85" => {
                 let nums: Vec<&str> = payload.split(',').collect();
-                let &[n0, n1, n2] = <&[&str; 3]>::try_from(nums.as_slice()).map_err(|_| {
-                    CoblangError::ManifestFormat {
-                        line,
+                let &[n0, n1, n2] = nums.as_slice() else {
+                    return Err(CoblangError::ManifestFormat {
+                        line: crate::span::LineNumber::from_one_based_clamped(line),
                         message: format!("invalid ccvs85 payload `{payload}`"),
-                    }
-                })?;
+                    });
+                };
                 let expected_pass = parse_u32(n0, line)?;
                 let expected_deleted = parse_u32(n1, line)?;
                 let expected_inspect = parse_u32(n2, line)?;
@@ -124,7 +124,7 @@ impl OutputMatcher {
                 })
             }
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown output matcher kind `{kind}`"),
             }),
         }
@@ -254,6 +254,17 @@ const TAB: char = '\u{0009}';
 /// Line-feed record terminator (`0x0A`) used in manifest bundles.
 const LF: char = '\u{000a}';
 
+/// Appends one formatted line (terminated by `LF`) to an in-memory [`String`] buffer.
+///
+/// # Arguments
+///
+/// * `out` - Destination [`String`] buffer.
+/// * `args` - Pre-compiled [`core::fmt::Arguments`] payload.
+fn append_manifest_line(out: &mut String, args: core::fmt::Arguments<'_>) {
+    let _infallible: core::fmt::Result = out.write_fmt(args);
+    out.push(LF);
+}
+
 /// Encodes a slice of [`TestManifest`] records into a deterministic UTF-8 bundle string.
 ///
 /// # Arguments
@@ -267,17 +278,22 @@ const LF: char = '\u{000a}';
 pub fn encode_manifest_bundle(manifests: &[TestManifest]) -> String {
     let mut out = format!("COBLANG_MANIFEST_BUNDLE_V1{LF}");
     for m in manifests {
-        let _ = writeln!(out, "TEST{TAB}{}", hex_encode(m.id.as_bytes()));
-        let _ = writeln!(out, "SUITE{TAB}{}", m.suite.as_str());
-        let _ = writeln!(
-            out,
-            "PROV{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}",
-            hex_encode(m.provenance.upstream_repo.as_bytes()),
-            hex_encode(m.provenance.upstream_commit.as_bytes()),
-            hex_encode(m.provenance.source_file.as_bytes()),
-            m.provenance.source_line,
-            hex_encode(m.provenance.original_test_name.as_bytes()),
-            hex_encode(m.provenance.spdx_license.as_bytes()),
+        append_manifest_line(
+            &mut out,
+            format_args!("TEST{TAB}{}", hex_encode(m.id.as_bytes())),
+        );
+        append_manifest_line(&mut out, format_args!("SUITE{TAB}{}", m.suite.as_str()));
+        append_manifest_line(
+            &mut out,
+            format_args!(
+                "PROV{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}",
+                hex_encode(m.provenance.upstream_repo.as_bytes()),
+                hex_encode(m.provenance.upstream_commit.as_bytes()),
+                hex_encode(m.provenance.source_file.as_bytes()),
+                m.provenance.source_line,
+                hex_encode(m.provenance.original_test_name.as_bytes()),
+                hex_encode(m.provenance.spdx_license.as_bytes()),
+            ),
         );
         if !m.torture_optimizations.is_empty() {
             let flags: Vec<&str> = m
@@ -285,7 +301,7 @@ pub fn encode_manifest_bundle(manifests: &[TestManifest]) -> String {
                 .iter()
                 .map(|o| o.as_flag())
                 .collect();
-            let _ = writeln!(out, "TORTURE{TAB}{}", flags.join(","));
+            append_manifest_line(&mut out, format_args!("TORTURE{TAB}{}", flags.join(",")));
         }
         if !m.required_capabilities.is_empty() {
             let caps: Vec<String> = m
@@ -293,17 +309,23 @@ pub fn encode_manifest_bundle(manifests: &[TestManifest]) -> String {
                 .iter()
                 .map(Capability::to_token)
                 .collect();
-            let _ = writeln!(out, "CAPS{TAB}{}", caps.join(","));
+            append_manifest_line(&mut out, format_args!("CAPS{TAB}{}", caps.join(",")));
         }
         if let Some(reason) = &m.xfail_reason {
-            let _ = writeln!(out, "XFAIL{TAB}{}", hex_encode(reason.as_bytes()));
+            append_manifest_line(
+                &mut out,
+                format_args!("XFAIL{TAB}{}", hex_encode(reason.as_bytes())),
+            );
         }
         if let Some(reason) = &m.skip_reason {
-            let _ = writeln!(out, "SKIP{TAB}{}", hex_encode(reason.as_bytes()));
+            append_manifest_line(
+                &mut out,
+                format_args!("SKIP{TAB}{}", hex_encode(reason.as_bytes())),
+            );
         }
         if !m.feature_tags.is_empty() {
             let tags: Vec<&str> = m.feature_tags.iter().map(|t| t.as_str()).collect();
-            let _ = writeln!(out, "TAGS{TAB}{}", tags.join(","));
+            append_manifest_line(&mut out, format_args!("TAGS{TAB}{}", tags.join(",")));
         }
         if !m.equivalent_tests.is_empty() {
             let eqs: Vec<String> = m
@@ -311,20 +333,22 @@ pub fn encode_manifest_bundle(manifests: &[TestManifest]) -> String {
                 .iter()
                 .map(|s| hex_encode(s.as_bytes()))
                 .collect();
-            let _ = writeln!(out, "EQUIV{TAB}{}", eqs.join(","));
+            append_manifest_line(&mut out, format_args!("EQUIV{TAB}{}", eqs.join(",")));
         }
         for f in &m.files {
-            let _ = writeln!(
-                out,
-                "FILE{TAB}{}{TAB}{}",
-                hex_encode(f.relative_path.as_bytes()),
-                hex_encode(&f.contents)
+            append_manifest_line(
+                &mut out,
+                format_args!(
+                    "FILE{TAB}{}{TAB}{}",
+                    hex_encode(f.relative_path.as_bytes()),
+                    hex_encode(&f.contents)
+                ),
             );
         }
         for step in &m.steps {
             encode_step(&mut out, step);
         }
-        let _ = writeln!(out, "END_TEST");
+        append_manifest_line(&mut out, format_args!("END_TEST"));
     }
     out
 }
@@ -338,74 +362,87 @@ pub fn encode_manifest_bundle(manifests: &[TestManifest]) -> String {
 fn encode_step(out: &mut String, step: &TestStep) {
     match step {
         TestStep::WriteFile(wf) => {
-            let _ = writeln!(
+            append_manifest_line(
                 out,
-                "STEP_WRITE{TAB}{}{TAB}{}",
-                hex_encode(wf.relative_path.as_bytes()),
-                hex_encode(&wf.contents)
+                format_args!(
+                    "STEP_WRITE{TAB}{}{TAB}{}",
+                    hex_encode(wf.relative_path.as_bytes()),
+                    hex_encode(&wf.contents)
+                ),
             );
         }
         TestStep::CompileC(cc) => {
-            let _ = writeln!(
+            append_manifest_line(
                 out,
-                "STEP_CC{TAB}{}{TAB}{}{TAB}{}",
-                encode_str_list(&cc.sources),
-                u8::from(cc.shared),
-                hex_encode(cc.output.as_bytes())
+                format_args!(
+                    "STEP_CC{TAB}{}{TAB}{}{TAB}{}",
+                    encode_str_list(&cc.sources),
+                    u8::from(cc.shared),
+                    hex_encode(cc.output.as_bytes())
+                ),
             );
         }
         TestStep::CompileCobol(cb) => {
-            let _ = writeln!(
+            append_manifest_line(
                 out,
-                "STEP_COBOL{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}",
-                cb.mode.as_str(),
-                cb.format.as_str(),
-                cb.dialect.as_str(),
-                cb.optimization.as_flag(),
-                hex_encode(cb.encoding.to_token().as_bytes()),
-                encode_str_list(&cb.sources),
-                encode_str_list(&cb.include_dirs),
-                encode_str_list(&cb.copy_exts),
-                encode_str_list(&cb.library_dirs),
-                encode_str_list(&cb.libraries),
-                encode_str_list(&cb.raw_flags),
-                hex_encode(cb.output.as_bytes()),
-                u8::from(cb.expected_success),
-                encode_diagnostics(&cb.expected_diagnostics),
-                encode_str_list(&cb.bogus_patterns),
-                u8::from(cb.allow_excess_errors),
-                encode_str_list(&cb.prune_patterns),
+                format_args!(
+                    "STEP_COBOL{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}",
+                    cb.mode.as_str(),
+                    cb.format.as_str(),
+                    cb.dialect.as_str(),
+                    cb.optimization.as_flag(),
+                    hex_encode(cb.encoding.to_token().as_bytes()),
+                    encode_str_list(&cb.sources),
+                    encode_str_list(&cb.include_dirs),
+                    encode_str_list(&cb.copy_exts),
+                    encode_str_list(&cb.library_dirs),
+                    encode_str_list(&cb.libraries),
+                    encode_str_list(&cb.raw_flags),
+                    hex_encode(cb.output.as_bytes()),
+                    u8::from(cb.expected_success),
+                    encode_diagnostics(&cb.expected_diagnostics),
+                    encode_str_list(&cb.bogus_patterns),
+                    u8::from(cb.allow_excess_errors),
+                    encode_str_list(&cb.prune_patterns),
+                ),
             );
             if !cb.env.is_empty() {
-                let _ = writeln!(out, "STEP_COBOL_ENV{TAB}{}", encode_kv_list(&cb.env));
+                append_manifest_line(
+                    out,
+                    format_args!("STEP_COBOL_ENV{TAB}{}", encode_kv_list(&cb.env)),
+                );
             }
         }
         TestStep::RunBinary(rb) => {
             let (stdout_kind, stdout_payload) = rb.stdout.to_parts();
             let (stderr_kind, stderr_payload) = rb.stderr.to_parts();
-            let _ = writeln!(
+            append_manifest_line(
                 out,
-                "STEP_RUN{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}",
-                hex_encode(rb.target.as_bytes()),
-                u8::from(rb.via_cobcrun),
-                encode_str_list(&rb.args),
-                hex_encode(&rb.stdin),
-                encode_kv_list(&rb.env),
-                rb.expected_exit_code,
-                stdout_kind,
-                stdout_payload,
-                stderr_kind,
-                stderr_payload,
-                rb.timeout_ms,
+                format_args!(
+                    "STEP_RUN{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}{TAB}{}",
+                    hex_encode(rb.target.as_bytes()),
+                    u8::from(rb.via_cobcrun),
+                    encode_str_list(&rb.args),
+                    hex_encode(&rb.stdin),
+                    encode_kv_list(&rb.env),
+                    rb.expected_exit_code,
+                    stdout_kind,
+                    stdout_payload,
+                    stderr_kind,
+                    stderr_payload,
+                    rb.timeout_ms,
+                ),
             );
             for (path, matcher) in &rb.expected_files {
                 let (fk, fp) = matcher.to_parts();
-                let _ = writeln!(
+                append_manifest_line(
                     out,
-                    "STEP_RUN_FILE{TAB}{}{TAB}{}{TAB}{}",
-                    hex_encode(path.as_bytes()),
-                    fk,
-                    fp
+                    format_args!(
+                        "STEP_RUN_FILE{TAB}{}{TAB}{}{TAB}{}",
+                        hex_encode(path.as_bytes()),
+                        fk,
+                        fp
+                    ),
                 );
             }
         }
@@ -425,13 +462,13 @@ pub fn decode_manifest_bundle(input: &str) -> Result<Vec<TestManifest>> {
     let mut lines = input.lines().enumerate();
     let Some((_, header)) = lines.next() else {
         return Err(CoblangError::ManifestFormat {
-            line: 1,
+            line: crate::span::LineNumber::ONE,
             message: String::from("empty manifest bundle"),
         });
     };
     if header != "COBLANG_MANIFEST_BUNDLE_V1" {
         return Err(CoblangError::ManifestFormat {
-            line: 1,
+            line: crate::span::LineNumber::ONE,
             message: format!("invalid bundle header `{header}`"),
         });
     }
@@ -449,7 +486,7 @@ pub fn decode_manifest_bundle(input: &str) -> Result<Vec<TestManifest>> {
         if tag == "TEST" {
             if current.is_some() {
                 return Err(CoblangError::ManifestFormat {
-                    line: line_no,
+                    line: crate::span::LineNumber::from_one_based_clamped(line_no),
                     message: String::from("nested TEST without END_TEST"),
                 });
             }
@@ -480,7 +517,7 @@ pub fn decode_manifest_bundle(input: &str) -> Result<Vec<TestManifest>> {
         if tag == "END_TEST" {
             let Some(done) = current.take() else {
                 return Err(CoblangError::ManifestFormat {
-                    line: line_no,
+                    line: crate::span::LineNumber::from_one_based_clamped(line_no),
                     message: String::from("END_TEST outside TEST block"),
                 });
             };
@@ -490,7 +527,7 @@ pub fn decode_manifest_bundle(input: &str) -> Result<Vec<TestManifest>> {
 
         let Some(active) = current.as_mut() else {
             return Err(CoblangError::ManifestFormat {
-                line: line_no,
+                line: crate::span::LineNumber::from_one_based_clamped(line_no),
                 message: format!("unexpected record `{tag}` outside TEST block"),
             });
         };
@@ -500,7 +537,7 @@ pub fn decode_manifest_bundle(input: &str) -> Result<Vec<TestManifest>> {
 
     if current.is_some() {
         return Err(CoblangError::ManifestFormat {
-            line: input.lines().count(),
+            line: crate::span::LineNumber::from_one_based_clamped(input.lines().count()),
             message: String::from("unterminated TEST block at end of bundle"),
         });
     }
@@ -616,7 +653,7 @@ fn decode_step_record(steps: &mut Vec<TestStep>, cols: &[&str], line: usize) -> 
             let [_, c1] = require_cols::<2>(cols, line)?;
             let Some(TestStep::CompileCobol(cb)) = steps.last_mut() else {
                 return Err(CoblangError::ManifestFormat {
-                    line,
+                    line: crate::span::LineNumber::from_one_based_clamped(line),
                     message: String::from("STEP_COBOL_ENV without preceding STEP_COBOL"),
                 });
             };
@@ -626,15 +663,15 @@ fn decode_step_record(steps: &mut Vec<TestStep>, cols: &[&str], line: usize) -> 
             let [_, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = require_cols::<12>(cols, line)?;
             let exit_code = c6
                 .parse::<i32>()
-                .map_err(|_| CoblangError::ManifestFormat {
-                    line,
-                    message: format!("invalid exit code `{c6}`"),
+                .map_err(|err| CoblangError::ManifestFormat {
+                    line: crate::span::LineNumber::from_one_based_clamped(line),
+                    message: format!("invalid exit code `{c6}`: {err}"),
                 })?;
             let timeout_ms = c11
                 .parse::<u64>()
-                .map_err(|_| CoblangError::ManifestFormat {
-                    line,
-                    message: format!("invalid timeout `{c11}`"),
+                .map_err(|err| CoblangError::ManifestFormat {
+                    line: crate::span::LineNumber::from_one_based_clamped(line),
+                    message: format!("invalid timeout `{c11}`: {err}"),
                 })?;
             steps.push(TestStep::RunBinary(RunBinarySpec {
                 target: hex_decode_utf8(c1, line)?,
@@ -655,7 +692,7 @@ fn decode_step_record(steps: &mut Vec<TestStep>, cols: &[&str], line: usize) -> 
             let matcher = OutputMatcher::from_parts(c2, c3, line)?;
             let Some(TestStep::RunBinary(rb)) = steps.last_mut() else {
                 return Err(CoblangError::ManifestFormat {
-                    line,
+                    line: crate::span::LineNumber::from_one_based_clamped(line),
                     message: String::from("STEP_RUN_FILE without preceding STEP_RUN"),
                 });
             };
@@ -663,7 +700,7 @@ fn decode_step_record(steps: &mut Vec<TestStep>, cols: &[&str], line: usize) -> 
         }
         other => {
             return Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown record tag `{other}`"),
             });
         }
@@ -702,9 +739,9 @@ fn decode_cobol_step(cols: &[&str], line: usize) -> Result<CompileCobolSpec> {
         c16,
         c17,
     ] = require_cols::<18>(cols, line)?;
-    let dialect = Dialect::from_cli_name(c3).map_err(|_| CoblangError::ManifestFormat {
-        line,
-        message: format!("invalid dialect `{c3}`"),
+    let dialect = Dialect::from_cli_name(c3).map_err(|err| CoblangError::ManifestFormat {
+        line: crate::span::LineNumber::from_one_based_clamped(line),
+        message: format!("invalid dialect `{c3}`: {err}"),
     })?;
     let enc_tok = hex_decode_utf8(c5, line)?;
     Ok(CompileCobolSpec {
@@ -740,13 +777,15 @@ fn decode_cobol_step(cols: &[&str], line: usize) -> Result<CompileCobolSpec> {
 ///
 /// Returns [`CoblangError::ManifestFormat`] when `cols.len() != N`.
 fn require_cols<'a, const N: usize>(cols: &[&'a str], line: usize) -> Result<[&'a str; N]> {
-    <&[&'a str; N]>::try_from(cols).copied().map_err(|_| {
+    if let Ok(&arr) = <&[&'a str; N]>::try_from(cols) {
+        Ok(arr)
+    } else {
         let tag = cols.first().copied().unwrap_or("");
-        CoblangError::ManifestFormat {
-            line,
+        Err(CoblangError::ManifestFormat {
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: format!("record `{tag}` expected {N} columns, got {}", cols.len()),
-        }
-    })
+        })
+    }
 }
 
 /// Parses an unsigned 32-bit integer field.
@@ -760,10 +799,11 @@ fn require_cols<'a, const N: usize>(cols: &[&'a str], line: usize) -> Result<[&'
 ///
 /// Returns [`CoblangError::ManifestFormat`] if `s` is not a valid `u32`.
 fn parse_u32(s: &str, line: usize) -> Result<u32> {
-    s.parse::<u32>().map_err(|_| CoblangError::ManifestFormat {
-        line,
-        message: format!("invalid u32 `{s}`"),
-    })
+    s.parse::<u32>()
+        .map_err(|err| CoblangError::ManifestFormat {
+            line: crate::span::LineNumber::from_one_based_clamped(line),
+            message: format!("invalid u32 `{s}`: {err}"),
+        })
 }
 
 /// Parses a `"0"` or `"1"` boolean field.
@@ -781,7 +821,7 @@ fn parse_bool01(s: &str, line: usize) -> Result<bool> {
         "0" => Ok(false),
         "1" => Ok(true),
         _ => Err(CoblangError::ManifestFormat {
-            line,
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: format!("invalid boolean flag `{s}`"),
         }),
     }
@@ -856,7 +896,7 @@ fn decode_kv_list(raw: &str, line: usize) -> Result<Vec<(String, String)>> {
     for item in raw.split(',') {
         let Some((kh, vh)) = item.split_once(':') else {
             return Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("invalid key:value entry `{item}`"),
             });
         };
@@ -908,11 +948,12 @@ fn decode_diagnostics(raw: &str, line: usize) -> Result<Vec<ExpectedDiagnostic>>
     let mut out = Vec::new();
     for entry in raw.split(',') {
         let parts: Vec<&str> = entry.split(':').collect();
-        let &[p0, p1, p2, p3] =
-            <&[&str; 4]>::try_from(parts.as_slice()).map_err(|_| CoblangError::ManifestFormat {
-                line,
+        let &[p0, p1, p2, p3] = parts.as_slice() else {
+            return Err(CoblangError::ManifestFormat {
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("invalid diagnostic entry `{entry}`"),
-            })?;
+            });
+        };
         let ln = parse_u32(p1, line)?;
         out.push(ExpectedDiagnostic {
             file: hex_decode_utf8(p0, line)?,
@@ -936,7 +977,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     }
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let _ = write!(out, "{b:02x}");
+        out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
+        out.push(char::from_digit(u32::from(b & 0x0F), 16).unwrap_or('0'));
     }
     out
 }
@@ -958,7 +1000,7 @@ pub fn hex_decode(hex: &str, line: usize) -> Result<Vec<u8>> {
     let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
     if !rem.is_empty() {
         return Err(CoblangError::ManifestFormat {
-            line,
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: format!("odd-length hex token `{hex}`"),
         });
     }
@@ -987,7 +1029,7 @@ const fn decode_nibble(ch: u8, line: usize) -> Result<u8> {
         b'a'..=b'f' => Ok(ch - b'a' + 10),
         b'A'..=b'F' => Ok(ch - b'A' + 10),
         _ => Err(CoblangError::ManifestFormat {
-            line,
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: String::new(),
         }),
     }
@@ -1005,8 +1047,8 @@ const fn decode_nibble(ch: u8, line: usize) -> Result<u8> {
 /// Returns [`CoblangError::ManifestFormat`] if hex decoding or UTF-8 validation fails.
 pub fn hex_decode_utf8(hex: &str, line: usize) -> Result<String> {
     let bytes = hex_decode(hex, line)?;
-    String::from_utf8(bytes).map_err(|_| CoblangError::ManifestFormat {
-        line,
-        message: String::from("decoded bytes are not valid UTF-8"),
+    String::from_utf8(bytes).map_err(|err| CoblangError::ManifestFormat {
+        line: crate::span::LineNumber::from_one_based_clamped(line),
+        message: format!("decoded bytes are not valid UTF-8: {err}"),
     })
 }

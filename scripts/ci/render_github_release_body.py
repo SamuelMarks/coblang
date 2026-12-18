@@ -16,11 +16,14 @@ Combines:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import io
 import json
 import pathlib
 import sys
 import tempfile
+import unittest
 from collections.abc import Sequence
 
 
@@ -335,6 +338,9 @@ def run_self_test() -> int:
 
     Returns:
         Exit code `0` on success.
+
+    Raises:
+        AssertionError: If any self-test assertion fails.
     """
     with tempfile.TemporaryDirectory(prefix="relbody_selftest_") as tmp_str:
         tmp = pathlib.Path(tmp_str)
@@ -384,38 +390,67 @@ def run_self_test() -> int:
         assert "coblang-v0.1.0-x86_64-pc-windows-msvc-pdb.zip" in rendered
         assert "**Windows MSVC (x86_64)**" in rendered
 
+        rendered_no_wasm = compose_release_notes_markdown(
+            ReleaseBodyInputs(
+                tag="v0.1.0",
+                assets_dir=assets,
+                benchmarks_md_path=bmd,
+                scoreboard_json_path=sb,
+                out_path=out_md,
+                wasm_scoreboard_json_path=None,
+            )
+        )
+        assert "Wasmtime" not in rendered_no_wasm
+
+        tc = unittest.TestCase()
         # Error branches: blank tag, bad bench_md, empty/malformed/missing SHA256SUMS, bad scoreboard.
         for bad_tag, bad_bmd in (("  ", bmd), ("0.1.0", sb)):
-            try:
+            with tc.assertRaises(ValueError):
                 compose_release_notes_markdown(
                     ReleaseBodyInputs(bad_tag, assets, bad_bmd, sb, out_md)
                 )
-                raise AssertionError("expected ValueError")
-            except ValueError:
-                pass
 
         for bad_sha in ("", "short  file.zip\n", f"{digest_hex}  missing.zip\n"):
             p = tmp / "bad_sha.txt"
             p.write_text(bad_sha, encoding="utf-8")
-            try:
+            with tc.assertRaises(ValueError):
                 parse_sha256sums_file(p, assets)
-                raise AssertionError("expected ValueError")
-            except ValueError:
-                pass
 
         for bad_sb in ("[]", '{"total":{}}'):
             p = tmp / "bad_sb.json"
             p.write_text(bad_sb, encoding="utf-8")
-            try:
+            with tc.assertRaises(TypeError):
                 load_scoreboard_summary(p)
-                raise AssertionError("expected TypeError")
-            except TypeError:
-                pass
 
         inp, st_flag = parse_cli_args(["--tag", "v0.1.0"])
         assert inp is not None and not st_flag
         inp2, st_flag2 = parse_cli_args(["--self-test"])
         assert inp2 is None and st_flag2
+
+        cli_out = tmp / "CLI_RELEASE.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert (
+                main(
+                    [
+                        "--tag",
+                        "v0.1.0",
+                        "--assets-dir",
+                        str(assets),
+                        "--benchmarks-md",
+                        str(bmd),
+                        "--scoreboard",
+                        str(sb),
+                        "--wasm-scoreboard",
+                        str(sb),
+                        "--out",
+                        str(cli_out),
+                    ]
+                )
+                == 0
+            )
+        assert cli_out.is_file()
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(["--tag", "   ", "--assets-dir", str(assets)]) == 1
 
     print("render_github_release_body.py: self-test passed.")
     return 0

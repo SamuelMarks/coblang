@@ -56,7 +56,7 @@ use coblang_syntax::parse_preprocessed_unit;
 /// # Arguments
 ///
 /// * `fid` - Owning [`FileId`].
-fn mk_span(fid: FileId) -> SourceSpan {
+const fn mk_span(fid: FileId) -> SourceSpan {
     SourceSpan::new(fid, ByteOffset::ZERO, ByteLength::new(4), ExpansionId::ROOT)
 }
 
@@ -81,6 +81,7 @@ fn empty_prog(
         scope: ScopeId::new(0),
         name,
         formatting,
+        arithmetic_mode: coblang_hir::HirArithmeticMode::Native,
         perform_style,
         segment_limit: 50,
         odo_slide: HirOdoSlideMode::FixedOffsets,
@@ -96,6 +97,7 @@ fn empty_prog(
         pic_l_depending: BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
+        comm_cds: Vec::new(),
         report_plans: Vec::new(),
         screen_plans: Vec::new(),
         screen_special_regs: HirScreenSpecialRegs::default(),
@@ -120,7 +122,7 @@ fn empty_prog(
 /// * `sz` - Total byte size.
 /// * `ty` - [`HirType`].
 /// * `sp` - Source span.
-fn mk_ws_item(
+const fn mk_ws_item(
     id_num: u32,
     name: Option<SymbolId>,
     off: u32,
@@ -141,6 +143,7 @@ fn mk_ws_item(
         total_byte_size: sz,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp,
     }
@@ -154,7 +157,7 @@ fn mk_ws_item(
 /// * `off` - Static byte offset.
 /// * `ty` - Effective [`HirType`].
 /// * `sp` - Source span.
-fn mk_place(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
+const fn mk_place(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
     HirPlace {
         item: DataItemId::new(id_num),
         static_offset: ByteOffset::new(off),
@@ -174,6 +177,14 @@ fn mk_place(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
 /// * `format` - [`SourceFormat`].
 /// * `src` - Inline COBOL source.
 /// * `dcfg` - [`DialectConfig`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_and_lower_llvm(
     file_name: &str,
     format: SourceFormat,
@@ -207,13 +218,81 @@ fn compile_and_lower_llvm(
     Ok(llvm.to_mlir_text())
 }
 
-/// Covers remaining `RtDispatchTarget` symbols in `ops.rs` and `opt_fastpath.rs` division/63-bit/root guards.
+/// Builds a decimal [`HirExpr::Const`] expression.
+///
+/// # Arguments
+///
+/// * `text` - Interned digit text [`SymbolId`].
+/// * `scale` - Decimal [`ScaleFactor`].
+/// * `sign` - [`HirDecimalSign`] mode.
+/// * `sp` - Source span.
+const fn mk_dec_const(
+    text: SymbolId,
+    scale: ScaleFactor,
+    sign: HirDecimalSign,
+    sp: SourceSpan,
+) -> HirExpr {
+    HirExpr::Const {
+        value: HirConstValue::Decimal { text, scale, sign },
+        span: sp,
+    }
+}
+
+/// Builds an unscaled unsigned/embedded decimal [`HirExpr::Const`].
+///
+/// # Arguments
+///
+/// * `text` - Interned digit text [`SymbolId`].
+/// * `sp` - Source span.
+const fn mk_uint_const(text: SymbolId, sp: SourceSpan) -> HirExpr {
+    mk_dec_const(
+        text,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    )
+}
+
+/// Preprocesses, parses, and lowers free-format COBOL `src` to `(SourceMap, SymbolInterner, ResolvedHirModule)`.
+///
+/// # Arguments
+///
+/// * `file_name` - Logical source filename.
+/// * `src` - Inline free-format COBOL source.
+/// * `cfg` - [`DialectConfig`] settings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if preprocessing, parsing, or semantic HIR lowering fails.
+fn compile_free_cobol_hir(
+    file_name: &str,
+    src: &str,
+    cfg: &DialectConfig,
+) -> Result<(SourceMap, SymbolInterner, ResolvedHirModule)> {
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit = preprocess_source_file(file_name, Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    let grp = parse_preprocessed_unit(&unit, cfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&grp, cfg, &mut interner, &mut sink)?;
+    Ok((sm, interner, hir))
+}
+
+/// Covers remaining `RtDispatchTarget` symbol-name and return-kind metadata arms in `ops.rs`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exercises `RtDispatchTarget` metadata and `opt_fastpath` integer/division guard expressions."
-)]
-fn ops_and_opt_fastpath_remaining_arms() -> Result<()> {
+fn ops_rt_dispatch_target_remaining_arms() {
     assert_eq!(
         RtDispatchTarget::Utf8RefModOff.symbol_name(),
         "coblang_rt_utf8_refmod_off"
@@ -246,13 +325,23 @@ fn ops_and_opt_fastpath_remaining_arms() -> Result<()> {
         RtDispatchTarget::FileFhFcdPtr.return_kind(),
         RtReturnKind::Ptr
     );
+}
 
+/// Covers `opt_fastpath.rs` alphanumeric self-move and division-compare rejection guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn opt_fastpath_move_and_div_cmp_guards() -> Result<()> {
     let mut sm = SourceMap::new();
     let fid = sm.add_file(String::from("fp.cob"), String::from("ID DIVISION.\n"))?;
     let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let one_sym = interner.intern("1")?;
-    let big_sym = interner.intern("5000000000")?;
+    let interner = SymbolInterner::new();
 
     let alpha_ty = HirType::Alphanumeric {
         byte_len: 4,
@@ -279,8 +368,8 @@ fn ops_and_opt_fastpath_remaining_arms() -> Result<()> {
         endian: BinaryEndianness::Native,
         trunc: TruncationPolicy::FullBinaryRange,
     };
-    let dst_int = mk_place(0, 0, int_ty.clone(), sp);
-    let leaf = HirExpr::Place(dst_int.clone());
+    let dst_int = mk_place(0, 0, int_ty, sp);
+    let leaf = HirExpr::Place(dst_int);
     let div_e = HirExpr::Binary {
         op: HirBinOp::Div,
         lhs: Box::new(leaf.clone()),
@@ -306,23 +395,48 @@ fn ops_and_opt_fastpath_remaining_arms() -> Result<()> {
     };
     assert!(try_classify_fast_int_cmp(&add_div_lhs, &leaf, &interner).is_none());
     assert!(try_classify_fast_int_cmp(&add_div_rhs, &leaf, &interner).is_none());
+    Ok(())
+}
 
-    let one_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: one_sym,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
+/// Covers `opt_fastpath.rs` 63-bit depth and magnitude `Mul` guard rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn opt_fastpath_mul_63bit_depth_and_magnitude_guards() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("fp_mul.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let one_sym = interner.intern("1")?;
+    let big_sym = interner.intern("5000000000")?;
+
+    let int_ty = HirType::BinaryInt {
+        byte_width: 8,
+        digits: DigitCount::try_new(18)?,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
     };
-    let big_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: big_sym,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
+    let dst_int = mk_place(0, 0, int_ty, sp);
+    let one_e = mk_dec_const(
+        one_sym,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+    let big_e = mk_dec_const(
+        big_sym,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
     let mut deep = one_e.clone();
     for _ in 0..5 {
         deep = HirExpr::Binary {
@@ -359,6 +473,14 @@ fn ops_and_opt_fastpath_remaining_arms() -> Result<()> {
 }
 
 /// Covers UDF-only LLVM lowering, `"val_u32"` C-ABI wrapper params, quoted `PROGRAM-ID`s, and UTF-8 open refmods.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lower_to_llvm_udf_only_u32_c_abi_and_utf8_open_refmod() -> Result<()> {
     let udf_only_src = r"
@@ -390,7 +512,7 @@ LINKAGE SECTION.
 01 LK-B8   PIC S9(18) COMP-5.
 01 LK-Z12  PIC S9(12).
 01 LK-ANY  PIC X ANY LENGTH.
-PROCEDURE DIVISION USING BY VALUE LK-UBIN LK-UZON LK-B8 LK-Z12 LK-ANY.
+PROCEDURE DIVISION USING BY VALUE LK-UBIN LK-UZON LK-B8 LK-Z12 BY REFERENCE LK-ANY.
     SET IDX-V TO 1.
     DISPLAY WS-U8(2:).
     CALL "ext_idx" USING BY VALUE IDX-V.
@@ -409,6 +531,28 @@ END PROGRAM 'sgl_q_prog'.
     Ok(())
 }
 
+/// Builds alternate key specifications covering all [`HirKeyCollationOverride`] arms.
+fn build_synthetic_m14_alt_keys() -> Vec<HirAltKeySpec> {
+    let mk_ak = |id_num: u32, ovr: HirKeyCollationOverride| HirAltKeySpec {
+        split_name: None,
+        key_items: vec![DataItemId::new(id_num)],
+        segments: Vec::new(),
+        duplicates: HirDuplicateKeyPolicy::WithDuplicates,
+        suppression: None,
+        collating_override: ovr,
+    };
+    vec![
+        mk_ak(999, HirKeyCollationOverride::InheritFile),
+        mk_ak(1, HirKeyCollationOverride::InheritFile),
+        mk_ak(2, HirKeyCollationOverride::InheritFile),
+        mk_ak(3, HirKeyCollationOverride::InheritFile),
+        mk_ak(0, HirKeyCollationOverride::NativeAscii),
+        mk_ak(0, HirKeyCollationOverride::Ebcdic),
+        mk_ak(0, HirKeyCollationOverride::Alphabet(0)),
+        mk_ak(0, HirKeyCollationOverride::Alphabet(99)),
+    ]
+}
+
 /// Builds a synthetic [`HirFileConnector`] exercising all `lower_key_collation_override` and `MicroFocus` arms.
 ///
 /// # Arguments
@@ -416,14 +560,6 @@ END PROGRAM 'sgl_q_prog'.
 /// * `name` - File symbol.
 /// * `sp` - Source span.
 fn build_synthetic_m14_file(name: SymbolId, sp: SourceSpan) -> HirFileConnector {
-    let mk_ak = |kids: Vec<DataItemId>, ovr: HirKeyCollationOverride| HirAltKeySpec {
-        split_name: None,
-        key_items: kids,
-        segments: Vec::new(),
-        duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-        suppression: None,
-        collating_override: ovr,
-    };
     HirFileConnector {
         id: FileConnectorId::new(0),
         name,
@@ -448,37 +584,7 @@ fn build_synthetic_m14_file(name: SymbolId, sp: SourceSpan) -> HirFileConnector 
         primary_split_name: None,
         primary_key_items: vec![DataItemId::new(0)],
         primary_key_segments: Vec::new(),
-        alternate_keys: vec![
-            mk_ak(
-                vec![DataItemId::new(999)],
-                HirKeyCollationOverride::InheritFile,
-            ),
-            mk_ak(
-                vec![DataItemId::new(1)],
-                HirKeyCollationOverride::InheritFile,
-            ),
-            mk_ak(
-                vec![DataItemId::new(2)],
-                HirKeyCollationOverride::InheritFile,
-            ),
-            mk_ak(
-                vec![DataItemId::new(3)],
-                HirKeyCollationOverride::InheritFile,
-            ),
-            mk_ak(
-                vec![DataItemId::new(0)],
-                HirKeyCollationOverride::NativeAscii,
-            ),
-            mk_ak(vec![DataItemId::new(0)], HirKeyCollationOverride::Ebcdic),
-            mk_ak(
-                vec![DataItemId::new(0)],
-                HirKeyCollationOverride::Alphabet(0),
-            ),
-            mk_ak(
-                vec![DataItemId::new(0)],
-                HirKeyCollationOverride::Alphabet(99),
-            ),
-        ],
+        alternate_keys: build_synthetic_m14_alt_keys(),
         lock_mode: HirFileLockMode::Default,
         lock_batch_hint: coblang_common::FileLockBatchHint::None,
         sharing_mode: None,
@@ -492,19 +598,20 @@ fn build_synthetic_m14_file(name: SymbolId, sp: SourceSpan) -> HirFileConnector 
     }
 }
 
-/// Covers `lower_m11` (`FileFhFcd`/`Keydef`, `place_has_dynamic_odo` children), `lower_m14`, and `lower_m20` `OdoLengthProbe`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic M11/M14/M20 HIR items, file connectors, and pointer statements."
-)]
-fn lower_m11_m14_m20_synthetic_edges() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("m14s.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let psym = interner.intern("M14S")?;
-
+/// Builds synthetic `BinaryInt`, `Pointer`, and ODO group [`HirDataItem`]s for M11/M14/M20 tests.
+///
+/// # Arguments
+///
+/// * `psym` - Shared item [`SymbolId`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` fails.
+fn build_synthetic_m11_m14_items(
+    psym: SymbolId,
+    sp: SourceSpan,
+) -> Result<(HirType, Vec<HirDataItem>)> {
     let mk_bin = |sign: Signedness, endian: BinaryEndianness| -> Result<HirType> {
         Ok(HirType::BinaryInt {
             byte_width: 4,
@@ -557,6 +664,21 @@ fn lower_m11_m14_m20_synthetic_edges() -> Result<()> {
         ch_scalar,
         ch_odo,
     ];
+    Ok((unsigned_native, items))
+}
+
+/// Builds synthetic `FileStart`, `SetPointer`, `Display`, and `OdoLengthProbe` statements.
+///
+/// # Arguments
+///
+/// * `psym` - Program location [`SymbolId`].
+/// * `unsigned_native` - Unsigned native 4-byte [`HirType`].
+/// * `sp` - Source span.
+fn build_synthetic_m11_m14_m20_stmts(
+    psym: SymbolId,
+    unsigned_native: &HirType,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
     let ptr_pl = mk_place(4, 16, HirType::Pointer, sp);
     let odo_pl = mk_place(0, 0, unsigned_native.clone(), sp);
     let grp_pl = mk_place(
@@ -568,19 +690,7 @@ fn lower_m11_m14_m20_synthetic_edges() -> Result<()> {
         },
         sp,
     );
-    let mut prog = empty_prog(
-        psym,
-        HirProgramFormatting::default(),
-        HirPerformStyle::IsoStack,
-        items,
-        sp,
-    );
-    prog.alphabets.push(HirAlphabetTable {
-        name: psym,
-        ranks: vec![0_u8; 256],
-    });
-    prog.files.push(build_synthetic_m14_file(psym, sp));
-    prog.entry_statements = vec![
+    vec![
         HirStmt::FileStart(Box::new(HirFileStartStmt {
             file: FileConnectorId::new(0),
             mode: HirStartMode::Relation {
@@ -628,7 +738,7 @@ fn lower_m11_m14_m20_synthetic_edges() -> Result<()> {
                     elem_stride: 3,
                 }],
                 refmod: None,
-                return_ty: unsigned_native,
+                return_ty: unsigned_native.clone(),
                 location_sym: psym,
                 span: sp,
             })),
@@ -636,31 +746,62 @@ fn lower_m11_m14_m20_synthetic_edges() -> Result<()> {
             not_on_size_error: Vec::new(),
             span: sp,
         },
-    ];
+    ]
+}
+
+/// Covers `lower_m11` (`FileFhFcd`/`Keydef`, `place_has_dynamic_odo` children), `lower_m14`, and `lower_m20` `OdoLengthProbe`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn lower_m11_m14_m20_synthetic_edges() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("m14s.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("M14S")?;
+
+    let (unsigned_native, items) = build_synthetic_m11_m14_items(psym, sp)?;
+    let mut prog = empty_prog(
+        psym,
+        HirProgramFormatting::default(),
+        HirPerformStyle::IsoStack,
+        items,
+        sp,
+    );
+    prog.alphabets.push(HirAlphabetTable {
+        name: psym,
+        ranks: vec![0_u8; 256],
+    });
+    prog.files.push(build_synthetic_m14_file(psym, sp));
+    prog.entry_statements = build_synthetic_m11_m14_m20_stmts(psym, &unsigned_native, sp);
     let hir_mod = ResolvedHirModule(HirModule {
         programs: vec![prog],
         ..HirModule::default()
     });
     let ctx = CobolMlirContext::new();
     let cob = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
     Ok(())
 }
 
-/// Builds `TRIM` calls over all [`HirFigurative`] variants and `try_eval_fast_ascii_trim` arms.
+/// Builds `TRIM` `MOVE` statements over raw storage places (`National`, keywords, refmod, and byte literal).
 ///
 /// # Arguments
 ///
 /// * `syms` - `[lead_sym, trail_sym, both_sym, loc_sym]`.
-/// * `places` - `[dst_pl, nat_pl]`.
+/// * `dst_pl` - Alphanumeric target and source [`HirPlace`].
+/// * `nat_pl` - National source [`HirPlace`].
 /// * `sp` - Source span.
-fn build_m12_trim_move_stmts(
+fn build_m12_trim_place_move_stmts(
     syms: [SymbolId; 4],
-    places: [HirPlace; 2],
+    dst_pl: &HirPlace,
+    nat_pl: &HirPlace,
     sp: SourceSpan,
 ) -> Vec<HirStmt> {
     let [lead_sym, trail_sym, both_sym, loc_sym] = syms;
-    let [dst_pl, nat_pl] = places;
     let trim_callee = HirM12Callee::Intrinsic {
         abi_code: IntrinsicId::Trim.to_abi_code(),
     };
@@ -671,32 +812,9 @@ fn build_m12_trim_move_stmts(
         }),
         length: None,
     });
-    let mut srcs: Vec<HirExpr> = [
-        HirFigurative::Space,
-        HirFigurative::Zero,
-        HirFigurative::Quote,
-        HirFigurative::HighValue,
-        HirFigurative::LowValue,
-        HirFigurative::All(vec![b'X']),
-    ]
-    .into_iter()
-    .map(|f| {
-        HirExpr::M12Call(Box::new(HirM12FunctionCall {
-            callee: trim_callee.clone(),
-            args: vec![HirM12Arg::Expr(HirExpr::Const {
-                value: HirConstValue::Figurative(f),
-                span: sp,
-            })],
-            refmod: None,
-            return_ty: dst_pl.effective_ty.clone(),
-            location_sym: loc_sym,
-            span: sp,
-        }))
-    })
-    .collect();
-
+    let mut stmts = Vec::with_capacity(5);
     for (arg0, arg1, rm) in [
-        (HirM12Arg::RawStoragePlace(nat_pl), None, None),
+        (HirM12Arg::RawStoragePlace(nat_pl.clone()), None, None),
         (
             HirM12Arg::RawStoragePlace(dst_pl.clone()),
             Some(HirM12Arg::Keyword(lead_sym)),
@@ -725,55 +843,83 @@ fn build_m12_trim_move_stmts(
         if let Some(a1) = arg1 {
             args.push(a1);
         }
-        srcs.push(HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        stmts.push(HirStmt::Move {
+            src: HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                callee: trim_callee.clone(),
+                args,
+                refmod: rm,
+                return_ty: dst_pl.effective_ty.clone(),
+                location_sym: loc_sym,
+                span: sp,
+            })),
+            dst: dst_pl.clone(),
+            span: sp,
+        });
+    }
+    stmts
+}
+
+/// Builds `TRIM` `MOVE` statements over all [`HirFigurative`] variants (`try_eval_fast_ascii_trim`).
+///
+/// # Arguments
+///
+/// * `loc_sym` - Location [`SymbolId`].
+/// * `dst_pl` - Alphanumeric target [`HirPlace`].
+/// * `sp` - Source span.
+fn build_m12_trim_figurative_move_stmts(
+    loc_sym: SymbolId,
+    dst_pl: &HirPlace,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    let trim_callee = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Trim.to_abi_code(),
+    };
+    [
+        HirFigurative::Space,
+        HirFigurative::Zero,
+        HirFigurative::Quote,
+        HirFigurative::HighValue,
+        HirFigurative::LowValue,
+        HirFigurative::All(vec![b'X']),
+    ]
+    .into_iter()
+    .map(|fig| HirStmt::Move {
+        src: HirExpr::M12Call(Box::new(HirM12FunctionCall {
             callee: trim_callee.clone(),
-            args,
-            refmod: rm,
+            args: vec![HirM12Arg::Expr(HirExpr::Const {
+                value: HirConstValue::Figurative(fig),
+                span: sp,
+            })],
+            refmod: None,
             return_ty: dst_pl.effective_ty.clone(),
             location_sym: loc_sym,
             span: sp,
-        })));
-    }
-
-    srcs.into_iter()
-        .map(|src| HirStmt::Move {
-            src,
-            dst: dst_pl.clone(),
-            span: sp,
-        })
-        .collect()
+        })),
+        dst: dst_pl.clone(),
+        span: sp,
+    })
+    .collect()
 }
 
-/// Builds synthetic `DISPLAY` and `MOVE` statements for `lower_m12` UTF-8, UDF, `OdoLengthProbe`, and ISO arms.
+/// Builds `DISPLAY` operands covering `lower_m12` UDF, `National` refmod, `OdoLengthProbe`, ISO keyword, and UTF-8 arms.
 ///
 /// # Arguments
 ///
 /// * `syms` - `[udf_sym, iso_sym, loc_sym]`.
-/// * `places` - `[odo_pl, dst_pl, utf8_pl]`.
+/// * `places` - `&[odo_pl, dst_pl, utf8_pl]`.
 /// * `sp` - Source span.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Builds exhaustive synthetic `DISPLAY` and `MOVE` `M12Call` statement vector."
-)]
-fn build_m12_display_and_udf_stmts(
+fn build_m12_display_operands(
     syms: [SymbolId; 3],
-    places: [HirPlace; 3],
+    places: &[HirPlace; 3],
     sp: SourceSpan,
-) -> Result<Vec<HirStmt>> {
+) -> Vec<HirExpr> {
     let [udf_sym, iso_sym, loc_sym] = syms;
-    let [odo_pl, dst_pl, utf8_pl] = places;
+    let [odo_pl, _dst_pl, utf8_pl] = places;
     let bin_ty = odo_pl.effective_ty.clone();
-    let zoned_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(4)?,
-        scale: ScaleFactor::ZERO,
-        sign: NumericSignSpec::Unsigned,
-        blank_zero: BlankZeroSpec::RetainZero,
-    };
     let nat_ty = HirType::National {
         char_len: 4,
         justified: JustifiedSpec::Left,
     };
-    let utf8_ty = HirType::Utf8 { byte_len: 8 };
     let udf_callee = HirM12Callee::UserDefined {
         external_name: udf_sym,
     };
@@ -784,24 +930,7 @@ fn build_m12_display_and_udf_stmts(
         }),
         length: None,
     });
-    let inner_utf8 = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-        callee: HirM12Callee::Intrinsic { abi_code: 70 },
-        args: Vec::new(),
-        refmod: None,
-        return_ty: utf8_ty,
-        location_sym: loc_sym,
-        span: sp,
-    }));
-    let extra_trim = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-        callee: HirM12Callee::Intrinsic { abi_code: 70 },
-        args: vec![HirM12Arg::Expr(inner_utf8)],
-        refmod: None,
-        return_ty: dst_pl.effective_ty.clone(),
-        location_sym: loc_sym,
-        span: sp,
-    }));
-
-    let disp_ops = vec![
+    vec![
         HirExpr::M12Call(Box::new(HirM12FunctionCall {
             callee: udf_callee.clone(),
             args: Vec::new(),
@@ -811,7 +940,7 @@ fn build_m12_display_and_udf_stmts(
             span: sp,
         })),
         HirExpr::M12Call(Box::new(HirM12FunctionCall {
-            callee: udf_callee.clone(),
+            callee: udf_callee,
             args: Vec::new(),
             refmod: rm_zero,
             return_ty: nat_ty.clone(),
@@ -828,7 +957,7 @@ fn build_m12_display_and_udf_stmts(
                 },
                 HirM12Arg::OdoLengthProbe {
                     base_bytes: 5,
-                    odo_place: odo_pl,
+                    odo_place: odo_pl.clone(),
                     elem_stride: 4,
                 },
                 HirM12Arg::Keyword(iso_sym),
@@ -840,13 +969,56 @@ fn build_m12_display_and_udf_stmts(
         })),
         HirExpr::M12Call(Box::new(HirM12FunctionCall {
             callee: HirM12Callee::Intrinsic { abi_code: 94 },
-            args: vec![HirM12Arg::Expr(HirExpr::Place(utf8_pl))],
+            args: vec![HirM12Arg::Expr(HirExpr::Place(utf8_pl.clone()))],
             refmod: None,
             return_ty: nat_ty,
             location_sym: loc_sym,
             span: sp,
         })),
-    ];
+    ]
+}
+
+/// Builds synthetic `DISPLAY` and `MOVE` statements for `lower_m12` UTF-8, UDF, `OdoLengthProbe`, and ISO arms.
+///
+/// # Arguments
+///
+/// * `syms` - `[udf_sym, iso_sym, loc_sym]`.
+/// * `places` - `&[odo_pl, dst_pl, utf8_pl]`.
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` fails.
+fn build_m12_display_and_udf_stmts(
+    syms: [SymbolId; 3],
+    places: &[HirPlace; 3],
+    sp: SourceSpan,
+) -> Result<Vec<HirStmt>> {
+    let [udf_sym, _iso_sym, loc_sym] = syms;
+    let dst_pl = &places[1];
+    let zoned_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+    let inner_utf8 = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic { abi_code: 70 },
+        args: Vec::new(),
+        refmod: None,
+        return_ty: HirType::Utf8 { byte_len: 8 },
+        location_sym: loc_sym,
+        span: sp,
+    }));
+    let extra_trim = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic { abi_code: 70 },
+        args: vec![HirM12Arg::Expr(inner_utf8)],
+        refmod: None,
+        return_ty: dst_pl.effective_ty.clone(),
+        location_sym: loc_sym,
+        span: sp,
+    }));
+    let disp_ops = build_m12_display_operands(syms, places, sp);
     Ok(vec![
         HirStmt::Move {
             src: extra_trim,
@@ -861,34 +1033,44 @@ fn build_m12_display_and_udf_stmts(
         },
         HirStmt::Move {
             src: HirExpr::M12Call(Box::new(HirM12FunctionCall {
-                callee: udf_callee,
+                callee: HirM12Callee::UserDefined {
+                    external_name: udf_sym,
+                },
                 args: Vec::new(),
                 refmod: None,
                 return_ty: zoned_ty,
                 location_sym: loc_sym,
                 span: sp,
             })),
-            dst: dst_pl,
+            dst: dst_pl.clone(),
             span: sp,
         },
     ])
 }
 
-/// Covers all remaining lines and branches in `lower_m12.rs`.
-#[test]
-fn lower_m12_all_remaining_paths() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("m12t.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let prog_sym = interner.intern("M12T")?;
-    let udf_sym = interner.intern("MYUDF")?;
-    let iso_sym = interner.intern("__ISO2023__")?;
-    let loc_sym = interner.intern("M12T; ")?;
-    let lead_sym = interner.intern("LEADING")?;
-    let trail_sym = interner.intern("TRAILING")?;
-    let both_sym = interner.intern("BOTH")?;
-
+/// Builds data items and entry statements exercising all remaining `lower_m12.rs` paths.
+///
+/// # Arguments
+///
+/// * `syms` - `[prog_sym, udf_sym, iso_sym, loc_sym, lead_sym, trail_sym, both_sym]`.
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` fails.
+fn build_m12_test_items_and_stmts(
+    syms: [SymbolId; 7],
+    sp: SourceSpan,
+) -> Result<(Vec<HirDataItem>, Vec<HirStmt>)> {
+    let [
+        prog_sym,
+        udf_sym,
+        iso_sym,
+        loc_sym,
+        lead_sym,
+        trail_sym,
+        both_sym,
+    ] = syms;
     let bin_ty = HirType::BinaryInt {
         digits: DigitCount::try_new(9)?,
         scale: ScaleFactor::ZERO,
@@ -912,23 +1094,50 @@ fn lower_m12_all_remaining_paths() -> Result<()> {
         mk_ws_item(2, Some(prog_sym), 12, 8, utf8_ty.clone(), sp),
         mk_ws_item(3, Some(prog_sym), 20, 8, nat_ty.clone(), sp),
     ];
-    let mut stmts = build_m12_trim_move_stmts(
+    let dst_pl = mk_place(1, 4, alpha_ty, sp);
+    let nat_pl = mk_place(3, 20, nat_ty, sp);
+    let mut stmts = build_m12_trim_place_move_stmts(
         [lead_sym, trail_sym, both_sym, loc_sym],
-        [
-            mk_place(1, 4, alpha_ty.clone(), sp),
-            mk_place(3, 20, nat_ty, sp),
-        ],
+        &dst_pl,
+        &nat_pl,
         sp,
     );
+    stmts.extend(build_m12_trim_figurative_move_stmts(loc_sym, &dst_pl, sp));
+    let places = [
+        mk_place(0, 0, bin_ty, sp),
+        dst_pl,
+        mk_place(2, 12, utf8_ty, sp),
+    ];
     stmts.extend(build_m12_display_and_udf_stmts(
         [udf_sym, iso_sym, loc_sym],
-        [
-            mk_place(0, 0, bin_ty, sp),
-            mk_place(1, 4, alpha_ty, sp),
-            mk_place(2, 12, utf8_ty, sp),
-        ],
+        &places,
         sp,
     )?);
+    Ok((items, stmts))
+}
+
+/// Covers all remaining lines and branches in `lower_m12.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn lower_m12_all_remaining_paths() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("m12t.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let prog_sym = interner.intern("M12T")?;
+    let syms = [
+        prog_sym,
+        interner.intern("MYUDF")?,
+        interner.intern("__ISO2023__")?,
+        interner.intern("M12T; ")?,
+        interner.intern("LEADING")?,
+        interner.intern("TRAILING")?,
+        interner.intern("BOTH")?,
+    ];
+    let (items, stmts) = build_m12_test_items_and_stmts(syms, sp)?;
 
     for (charset, curr) in [
         (HirInternalCharset::Ascii, '$'),
@@ -955,7 +1164,7 @@ fn lower_m12_all_remaining_paths() -> Result<()> {
             ..HirModule::default()
         });
         let ctx = CobolMlirContext::new();
-        let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+        let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
     Ok(())
 }
@@ -988,18 +1197,18 @@ fn mk_dbg(
     }))
 }
 
-/// Builds the `__M13_RT__:*` hook list covering `IMP_GOBACK`, `SEC_EXIT`, `SYNC_IO`, `NOTE_EC`, and `PROF`.
+/// Builds `__M13_RT__:*` hooks covering `G:0`, line `"10"`, `IMP_GOBACK`, `SEC_EXIT`, and `UNKNOWN_CMD`.
 ///
 /// # Arguments
 ///
 /// * `pl` - Scratch [`HirPlace`].
 /// * `sp_rdy` - Early-line span.
 /// * `sp_last` - Last-line span (`line_num == total_lines`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "Builds exhaustive `__M13_RT__:*` `IMP_GOBACK`, `SEC_EXIT`, `SYNC_IO`, `NOTE_EC`, and `PROF` hook vector."
-)]
-fn build_m13_hooks_part1(pl: &HirPlace, sp_rdy: SourceSpan, sp_last: SourceSpan) -> Vec<HirStmt> {
+fn build_m13_flow_and_sec_exit_hooks(
+    pl: &HirPlace,
+    sp_rdy: SourceSpan,
+    sp_last: SourceSpan,
+) -> Vec<HirStmt> {
     vec![
         mk_dbg(
             "G:0",
@@ -1044,6 +1253,17 @@ fn build_m13_hooks_part1(pl: &HirPlace, sp_rdy: SourceSpan, sp_last: SourceSpan)
             HirDebugContents::Spaces,
             sp_rdy,
         ),
+    ]
+}
+
+/// Builds `__M13_RT__:*` hooks covering `SYNC_IO` and `NOTE_EC`.
+///
+/// # Arguments
+///
+/// * `pl` - Scratch [`HirPlace`].
+/// * `sp_rdy` - Source span.
+fn build_m13_sync_io_and_ec_hooks(pl: &HirPlace, sp_rdy: SourceSpan) -> Vec<HirStmt> {
+    vec![
         mk_dbg(
             "__M13_RT__:SYNC_IO:OPEN",
             "PAR-A\tF1",
@@ -1080,6 +1300,16 @@ fn build_m13_hooks_part1(pl: &HirPlace, sp_rdy: SourceSpan, sp_last: SourceSpan)
             HirDebugContents::Spaces,
             sp_rdy,
         ),
+    ]
+}
+
+/// Builds `__M13_RT__:PROF:*` hooks covering `FLUSH`, `ALT_FT`, `REG`, `ENTER`, `LEAVE`, and `OTHER`.
+///
+/// # Arguments
+///
+/// * `sp_rdy` - Source span.
+fn build_m13_prof_hooks(sp_rdy: SourceSpan) -> Vec<HirStmt> {
+    vec![
         mk_dbg(
             "__M13_RT__:PROF:FLUSH",
             "",
@@ -1149,26 +1379,13 @@ fn build_m13_hooks_part1(pl: &HirPlace, sp_rdy: SourceSpan, sp_last: SourceSpan)
     ]
 }
 
-/// Builds the `__M13_RT__:*` hook list covering `TRACE`, `DUMP`, and `MEM`.
+/// Builds `__M13_RT__:TRACE:*` hooks covering `TOGGLE`, `EV`, `OTHER`, and `SET_EV`.
 ///
 /// # Arguments
 ///
-/// * `pl` - Scratch [`HirPlace`].
-/// * `spans` - `[rdy, rst, cnt, mov, ntr, rdy_now, rst_now]`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Builds exhaustive `__M13_RT__:*` `TRACE`, `DUMP`, and `MEM` hook vector."
-)]
-fn build_m13_hooks_part2(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> {
-    let [
-        sp_rdy,
-        sp_rst,
-        sp_cnt,
-        sp_mov,
-        sp_ntr,
-        sp_rdy_now,
-        sp_rst_now,
-    ] = spans;
+/// * `sp_rdy` - Active-trace source span.
+/// * `sp_ntr` - `$SET NOTRACE` suppressed source span.
+fn build_m13_trace_event_hooks(sp_rdy: SourceSpan, sp_ntr: SourceSpan) -> Vec<HirStmt> {
     vec![
         mk_dbg(
             "__M13_RT__:TRACE:TOGGLE:2",
@@ -1212,6 +1429,17 @@ fn build_m13_hooks_part2(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> 
             HirDebugContents::Spaces,
             sp_rdy,
         ),
+    ]
+}
+
+/// Builds `__M13_RT__:TRACE:CONT:*` hooks across `READY`/`RESET`/`CONTINUE`/`MOVE` spans.
+///
+/// # Arguments
+///
+/// * `spans` - `&[sp_rdy, sp_rst, sp_cnt, sp_mov, sp_rdy_now, sp_rst_now]`.
+fn build_m13_trace_cont_hooks(spans: &[SourceSpan; 6]) -> Vec<HirStmt> {
+    let [sp_rdy, sp_rst, sp_cnt, sp_mov, sp_rdy_now, sp_rst_now] = *spans;
+    vec![
         mk_dbg(
             "__M13_RT__:TRACE:CONT:1",
             "",
@@ -1266,6 +1494,17 @@ fn build_m13_hooks_part2(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> 
             HirDebugContents::Spaces,
             sp_rst_now,
         ),
+    ]
+}
+
+/// Builds `__M13_RT__:DUMP:*` and `__M13_RT__:MEM:*` hooks.
+///
+/// # Arguments
+///
+/// * `pl` - Scratch [`HirPlace`].
+/// * `sp_rdy` - Source span.
+fn build_m13_dump_and_mem_hooks(pl: &HirPlace, sp_rdy: SourceSpan) -> Vec<HirStmt> {
+    vec![
         mk_dbg(
             "__M13_RT__:DUMP:ENTER:1",
             "\tJan 01",
@@ -1325,11 +1564,44 @@ fn build_m13_hooks_part2(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> 
     ]
 }
 
-/// Covers all `__M13_RT__:*` runtime control hooks, `$SET` trace overrides, and last-line `PROCEDURE DIVISION`.
-#[test]
-fn lower_m13_all_hooks_and_last_line_proc_div() -> Result<()> {
+/// Concatenates all M13 runtime control, profiling, trace, dump, and memory-check hooks.
+///
+/// # Arguments
+///
+/// * `pl` - Scratch [`HirPlace`].
+/// * `spans` - `&[sp_rdy, sp_rst, sp_cnt, sp_mov, sp_ntr, sp_rdy_now, sp_rst_now]`.
+fn build_all_m13_hooks(pl: &HirPlace, spans: &[SourceSpan; 7]) -> Vec<HirStmt> {
+    let [
+        sp_rdy,
+        sp_rst,
+        sp_cnt,
+        sp_mov,
+        sp_ntr,
+        sp_rdy_now,
+        sp_rst_now,
+    ] = *spans;
+    let mut hooks = build_m13_flow_and_sec_exit_hooks(pl, sp_rdy, sp_ntr);
+    hooks.extend(build_m13_sync_io_and_ec_hooks(pl, sp_rdy));
+    hooks.extend(build_m13_prof_hooks(sp_rdy));
+    hooks.extend(build_m13_trace_event_hooks(sp_rdy, sp_ntr));
+    hooks.extend(build_m13_trace_cont_hooks(&[
+        sp_rdy, sp_rst, sp_cnt, sp_mov, sp_rdy_now, sp_rst_now,
+    ]));
+    hooks.extend(build_m13_dump_and_mem_hooks(pl, sp_rdy));
+    hooks
+}
+
+/// Registers the M13 `$SET TRACE` fixture in `sm` and returns all 7 statement [`SourceSpan`]s.
+///
+/// # Arguments
+///
+/// * `sm` - Target [`SourceMap`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `SourceMap::add_file` fails.
+fn build_m13_hook_spans(sm: &mut SourceMap) -> Result<[SourceSpan; 7]> {
     let src_text = "      $SET FOO TRACE\n      $set trace\n      $Set trace\n      *c\n       READY TRACE.\n       RESET TRACE.\n       CONTINUE.\n       MOVE A TO B.\n       READY NOW.\n       RESET NOW.\n      $SET NOTRACE\n       CONTINUE.";
-    let mut sm = SourceMap::new();
     let fid = sm.add_file(String::from("dir/m13h.cob"), String::from(src_text))?;
     let span_at = |needle: &str| {
         let off = u32::try_from(src_text.find(needle).unwrap_or(0)).unwrap_or(0);
@@ -1347,7 +1619,27 @@ fn lower_m13_all_hooks_and_last_line_proc_div() -> Result<()> {
         ByteLength::new(8),
         ExpansionId::ROOT,
     );
-    let sp_rdy = span_at("READY TRACE");
+    Ok([
+        span_at("READY TRACE"),
+        span_at("RESET TRACE"),
+        span_at("CONTINUE"),
+        span_at("MOVE A"),
+        sp_ntr,
+        span_at("READY NOW"),
+        span_at("RESET NOW"),
+    ])
+}
+
+/// Covers all `__M13_RT__:*` runtime control hooks, `$SET` trace overrides, and last-line `PROCEDURE DIVISION`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn lower_m13_all_hooks_and_last_line_proc_div() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let spans = build_m13_hook_spans(&mut sm)?;
+    let sp_rdy = spans[0];
 
     let mut interner = SymbolInterner::new();
     let prog_sym = interner.intern("M13H")?;
@@ -1358,19 +1650,7 @@ fn lower_m13_all_hooks_and_last_line_proc_div() -> Result<()> {
     };
     let item = mk_ws_item(0, Some(prog_sym), 0, 8, alpha_ty.clone(), sp_rdy);
     let pl = mk_place(0, 0, alpha_ty, sp_rdy);
-    let mut hooks = build_m13_hooks_part1(&pl, sp_rdy, sp_ntr);
-    hooks.extend(build_m13_hooks_part2(
-        &pl,
-        [
-            sp_rdy,
-            span_at("RESET TRACE"),
-            span_at("CONTINUE"),
-            span_at("MOVE A"),
-            sp_ntr,
-            span_at("READY NOW"),
-            span_at("RESET NOW"),
-        ],
-    ));
+    let hooks = build_all_m13_hooks(&pl, &spans);
 
     for (style, name_sym, empty_procs) in [
         (HirPerformStyle::IsoStack, prog_sym, false),
@@ -1406,21 +1686,25 @@ fn lower_m13_all_hooks_and_last_line_proc_div() -> Result<()> {
             ..HirModule::default()
         });
         let ctx = CobolMlirContext::new();
-        let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+        let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
     Ok(())
 }
 
-/// Covers 4-byte `HirType::Index` slice encoding and refmod/`HasDynamicOdo` `build_serialized_init_plan` branches.
-#[test]
-fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("si.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let psym = interner.intern("SI")?;
-    let two_sym = interner.intern("2")?;
-
+/// Builds the synthetic [`HirProgram`] for 4-byte `HirType::Index` and `HasDynamicOdo` init-plan tests.
+///
+/// # Arguments
+///
+/// * `psym` - Program and item [`SymbolId`].
+/// * `two_sym` - Decimal `"2"` [`SymbolId`].
+/// * `odo_grp_ty` - `HasDynamicOdo` group [`HirType`].
+/// * `sp` - Source span.
+fn build_storage_init_edge_prog(
+    psym: SymbolId,
+    two_sym: SymbolId,
+    odo_grp_ty: &HirType,
+    sp: SourceSpan,
+) -> HirProgram {
     let mut idx_def = mk_ws_item(0, Some(psym), 0, 4, HirType::Index, sp);
     idx_def.total_byte_size = 4;
     let mut idx_val = mk_ws_item(1, Some(psym), 0, 4, HirType::Index, sp);
@@ -1430,10 +1714,6 @@ fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
         sign: HirDecimalSign::UnsignedOrEmbedded,
     });
 
-    let odo_grp_ty = HirType::Group {
-        static_byte_len: 8,
-        odo_presence: DynamicOdoPresence::HasDynamicOdo,
-    };
     let mut g_no_val = mk_ws_item(2, Some(psym), 0, 8, odo_grp_ty.clone(), sp);
     g_no_val.initial_value = None;
 
@@ -1460,7 +1740,7 @@ fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
         indexed_by: Vec::new(),
     }];
 
-    let prog = empty_prog(
+    empty_prog(
         psym,
         HirProgramFormatting::default(),
         HirPerformStyle::IsoStack,
@@ -1468,8 +1748,29 @@ fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
             idx_def, idx_val, g_no_val, g_bdd, ch_bdd, sib, g_unb, ch_unb,
         ],
         sp,
-    );
-    let _ = build_program_storage_plan(&prog, "si_prog", &sm, &interner)?;
+    )
+}
+
+/// Covers 4-byte `HirType::Index` slice encoding and refmod/`HasDynamicOdo` `build_serialized_init_plan` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("si.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("SI")?;
+    let two_sym = interner.intern("2")?;
+
+    let odo_grp_ty = HirType::Group {
+        static_byte_len: 8,
+        odo_presence: DynamicOdoPresence::HasDynamicOdo,
+    };
+    let prog = build_storage_init_edge_prog(psym, two_sym, &odo_grp_ty, sp);
+    let _ignored = build_program_storage_plan(&prog, "si_prog", &sm, &interner)?;
 
     let rm = Some(HirRefMod {
         offset: Box::new(HirExpr::Const {
@@ -1481,7 +1782,7 @@ fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
     for id_num in [999_u32, 2, 3, 6] {
         let mut p_rm = mk_place(id_num, 0, odo_grp_ty.clone(), sp);
         p_rm.refmod.clone_from(&rm);
-        let _ = build_serialized_init_plan(
+        let _ignored = build_serialized_init_plan(
             &p_rm,
             HirInitFiller::IncludeFiller,
             HirInitValueMode::RestoreValue,
@@ -1489,7 +1790,7 @@ fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
             &interner,
         )?;
         let p_plain = mk_place(id_num, 0, odo_grp_ty.clone(), sp);
-        let _ = build_serialized_init_plan(
+        let _ignored = build_serialized_init_plan(
             &p_plain,
             HirInitFiller::ExcludeFiller,
             HirInitValueMode::RestoreValue,
@@ -1500,18 +1801,25 @@ fn storage_init_short_index_and_init_plan_edges() -> Result<()> {
     Ok(())
 }
 
-/// Covers `EXHIBIT`, `traceall`, `SEARCH`, `-fprof`, `-fdump`, `-fmemory-check`, and `EC-SIZE-*` lowering.
+/// Covers `EXHIBIT`, `traceall`, and `SEARCH ALL` lowering with bounds and section/goback checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
-fn sema_exhibit_traceall_and_prof_fdump_suites() -> Result<()> {
+fn sema_exhibit_traceall_and_search_all_suite() -> Result<()> {
     let mut cfg1 = DialectConfig::for_dialect(Dialect::Gnu);
     cfg1.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     cfg1.bounds_checks.subscript_scope = SubscriptCheckScope::MaxStatic;
     cfg1.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     cfg1.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
     cfg1.bounds_checks.ref_mod_zero_length = RefModZeroLengthPolicy::Allowed;
-    for k in ["traceall", "section-exit-check", "implicit-goback-check"] {
-        cfg1.feature_rules
-            .insert(String::from(k), FeatureDisposition::Ok);
+    for k in [
+        coblang_diag::FeatureRuleKey::Traceall,
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
+    ] {
+        cfg1.feature_rules.insert(k, FeatureDisposition::Ok);
     }
     let src1 = "
 >>TURN EC-BOUNDS CHECKING ON
@@ -1536,24 +1844,32 @@ MAIN-PAR.
     RESET TRACE.
     STOP RUN.
 ";
-    let _ = compile_and_lower_llvm("trcall1.cob", SourceFormat::Free, src1, &cfg1)?;
+    let _ignored = compile_and_lower_llvm("trcall1.cob", SourceFormat::Free, src1, &cfg1)?;
+    Ok(())
+}
 
+/// Covers `-fprof`, `-fdump`, `-fmemory-check`, and `EC-SIZE-*` recursive lowering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn sema_prof_fdump_memory_check_and_ec_size_suite() -> Result<()> {
     let mut cfg2 = DialectConfig::for_dialect(Dialect::Gnu);
     cfg2.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     cfg2.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     cfg2.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
+    cfg2.dump_divisions_mask.enable_all();
+    cfg2.memory_check_policy = coblang_diag::MemoryCheckPolicy::AllStorage;
     for k in [
-        "prof",
-        "fdump",
-        "memory-check",
-        "stack-check",
-        "ec-size-overflow",
-        "ec-size-truncation",
-        "ec-size-zero-divide",
-        "ec-size-exponentiation",
+        coblang_diag::FeatureRuleKey::Prof,
+        coblang_diag::FeatureRuleKey::StackCheck,
+        coblang_diag::FeatureRuleKey::EcSizeOverflow,
+        coblang_diag::FeatureRuleKey::EcSizeTruncation,
+        coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+        coblang_diag::FeatureRuleKey::EcSizeExponentiation,
     ] {
-        cfg2.feature_rules
-            .insert(String::from(k), FeatureDisposition::Ok);
+        cfg2.feature_rules.insert(k, FeatureDisposition::Ok);
     }
     let src2 = "
 IDENTIFICATION DIVISION.
@@ -1579,164 +1895,147 @@ PAR-TWO.
     EXIT SECTION.
 END PROGRAM PROFDMP1.
 ";
-    let _ = compile_and_lower_llvm("profdmp1.cob", SourceFormat::Free, src2, &cfg2)?;
+    let _ignored = compile_and_lower_llvm("profdmp1.cob", SourceFormat::Free, src2, &cfg2)?;
     Ok(())
 }
 
-/// Exercises Phase 3 `opt_fastpath` `HirType::Index`, `FUNCTION MOD`/`REM`, and `FastIntWidth::{I64, I128}` interval bounds.
+/// Builds a native-endian `BinaryInt` [`HirPlace`] for Phase 3 `opt_fastpath` tests.
+///
+/// # Arguments
+///
+/// * `bw` - Byte width.
+/// * `digs` - `PIC` digit count.
+/// * `scale` - Decimal scale factor.
+/// * `sign` - [`Signedness`].
+/// * `trunc` - [`TruncationPolicy`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or `ScaleFactor::try_new` fails.
+fn mk_phase3_bin_place(
+    bw: u8,
+    digs: u8,
+    scale: i16,
+    sign: Signedness,
+    trunc: TruncationPolicy,
+    sp: SourceSpan,
+) -> Result<HirPlace> {
+    Ok(mk_place(
+        0,
+        0,
+        HirType::BinaryInt {
+            byte_width: bw,
+            digits: DigitCount::try_new(digs)?,
+            scale: ScaleFactor::try_new(scale)?,
+            sign,
+            endian: BinaryEndianness::Native,
+            trunc,
+        },
+        sp,
+    ))
+}
+
+/// Builds an [`HirExpr::M12Call`] node for Phase 3 and Phase 4 fast-path planner tests.
+///
+/// # Arguments
+///
+/// * `callee` - [`HirM12Callee`] target.
+/// * `args` - Call arguments.
+/// * `refmod` - Optional post-call [`HirRefMod`].
+/// * `return_ty` - Return [`HirType`].
+/// * `location_sym` - Location [`SymbolId`].
+/// * `sp` - Source span.
+fn mk_m12_expr(
+    callee: HirM12Callee,
+    args: Vec<HirM12Arg>,
+    refmod: Option<HirRefMod>,
+    return_ty: &HirType,
+    location_sym: SymbolId,
+    sp: SourceSpan,
+) -> HirExpr {
+    HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee,
+        args,
+        refmod,
+        return_ty: return_ty.clone(),
+        location_sym,
+        span: sp,
+    }))
+}
+
+/// Builds an unscaled native `FullBinaryRange` `BinaryInt` [`HirPlace`].
+///
+/// # Arguments
+///
+/// * `bw` - Byte width.
+/// * `digs` - `PIC` digit count.
+/// * `sign` - [`Signedness`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` fails.
+fn mk_full_bin_place(bw: u8, digs: u8, sign: Signedness, sp: SourceSpan) -> Result<HirPlace> {
+    mk_phase3_bin_place(bw, digs, 0, sign, TruncationPolicy::FullBinaryRange, sp)
+}
+
+/// Exercises Phase 3 `opt_fastpath` `HirType::Index` and accepted `FUNCTION MOD`/`REM` plans.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustive Phase 3 branch matrix for Index, IntModRem, and i64/i128 interval selection."
-)]
-fn phase3_opt_fastpath_index_mod_rem_and_width_bounds() -> Result<()> {
+fn phase3_opt_fastpath_index_and_mod_rem_acceptance() -> Result<()> {
     let mut interner = SymbolInterner::new();
     let sym_3 = interner.intern("3")?;
-    let sym_neg1 = interner.intern("-1")?;
-    let sym_u63 = interner.intern("9223372036854775808")?;
-    let sym_udf = interner.intern("MYUDF")?;
     let sym_loc = interner.intern("P; ; 1")?;
     let sp = mk_span(FileId::new(0));
 
-    let mk_bin = |bw: u8,
-                  digs: u8,
-                  scale: i16,
-                  sign: Signedness,
-                  trunc: TruncationPolicy|
-     -> Result<HirPlace> {
-        Ok(mk_place(
-            0,
-            0,
-            HirType::BinaryInt {
-                byte_width: bw,
-                digits: DigitCount::try_new(digs)?,
-                scale: ScaleFactor::try_new(scale)?,
-                sign,
-                endian: BinaryEndianness::Native,
-                trunc,
-            },
-            sp,
-        ))
-    };
-
     let idx_pl = mk_place(0, 0, HirType::Index, sp);
-    let s4_pl = mk_bin(
-        4,
-        9,
-        0,
-        Signedness::Signed,
-        TruncationPolicy::FullBinaryRange,
-    )?;
-    let u4_pl = mk_bin(
-        4,
-        9,
-        0,
-        Signedness::Unsigned,
-        TruncationPolicy::FullBinaryRange,
-    )?;
-    let s8_pl = mk_bin(
-        8,
-        18,
-        0,
-        Signedness::Signed,
-        TruncationPolicy::FullBinaryRange,
-    )?;
-    let u8_pl = mk_bin(
-        8,
-        18,
-        0,
-        Signedness::Unsigned,
-        TruncationPolicy::FullBinaryRange,
-    )?;
-    let s4_sc2 = mk_bin(
+    let s4_pl = mk_full_bin_place(4, 9, Signedness::Signed, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let s4_sc2 = mk_phase3_bin_place(
         4,
         9,
         2,
         Signedness::Signed,
         TruncationPolicy::FullBinaryRange,
+        sp,
     )?;
-    let narrow_pic_pl = mk_bin(4, 9, 0, Signedness::Signed, TruncationPolicy::TruncateToPic)?;
-    let wide_pic_pl = mk_bin(
-        8,
-        19,
-        0,
-        Signedness::Signed,
-        TruncationPolicy::TruncateToPic,
-    )?;
+    let c3 = mk_uint_const(sym_3, sp);
 
-    let c3 = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_3,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let c_neg1 = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_neg1,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::Negative,
-        },
-        span: sp,
-    };
-    let c_u63 = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_u63,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-
-    // Index target and source (scale == 0 vs scale != 0).
     let idx_plan = try_classify_fast_int_move(&idx_pl, &c3, &interner);
     assert_eq!(idx_plan.as_ref().map(|p| p.width), Some(FastIntWidth::I64));
     assert!(idx_plan.is_some_and(|p| !p.expr.has_div()));
     assert!(
         try_classify_fast_int_move(&s4_pl, &HirExpr::Place(idx_pl.clone()), &interner).is_some()
     );
-    assert!(
-        try_classify_fast_int_move(&s4_sc2, &HirExpr::Place(idx_pl.clone()), &interner).is_none()
-    );
+    assert!(try_classify_fast_int_move(&s4_sc2, &HirExpr::Place(idx_pl), &interner).is_none());
 
-    // Build M12 calls for MOD, REM, and rejection cases.
-    let mk_m12 = |callee: HirM12Callee, args: Vec<HirM12Arg>, refmod: Option<HirRefMod>| {
-        HirExpr::M12Call(Box::new(HirM12FunctionCall {
-            callee,
-            args,
-            refmod,
-            return_ty: s8_pl.effective_ty.clone(),
-            location_sym: sym_loc,
-            span: sp,
-        }))
-    };
     let mod_cal = HirM12Callee::Intrinsic {
         abi_code: IntrinsicId::Mod.to_abi_code(),
     };
     let rem_cal = HirM12Callee::Intrinsic {
         abi_code: IntrinsicId::Rem.to_abi_code(),
     };
-    let abs_cal = HirM12Callee::Intrinsic {
-        abi_code: IntrinsicId::Abs.to_abi_code(),
-    };
-
-    let mod_ok = mk_m12(
-        mod_cal.clone(),
-        vec![
-            HirM12Arg::Expr(HirExpr::Place(s4_pl.clone())),
-            HirM12Arg::Expr(c3.clone()),
-        ],
+    let args = vec![
+        HirM12Arg::Expr(HirExpr::Place(s4_pl.clone())),
+        HirM12Arg::Expr(c3.clone()),
+    ];
+    let mod_ok = mk_m12_expr(
+        mod_cal,
+        args.clone(),
         None,
+        &s8_pl.effective_ty,
+        sym_loc,
+        sp,
     );
-    let rem_ok = mk_m12(
-        rem_cal.clone(),
-        vec![
-            HirM12Arg::Expr(HirExpr::Place(s4_pl.clone())),
-            HirM12Arg::Expr(c3.clone()),
-        ],
-        None,
-    );
+    let rem_ok = mk_m12_expr(rem_cal, args, None, &s8_pl.effective_ty, sym_loc, sp);
     assert_ne!(
         ModuloSemantics::FlooredIsoMod,
         ModuloSemantics::TruncatedIsoRem
@@ -1749,119 +2048,219 @@ fn phase3_opt_fastpath_index_mod_rem_and_width_bounds() -> Result<()> {
         try_classify_fast_int_move(&s4_pl, &rem_ok, &interner).map(|p| p.width),
         Some(FastIntWidth::I64)
     );
-    // MOD nested inside Mul (`is_63bit_bounded` on `IntModRem`).
-    let mod_mul = HirExpr::Binary {
-        op: HirBinOp::Mul,
-        lhs: Box::new(mod_ok.clone()),
-        rhs: Box::new(c3.clone()),
-        span: sp,
-    };
+    let mod_mul = mk_bin_expr(HirBinOp::Mul, mod_ok, c3, sp);
     assert_eq!(
         try_classify_fast_int_move(&s4_pl, &mod_mul, &interner).map(|p| p.width),
         Some(FastIntWidth::I64)
     );
+    Ok(())
+}
 
-    // Reject scale != 0, refmod, UDF, non-MOD/REM, bad arg count/kind, non-fast args, Div args, and unbounded 64-bit unsigned args.
+/// Exercises Phase 3 `opt_fastpath` `MOD`/`REM` target-scale, `refmod`, UDF, and non-modulo callee rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase3_opt_fastpath_mod_rem_callee_rejections() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sym_udf = interner.intern("MYUDF")?;
+    let sym_loc = interner.intern("P; ; 1")?;
+    let sp = mk_span(FileId::new(0));
+
+    let s4_pl = mk_full_bin_place(4, 9, Signedness::Signed, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let s4_sc2 = mk_phase3_bin_place(
+        4,
+        9,
+        2,
+        Signedness::Signed,
+        TruncationPolicy::FullBinaryRange,
+        sp,
+    )?;
+    let c3 = mk_uint_const(sym_3, sp);
+    let mod_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let abs_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Abs.to_abi_code(),
+    };
+    let ret_ty = &s8_pl.effective_ty;
+    let mod_ok = mk_m12_expr(
+        mod_cal.clone(),
+        vec![
+            HirM12Arg::Expr(HirExpr::Place(s4_pl.clone())),
+            HirM12Arg::Expr(c3.clone()),
+        ],
+        None,
+        ret_ty,
+        sym_loc,
+        sp,
+    );
     assert!(try_classify_fast_int_move(&s4_sc2, &mod_ok, &interner).is_none());
+
     let rm_some = Some(HirRefMod {
         offset: Box::new(c3.clone()),
         length: None,
     });
-    let div_s4 = HirExpr::Binary {
-        op: HirBinOp::Div,
-        lhs: Box::new(HirExpr::Place(s4_pl.clone())),
-        rhs: Box::new(c3.clone()),
-        span: sp,
-    };
+    let two_c3 = vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c3.clone())];
     for bad_call in [
-        mk_m12(
-            mod_cal.clone(),
-            vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c3.clone())],
-            rm_some,
-        ),
-        mk_m12(
+        mk_m12_expr(mod_cal, two_c3.clone(), rm_some, ret_ty, sym_loc, sp),
+        mk_m12_expr(
             HirM12Callee::UserDefined {
                 external_name: sym_udf,
             },
-            vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c3.clone())],
+            two_c3,
             None,
+            ret_ty,
+            sym_loc,
+            sp,
         ),
-        mk_m12(abs_cal, vec![HirM12Arg::Expr(c3.clone())], None),
-        mk_m12(mod_cal.clone(), vec![HirM12Arg::Expr(c3.clone())], None),
-        mk_m12(
-            mod_cal.clone(),
-            vec![HirM12Arg::Omitted, HirM12Arg::Expr(c3.clone())],
+        mk_m12_expr(
+            abs_cal,
+            vec![HirM12Arg::Expr(c3)],
             None,
-        ),
-        mk_m12(
-            mod_cal.clone(),
-            vec![
-                HirM12Arg::Expr(HirExpr::LengthOf(s4_pl.clone())),
-                HirM12Arg::Expr(c3.clone()),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_cal.clone(),
-            vec![
-                HirM12Arg::Expr(c3.clone()),
-                HirM12Arg::Expr(HirExpr::LengthOf(s4_pl.clone())),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_cal.clone(),
-            vec![HirM12Arg::Expr(div_s4.clone()), HirM12Arg::Expr(c3.clone())],
-            None,
-        ),
-        mk_m12(
-            mod_cal.clone(),
-            vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(div_s4.clone())],
-            None,
-        ),
-        mk_m12(
-            mod_cal.clone(),
-            vec![
-                HirM12Arg::Expr(HirExpr::Place(u8_pl.clone())),
-                HirM12Arg::Expr(c3.clone()),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_cal.clone(),
-            vec![
-                HirM12Arg::Expr(c3.clone()),
-                HirM12Arg::Expr(HirExpr::Place(u8_pl.clone())),
-            ],
-            None,
+            ret_ty,
+            sym_loc,
+            sp,
         ),
     ] {
         assert!(try_classify_fast_int_move(&s4_pl, &bad_call, &interner).is_none());
     }
+    Ok(())
+}
 
-    // Width selection across `I64` vs `I128` interval bounds & target rules.
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &c_u63, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(
-            &s8_pl,
-            &HirExpr::Neg(Box::new(HirExpr::Place(u8_pl.clone()))),
-            &interner
-        )
-        .map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(
-            &s8_pl,
-            &HirExpr::Neg(Box::new(HirExpr::Place(s8_pl.clone()))),
-            &interner
-        )
-        .map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
+/// Exercises Phase 3 `opt_fastpath` `MOD` arity, `Omitted`, and `LengthOf` argument-shape rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase3_opt_fastpath_mod_rem_arity_and_arg_shape_rejections() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sym_loc = interner.intern("P; ; 1")?;
+    let sp = mk_span(FileId::new(0));
+
+    let s4_pl = mk_full_bin_place(4, 9, Signedness::Signed, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let c3 = mk_uint_const(sym_3, sp);
+    let mod_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let ret_ty = &s8_pl.effective_ty;
+
+    for bad_args in [
+        vec![HirM12Arg::Expr(c3.clone())],
+        vec![HirM12Arg::Omitted, HirM12Arg::Expr(c3.clone())],
+        vec![
+            HirM12Arg::Expr(HirExpr::LengthOf(s4_pl.clone())),
+            HirM12Arg::Expr(c3.clone()),
+        ],
+        vec![
+            HirM12Arg::Expr(c3),
+            HirM12Arg::Expr(HirExpr::LengthOf(s4_pl.clone())),
+        ],
+    ] {
+        let bad_call = mk_m12_expr(mod_cal.clone(), bad_args, None, ret_ty, sym_loc, sp);
+        assert!(try_classify_fast_int_move(&s4_pl, &bad_call, &interner).is_none());
+    }
+    Ok(())
+}
+
+/// Exercises Phase 3 `opt_fastpath` `MOD`/`REM` nested-division and unbounded `u64` operand rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase3_opt_fastpath_mod_rem_div_and_u64_rejections() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sym_loc = interner.intern("P; ; 1")?;
+    let sp = mk_span(FileId::new(0));
+
+    let s4_pl = mk_full_bin_place(4, 9, Signedness::Signed, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let u8_pl = mk_full_bin_place(8, 18, Signedness::Unsigned, sp)?;
+    let c3 = mk_uint_const(sym_3, sp);
+    let div_s4 = mk_bin_expr(HirBinOp::Div, HirExpr::Place(s4_pl.clone()), c3.clone(), sp);
+    let mod_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let ret_ty = &s8_pl.effective_ty;
+
+    for (lhs_e, rhs_e) in [
+        (div_s4.clone(), c3.clone()),
+        (c3.clone(), div_s4),
+        (HirExpr::Place(u8_pl.clone()), c3.clone()),
+        (c3, HirExpr::Place(u8_pl)),
+    ] {
+        let bad_call = mk_m12_expr(
+            mod_cal.clone(),
+            vec![HirM12Arg::Expr(lhs_e), HirM12Arg::Expr(rhs_e)],
+            None,
+            ret_ty,
+            sym_loc,
+            sp,
+        );
+        assert!(try_classify_fast_int_move(&s4_pl, &bad_call, &interner).is_none());
+    }
+    Ok(())
+}
+
+/// Exercises Phase 3 `FastIntWidth::{I64, I128}` interval bounds across `Neg`, `Add`, `Sub`, and `Div`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase3_opt_fastpath_neg_add_sub_div_width_bounds() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sym_neg1 = interner.intern("-1")?;
+    let sym_u63 = interner.intern("9223372036854775808")?;
+    let sp = mk_span(FileId::new(0));
+
+    let s4_pl = mk_full_bin_place(4, 9, Signedness::Signed, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let u8_pl = mk_full_bin_place(8, 18, Signedness::Unsigned, sp)?;
+    let c3 = mk_uint_const(sym_3, sp);
+    let c_neg1 = mk_dec_const(sym_neg1, ScaleFactor::ZERO, HirDecimalSign::Negative, sp);
+    let c_u63 = mk_uint_const(sym_u63, sp);
+
+    for wide_e in [
+        c_u63,
+        HirExpr::Neg(Box::new(HirExpr::Place(u8_pl.clone()))),
+        HirExpr::Neg(Box::new(HirExpr::Place(s8_pl.clone()))),
+        mk_bin_expr(HirBinOp::Add, HirExpr::Place(u8_pl.clone()), c3.clone(), sp),
+        mk_bin_expr(HirBinOp::Add, c3.clone(), HirExpr::Place(u8_pl), sp),
+        mk_bin_expr(HirBinOp::Add, HirExpr::Place(s8_pl.clone()), c_neg1, sp),
+        mk_bin_expr(HirBinOp::Div, HirExpr::Place(s8_pl.clone()), c3.clone(), sp),
+    ] {
+        assert_eq!(
+            try_classify_fast_int_move(&s8_pl, &wide_e, &interner).map(|p| p.width),
+            Some(FastIntWidth::I128)
+        );
+    }
+
     assert_eq!(
         try_classify_fast_int_move(
             &s8_pl,
@@ -1871,97 +2270,113 @@ fn phase3_opt_fastpath_index_mod_rem_and_width_bounds() -> Result<()> {
         .map(|p| p.width),
         Some(FastIntWidth::I64)
     );
-    // Binary lhs None, rhs None, lo < i64::MIN (`s8 + (-1)`), Sub, Mul, Div i64 vs Div i128.
-    let left_wide_add = HirExpr::Binary {
-        op: HirBinOp::Add,
-        lhs: Box::new(HirExpr::Place(u8_pl.clone())),
-        rhs: Box::new(c3.clone()),
-        span: sp,
-    };
-    let right_wide_add = HirExpr::Binary {
-        op: HirBinOp::Add,
-        lhs: Box::new(c3.clone()),
-        rhs: Box::new(HirExpr::Place(u8_pl.clone())),
-        span: sp,
-    };
-    let s8_underflow = HirExpr::Binary {
-        op: HirBinOp::Add,
-        lhs: Box::new(HirExpr::Place(s8_pl.clone())),
-        rhs: Box::new(c_neg1),
-        span: sp,
-    };
-    let s4_sub = HirExpr::Binary {
-        op: HirBinOp::Sub,
-        lhs: Box::new(HirExpr::Place(s4_pl.clone())),
-        rhs: Box::new(c3.clone()),
-        span: sp,
-    };
-    let div_s8 = HirExpr::Binary {
-        op: HirBinOp::Div,
-        lhs: Box::new(HirExpr::Place(s8_pl.clone())),
-        rhs: Box::new(c3.clone()),
-        span: sp,
-    };
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &left_wide_add, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &right_wide_add, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &s8_underflow, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s4_pl, &s4_sub, &interner).map(|p| p.width),
-        Some(FastIntWidth::I64)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s4_pl, &div_s4, &interner).map(|p| p.width),
-        Some(FastIntWidth::I64)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &div_s8, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
+    for narrow_e in [
+        mk_bin_expr(HirBinOp::Sub, HirExpr::Place(s4_pl.clone()), c3.clone(), sp),
+        mk_bin_expr(HirBinOp::Div, HirExpr::Place(s4_pl.clone()), c3, sp),
+    ] {
+        assert_eq!(
+            try_classify_fast_int_move(&s4_pl, &narrow_e, &interner).map(|p| p.width),
+            Some(FastIntWidth::I64)
+        );
+    }
+    Ok(())
+}
 
-    // IntModRem where dividend or divisor overflows signed i64 (`s4` vs `u4 * u4`? No: `u4 * u4` fits i64 (`2^64`? `4.29e9^2 = 1.84e19 > i64::MAX`!)).
-    let u4_sq = HirExpr::Binary {
-        op: HirBinOp::Mul,
-        lhs: Box::new(HirExpr::Place(u4_pl.clone())),
-        rhs: Box::new(HirExpr::Place(u4_pl.clone())),
-        span: sp,
+/// Exercises Phase 3 `FastIntWidth::I128` promotion for wide `Mul` and `IntModRem` operands.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase3_opt_fastpath_mul_and_mod_i128_width_bounds() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sym_u63 = interner.intern("9223372036854775808")?;
+    let sym_loc = interner.intern("P; ; 1")?;
+    let sp = mk_span(FileId::new(0));
+
+    let u4_pl = mk_full_bin_place(4, 9, Signedness::Unsigned, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let c3 = mk_uint_const(sym_3, sp);
+    let c_u63 = mk_uint_const(sym_u63, sp);
+    let mod_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
     };
-    // Or `s8` cannot be inside `Mod` at depth > 0, so use `c_u63` (`2^63 > i64::MAX`, depth 0!).
-    let mod_div_i128 = mk_m12(
+    let u4_sq = mk_bin_expr(
+        HirBinOp::Mul,
+        HirExpr::Place(u4_pl.clone()),
+        HirExpr::Place(u4_pl),
+        sp,
+    );
+    let mod_div_i128 = mk_m12_expr(
         mod_cal.clone(),
         vec![HirM12Arg::Expr(c_u63.clone()), HirM12Arg::Expr(c3.clone())],
         None,
+        &s8_pl.effective_ty,
+        sym_loc,
+        sp,
     );
-    let mod_den_i128 = mk_m12(
+    let mod_den_i128 = mk_m12_expr(
         mod_cal,
-        vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c_u63)],
+        vec![HirM12Arg::Expr(c3), HirM12Arg::Expr(c_u63)],
         None,
+        &s8_pl.effective_ty,
+        sym_loc,
+        sp,
     );
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &u4_sq, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &mod_div_i128, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
-    assert_eq!(
-        try_classify_fast_int_move(&s8_pl, &mod_den_i128, &interner).map(|p| p.width),
-        Some(FastIntWidth::I128)
-    );
+    for e128 in [u4_sq, mod_div_i128, mod_den_i128] {
+        assert_eq!(
+            try_classify_fast_int_move(&s8_pl, &e128, &interner).map(|p| p.width),
+            Some(FastIntWidth::I128)
+        );
+    }
+    Ok(())
+}
 
-    // Unsigned target magnitude guard (`lo <= i64::MIN`), FullBinary u8 target, PicModulo 9 vs 19 digits, and cmp width.
+/// Exercises Phase 3 `FastIntWidth` across unsigned/PIC-modulo targets and `select_fast_cmp_width`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase3_opt_fastpath_target_trunc_and_cmp_widths() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sp = mk_span(FileId::new(0));
+
+    let idx_pl = mk_place(0, 0, HirType::Index, sp);
+    let s4_pl = mk_full_bin_place(4, 9, Signedness::Signed, sp)?;
+    let u4_pl = mk_full_bin_place(4, 9, Signedness::Unsigned, sp)?;
+    let s8_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let u8_pl = mk_full_bin_place(8, 18, Signedness::Unsigned, sp)?;
+    let narrow_pic_pl = mk_phase3_bin_place(
+        4,
+        9,
+        0,
+        Signedness::Signed,
+        TruncationPolicy::TruncateToPic,
+        sp,
+    )?;
+    let wide_pic_pl = mk_phase3_bin_place(
+        8,
+        19,
+        0,
+        Signedness::Signed,
+        TruncationPolicy::TruncateToPic,
+        sp,
+    )?;
+    let c3 = mk_uint_const(sym_3, sp);
+
     assert_eq!(
-        try_classify_fast_int_move(&u4_pl, &HirExpr::Place(s8_pl.clone()), &interner)
-            .map(|p| p.width),
+        try_classify_fast_int_move(&u4_pl, &HirExpr::Place(s8_pl), &interner).map(|p| p.width),
         Some(FastIntWidth::I128)
     );
     assert_eq!(
@@ -1970,8 +2385,7 @@ fn phase3_opt_fastpath_index_mod_rem_and_width_bounds() -> Result<()> {
         Some(FastIntWidth::I64)
     );
     assert_eq!(
-        try_classify_fast_int_move(&u8_pl, &HirExpr::Place(s4_pl.clone()), &interner)
-            .map(|p| p.width),
+        try_classify_fast_int_move(&u8_pl, &HirExpr::Place(s4_pl), &interner).map(|p| p.width),
         Some(FastIntWidth::I128)
     );
     assert_eq!(
@@ -1997,6 +2411,14 @@ fn phase3_opt_fastpath_index_mod_rem_and_width_bounds() -> Result<()> {
 }
 
 /// Exercises Phase 3 MLIR/LLVM lowering for `INDEXED BY`, `FUNCTION MOD`/`REM` (with/without `>>TURN`), and static/dynamic `OCCURS` subscripts.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase3_mlir_lowering_mod_rem_index_and_static_subscripts() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -2071,12 +2493,73 @@ MAIN-PAR.
     Ok(())
 }
 
+/// Builds synthetic HIR subscript expressions (`ZERO`, negative, 19-digit, and `M12Call` guard variants).
+///
+/// # Arguments
+///
+/// * `syms` - `[sym_neg2, sym_19d, sym_udf, sym_loc]`.
+/// * `sp` - Source span.
+fn build_phase3_synthetic_subscript_exprs(syms: [SymbolId; 4], sp: SourceSpan) -> Vec<HirExpr> {
+    let [sym_neg2, sym_19d, sym_udf, sym_loc] = syms;
+    let one_c = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Zero),
+        span: sp,
+    };
+    let neg_c = mk_dec_const(sym_neg2, ScaleFactor::ZERO, HirDecimalSign::Negative, sp);
+    let big_c = mk_dec_const(
+        sym_19d,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+    let mod_callee = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let a2 = HirType::Alphanumeric {
+        byte_len: 2,
+        justified: JustifiedSpec::Left,
+    };
+    let m12_rm = mk_m12_expr(
+        mod_callee.clone(),
+        vec![
+            HirM12Arg::Expr(one_c.clone()),
+            HirM12Arg::Expr(one_c.clone()),
+        ],
+        Some(HirRefMod {
+            offset: Box::new(one_c.clone()),
+            length: None,
+        }),
+        &a2,
+        sym_loc,
+        sp,
+    );
+    let m12_1arg = mk_m12_expr(
+        mod_callee,
+        vec![HirM12Arg::Expr(one_c.clone())],
+        None,
+        &HirType::Index,
+        sym_loc,
+        sp,
+    );
+    let m12_udf = mk_m12_expr(
+        HirM12Callee::UserDefined {
+            external_name: sym_udf,
+        },
+        Vec::new(),
+        None,
+        &HirType::Index,
+        sym_loc,
+        sp,
+    );
+    vec![one_c, neg_c, big_c, m12_rm, m12_1arg, m12_udf]
+}
+
 /// Exercises Phase 3 synthetic HIR subscript constants (`ZERO`, negative, 19-digit) and `M12Call` subscript guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic HIR subscript constant and M12Call guard variants in one module."
-)]
 fn phase3_synthetic_hir_subscript_constants_and_m12_guards() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     let src_base = "
@@ -2089,31 +2572,13 @@ WORKING-STORAGE SECTION.
 PROCEDURE DIVISION.
     STOP RUN.
 ";
-    let resolver = InMemoryCopybookResolver::new();
-    let pp_cfg = PreprocessConfig {
-        initial_format: SourceFormat::Free,
-        dialect_config: &cfg,
-        debug_policy: DebugLinePolicy::StripDebugLines,
-        initial_defines: &[],
-        copybook_resolver: &resolver,
-    };
-    let mut sm = SourceMap::new();
-    let mut interner = SymbolInterner::new();
-    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let unit = preprocess_source_file(
-        "p3syn.cob",
-        Path::new("."),
-        src_base,
-        &pp_cfg,
-        &mut sm,
-        &mut sink,
-    )?;
-    let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
-    let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
-    let sym_neg2 = interner.intern("-2")?;
-    let sym_19d = interner.intern("9999999999999999999")?;
-    let sym_udf = interner.intern("EXTUDF")?;
-    let sym_loc = interner.intern("P3FAST; ; 1")?;
+    let (sm, mut interner, mut hir) = compile_free_cobol_hir("p3syn.cob", src_base, &cfg)?;
+    let syms = [
+        interner.intern("-2")?,
+        interner.intern("9999999999999999999")?,
+        interner.intern("EXTUDF")?,
+        interner.intern("P3FAST; ; 1")?,
+    ];
     if let Some(p0) = hir.0.programs.first_mut() {
         let sp = p0.span;
         if let Some((ch_idx, ch_item)) = p0
@@ -2124,66 +2589,11 @@ PROCEDURE DIVISION.
         {
             let ch_id = DataItemId::new(u32::try_from(ch_idx).unwrap_or(0));
             let ch_ty = ch_item.ty.clone();
-            let one_c = HirExpr::Const {
+            let zero_c = HirExpr::Const {
                 value: HirConstValue::Figurative(HirFigurative::Zero),
                 span: sp,
             };
-            let neg_c = HirExpr::Const {
-                value: HirConstValue::Decimal {
-                    text: sym_neg2,
-                    scale: ScaleFactor::ZERO,
-                    sign: HirDecimalSign::Negative,
-                },
-                span: sp,
-            };
-            let big_c = HirExpr::Const {
-                value: HirConstValue::Decimal {
-                    text: sym_19d,
-                    scale: ScaleFactor::ZERO,
-                    sign: HirDecimalSign::UnsignedOrEmbedded,
-                },
-                span: sp,
-            };
-            let m12_rm = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-                callee: HirM12Callee::Intrinsic {
-                    abi_code: IntrinsicId::Mod.to_abi_code(),
-                },
-                args: vec![
-                    HirM12Arg::Expr(one_c.clone()),
-                    HirM12Arg::Expr(one_c.clone()),
-                ],
-                refmod: Some(HirRefMod {
-                    offset: Box::new(one_c.clone()),
-                    length: None,
-                }),
-                return_ty: HirType::Alphanumeric {
-                    byte_len: 2,
-                    justified: JustifiedSpec::Left,
-                },
-                location_sym: sym_loc,
-                span: sp,
-            }));
-            let m12_1arg = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-                callee: HirM12Callee::Intrinsic {
-                    abi_code: IntrinsicId::Mod.to_abi_code(),
-                },
-                args: vec![HirM12Arg::Expr(one_c.clone())],
-                refmod: None,
-                return_ty: HirType::Index,
-                location_sym: sym_loc,
-                span: sp,
-            }));
-            let m12_udf = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-                callee: HirM12Callee::UserDefined {
-                    external_name: sym_udf,
-                },
-                args: Vec::new(),
-                refmod: None,
-                return_ty: HirType::Index,
-                location_sym: sym_loc,
-                span: sp,
-            }));
-            for sub_e in [one_c.clone(), neg_c, big_c, m12_rm, m12_1arg, m12_udf] {
+            for sub_e in build_phase3_synthetic_subscript_exprs(syms, sp) {
                 let pl = HirPlace {
                     item: ch_id,
                     static_offset: ByteOffset::ZERO,
@@ -2196,7 +2606,7 @@ PROCEDURE DIVISION.
                 p0.entry_statements.insert(
                     0,
                     HirStmt::Move {
-                        src: one_c.clone(),
+                        src: zero_c.clone(),
                         dst: pl,
                         span: sp,
                     },
@@ -2206,7 +2616,7 @@ PROCEDURE DIVISION.
     }
     let ctx = CobolMlirContext::new();
     let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified,
         OptimizationLevel::O2,
@@ -2215,19 +2625,69 @@ PROCEDURE DIVISION.
     Ok(())
 }
 
-/// Exercises Phase 4 `fast_decimal` domain types, `ScaleAlignPlan`, load/store/expr/arith/cmp classifiers, and all rejection arms.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustive Phase 4 planner unit-test matrix covering every domain method and classifier branch."
-)]
-fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
-    use coblang_common::PackedByteLen;
+/// Builds the [`HirProgram`] fixture for Phase 4 `fast_decimal` load/store/expr classification tests.
+///
+/// # Arguments
+///
+/// * `psym` - Program [`SymbolId`].
+/// * `sp` - Source span.
+fn build_phase4_domain_prog(psym: SymbolId, sp: SourceSpan) -> HirProgram {
     use coblang_hir::{
-        Comp6Mode, HirDisplayStyle, HirParamLengthMode, HirParamOptionality, HirParamSource,
-        HirPassingMode, HirUsingParam,
+        HirParamLengthMode, HirParamOptionality, HirParamSource, HirPassingMode, HirUsingParam,
     };
 
+    let mut prog = empty_prog(
+        psym,
+        HirProgramFormatting::default(),
+        HirPerformStyle::IsoStack,
+        Vec::new(),
+        sp,
+    );
+    prog.pic_l_depending
+        .insert(DataItemId::new(90), (DataItemId::new(0), 1));
+    prog.using_params.push(HirUsingParam {
+        source: HirParamSource::Using,
+        mode: HirPassingMode::ByReference,
+        optionality: HirParamOptionality::Required,
+        length_mode: HirParamLengthMode::AnyLength,
+        item: DataItemId::new(91),
+        span: sp,
+    });
+    prog.using_params.push(HirUsingParam {
+        source: HirParamSource::Using,
+        mode: HirPassingMode::ByReference,
+        optionality: HirParamOptionality::Required,
+        length_mode: HirParamLengthMode::Fixed,
+        item: DataItemId::new(92),
+        span: sp,
+    });
+    prog
+}
+
+/// Builds a binary [`HirExpr::Binary`] node.
+///
+/// # Arguments
+///
+/// * `op` - [`HirBinOp`] operator.
+/// * `lhs` - Left operand expression.
+/// * `rhs` - Right operand expression.
+/// * `sp` - Source span.
+fn mk_bin_expr(op: HirBinOp, lhs: HirExpr, rhs: HirExpr, sp: SourceSpan) -> HirExpr {
+    HirExpr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span: sp,
+    }
+}
+
+/// Exercises Phase 4 `FastNumericWidth`, `PackedSignRule`, and `ScaleAlignPlan::try_align` domain boundaries.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_width_sign_and_scale_align_domain() {
     assert_eq!(
         FastNumericWidth::from_max_digits(0),
         Some(FastNumericWidth::Bits64)
@@ -2265,10 +2725,26 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
     assert!(!PackedSignRule::UnsignedStandardF.is_signed());
     assert!(!PackedSignRule::UnsignedComp6NoSignNibble.is_signed());
 
-    let narrow_len = PackedByteLen::try_new(2)?;
-    let wide_len = PackedByteLen::try_new(12)?;
+    assert!(ScaleAlignPlan::try_align((-200, 5), (100, 5), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((100, 5), (-200, 5), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((0, 40), (40, 40), 1).is_none());
+    assert!(ScaleAlignPlan::try_align((0, 0), (75, 0), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((75, 0), (0, 0), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((2, 5), (4, 7), 1).is_some());
+}
+
+/// Exercises Phase 4 `FastDecimalStoreKind::BinaryNative` signedness, stored width, and digit accessors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_binary_store_kind_accessors() -> Result<()> {
     let d3 = DigitCount::try_new(3)?;
-    let d23 = DigitCount::try_new(23)?;
     for (sk, exp_sign, exp_w, exp_max_d) in [
         (
             FastDecimalStoreKind::BinaryNative {
@@ -2325,6 +2801,32 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
             FastNumericWidth::Bits128,
             20,
         ),
+    ] {
+        assert_eq!(sk.signedness(), exp_sign);
+        assert_eq!(sk.stored_width(), exp_w);
+        assert_eq!(sk.to_load_kind_and_digits().1, exp_max_d);
+    }
+    Ok(())
+}
+
+/// Exercises Phase 4 `PackedBcd` and `UnsignedAsciiZoned` store-kind accessors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_bcd_and_zoned_store_kind_accessors() -> Result<()> {
+    use coblang_common::PackedByteLen;
+
+    let narrow_len = PackedByteLen::try_new(2)?;
+    let wide_len = PackedByteLen::try_new(12)?;
+    let d3 = DigitCount::try_new(3)?;
+    let d23 = DigitCount::try_new(23)?;
+    for (sk, exp_sign, exp_w, exp_max_d) in [
         (
             FastDecimalStoreKind::PackedBcd {
                 byte_len: narrow_len,
@@ -2333,7 +2835,7 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
             },
             Signedness::Signed,
             FastNumericWidth::Bits64,
-            3,
+            3_u8,
         ),
         (
             FastDecimalStoreKind::PackedBcd {
@@ -2368,109 +2870,90 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
         assert_eq!(sk.stored_width(), exp_w);
         assert_eq!(sk.to_load_kind_and_digits().1, exp_max_d);
     }
+    Ok(())
+}
 
-    // ScaleAlignPlan::try_align boundary cases.
-    assert!(ScaleAlignPlan::try_align((-200, 5), (100, 5), 0).is_none());
-    assert!(ScaleAlignPlan::try_align((100, 5), (-200, 5), 0).is_none());
-    assert!(ScaleAlignPlan::try_align((0, 40), (40, 40), 1).is_none());
-    assert!(ScaleAlignPlan::try_align((0, 0), (75, 0), 0).is_none());
-    assert!(ScaleAlignPlan::try_align((75, 0), (0, 0), 0).is_none());
-    assert!(ScaleAlignPlan::try_align((2, 5), (4, 7), 1).is_some());
+/// Builds a `StandardComp3` `PackedDecimal` [`HirPlace`].
+///
+/// # Arguments
+///
+/// * `id_num` - Target item numeric ID.
+/// * `digits` - `PIC` digit count.
+/// * `scale` - Decimal scale factor.
+/// * `sign` - [`Signedness`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or `ScaleFactor::try_new` fails.
+fn mk_c3_place(
+    id_num: u32,
+    digits: u8,
+    scale: i16,
+    sign: Signedness,
+    sp: SourceSpan,
+) -> Result<HirPlace> {
+    Ok(mk_place(
+        id_num,
+        0,
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(digits)?,
+            scale: ScaleFactor::try_new(scale)?,
+            sign,
+            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+        },
+        sp,
+    ))
+}
 
+/// Builds an unsigned `RetainZero` `ZonedDecimal` [`HirPlace`].
+///
+/// # Arguments
+///
+/// * `id_num` - Target item numeric ID.
+/// * `digits` - `PIC` digit count.
+/// * `scale` - Decimal scale factor.
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or `ScaleFactor::try_new` fails.
+fn mk_unsigned_zoned_place(
+    id_num: u32,
+    digits: u8,
+    scale: i16,
+    sp: SourceSpan,
+) -> Result<HirPlace> {
+    Ok(mk_place(
+        id_num,
+        0,
+        HirType::ZonedDecimal {
+            digits: DigitCount::try_new(digits)?,
+            scale: ScaleFactor::try_new(scale)?,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        },
+        sp,
+    ))
+}
+
+/// Exercises Phase 4 `classify_fast_decimal_load`/`store` place, `pic_l_depending`, and `USING` parameter guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_place_and_param_load_store_rejections() -> Result<()> {
     let mut interner = SymbolInterner::new();
     let psym = interner.intern("P4DOM")?;
-    let sym_12 = interner.intern("12")?;
-    let sym_neg5 = interner.intern("-5")?;
-    let sym_bad = interner.intern("not_num")?;
-    let sym_huge = interner.intern("340282366920938463463374607431768211455")?;
-    let sym_19d = interner.intern("1234567890123456789")?;
-    let sym_37d = interner.intern("9999999999999999999999999999999999999")?;
-    let sym_udf = interner.intern("UDF4")?;
     let sp = mk_span(FileId::new(0));
-
-    let mut prog = empty_prog(
-        psym,
-        HirProgramFormatting::default(),
-        HirPerformStyle::IsoStack,
-        Vec::new(),
-        sp,
-    );
-    prog.pic_l_depending
-        .insert(DataItemId::new(90), (DataItemId::new(0), 1));
-    prog.using_params.push(HirUsingParam {
-        source: HirParamSource::Using,
-        mode: HirPassingMode::ByReference,
-        optionality: HirParamOptionality::Required,
-        length_mode: HirParamLengthMode::AnyLength,
-        item: DataItemId::new(91),
-        span: sp,
-    });
-    prog.using_params.push(HirUsingParam {
-        source: HirParamSource::Using,
-        mode: HirPassingMode::ByReference,
-        optionality: HirParamOptionality::Required,
-        length_mode: HirParamLengthMode::Fixed,
-        item: DataItemId::new(92),
-        span: sp,
-    });
-
-    let c3_ty = HirType::PackedDecimal {
-        digits: DigitCount::try_new(7)?,
-        scale: ScaleFactor::try_new(2)?,
-        sign: Signedness::Signed,
-        unsigned_comp6: Comp6Mode::StandardComp3,
-    };
-    let c3_u_ty = HirType::PackedDecimal {
-        digits: DigitCount::try_new(6)?,
-        scale: ScaleFactor::ZERO,
-        sign: Signedness::Unsigned,
-        unsigned_comp6: Comp6Mode::StandardComp3,
-    };
-    let c6_ty = HirType::PackedDecimal {
-        digits: DigitCount::try_new(5)?,
-        scale: ScaleFactor::ZERO,
-        sign: Signedness::Unsigned,
-        unsigned_comp6: Comp6Mode::UnsignedComp6,
-    };
-    let c3_38_ty = HirType::PackedDecimal {
-        digits: DigitCount::try_new(38)?,
-        scale: ScaleFactor::ZERO,
-        sign: Signedness::Signed,
-        unsigned_comp6: Comp6Mode::StandardComp3,
-    };
-    let z0_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(4)?,
-        scale: ScaleFactor::ZERO,
-        sign: NumericSignSpec::Unsigned,
-        blank_zero: BlankZeroSpec::RetainZero,
-    };
-    let z2_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(4)?,
-        scale: ScaleFactor::try_new(2)?,
-        sign: NumericSignSpec::Unsigned,
-        blank_zero: BlankZeroSpec::RetainZero,
-    };
-    let z_signed_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(4)?,
-        scale: ScaleFactor::ZERO,
-        sign: NumericSignSpec::EmbeddedTrailing,
-        blank_zero: BlankZeroSpec::RetainZero,
-    };
-    let z_bwz_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(4)?,
-        scale: ScaleFactor::ZERO,
-        sign: NumericSignSpec::Unsigned,
-        blank_zero: BlankZeroSpec::BlankWhenZero,
-    };
-    let z_38_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(38)?,
-        scale: ScaleFactor::ZERO,
-        sign: NumericSignSpec::Unsigned,
-        blank_zero: BlankZeroSpec::RetainZero,
-    };
-
-    // Load & Store classification matrix.
-    let mut rm_pl = mk_place(1, 0, c3_ty.clone(), sp);
+    let prog = build_phase4_domain_prog(psym, sp);
+    let mut rm_pl = mk_c3_place(1, 7, 2, Signedness::Signed, sp)?;
+    let c3_ty = rm_pl.effective_ty.clone();
     rm_pl.refmod = Some(HirRefMod {
         offset: Box::new(HirExpr::Const {
             value: HirConstValue::Figurative(HirFigurative::Zero),
@@ -2478,30 +2961,38 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
         }),
         length: None,
     });
-    assert!(classify_fast_decimal_load(&rm_pl, &prog).is_none());
-    assert!(classify_fast_decimal_store(&rm_pl, &prog).is_none());
-    assert!(classify_fast_decimal_load(&mk_place(90, 0, c3_ty.clone(), sp), &prog).is_none());
-    assert!(classify_fast_decimal_store(&mk_place(90, 0, c3_ty.clone(), sp), &prog).is_none());
-    assert!(classify_fast_decimal_load(&mk_place(91, 0, c3_ty.clone(), sp), &prog).is_none());
-    assert!(classify_fast_decimal_store(&mk_place(91, 0, c3_ty.clone(), sp), &prog).is_none());
-    assert!(classify_fast_decimal_load(&mk_place(92, 0, HirType::Index, sp), &prog).is_some());
-    assert!(classify_fast_decimal_store(&mk_place(92, 0, HirType::Index, sp), &prog).is_none());
-
-    for bw in [1_u8, 2, 4, 8] {
-        for sgn in [Signedness::Signed, Signedness::Unsigned] {
-            let bty = HirType::BinaryInt {
-                byte_width: bw,
-                digits: DigitCount::try_new(4)?,
-                scale: ScaleFactor::ZERO,
-                sign: sgn,
-                endian: BinaryEndianness::Native,
-                trunc: TruncationPolicy::FullBinaryRange,
-            };
-            let pl = mk_place(1, 0, bty, sp);
-            assert!(classify_fast_decimal_load(&pl, &prog).is_some());
-            assert!(classify_fast_decimal_store(&pl, &prog).is_some());
-        }
+    for rej_pl in [
+        rm_pl,
+        mk_place(90, 0, c3_ty.clone(), sp),
+        mk_place(91, 0, c3_ty, sp),
+    ] {
+        assert!(classify_fast_decimal_load(&rej_pl, &prog).is_none());
+        assert!(classify_fast_decimal_store(&rej_pl, &prog).is_none());
     }
+    let fixed_idx = mk_place(92, 0, HirType::Index, sp);
+    assert!(classify_fast_decimal_load(&fixed_idx, &prog).is_some());
+    assert!(classify_fast_decimal_store(&fixed_idx, &prog).is_none());
+    Ok(())
+}
+
+/// Exercises Phase 4 `classify_fast_decimal_load`/`store` unsupported `HirType` and 38-digit store rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_type_load_store_rejections() -> Result<()> {
+    use coblang_hir::Comp6Mode;
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
     for bad_ty in [
         HirType::BinaryInt {
             byte_width: 3,
@@ -2519,54 +3010,136 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
             endian: BinaryEndianness::BigEndian,
             trunc: TruncationPolicy::FullBinaryRange,
         },
-        c3_38_ty,
-        z_bwz_ty,
-        z_38_ty,
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(38)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            unsigned_comp6: Comp6Mode::StandardComp3,
+        },
+        HirType::ZonedDecimal {
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::BlankWhenZero,
+        },
+        HirType::ZonedDecimal {
+            digits: DigitCount::try_new(38)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        },
         HirType::Pointer,
     ] {
         let pl = mk_place(1, 0, bad_ty, sp);
         assert!(classify_fast_decimal_load(&pl, &prog).is_none());
         assert!(classify_fast_decimal_store(&pl, &prog).is_none());
     }
-    let bin_38_pl = mk_place(
-        1,
+    let bin_38_pl = mk_phase3_bin_place(
+        8,
+        38,
         0,
-        HirType::BinaryInt {
-            byte_width: 8,
-            digits: DigitCount::try_new(38)?,
-            scale: ScaleFactor::ZERO,
-            sign: Signedness::Signed,
-            endian: BinaryEndianness::Native,
-            trunc: TruncationPolicy::TruncateToPic,
-        },
+        Signedness::Signed,
+        TruncationPolicy::TruncateToPic,
         sp,
-    );
+    )?;
     assert!(classify_fast_decimal_load(&bin_38_pl, &prog).is_some());
     assert!(classify_fast_decimal_store(&bin_38_pl, &prog).is_none());
+    Ok(())
+}
 
+/// Exercises Phase 4 `classify_fast_decimal_load` and `classify_fast_decimal_store` accepted storage types.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_load_and_store_acceptances() -> Result<()> {
+    use coblang_hir::Comp6Mode;
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    for bw in [1_u8, 2, 4, 8] {
+        for sgn in [Signedness::Signed, Signedness::Unsigned] {
+            let pl = mk_phase3_bin_place(bw, 4, 0, sgn, TruncationPolicy::FullBinaryRange, sp)?;
+            assert!(classify_fast_decimal_load(&pl, &prog).is_some());
+            assert!(classify_fast_decimal_store(&pl, &prog).is_some());
+        }
+    }
+
+    let z0_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
     for good_ty in [
-        c3_ty.clone(),
-        c3_u_ty,
-        c6_ty.clone(),
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(7)?,
+            scale: ScaleFactor::try_new(2)?,
+            sign: Signedness::Signed,
+            unsigned_comp6: Comp6Mode::StandardComp3,
+        },
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(6)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            unsigned_comp6: Comp6Mode::StandardComp3,
+        },
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(5)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            unsigned_comp6: Comp6Mode::UnsignedComp6,
+        },
         z0_ty.clone(),
-        z_signed_ty,
+        HirType::ZonedDecimal {
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::EmbeddedTrailing,
+            blank_zero: BlankZeroSpec::RetainZero,
+        },
     ] {
         let pl = mk_place(1, 0, good_ty, sp);
         assert!(classify_fast_decimal_load(&pl, &prog).is_some());
         assert!(classify_fast_decimal_store(&pl, &prog).is_some());
     }
-    let mut ebcdic_prog = prog.clone();
-    ebcdic_prog.formatting.internal_charset = HirInternalCharset::Ebcdic;
-    assert!(classify_fast_decimal_load(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_some());
-    assert!(
-        classify_fast_decimal_store(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_some()
-    );
 
-    // Expression & ModRem & Arith & Cmp classification matrix.
-    let c3_pl = mk_place(1, 0, c3_ty, sp);
-    let c6_pl = mk_place(2, 0, c6_ty, sp);
-    let z0_pl = mk_place(3, 0, z0_ty, sp);
-    let z2_pl = mk_place(4, 0, z2_ty, sp);
+    let mut ebcdic_prog = prog;
+    ebcdic_prog.formatting.internal_charset = HirInternalCharset::Ebcdic;
+    let z0_pl = mk_place(1, 0, z0_ty, sp);
+    assert!(classify_fast_decimal_load(&z0_pl, &ebcdic_prog).is_some());
+    assert!(classify_fast_decimal_store(&z0_pl, &ebcdic_prog).is_some());
+    Ok(())
+}
+
+/// Exercises Phase 4 `classify_fast_decimal_expr` on literals, places, `LengthOf`, and unary `Neg`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_leaf_and_unary_expr_classification() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_neg5 = interner.intern("-5")?;
+    let sym_bad = interner.intern("not_num")?;
+    let sym_huge = interner.intern("340282366920938463463374607431768211455")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let c3_pl = mk_c3_place(1, 7, 2, Signedness::Signed, sp)?;
     let ptr_pl = mk_place(5, 0, HirType::Pointer, sp);
     let zero_e = HirExpr::Const {
         value: HirConstValue::Figurative(HirFigurative::Zero),
@@ -2576,426 +3149,402 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
         value: HirConstValue::Figurative(HirFigurative::Space),
         span: sp,
     };
-    let dec12_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_12,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let neg5_txt_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_neg5,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let neg12_sgn_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_12,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::Negative,
-        },
-        span: sp,
-    };
-    let bad_dec_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_bad,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let huge_dec_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_huge,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let d19_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_19d,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let d37_sc38_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_37d,
-            scale: ScaleFactor::try_new(38)?,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let d37_neg38_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: sym_37d,
-            scale: ScaleFactor::try_new(-38)?,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
+    let dec12_e = mk_uint_const(sym_12, sp);
+    let neg5_txt_e = mk_uint_const(sym_neg5, sp);
+    let neg12_sgn_e = mk_dec_const(sym_12, ScaleFactor::ZERO, HirDecimalSign::Negative, sp);
+    let bad_dec_e = mk_uint_const(sym_bad, sp);
+    let huge_dec_e = mk_uint_const(sym_huge, sp);
 
-    assert!(classify_fast_decimal_expr(&zero_e, &prog, &interner).is_some());
-    assert!(classify_fast_decimal_expr(&dec12_e, &prog, &interner).is_some());
-    assert!(classify_fast_decimal_expr(&neg5_txt_e, &prog, &interner).is_some());
-    assert!(classify_fast_decimal_expr(&neg12_sgn_e, &prog, &interner).is_some());
-    assert!(classify_fast_decimal_expr(&space_e, &prog, &interner).is_none());
-    assert!(classify_fast_decimal_expr(&bad_dec_e, &prog, &interner).is_none());
-    assert!(classify_fast_decimal_expr(&huge_dec_e, &prog, &interner).is_none());
-    assert!(
-        classify_fast_decimal_expr(&HirExpr::Place(ptr_pl.clone()), &prog, &interner).is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(&HirExpr::LengthOf(c3_pl.clone()), &prog, &interner).is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(&HirExpr::Neg(Box::new(space_e.clone())), &prog, &interner)
-            .is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(&HirExpr::Neg(Box::new(dec12_e.clone())), &prog, &interner)
-            .is_some()
-    );
+    for ok_e in [
+        zero_e,
+        dec12_e.clone(),
+        neg5_txt_e,
+        neg12_sgn_e,
+        HirExpr::Neg(Box::new(dec12_e)),
+    ] {
+        assert!(classify_fast_decimal_expr(&ok_e, &prog, &interner).is_some());
+    }
+    for rej_e in [
+        space_e.clone(),
+        bad_dec_e,
+        huge_dec_e,
+        HirExpr::Place(ptr_pl),
+        HirExpr::LengthOf(c3_pl),
+        HirExpr::Neg(Box::new(space_e)),
+    ] {
+        assert!(classify_fast_decimal_expr(&rej_e, &prog, &interner).is_none());
+    }
+    Ok(())
+}
 
-    // Add/Sub/Mul/Div inside classify_fast_decimal_expr.
-    let mk_bin_e = |op: HirBinOp, l: HirExpr, r: HirExpr| HirExpr::Binary {
-        op,
-        lhs: Box::new(l),
-        rhs: Box::new(r),
+/// Exercises Phase 4 `classify_fast_decimal_expr` binary `Add`/`Sub`/`Mul`/`Div` rejection boundaries.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_binary_expr_classification() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_37d = interner.intern("9999999999999999999999999999999999999")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let space_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
         span: sp,
     };
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Add, space_e.clone(), dec12_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
+    let dec12_e = mk_dec_const(
+        sym_12,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
     );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Sub, dec12_e.clone(), space_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
+    let d37_sc38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
     );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Add, d37_sc38_e.clone(), d37_neg38_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
+    let d37_neg38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(-38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
     );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Mul, space_e.clone(), dec12_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Mul, dec12_e.clone(), space_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Mul, d37_sc38_e.clone(), d37_sc38_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Mul, d37_neg38_e.clone(), d37_neg38_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    let mul_74d_sc0 = mk_bin_e(HirBinOp::Mul, d37_sc38_e.clone(), d37_neg38_e.clone());
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Mul, mul_74d_sc0.clone(), dec12_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_bin_e(HirBinOp::Div, dec12_e.clone(), dec12_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
+    let mul_74d_sc0 = mk_bin_expr(HirBinOp::Mul, d37_sc38_e.clone(), d37_neg38_e.clone(), sp);
 
-    // M12Call Mod/Rem inside classify_fast_decimal_expr.
-    let mk_m12 = |callee: HirM12Callee, args: Vec<HirM12Arg>, refmod: Option<HirRefMod>| {
-        HirExpr::M12Call(Box::new(HirM12FunctionCall {
-            callee,
-            args,
-            refmod,
-            return_ty: HirType::Index,
-            location_sym: psym,
-            span: sp,
-        }))
-    };
+    for rej_bin in [
+        mk_bin_expr(HirBinOp::Add, space_e.clone(), dec12_e.clone(), sp),
+        mk_bin_expr(HirBinOp::Sub, dec12_e.clone(), space_e.clone(), sp),
+        mk_bin_expr(HirBinOp::Add, d37_sc38_e.clone(), d37_neg38_e.clone(), sp),
+        mk_bin_expr(HirBinOp::Mul, space_e.clone(), dec12_e.clone(), sp),
+        mk_bin_expr(HirBinOp::Mul, dec12_e.clone(), space_e, sp),
+        mk_bin_expr(HirBinOp::Mul, d37_sc38_e.clone(), d37_sc38_e, sp),
+        mk_bin_expr(HirBinOp::Mul, d37_neg38_e.clone(), d37_neg38_e, sp),
+        mk_bin_expr(HirBinOp::Mul, mul_74d_sc0, dec12_e.clone(), sp),
+        mk_bin_expr(HirBinOp::Div, dec12_e.clone(), dec12_e, sp),
+    ] {
+        assert!(classify_fast_decimal_expr(&rej_bin, &prog, &interner).is_none());
+    }
+    Ok(())
+}
+
+/// Exercises Phase 4 `classify_fast_decimal_expr` `MOD`/`REM` acceptance and `refmod`/callee/arity rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_m12_mod_rem_accept_and_callee_guards() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_udf = interner.intern("UDF4")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let dec12_e = mk_uint_const(sym_12, sp);
     let mod_c = HirM12Callee::Intrinsic {
         abi_code: IntrinsicId::Mod.to_abi_code(),
     };
     let rem_c = HirM12Callee::Intrinsic {
         abi_code: IntrinsicId::Rem.to_abi_code(),
     };
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_m12(
-                mod_c.clone(),
-                vec![
-                    HirM12Arg::Expr(dec12_e.clone()),
-                    HirM12Arg::Expr(dec12_e.clone())
-                ],
-                None
-            ),
-            &prog,
-            &interner
-        )
-        .is_some()
-    );
-    assert!(
-        classify_fast_decimal_expr(
-            &mk_m12(
-                rem_c,
-                vec![
-                    HirM12Arg::Expr(dec12_e.clone()),
-                    HirM12Arg::Expr(dec12_e.clone())
-                ],
-                None
-            ),
-            &prog,
-            &interner
-        )
-        .is_some()
-    );
-    for bad_m12 in [
-        mk_m12(
-            mod_c.clone(),
-            vec![
-                HirM12Arg::Expr(dec12_e.clone()),
-                HirM12Arg::Expr(dec12_e.clone()),
-            ],
-            rm_pl.refmod.clone(),
-        ),
-        mk_m12(
+    let idx_ty = &HirType::Index;
+    let two_12 = vec![
+        HirM12Arg::Expr(dec12_e.clone()),
+        HirM12Arg::Expr(dec12_e.clone()),
+    ];
+    for cal in [mod_c.clone(), rem_c] {
+        let ok_call = mk_m12_expr(cal, two_12.clone(), None, idx_ty, psym, sp);
+        assert!(classify_fast_decimal_expr(&ok_call, &prog, &interner).is_some());
+    }
+
+    let rm_zero = Some(HirRefMod {
+        offset: Box::new(HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Zero),
+            span: sp,
+        }),
+        length: None,
+    });
+    let one_12 = vec![HirM12Arg::Expr(dec12_e)];
+    for (cal, args, rm) in [
+        (mod_c.clone(), two_12, rm_zero),
+        (
             HirM12Callee::UserDefined {
                 external_name: sym_udf,
             },
-            vec![HirM12Arg::Expr(dec12_e.clone())],
+            one_12.clone(),
             None,
         ),
-        mk_m12(
+        (
             HirM12Callee::Intrinsic {
                 abi_code: IntrinsicId::Abs.to_abi_code(),
             },
-            vec![HirM12Arg::Expr(dec12_e.clone())],
+            one_12.clone(),
             None,
         ),
-        mk_m12(mod_c.clone(), vec![HirM12Arg::Expr(dec12_e.clone())], None),
-        mk_m12(
-            mod_c.clone(),
-            vec![
-                HirM12Arg::Expr(space_e.clone()),
-                HirM12Arg::Expr(dec12_e.clone()),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_c.clone(),
-            vec![
-                HirM12Arg::Expr(dec12_e.clone()),
-                HirM12Arg::Expr(space_e.clone()),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_c.clone(),
-            vec![
-                HirM12Arg::Expr(HirExpr::Place(c3_pl.clone())),
-                HirM12Arg::Expr(dec12_e.clone()),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_c.clone(),
-            vec![
-                HirM12Arg::Expr(dec12_e.clone()),
-                HirM12Arg::Expr(HirExpr::Place(c3_pl.clone())),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_c.clone(),
-            vec![
-                HirM12Arg::Expr(d19_e.clone()),
-                HirM12Arg::Expr(dec12_e.clone()),
-            ],
-            None,
-        ),
-        mk_m12(
-            mod_c,
-            vec![HirM12Arg::Expr(dec12_e.clone()), HirM12Arg::Expr(d19_e)],
-            None,
-        ),
+        (mod_c, one_12, None),
     ] {
+        let bad_m12 = mk_m12_expr(cal, args, rm, idx_ty, psym, sp);
         assert!(classify_fast_decimal_expr(&bad_m12, &prog, &interner).is_none());
     }
+    Ok(())
+}
 
-    // try_classify_fast_decimal_arith (TopDiv and non-div Expr).
-    let u8_bin_pl = mk_place(
-        6,
-        0,
-        HirType::BinaryInt {
-            byte_width: 8,
-            digits: DigitCount::try_new(18)?,
-            scale: ScaleFactor::ZERO,
-            sign: Signedness::Unsigned,
-            endian: BinaryEndianness::Native,
-            trunc: TruncationPolicy::FullBinaryRange,
-        },
+/// Exercises Phase 4 `classify_fast_decimal_expr` `MOD` non-numeric, scaled, and 19-digit operand guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_m12_mod_rem_operand_guards() -> Result<()> {
+    use coblang_hir::Comp6Mode;
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_19d = interner.intern("1234567890123456789")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let space_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
+        span: sp,
+    };
+    let dec12_e = mk_dec_const(
+        sym_12,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
         sp,
     );
-    let s8_bin_pl = mk_place(
-        7,
-        0,
-        HirType::BinaryInt {
-            byte_width: 8,
-            digits: DigitCount::try_new(18)?,
-            scale: ScaleFactor::ZERO,
-            sign: Signedness::Signed,
-            endian: BinaryEndianness::Native,
-            trunc: TruncationPolicy::FullBinaryRange,
-        },
+    let d19_e = mk_dec_const(
+        sym_19d,
+        ScaleFactor::ZERO,
+        HirDecimalSign::UnsignedOrEmbedded,
         sp,
     );
-    assert!(
-        try_classify_fast_decimal_arith(&ptr_pl, HirRounding::Truncate, &dec12_e, &prog, &interner)
-            .is_none()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &u8_bin_pl,
-            HirRounding::Truncate,
-            &dec12_e,
-            &prog,
-            &interner
-        )
-        .is_some()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &s8_bin_pl,
-            HirRounding::Truncate,
-            &dec12_e,
-            &prog,
-            &interner
-        )
-        .is_some()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(&c3_pl, HirRounding::Truncate, &space_e, &prog, &interner)
-            .is_none()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &c3_pl,
-            HirRounding::Truncate,
-            &mk_bin_e(HirBinOp::Div, space_e.clone(), dec12_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &c3_pl,
-            HirRounding::Truncate,
-            &mk_bin_e(HirBinOp::Div, dec12_e.clone(), space_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    // TopDiv shift > 74 (`dst_scale=0`, `ls=-38`, `rs=38` -> `shift=76`), shift < -74 (`ls=38`, `rs=-38` -> `shift=-76`), shift < 0, req_digits > 75.
-    assert!(
-        try_classify_fast_decimal_arith(
-            &c6_pl,
-            HirRounding::Truncate,
-            &mk_bin_e(HirBinOp::Div, d37_neg38_e.clone(), d37_sc38_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &c6_pl,
-            HirRounding::Truncate,
-            &mk_bin_e(HirBinOp::Div, d37_sc38_e.clone(), d37_neg38_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &c6_pl,
-            HirRounding::Truncate,
-            &mk_bin_e(
-                HirBinOp::Div,
-                HirExpr::Place(c3_pl.clone()),
-                dec12_e.clone()
-            ),
-            &prog,
-            &interner
-        )
-        .is_some()
-    );
-    assert!(
-        try_classify_fast_decimal_arith(
-            &c3_pl,
-            HirRounding::Truncate,
-            &mk_bin_e(HirBinOp::Div, d37_neg38_e.clone(), dec12_e.clone()),
-            &prog,
-            &interner
-        )
-        .is_none()
-    );
-    // Expr diff > 74 (`dst_scale=38`, `es=-38` -> `diff=76`) & req_digits > 75 (`mul_74d_sc0` into `c3_pl` `dst_scale=2` -> `scaled_d = 77 > 75`).
-    let dst_sc38_pl = mk_place(
-        8,
+    let c3_pl = mk_place(
+        1,
         0,
         HirType::PackedDecimal {
-            digits: DigitCount::try_new(5)?,
-            scale: ScaleFactor::try_new(38)?,
+            digits: DigitCount::try_new(7)?,
+            scale: ScaleFactor::try_new(2)?,
             sign: Signedness::Signed,
             unsigned_comp6: Comp6Mode::StandardComp3,
         },
         sp,
     );
+    let mod_c = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let idx_ty = &HirType::Index;
+
+    for (lhs_e, rhs_e) in [
+        (space_e.clone(), dec12_e.clone()),
+        (dec12_e.clone(), space_e),
+        (HirExpr::Place(c3_pl.clone()), dec12_e.clone()),
+        (dec12_e.clone(), HirExpr::Place(c3_pl)),
+        (d19_e.clone(), dec12_e.clone()),
+        (dec12_e, d19_e),
+    ] {
+        let call = mk_m12_expr(
+            mod_c.clone(),
+            vec![HirM12Arg::Expr(lhs_e), HirM12Arg::Expr(rhs_e)],
+            None,
+            idx_ty,
+            psym,
+            sp,
+        );
+        assert!(classify_fast_decimal_expr(&call, &prog, &interner).is_none());
+    }
+    Ok(())
+}
+
+/// Exercises Phase 4 `try_classify_fast_decimal_arith` target store guards and non-numeric `Div` operands.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_arith_target_and_div_operand_guards() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let ptr_pl = mk_place(5, 0, HirType::Pointer, sp);
+    let u8_bin_pl = mk_full_bin_place(8, 18, Signedness::Unsigned, sp)?;
+    let s8_bin_pl = mk_full_bin_place(8, 18, Signedness::Signed, sp)?;
+    let c3_pl = mk_c3_place(1, 7, 2, Signedness::Signed, sp)?;
+    let space_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
+        span: sp,
+    };
+    let dec12_e = mk_uint_const(sym_12, sp);
+
+    assert!(
+        try_classify_fast_decimal_arith(&ptr_pl, HirRounding::Truncate, &dec12_e, &prog, &interner)
+            .is_none()
+    );
+    for ok_dst in [&u8_bin_pl, &s8_bin_pl] {
+        assert!(
+            try_classify_fast_decimal_arith(
+                ok_dst,
+                HirRounding::Truncate,
+                &dec12_e,
+                &prog,
+                &interner
+            )
+            .is_some()
+        );
+    }
+    for bad_rhs in [
+        space_e.clone(),
+        mk_bin_expr(HirBinOp::Div, space_e.clone(), dec12_e.clone(), sp),
+        mk_bin_expr(HirBinOp::Div, dec12_e, space_e, sp),
+    ] {
+        assert!(
+            try_classify_fast_decimal_arith(
+                &c3_pl,
+                HirRounding::Truncate,
+                &bad_rhs,
+                &prog,
+                &interner
+            )
+            .is_none()
+        );
+    }
+    Ok(())
+}
+
+/// Exercises Phase 4 `try_classify_fast_decimal_arith` `TopDiv` shift and digit-width boundary checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_arith_top_div_scale_bounds() -> Result<()> {
+    use coblang_hir::Comp6Mode;
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_37d = interner.intern("9999999999999999999999999999999999999")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let c3_pl = mk_c3_place(1, 7, 2, Signedness::Signed, sp)?;
+    let c6_pl = mk_place(
+        2,
+        0,
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(5)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            unsigned_comp6: Comp6Mode::UnsignedComp6,
+        },
+        sp,
+    );
+    let dec12_e = mk_uint_const(sym_12, sp);
+    let d37_sc38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+    let d37_neg38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(-38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+
+    for (dst, lhs_e, rhs_e, exp_some) in [
+        (&c6_pl, d37_neg38_e.clone(), d37_sc38_e.clone(), false),
+        (&c6_pl, d37_sc38_e, d37_neg38_e.clone(), false),
+        (&c6_pl, HirExpr::Place(c3_pl.clone()), dec12_e.clone(), true),
+        (&c3_pl, d37_neg38_e, dec12_e, false),
+    ] {
+        let div_e = mk_bin_expr(HirBinOp::Div, lhs_e, rhs_e, sp);
+        assert_eq!(
+            try_classify_fast_decimal_arith(dst, HirRounding::Truncate, &div_e, &prog, &interner)
+                .is_some(),
+            exp_some
+        );
+    }
+    Ok(())
+}
+
+/// Exercises Phase 4 `try_classify_fast_decimal_arith` non-division scale-diff and `req_digits > 75` bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_arith_scaled_expr_bounds() -> Result<()> {
+    use coblang_hir::Comp6Mode;
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_37d = interner.intern("9999999999999999999999999999999999999")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let c3_pl = mk_c3_place(1, 7, 2, Signedness::Signed, sp)?;
+    let c6_pl = mk_place(
+        2,
+        0,
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(5)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            unsigned_comp6: Comp6Mode::UnsignedComp6,
+        },
+        sp,
+    );
+    let dst_sc38_pl = mk_c3_place(8, 5, 38, Signedness::Signed, sp)?;
+    let d37_sc38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+    let d37_neg38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(-38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+    let mul_74d_sc0 = mk_bin_expr(HirBinOp::Mul, d37_sc38_e, d37_neg38_e.clone(), sp);
+
     assert!(
         try_classify_fast_decimal_arith(
             &dst_sc38_pl,
@@ -3020,14 +3569,60 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
         try_classify_fast_decimal_arith(
             &c6_pl,
             HirRounding::Truncate,
-            &HirExpr::Place(c3_pl.clone()),
+            &HirExpr::Place(c3_pl),
             &prog,
             &interner
         )
         .is_some()
     );
+    Ok(())
+}
 
-    // try_classify_fast_decimal_cmp & GnuCOBOL raw-zoned zero guard.
+/// Exercises Phase 4 `try_classify_fast_decimal_cmp` and `GnuCOBOL` raw-zoned `ZERO` compare guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_cmp_and_raw_zoned_zero_guard() -> Result<()> {
+    use coblang_hir::HirDisplayStyle;
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_37d = interner.intern("9999999999999999999999999999999999999")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = build_phase4_domain_prog(psym, sp);
+
+    let c3_pl = mk_c3_place(1, 7, 2, Signedness::Signed, sp)?;
+    let z0_pl = mk_unsigned_zoned_place(3, 4, 0, sp)?;
+    let z2_pl = mk_unsigned_zoned_place(4, 4, 2, sp)?;
+    let zero_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Zero),
+        span: sp,
+    };
+    let space_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
+        span: sp,
+    };
+    let dec12_e = mk_uint_const(sym_12, sp);
+    let d37_sc38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+    let d37_neg38_e = mk_dec_const(
+        sym_37d,
+        ScaleFactor::try_new(-38)?,
+        HirDecimalSign::UnsignedOrEmbedded,
+        sp,
+    );
+
     assert!(
         try_classify_fast_decimal_cmp(&HirExpr::Place(z0_pl.clone()), &zero_e, &prog, &interner)
             .is_none()
@@ -3044,8 +3639,7 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
         try_classify_fast_decimal_cmp(&HirExpr::Place(z2_pl), &zero_e, &prog, &interner).is_some()
     );
     assert!(
-        try_classify_fast_decimal_cmp(&HirExpr::Place(c3_pl.clone()), &zero_e, &prog, &interner)
-            .is_some()
+        try_classify_fast_decimal_cmp(&HirExpr::Place(c3_pl), &zero_e, &prog, &interner).is_some()
     );
     let mut iso_prog = prog.clone();
     iso_prog.formatting.display_style = HirDisplayStyle::IsoPicWidth;
@@ -3059,20 +3653,8 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
     Ok(())
 }
 
-/// Exercises Phase 4 MLIR/LLVM lowering across all BCD/Zoned/Binary codecs, all 8 ISO roundings, `Bits64`/`Bits128`/`Bits256`, `SIZE ERROR`, and `bb_cache`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers all Phase 4 MLIR emission paths (codecs, roundings, widths, SIZE ERROR, and cache invalidation) in one compile."
-)]
-fn phase4_fast_decimal_mlir_lowering_all_codecs_roundings_and_caches() -> Result<()> {
-    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    cfg.max_pic_digits = 38;
-    for k in ["comp-6", "based-storage"] {
-        cfg.feature_rules
-            .insert(String::from(k), FeatureDisposition::Ok);
-    }
-    let src = "
+/// Inline COBOL fixture exercising Phase 4 `fast_decimal` codecs, ISO 2023 roundings, widths, `SIZE ERROR`, and `bb_cache`.
+const PHASE4_FAST_DECIMAL_MLIR_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. P4MLIR.
 DATA DIVISION.
@@ -3187,6 +3769,26 @@ PROCEDURE DIVISION.
 END PROGRAM P4NEST.
 END PROGRAM P4MLIR.
 ";
+
+/// Exercises Phase 4 MLIR/LLVM lowering across all BCD/Zoned/Binary codecs, all 8 ISO roundings, `Bits64`/`Bits128`/`Bits256`, `SIZE ERROR`, and `bb_cache`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase4_fast_decimal_mlir_lowering_all_codecs_roundings_and_caches() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cfg.max_pic_digits = 38;
+    for k in [
+        coblang_diag::FeatureRuleKey::Comp6,
+        coblang_diag::FeatureRuleKey::AllocateStatement,
+    ] {
+        cfg.feature_rules.insert(k, FeatureDisposition::Ok);
+    }
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
@@ -3201,14 +3803,13 @@ END PROGRAM P4MLIR.
     let unit = preprocess_source_file(
         "p4mlir.cob",
         Path::new("."),
-        src,
+        PHASE4_FAST_DECIMAL_MLIR_SRC,
         &pp_cfg,
         &mut sm,
         &mut sink,
     )?;
     let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
     let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
-    // Inject a synthetic `01` item with non-empty `dimensions` to cover `it.dimensions.is_empty() == false` in `compute_non_aliased_fast_items`.
     if let Some(p0) = hir.0.programs.first_mut() {
         let sp = p0.span;
         let next_id = DataItemId::new(u32::try_from(p0.data_items.len()).unwrap_or(0));
@@ -3236,16 +3837,8 @@ END PROGRAM P4MLIR.
     Ok(())
 }
 
-/// Exercises Phase 5 `EditI128Fast`, constant SBCS `RefMod` folding, and `try_lower_fast_alpha_cmp` across all widths and fallback guards.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers Phase 5 fast numeric-edited MOVE, constant RefMod, and 1..=16-byte Eq/Ne + 1..=8-byte Lt/Le/Gt/Ge alpha comparisons."
-)]
-fn phase5_fast_edited_move_const_refmod_and_alpha_cmp_lowering() -> Result<()> {
-    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    cfg.max_pic_digits = 38;
-    let src = "
+/// Inline COBOL fixture exercising Phase 5 fast numeric-edited `MOVE`, constant `RefMod`, and alphanumeric comparisons.
+const PHASE5_FAST_EDITED_AND_ALPHA_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. P5MLIR.
 ENVIRONMENT DIVISION.
@@ -3328,29 +3921,297 @@ PROCEDURE DIVISION USING LK-ANY.
     IF WS-CNT = 9998 STOP RUN RETURNING FUNCTION REM(1; WS-AMT-64) END-IF.
     GOBACK.
 ";
-    let resolver = InMemoryCopybookResolver::new();
-    let pp_cfg = PreprocessConfig {
-        initial_format: SourceFormat::Free,
-        dialect_config: &cfg,
-        debug_policy: DebugLinePolicy::StripDebugLines,
-        initial_defines: &[],
-        copybook_resolver: &resolver,
-    };
-    let mut sm = SourceMap::new();
-    let mut interner = SymbolInterner::new();
-    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let unit = preprocess_source_file(
-        "p5mlir.cob",
-        Path::new("."),
-        src,
-        &pp_cfg,
-        &mut sm,
-        &mut sink,
-    )?;
-    let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
-    let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
 
-    // Inject synthetic edge cases (`try_compile -> None`, `expected_byte_len != byte_len`, `pic_l_depending`, fractional/non-const/out-of-bounds refmods, `BOUND_REF_MOD` alpha cmp, non-int REM in i64 eval).
+/// Injects synthetic `NumericEdited` fallback `MOVE` targets (`expected_byte_len != byte_len` and empty `edit_ops`).
+///
+/// # Arguments
+///
+/// * `p0` - Target [`HirProgram`] to mutate.
+/// * `ws_idx_u32` - Scratch working-storage item numeric ID.
+/// * `z_expr` - Constant `0` source expression.
+fn inject_phase5_numeric_edited_edge_stmts(p0: &mut HirProgram, ws_idx_u32: u32, z_expr: &HirExpr) {
+    let sp = p0.span;
+    let bad_ne_pl = mk_place(
+        ws_idx_u32,
+        0,
+        HirType::NumericEdited {
+            byte_len: 99,
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign_capability: Signedness::Unsigned,
+            edit_ops: vec![coblang_hir::PicEditOp::DigitSlot],
+            blank_zero: BlankZeroSpec::RetainZero,
+        },
+        sp,
+    );
+    let unsup_ne_pl = mk_place(
+        ws_idx_u32,
+        0,
+        HirType::NumericEdited {
+            byte_len: 1,
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign_capability: Signedness::Unsigned,
+            edit_ops: Vec::new(),
+            blank_zero: BlankZeroSpec::RetainZero,
+        },
+        sp,
+    );
+    for ne_dst in [bad_ne_pl, unsup_ne_pl] {
+        p0.entry_statements.insert(
+            0,
+            HirStmt::Move {
+                src: z_expr.clone(),
+                dst: ne_dst,
+                span: sp,
+            },
+        );
+    }
+}
+
+/// Injects `pic_l_depending` (`WS-C6`) and 18-byte constant `RefMod` (`WS-C20`) alpha comparison edges.
+///
+/// # Arguments
+///
+/// * `p0` - Target [`HirProgram`] to mutate.
+/// * `ws_idx_u32` - Depending-on item numeric ID.
+/// * `one_expr` - Constant `1` expression.
+/// * `sym_18` - Interned `"18"` [`SymbolId`].
+fn inject_phase5_picl_and_c20_refmod_stmts(
+    p0: &mut HirProgram,
+    ws_idx_u32: u32,
+    one_expr: &HirExpr,
+    sym_18: SymbolId,
+) {
+    let sp = p0.span;
+    if let Some(c6_it) = p0
+        .data_items
+        .iter()
+        .find(|it| {
+            it.section == HirStorageSection::WorkingStorage
+                && matches!(it.ty, HirType::Alphanumeric { byte_len: 6, .. })
+        })
+        .cloned()
+    {
+        let c6_id = c6_it.id;
+        p0.pic_l_depending
+            .insert(c6_id, (DataItemId::new(ws_idx_u32), 6));
+        let mut r_picl = mk_place(c6_id.as_u32(), 0, c6_it.ty, sp);
+        r_picl.refmod = Some(HirRefMod {
+            offset: Box::new(one_expr.clone()),
+            length: Some(Box::new(one_expr.clone())),
+        });
+        p0.entry_statements.insert(
+            0,
+            HirStmt::If {
+                cond: coblang_hir::HirCondition::Compare {
+                    op: coblang_hir::HirRelOp::Eq,
+                    lhs: HirExpr::Place(r_picl),
+                    rhs: HirExpr::Const {
+                        value: HirConstValue::Bytes(vec![b'A']),
+                        span: sp,
+                    },
+                },
+                then_body: Vec::new(),
+                else_body: Vec::new(),
+                span: sp,
+            },
+        );
+    }
+    if let Some(c20_it) = p0
+        .data_items
+        .iter()
+        .find(|it| {
+            it.section == HirStorageSection::WorkingStorage
+                && matches!(it.ty, HirType::Alphanumeric { byte_len: 20, .. })
+        })
+        .cloned()
+    {
+        let mut r20 = mk_place(c20_it.id.as_u32(), 0, c20_it.ty, sp);
+        r20.refmod = Some(HirRefMod {
+            offset: Box::new(one_expr.clone()),
+            length: Some(Box::new(mk_dec_const(
+                sym_18,
+                ScaleFactor::ZERO,
+                HirDecimalSign::UnsignedOrEmbedded,
+                sp,
+            ))),
+        });
+        p0.entry_statements.insert(
+            0,
+            HirStmt::If {
+                cond: coblang_hir::HirCondition::Compare {
+                    op: coblang_hir::HirRelOp::Eq,
+                    lhs: HirExpr::Place(r20),
+                    rhs: HirExpr::Const {
+                        value: HirConstValue::Bytes(vec![b'X']),
+                        span: sp,
+                    },
+                },
+                then_body: Vec::new(),
+                else_body: Vec::new(),
+                span: sp,
+            },
+        );
+    }
+}
+
+/// Prepends an empty-body `IF lhs_pl = '<byte>'` statement onto `p0.entry_statements`.
+///
+/// # Arguments
+///
+/// * `p0` - Target [`HirProgram`] to mutate.
+/// * `lhs_pl` - Left-hand [`HirPlace`] operand.
+/// * `byte` - Single-byte RHS literal value.
+fn prepend_eq_byte_if(p0: &mut HirProgram, lhs_pl: HirPlace, byte: u8) {
+    let sp = p0.span;
+    p0.entry_statements.insert(
+        0,
+        HirStmt::If {
+            cond: coblang_hir::HirCondition::Compare {
+                op: coblang_hir::HirRelOp::Eq,
+                lhs: HirExpr::Place(lhs_pl),
+                rhs: HirExpr::Const {
+                    value: HirConstValue::Bytes(vec![byte]),
+                    span: sp,
+                },
+            },
+            then_body: Vec::new(),
+            else_body: Vec::new(),
+            span: sp,
+        },
+    );
+}
+
+/// Injects out-of-bounds, fractional, dynamic-length, non-decimal, and `BOUND_REF_MOD` `RefMod` comparisons on `WS-C8`.
+///
+/// # Arguments
+///
+/// * `p0` - Target [`HirProgram`] to mutate.
+/// * `ws_idx_u32` - Scratch index place item ID.
+/// * `exprs` - `&[z_expr, one_expr, frac_expr, n99_expr]`.
+fn inject_phase5_c8_refmod_edge_stmts(p0: &mut HirProgram, ws_idx_u32: u32, exprs: &[HirExpr; 4]) {
+    let [z_expr, one_expr, frac_expr, n99_expr] = exprs;
+    let sp = p0.span;
+    if let Some(c8_it) = p0
+        .data_items
+        .iter()
+        .find(|it| {
+            it.section == HirStorageSection::WorkingStorage
+                && matches!(it.ty, HirType::Alphanumeric { byte_len: 8, .. })
+        })
+        .cloned()
+    {
+        let idx_e = HirExpr::Place(mk_place(ws_idx_u32, 0, HirType::Index, sp));
+        for (o_e, l_e, mask) in [
+            (
+                z_expr.clone(),
+                Some(n99_expr.clone()),
+                ExceptionCheckMask::NONE,
+            ),
+            (n99_expr.clone(), None, ExceptionCheckMask::NONE),
+            (
+                one_expr.clone(),
+                Some(z_expr.clone()),
+                ExceptionCheckMask::NONE,
+            ),
+            (
+                one_expr.clone(),
+                Some(n99_expr.clone()),
+                ExceptionCheckMask::NONE,
+            ),
+            (frac_expr.clone(), None, ExceptionCheckMask::NONE),
+            (
+                one_expr.clone(),
+                Some(idx_e.clone()),
+                ExceptionCheckMask::NONE,
+            ),
+            (
+                HirExpr::Const {
+                    value: HirConstValue::Bytes(vec![b'A']),
+                    span: sp,
+                },
+                None,
+                ExceptionCheckMask::NONE,
+            ),
+            (idx_e, None, ExceptionCheckMask::BOUND_REF_MOD),
+        ] {
+            let mut rpl = mk_place(c8_it.id.as_u32(), 0, c8_it.ty.clone(), sp);
+            rpl.check_mask = mask;
+            rpl.refmod = Some(HirRefMod {
+                offset: Box::new(o_e),
+                length: l_e.map(Box::new),
+            });
+            prepend_eq_byte_if(p0, rpl, b'X');
+        }
+    }
+}
+
+/// Mutates `p0` to `HirInternalCharset::Ebcdic` and adds `__COBLANG_NO_FAST_COMPARE` to test fallback lowering.
+///
+/// # Arguments
+///
+/// * `p0` - Target [`HirProgram`] to mutate.
+/// * `ws_idx_u32` - Scratch working-storage item numeric ID.
+/// * `no_fast_sym` - Interned `"__COBLANG_NO_FAST_COMPARE"` [`SymbolId`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or `ScaleFactor::try_new` fails.
+fn inject_phase5_ebcdic_no_fast_cmp_variant(
+    p0: &mut HirProgram,
+    ws_idx_u32: u32,
+    no_fast_sym: SymbolId,
+) -> Result<()> {
+    p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
+    let next_id = u32::try_from(p0.data_items.len()).unwrap_or(0);
+    p0.data_items.push(mk_ws_item(
+        next_id,
+        Some(no_fast_sym),
+        0,
+        1,
+        HirType::Alphanumeric {
+            byte_len: 1,
+            justified: JustifiedSpec::Left,
+        },
+        p0.span,
+    ));
+    let lhs_pl = mk_c3_place(ws_idx_u32, 5, 2, Signedness::Signed, p0.span)?;
+    p0.entry_statements.insert(
+        0,
+        HirStmt::If {
+            cond: coblang_hir::HirCondition::Compare {
+                op: coblang_hir::HirRelOp::Eq,
+                lhs: HirExpr::Place(lhs_pl),
+                rhs: HirExpr::Const {
+                    value: HirConstValue::Figurative(HirFigurative::Zero),
+                    span: p0.span,
+                },
+            },
+            then_body: Vec::new(),
+            else_body: Vec::new(),
+            span: p0.span,
+        },
+    );
+    Ok(())
+}
+
+/// Exercises Phase 5 `EditI128Fast`, constant SBCS `RefMod` folding, and `try_lower_fast_alpha_cmp` across all widths and fallback guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase5_fast_edited_move_const_refmod_and_alpha_cmp_lowering() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cfg.max_pic_digits = 38;
+    let (sm, mut interner, mut hir) =
+        compile_free_cobol_hir("p5mlir.cob", PHASE5_FAST_EDITED_AND_ALPHA_SRC, &cfg)?;
+
     let sym_zero = interner.intern("0")?;
     let sym_1 = interner.intern("1")?;
     let sym_15 = interner.intern("15")?;
@@ -3372,219 +4233,20 @@ PROCEDURE DIVISION USING LK-ANY.
         .unwrap_or(0);
     if let Some(p0) = hir.0.programs.first_mut() {
         let sp = p0.span;
-        let bad_ne_pl = mk_place(
-            ws_idx_u32,
-            0,
-            HirType::NumericEdited {
-                byte_len: 99,
-                digits: DigitCount::ONE,
-                scale: ScaleFactor::ZERO,
-                sign_capability: Signedness::Unsigned,
-                edit_ops: vec![coblang_hir::PicEditOp::DigitSlot],
-                blank_zero: BlankZeroSpec::RetainZero,
-            },
-            sp,
-        );
-        let unsup_ne_pl = mk_place(
-            ws_idx_u32,
-            0,
-            HirType::NumericEdited {
-                byte_len: 1,
-                digits: DigitCount::ONE,
-                scale: ScaleFactor::ZERO,
-                sign_capability: Signedness::Unsigned,
-                edit_ops: Vec::new(),
-                blank_zero: BlankZeroSpec::RetainZero,
-            },
-            sp,
-        );
-        let z_expr = HirExpr::Const {
-            value: HirConstValue::Decimal {
-                text: sym_zero,
-                scale: ScaleFactor::ZERO,
-                sign: HirDecimalSign::UnsignedOrEmbedded,
-            },
-            span: sp,
-        };
-        let one_expr = HirExpr::Const {
-            value: HirConstValue::Decimal {
-                text: sym_1,
-                scale: ScaleFactor::ZERO,
-                sign: HirDecimalSign::UnsignedOrEmbedded,
-            },
-            span: sp,
-        };
-        let frac_expr = HirExpr::Const {
-            value: HirConstValue::Decimal {
-                text: sym_15,
-                scale: ScaleFactor::try_new(1)?,
-                sign: HirDecimalSign::UnsignedOrEmbedded,
-            },
-            span: sp,
-        };
-        let n99_expr = HirExpr::Const {
-            value: HirConstValue::Decimal {
-                text: sym_99,
-                scale: ScaleFactor::ZERO,
-                sign: HirDecimalSign::UnsignedOrEmbedded,
-            },
-            span: sp,
-        };
-        for ne_dst in [bad_ne_pl, unsup_ne_pl] {
-            p0.entry_statements.insert(
-                0,
-                HirStmt::Move {
-                    src: z_expr.clone(),
-                    dst: ne_dst,
-                    span: sp,
-                },
-            );
-        }
-        // Out-of-bounds / fractional / dynamic-len constant refmods and `pic_l_depending` + `BOUND_REF_MOD` on alpha compare.
-        if let Some(c6_it) = p0
-            .data_items
-            .iter()
-            .find(|it| {
-                it.section == HirStorageSection::WorkingStorage
-                    && matches!(it.ty, HirType::Alphanumeric { byte_len: 6, .. })
-            })
-            .cloned()
-        {
-            let c6_id = c6_it.id;
-            p0.pic_l_depending
-                .insert(c6_id, (DataItemId::new(ws_idx_u32), 6));
-            let mut r_picl = mk_place(c6_id.as_u32(), 0, c6_it.ty, sp);
-            r_picl.refmod = Some(HirRefMod {
-                offset: Box::new(one_expr.clone()),
-                length: Some(Box::new(one_expr.clone())),
-            });
-            p0.entry_statements.insert(
-                0,
-                HirStmt::If {
-                    cond: coblang_hir::HirCondition::Compare {
-                        op: coblang_hir::HirRelOp::Eq,
-                        lhs: HirExpr::Place(r_picl),
-                        rhs: HirExpr::Const {
-                            value: HirConstValue::Bytes(vec![b'A']),
-                            span: sp,
-                        },
-                    },
-                    then_body: Vec::new(),
-                    else_body: Vec::new(),
-                    span: sp,
-                },
-            );
-        }
-        if let Some(c8_it) = p0
-            .data_items
-            .iter()
-            .find(|it| {
-                it.section == HirStorageSection::WorkingStorage
-                    && matches!(it.ty, HirType::Alphanumeric { byte_len: 8, .. })
-            })
-            .cloned()
-        {
-            let c8_id = c8_it.id;
-            let c8_ty = c8_it.ty;
-            for (o_e, l_e, mask) in [
-                (
-                    z_expr.clone(),
-                    Some(n99_expr.clone()),
-                    ExceptionCheckMask::NONE,
-                ),
-                (n99_expr.clone(), None, ExceptionCheckMask::NONE),
-                (
-                    one_expr.clone(),
-                    Some(z_expr.clone()),
-                    ExceptionCheckMask::NONE,
-                ),
-                (
-                    one_expr.clone(),
-                    Some(n99_expr.clone()),
-                    ExceptionCheckMask::NONE,
-                ),
-                (frac_expr, None, ExceptionCheckMask::NONE),
-                (
-                    one_expr.clone(),
-                    Some(HirExpr::Place(mk_place(ws_idx_u32, 0, HirType::Index, sp))),
-                    ExceptionCheckMask::NONE,
-                ),
-                (
-                    HirExpr::Const {
-                        value: HirConstValue::Bytes(vec![b'A']),
-                        span: sp,
-                    },
-                    None,
-                    ExceptionCheckMask::NONE,
-                ),
-                (
-                    HirExpr::Place(mk_place(ws_idx_u32, 0, HirType::Index, sp)),
-                    None,
-                    ExceptionCheckMask::BOUND_REF_MOD,
-                ),
-            ] {
-                let mut rpl = mk_place(c8_id.as_u32(), 0, c8_ty.clone(), sp);
-                rpl.check_mask = mask;
-                rpl.refmod = Some(HirRefMod {
-                    offset: Box::new(o_e),
-                    length: l_e.map(Box::new),
-                });
-                p0.entry_statements.insert(
-                    0,
-                    HirStmt::If {
-                        cond: coblang_hir::HirCondition::Compare {
-                            op: coblang_hir::HirRelOp::Eq,
-                            lhs: HirExpr::Place(rpl),
-                            rhs: HirExpr::Const {
-                                value: HirConstValue::Bytes(vec![b'X']),
-                                span: sp,
-                            },
-                        },
-                        then_body: Vec::new(),
-                        else_body: Vec::new(),
-                        span: sp,
-                    },
-                );
-            }
-        }
-        if let Some(c20_it) = p0
-            .data_items
-            .iter()
-            .find(|it| {
-                it.section == HirStorageSection::WorkingStorage
-                    && matches!(it.ty, HirType::Alphanumeric { byte_len: 20, .. })
-            })
-            .cloned()
-        {
-            let mut r20 = mk_place(c20_it.id.as_u32(), 0, c20_it.ty, sp);
-            r20.refmod = Some(HirRefMod {
-                offset: Box::new(one_expr),
-                length: Some(Box::new(HirExpr::Const {
-                    value: HirConstValue::Decimal {
-                        text: sym_18,
-                        scale: ScaleFactor::ZERO,
-                        sign: HirDecimalSign::UnsignedOrEmbedded,
-                    },
-                    span: sp,
-                })),
-            });
-            p0.entry_statements.insert(
-                0,
-                HirStmt::If {
-                    cond: coblang_hir::HirCondition::Compare {
-                        op: coblang_hir::HirRelOp::Eq,
-                        lhs: HirExpr::Place(r20),
-                        rhs: HirExpr::Const {
-                            value: HirConstValue::Bytes(vec![b'X']),
-                            span: sp,
-                        },
-                    },
-                    then_body: Vec::new(),
-                    else_body: Vec::new(),
-                    span: sp,
-                },
-            );
-        }
+        let exprs = [
+            mk_uint_const(sym_zero, sp),
+            mk_uint_const(sym_1, sp),
+            mk_dec_const(
+                sym_15,
+                ScaleFactor::try_new(1)?,
+                HirDecimalSign::UnsignedOrEmbedded,
+                sp,
+            ),
+            mk_uint_const(sym_99, sp),
+        ];
+        inject_phase5_numeric_edited_edge_stmts(p0, ws_idx_u32, &exprs[0]);
+        inject_phase5_picl_and_c20_refmod_stmts(p0, ws_idx_u32, &exprs[1], sym_18);
+        inject_phase5_c8_refmod_edge_stmts(p0, ws_idx_u32, &exprs);
     }
     let ctx = CobolMlirContext::new();
     let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
@@ -3597,51 +4259,12 @@ PROCEDURE DIVISION USING LK-ANY.
     assert!(llvm_ir.to_mlir_text().contains("coblang_rt_edit_i128_fast"));
     assert!(llvm_ir.to_mlir_text().contains("llvm.intr.bswap"));
 
-    // Also lower a second variant with EBCDIC charset + `__COBLANG_NO_FAST_COMPARE` marker to cover charset/marker fallback branches.
     let no_fast_sym = interner.intern("__COBLANG_NO_FAST_COMPARE")?;
     if let Some(p0) = hir.0.programs.first_mut() {
-        p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
-        let next_id = u32::try_from(p0.data_items.len()).unwrap_or(0);
-        p0.data_items.push(mk_ws_item(
-            next_id,
-            Some(no_fast_sym),
-            0,
-            1,
-            HirType::Alphanumeric {
-                byte_len: 1,
-                justified: JustifiedSpec::Left,
-            },
-            p0.span,
-        ));
-        p0.entry_statements.insert(
-            0,
-            HirStmt::If {
-                cond: coblang_hir::HirCondition::Compare {
-                    op: coblang_hir::HirRelOp::Eq,
-                    lhs: HirExpr::Place(mk_place(
-                        ws_idx_u32,
-                        0,
-                        HirType::PackedDecimal {
-                            digits: DigitCount::try_new(5)?,
-                            scale: ScaleFactor::try_new(2)?,
-                            sign: Signedness::Signed,
-                            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
-                        },
-                        p0.span,
-                    )),
-                    rhs: HirExpr::Const {
-                        value: HirConstValue::Figurative(HirFigurative::Zero),
-                        span: p0.span,
-                    },
-                },
-                then_body: Vec::new(),
-                else_body: Vec::new(),
-                span: p0.span,
-            },
-        );
+        inject_phase5_ebcdic_no_fast_cmp_variant(p0, ws_idx_u32, no_fast_sym)?;
     }
     let verified_eb = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified_eb,
         OptimizationLevel::O0,
@@ -3650,16 +4273,8 @@ PROCEDURE DIVISION USING LK-ANY.
     Ok(())
 }
 
-/// Covers Phase 6 inline `STRING ... DELIMITED BY SIZE`, inline single-byte `INSPECT`, and `coblang_rt_unstring_byte_fast` MLIR lowering + fallback guards.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exercises all Phase 6 inline STRING, INSPECT TALLYING/REPLACING, and UNSTRING fast-path and fallback branches."
-)]
-fn phase6_fast_string_inspect_and_unstring_mlir_lowering() -> Result<()> {
-    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    cfg.max_pic_digits = 38;
-    let src = "
+/// Inline COBOL fixture exercising Phase 6 inline `STRING`, `INSPECT TALLYING`/`REPLACING`, and `UNSTRING` fast paths and fallbacks.
+const PHASE6_FAST_STRING_INSPECT_UNSTRING_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. P6MLIR.
 DATA DIVISION.
@@ -3785,6 +4400,37 @@ PROCEDURE DIVISION USING LK-ANY.
     UNSTRING WS-REC DELIMITED BY '|' INTO WS-RJ.
     GOBACK.
 ";
+
+/// Inline COBOL fixture exercising `EC-ALL` exception-tracking fallback guards on `STRING`, `INSPECT`, and `UNSTRING`.
+const PHASE6_EC_ALL_FALLBACK_SRC: &str = "
+>>TURN EC-ALL CHECKING ON
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P6EC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-A PIC X(4) VALUE 'A-B|'.
+01 WS-B PIC X(4) VALUE SPACES.
+01 WS-N PIC 9(4) COMP-5 VALUE 0.
+PROCEDURE DIVISION.
+    STRING WS-A DELIMITED BY SIZE INTO WS-B.
+    INSPECT WS-A TALLYING WS-N FOR ALL '-'.
+    UNSTRING WS-A DELIMITED BY '|' INTO WS-B.
+    STOP RUN.
+";
+
+/// Covers Phase 6 inline `STRING ... DELIMITED BY SIZE`, inline single-byte `INSPECT`, and `coblang_rt_unstring_byte_fast` MLIR lowering + fallback guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase6_fast_string_inspect_and_unstring_mlir_lowering() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cfg.max_pic_digits = 38;
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
@@ -3799,7 +4445,7 @@ PROCEDURE DIVISION USING LK-ANY.
     let unit = preprocess_source_file(
         "p6mlir.cob",
         Path::new("."),
-        src,
+        PHASE6_FAST_STRING_INSPECT_UNSTRING_SRC,
         &pp_cfg,
         &mut sm,
         &mut sink,
@@ -3819,38 +4465,34 @@ PROCEDURE DIVISION USING LK-ANY.
     assert!(text.contains("coblang_rt_unstring_byte_fast"));
     assert!(text.contains("llvm.intr.memcpy"));
 
-    // Lower a second variant with EBCDIC charset (`pad_byte == 0x40`), and an EC-enabled program (`has_ec_tracking`).
     if let Some(p0) = hir.0.programs.first_mut() {
         p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
     }
     let verified_eb = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified_eb,
         OptimizationLevel::O0,
         MainEntryMode::OmitMain,
     )?;
-
-    let ec_src = "
->>TURN EC-ALL CHECKING ON
-IDENTIFICATION DIVISION.
-PROGRAM-ID. P6EC.
-DATA DIVISION.
-WORKING-STORAGE SECTION.
-01 WS-A PIC X(4) VALUE 'A-B|'.
-01 WS-B PIC X(4) VALUE SPACES.
-01 WS-N PIC 9(4) COMP-5 VALUE 0.
-PROCEDURE DIVISION.
-    STRING WS-A DELIMITED BY SIZE INTO WS-B.
-    INSPECT WS-A TALLYING WS-N FOR ALL '-'.
-    UNSTRING WS-A DELIMITED BY '|' INTO WS-B.
-    STOP RUN.
-";
-    let _ = compile_and_lower_llvm("p6ec.cob", SourceFormat::Free, ec_src, &cfg)?;
+    let _ignored = compile_and_lower_llvm(
+        "p6ec.cob",
+        SourceFormat::Free,
+        PHASE6_EC_ALL_FALLBACK_SRC,
+        &cfg,
+    )?;
     Ok(())
 }
 
 /// Covers `ZonedDisplay` domain accessors and `overpunch_dialect_for_formatting`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_signed_zoned_display_domain_accessors() -> Result<()> {
     use coblang_decimal::OverpunchDialect;
@@ -3924,6 +4566,14 @@ fn phase5_signed_zoned_display_domain_accessors() -> Result<()> {
 }
 
 /// Covers `ZonedZeroSignPolicy` builder and explicit `-0` literal rejection in `classify_fast_decimal_expr`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_signed_zoned_display_zero_sign_policies() -> Result<()> {
     use coblang_mlir::fast_decimal::{
@@ -3993,12 +4643,8 @@ fn phase5_signed_zoned_display_zero_sign_policies() -> Result<()> {
     Ok(())
 }
 
-/// Covers inline MLIR lowering of signed and EBCDIC `ZonedDisplay` codecs across all sign conventions and hoisted loops.
-#[test]
-fn phase5_signed_zoned_display_mlir_lowering_dialects() -> Result<()> {
-    use coblang_hir::HirSignConvention;
-
-    let zd_src = "
+/// Inline COBOL fixture exercising signed and EBCDIC `ZonedDisplay` codecs and hoisted `PERFORM` loops.
+const PHASE5_ZONED_DISPLAY_DIALECTS_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. P5ZDLOW.
 DATA DIVISION.
@@ -4023,6 +4669,20 @@ PROCEDURE DIVISION.
     END-PERFORM.
     STOP RUN.
 ";
+
+/// Covers inline MLIR lowering of signed and EBCDIC `ZonedDisplay` codecs across all sign conventions and hoisted loops.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn phase5_signed_zoned_display_mlir_lowering_dialects() -> Result<()> {
+    use coblang_hir::HirSignConvention;
+
     for (sign_conv, ebcdic) in [
         (HirSignConvention::AsciiGnu, false),
         (HirSignConvention::IbmMainframe, false),
@@ -4043,7 +4703,7 @@ PROCEDURE DIVISION.
         let unit = preprocess_source_file(
             "p5zd.cob",
             Path::new("."),
-            zd_src,
+            PHASE5_ZONED_DISPLAY_DIALECTS_SRC,
             &res_cfg,
             &mut sm,
             &mut sink,
@@ -4074,6 +4734,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `map_hir_rounding` ISO 2023 rounding modes when `AssignArith` lowers via `DecimalEvalStack` (`BLANK WHEN ZERO`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn phase5_iso2023_runtime_rounding_modes_on_blank_when_zero() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -4101,22 +4765,12 @@ PROCEDURE DIVISION USING LK-ANY.
     COMPUTE WS-BWZ ROUNDED MODE IS AWAY-FROM-ZERO = WS-SRC + 0.001.
     STOP RUN.
 ";
-    let _ = compile_and_lower_llvm("p5rnd.cob", SourceFormat::Free, rnd_src, &cfg)?;
+    let _ignored = compile_and_lower_llvm("p5rnd.cob", SourceFormat::Free, rnd_src, &cfg)?;
     Ok(())
 }
 
-/// Covers 32-bit ILP32 `USAGE INDEX`, 38-digit zoned SIMD/i256 paths, `AS` program aliases, tail `scf.if` promotion, and `> 64 KiB` `.bss` guards.
-#[test]
-fn wasm32_ilp32_index_zoned38_tail_if_and_bss_guards_coverage() -> Result<()> {
-    assert_eq!(
-        coblang_mlir::storage_init::required_type_alignment(&HirType::Pointer),
-        8
-    );
-    assert!(coblang_mlir::lower_to_llvm::decode_mangled_cobol_prog_suffix("BAD$CHAR").is_none());
-
-    let mut wasm_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    wasm_cfg.apply_target_triple("wasm32-wasip1");
-    let src = "
+/// Inline COBOL fixture exercising ILP32 `USAGE INDEX`, 37-digit zoned `i256`, `AS` alias, tail `scf.if`, and `> 64 KiB` `.bss` items.
+const WASM32_ILP32_COVERAGE_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. W32TEST AS 'W32-ALT'.
 DATA DIVISION.
@@ -4149,6 +4803,26 @@ P-TAIL-IF.
 P-LEAF.
     ADD 1 TO Z37.
 ";
+
+/// Covers 32-bit ILP32 `USAGE INDEX`, 38-digit zoned SIMD/`i256` paths, `AS` program aliases, tail `scf.if` promotion, and `> 64 KiB` `.bss` guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn wasm32_ilp32_index_zoned38_tail_if_and_bss_guards_coverage() -> Result<()> {
+    assert_eq!(
+        coblang_mlir::storage_init::required_type_alignment(&HirType::Pointer),
+        8
+    );
+    assert!(coblang_mlir::lower_to_llvm::decode_mangled_cobol_prog_suffix("BAD$CHAR").is_none());
+
+    let mut wasm_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    wasm_cfg.apply_target_triple("wasm32-wasip1");
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
@@ -4163,7 +4837,7 @@ P-LEAF.
     let unit = preprocess_source_file(
         "w32test.cob",
         Path::new("."),
-        src,
+        WASM32_ILP32_COVERAGE_SRC,
         &pp_cfg,
         &mut sm,
         &mut sink,

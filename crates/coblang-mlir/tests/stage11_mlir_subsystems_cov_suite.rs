@@ -43,7 +43,7 @@ use coblang_syntax::parse_preprocessed_unit;
 /// * `fid` - Owning [`FileId`].
 /// * `off` - Byte offset.
 /// * `len` - Byte length.
-fn mk_span_at(fid: FileId, off: u32, len: u32) -> SourceSpan {
+const fn mk_span_at(fid: FileId, off: u32, len: u32) -> SourceSpan {
     SourceSpan::new(
         fid,
         ByteOffset::new(off),
@@ -53,7 +53,7 @@ fn mk_span_at(fid: FileId, off: u32, len: u32) -> SourceSpan {
 }
 
 /// Builds a dummy [`HirDeclRef`] for synthetic `DebugTrace` hooks.
-fn mk_decl_ref() -> HirDeclRef {
+const fn mk_decl_ref() -> HirDeclRef {
     HirDeclRef {
         owner_unit: ProgramUnitId::new(0),
         proc_start: ProcedureId::new(0),
@@ -80,6 +80,7 @@ fn mk_prog(
         scope: ScopeId::new(0),
         name,
         formatting,
+        arithmetic_mode: coblang_hir::HirArithmeticMode::Native,
         perform_style: HirPerformStyle::IsoStack,
         segment_limit: 50,
         odo_slide: HirOdoSlideMode::FixedOffsets,
@@ -95,6 +96,7 @@ fn mk_prog(
         pic_l_depending: BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
+        comm_cds: Vec::new(),
         report_plans: Vec::new(),
         screen_plans: Vec::new(),
         screen_special_regs: HirScreenSpecialRegs::default(),
@@ -119,7 +121,7 @@ fn mk_prog(
 /// * `sz` - Byte size.
 /// * `ty` - [`HirType`].
 /// * `sp` - Source span.
-fn mk_item(
+const fn mk_item(
     id_num: u32,
     name: Option<SymbolId>,
     off: u32,
@@ -140,6 +142,7 @@ fn mk_item(
         total_byte_size: sz,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp,
     }
@@ -153,7 +156,7 @@ fn mk_item(
 /// * `off` - Static byte offset.
 /// * `ty` - Effective [`HirType`].
 /// * `sp` - Source span.
-fn mk_pl(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
+const fn mk_pl(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
     HirPlace {
         item: DataItemId::new(id_num),
         static_offset: ByteOffset::new(off),
@@ -175,15 +178,17 @@ fn mk_pl(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_cobol_hir_with_features(
     src: &str,
-    features: &[&str],
+    features: &[coblang_diag::FeatureRuleKey],
 ) -> Result<(SourceMap, SymbolInterner, ResolvedHirModule)> {
     let mut dialect = DialectConfig::for_dialect(Dialect::Gnu);
     for &feat in features {
-        let _ = dialect
-            .feature_rules
-            .insert(String::from(feat), FeatureDisposition::Ok);
+        let _ignored = dialect.feature_rules.insert(feat, FeatureDisposition::Ok);
     }
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -209,13 +214,18 @@ fn compile_cobol_hir_with_features(
     Ok((sm, interner, hir))
 }
 
-/// Verifies that `-ftraceall` statement trace deduplication resets across mutually exclusive
-/// conditional sub-statement arms in `lower_m10`, `lower_m11`, `lower_m14`, `lower_m16`,
-/// `lower_m19`, and `lower_m20` when both arms execute identical verbs on a single source line.
+/// Verifies that `-ftraceall` statement trace deduplication resets across conditional arms.
+///
+/// Covers `lower_m10`, `lower_m11`, `lower_m14`, `lower_m16`, `lower_m19`, and `lower_m20`
+/// when mutually exclusive arms execute identical verbs on a single source line.
 ///
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if compilation or MLIR/LLVM lowering fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stage11k_traceall_dedup_resets_across_subsystem_cond_branches() -> Result<()> {
     let src = "
@@ -261,7 +271,8 @@ IN-P.
 OUT-P.
     RETURN F-SD AT END SET WS-OK TO TRUE NOT AT END SET WS-OK TO TRUE END-RETURN.
 ";
-    let (sm, interner, hir) = compile_cobol_hir_with_features(src, &["traceall"])?;
+    let (sm, interner, hir) =
+        compile_cobol_hir_with_features(src, &[coblang_diag::FeatureRuleKey::Traceall])?;
     let ctx = CobolMlirContext::new();
     let cobol_mod = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
     let llvm_mod = lower_cobol_to_llvm_mlir(
@@ -282,20 +293,8 @@ OUT-P.
     Ok(())
 }
 
-/// Audits `FH--FCD` / `FH--KEYDEF` pointer lowering (valid and invalid `FileConnectorId`) and
-/// per-key `COLLATING SEQUENCE` wire encoding (`InheritFile` binary/alpha keys, `NativeAscii`,
-/// `Ebcdic`, `Alphabet` valid & out-of-bounds, and `GcIsam`).
-///
-/// # Errors
-///
-/// Returns [`coblang_common::CoblangError`] if compilation or MLIR/LLVM lowering fails.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers FH--FCD/FH--KEYDEF pointer targets and all per-key collation override variants."
-)]
-fn stage11k_fh_fcd_keydef_and_per_key_collation_wire_audit() -> Result<()> {
-    let src = "
+/// Free-format COBOL fixture exercising `INDEXED` file keys, `ALPHABET`, and `USAGE POINTER` targets.
+const S11KFCD_COBOL_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. S11KFCD.
 ENVIRONMENT DIVISION.
@@ -325,146 +324,143 @@ PROCEDURE DIVISION.
     CLOSE F-IDX.
     STOP RUN.
 ";
-    let (sm, interner, mut hir) = compile_cobol_hir_with_features(src, &[])?;
+
+/// Finds the first [`DataItemId`] in `items` whose [`HirType`] satisfies `pred`.
+///
+/// # Arguments
+///
+/// * `items` - Program [`HirDataItem`] slice.
+/// * `pred` - Predicate matching the desired [`HirType`].
+fn find_item_by_ty(items: &[HirDataItem], pred: fn(&HirType) -> bool) -> DataItemId {
+    items
+        .iter()
+        .find(|it| pred(&it.ty))
+        .map_or(DataItemId::new(0), |it| it.id)
+}
+
+/// Builds a synthetic 2-byte [`HirAltKeySpec`] for `key_item` with `collating_override`.
+///
+/// # Arguments
+///
+/// * `key_item` - Backing [`DataItemId`] for the alternate key.
+/// * `collating_override` - Per-key [`HirKeyCollationOverride`].
+fn mk_alt_key_spec(
+    key_item: DataItemId,
+    collating_override: HirKeyCollationOverride,
+) -> HirAltKeySpec {
+    HirAltKeySpec {
+        split_name: None,
+        key_items: vec![key_item],
+        segments: vec![HirKeySegment {
+            offset: 0,
+            length: 2,
+        }],
+        duplicates: HirDuplicateKeyPolicy::WithDuplicates,
+        suppression: None,
+        collating_override,
+    }
+}
+
+/// Injects `GcIsam` per-key collation overrides and `FH--FCD` / `FH--KEYDEF` `SetPointer` statements into `prog`.
+///
+/// # Arguments
+///
+/// * `prog` - Target [`HirProgram`] to mutate.
+fn configure_s11k_fcd_program(prog: &mut HirProgram) {
+    let sp = prog.span;
+    let ptr_id = find_item_by_ty(&prog.data_items, |ty| matches!(ty, HirType::Pointer));
+    let ptr_off = prog
+        .data_items
+        .get(ptr_id.as_u32() as usize)
+        .map_or(0, |it| it.byte_offset.as_u32());
+    let ptr_pl = mk_pl(ptr_id.as_u32(), ptr_off, HirType::Pointer, sp);
+
+    let ubin_id = find_item_by_ty(&prog.data_items, |ty| {
+        matches!(
+            ty,
+            HirType::BinaryInt {
+                sign: Signedness::Unsigned,
+                ..
+            }
+        )
+    });
+    let signed_native_id = find_item_by_ty(&prog.data_items, |ty| {
+        matches!(
+            ty,
+            HirType::BinaryInt {
+                sign: Signedness::Signed,
+                endian: BinaryEndianness::Native,
+                ..
+            }
+        )
+    });
+    let signed_big_id = find_item_by_ty(&prog.data_items, |ty| {
+        matches!(
+            ty,
+            HirType::BinaryInt {
+                sign: Signedness::Signed,
+                endian: BinaryEndianness::BigEndian,
+                ..
+            }
+        )
+    });
+    let alp_id = find_item_by_ty(&prog.data_items, |ty| {
+        matches!(ty, HirType::Alphanumeric { byte_len: 4, .. })
+    });
+
+    if let Some(fc) = prog.files.first_mut() {
+        fc.file_format_override = HirFileFormatOverride::GcIsam;
+        fc.collating_alphabet = Some(0);
+        fc.primary_collating_override = HirKeyCollationOverride::InheritFile;
+        fc.alternate_keys = vec![
+            mk_alt_key_spec(ubin_id, HirKeyCollationOverride::InheritFile),
+            mk_alt_key_spec(signed_native_id, HirKeyCollationOverride::InheritFile),
+            mk_alt_key_spec(signed_big_id, HirKeyCollationOverride::InheritFile),
+            mk_alt_key_spec(alp_id, HirKeyCollationOverride::NativeAscii),
+            mk_alt_key_spec(alp_id, HirKeyCollationOverride::Ebcdic),
+            mk_alt_key_spec(alp_id, HirKeyCollationOverride::Alphabet(0)),
+            mk_alt_key_spec(alp_id, HirKeyCollationOverride::Alphabet(99)),
+        ];
+    }
+
+    let mk_set_fh = |val: HirPointerValue| {
+        HirStmt::SetPointer(Box::new(HirSetPointerSpec {
+            targets: vec![HirPointerTarget::PointerPlace(ptr_pl.clone())],
+            value: val,
+            span: sp,
+        }))
+    };
+    prog.entry_statements.insert(
+        0,
+        mk_set_fh(HirPointerValue::FileFhFcd(FileConnectorId::new(0))),
+    );
+    prog.entry_statements.insert(
+        1,
+        mk_set_fh(HirPointerValue::FileFhKeydef(FileConnectorId::new(0))),
+    );
+    prog.entry_statements.insert(
+        2,
+        mk_set_fh(HirPointerValue::FileFhFcd(FileConnectorId::new(99))),
+    );
+}
+
+/// Audits `FH--FCD` / `FH--KEYDEF` pointer lowering and per-key `COLLATING SEQUENCE` wire encoding.
+///
+/// Covers valid and invalid `FileConnectorId` handles as well as `InheritFile` binary/alpha keys,
+/// `NativeAscii`, `Ebcdic`, `Alphabet` (valid & out-of-bounds), and `GcIsam`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if compilation or MLIR/LLVM lowering fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn stage11k_fh_fcd_keydef_and_per_key_collation_wire_audit() -> Result<()> {
+    let (sm, interner, mut hir) = compile_cobol_hir_with_features(S11KFCD_COBOL_SRC, &[])?;
     if let Some(prog) = hir.0.programs.first_mut() {
-        let sp = prog.span;
-        let ptr_id = prog
-            .data_items
-            .iter()
-            .find(|it| matches!(it.ty, HirType::Pointer))
-            .map_or(DataItemId::new(0), |it| it.id);
-        let ptr_off = prog
-            .data_items
-            .get(ptr_id.as_u32() as usize)
-            .map_or(0, |it| it.byte_offset.as_u32());
-        let ptr_pl = mk_pl(ptr_id.as_u32(), ptr_off, HirType::Pointer, sp);
-
-        let find_item_by_ty = |items: &[HirDataItem], pred: fn(&HirType) -> bool| -> DataItemId {
-            items
-                .iter()
-                .find(|it| pred(&it.ty))
-                .map_or(DataItemId::new(0), |it| it.id)
-        };
-        let ubin_id = find_item_by_ty(&prog.data_items, |ty| {
-            matches!(
-                ty,
-                HirType::BinaryInt {
-                    sign: Signedness::Unsigned,
-                    ..
-                }
-            )
-        });
-        let signed_native_id = find_item_by_ty(&prog.data_items, |ty| {
-            matches!(
-                ty,
-                HirType::BinaryInt {
-                    sign: Signedness::Signed,
-                    endian: BinaryEndianness::Native,
-                    ..
-                }
-            )
-        });
-        let signed_big_id = find_item_by_ty(&prog.data_items, |ty| {
-            matches!(
-                ty,
-                HirType::BinaryInt {
-                    sign: Signedness::Signed,
-                    endian: BinaryEndianness::BigEndian,
-                    ..
-                }
-            )
-        });
-        let alp_id = find_item_by_ty(&prog.data_items, |ty| {
-            matches!(ty, HirType::Alphanumeric { byte_len: 4, .. })
-        });
-
-        if let Some(fc) = prog.files.first_mut() {
-            fc.file_format_override = HirFileFormatOverride::GcIsam;
-            fc.collating_alphabet = Some(0);
-            fc.primary_collating_override = HirKeyCollationOverride::InheritFile;
-            let seg = vec![HirKeySegment {
-                offset: 0,
-                length: 2,
-            }];
-            fc.alternate_keys = vec![
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![ubin_id],
-                    segments: seg.clone(),
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::InheritFile,
-                },
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![signed_native_id],
-                    segments: seg.clone(),
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::InheritFile,
-                },
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![signed_big_id],
-                    segments: seg.clone(),
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::InheritFile,
-                },
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![alp_id],
-                    segments: seg.clone(),
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::NativeAscii,
-                },
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![alp_id],
-                    segments: seg.clone(),
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::Ebcdic,
-                },
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![alp_id],
-                    segments: seg.clone(),
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::Alphabet(0),
-                },
-                HirAltKeySpec {
-                    split_name: None,
-                    key_items: vec![alp_id],
-                    segments: seg,
-                    duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-                    suppression: None,
-                    collating_override: HirKeyCollationOverride::Alphabet(99),
-                },
-            ];
-        }
-
-        let mk_set_fh = |val: HirPointerValue| {
-            HirStmt::SetPointer(Box::new(HirSetPointerSpec {
-                targets: vec![HirPointerTarget::PointerPlace(ptr_pl.clone())],
-                value: val,
-                span: sp,
-            }))
-        };
-        prog.entry_statements.insert(
-            0,
-            mk_set_fh(HirPointerValue::FileFhFcd(FileConnectorId::new(0))),
-        );
-        prog.entry_statements.insert(
-            1,
-            mk_set_fh(HirPointerValue::FileFhKeydef(FileConnectorId::new(0))),
-        );
-        prog.entry_statements.insert(
-            2,
-            mk_set_fh(HirPointerValue::FileFhFcd(FileConnectorId::new(99))),
-        );
+        configure_s11k_fcd_program(prog);
     }
 
     let ctx = CobolMlirContext::new();
@@ -481,12 +477,34 @@ PROCEDURE DIVISION.
     Ok(())
 }
 
+/// Builds a synthetic [`HirStmt::DebugTrace`] hook with [`HirDebugContents::Spaces`].
+///
+/// # Arguments
+///
+/// * `txt` - Runtime debug command line (`__M13_RT__:*`).
+/// * `name` - Payload name string.
+/// * `span` - Source span.
+fn mk_spaces_debug_trace(txt: &str, name: String, span: SourceSpan) -> HirStmt {
+    HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
+        section: mk_decl_ref(),
+        line_text: String::from(txt),
+        name_text: name,
+        subscripts: Vec::new(),
+        contents: HirDebugContents::Spaces,
+        span,
+    }))
+}
+
 /// Audits `-fprof` implicit-fallthrough epilogues when `__M13_RT__:PROF:*` hooks reside solely inside
 /// named `PROCEDURE DIVISION` paragraphs (`lower_m13.rs`).
 ///
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if compilation or MLIR/LLVM lowering fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stage11k_fprof_implicit_fallthrough_in_paragraph_only() -> Result<()> {
     let prof_src = "
@@ -504,14 +522,11 @@ ONLY-PARA.
         if let Some(para) = prog.procedures.first_mut() {
             para.statements.insert(
                 0,
-                HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
-                    section: mk_decl_ref(),
-                    line_text: String::from("__M13_RT__:PROF:ENTER:0"),
-                    name_text: format!("s11k.cob{tab}S11KPROF{tab}S11KPROF"),
-                    subscripts: Vec::new(),
-                    contents: HirDebugContents::Spaces,
-                    span: sp,
-                })),
+                mk_spaces_debug_trace(
+                    "__M13_RT__:PROF:ENTER:0",
+                    format!("s11k.cob{tab}S11KPROF{tab}S11KPROF"),
+                    sp,
+                ),
             );
         }
     }
@@ -574,84 +589,94 @@ fn stage11k_m13_prof_entry_and_trace_span_edges() -> Result<()> {
 
     let mut interner = SymbolInterner::new();
     let psym = interner.intern("M13K")?;
-    let mk_dt = |txt: &str, name: String, span: SourceSpan| {
-        HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
-            section: mk_decl_ref(),
-            line_text: String::from(txt),
-            name_text: name,
-            subscripts: Vec::new(),
-            contents: HirDebugContents::Spaces,
-            span,
-        }))
-    };
 
     let mut prog = mk_prog(psym, HirProgramFormatting::default(), Vec::new(), span_dbl);
     prog.entry_statements = vec![
-        mk_dt(
+        mk_spaces_debug_trace(
             "__M13_RT__:PROF:REG:1",
             format!("S{tab}P{tab}MYENT"),
             span_dbl,
         ),
-        mk_dt(
+        mk_spaces_debug_trace(
             "__M13_RT__:PROF:REG:1",
             format!("S{tab}P{tab}SQENT"),
             span_sgl,
         ),
-        mk_dt(
+        mk_spaces_debug_trace(
             "__M13_RT__:PROF:REG:1",
             format!("S{tab}P{tab}UNTERM"),
             sp_unq,
         ),
-        mk_dt("__M13_RT__:PROF:REG:1", format!("S{tab}P{tab}EOF"), sp_eof),
-        mk_dt(
+        mk_spaces_debug_trace("__M13_RT__:PROF:REG:1", format!("S{tab}P{tab}EOF"), sp_eof),
+        mk_spaces_debug_trace(
             "__M13_RT__:TRACE:EV_CUR:bad",
             String::from("ITEM"),
             span_dbl,
         ),
-        mk_dt(
+        mk_spaces_debug_trace(
             "__M13_RT__:TRACE:MOD_ENTRY_DECL",
             String::from("M13K"),
             sp_decl,
         ),
-        mk_dt(
+        mk_spaces_debug_trace(
             "__M13_RT__:TRACE:EV:3",
             String::from("AT END"),
             mk_span_at(f_decl, 24, 15),
         ),
-        mk_dt("__M13_RT__:TRACE:EV:3", String::from("AT END"), sp_end_only),
+        mk_spaces_debug_trace("__M13_RT__:TRACE:EV:3", String::from("AT END"), sp_end_only),
     ];
     let hir_mod = ResolvedHirModule(HirModule {
         programs: vec![prog],
         ..HirModule::default()
     });
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     Ok(())
 }
 
-/// Covers `lower_m11.rs` (`LOCAL-STORAGE` `INDEXED BY`, whitespace `PROGRAM-ID`, static vs dynamic
-/// ODO `BY CONTENT`/`BY VALUE` `LENGTH OF`), `lower_m12.rs` (`TRIM` fast-path arms), and `lower_m20.rs`.
+/// Builds the 4 `LOCAL-STORAGE` and `INDEXED BY` data items (IDs `0..=3`) for `lower_m11.rs` coverage.
+///
+/// # Arguments
+///
+/// * `sub_sym` - Item [`SymbolId`].
+/// * `a4` - 4-byte alphanumeric [`HirType`].
+/// * `sp` - Source span.
+fn build_s11k_local_index_items(
+    sub_sym: SymbolId,
+    a4: &HirType,
+    sp: SourceSpan,
+) -> Vec<HirDataItem> {
+    let idx_owned = mk_item(0, Some(sub_sym), 0, 8, HirType::Index, sp);
+    let mut ls_tbl = mk_item(1, Some(sub_sym), 0, 8, a4.clone(), sp);
+    ls_tbl.section = HirStorageSection::LocalStorage;
+    ls_tbl.dimensions = vec![HirOccursDim {
+        min: 1,
+        max: 2,
+        element_byte_stride: 4,
+        depending_on: None,
+        keys: Vec::new(),
+        indexed_by: vec![DataItemId::new(0)],
+    }];
+    let idx_unowned = mk_item(2, Some(sub_sym), 8, 8, HirType::Index, sp);
+    let mut ls_plain = mk_item(3, Some(sub_sym), 8, 4, a4.clone(), sp);
+    ls_plain.section = HirStorageSection::LocalStorage;
+    vec![idx_owned, ls_tbl, idx_unowned, ls_plain]
+}
+
+/// Builds the static/dynamic ODO group hierarchy, alphanumeric/national items (IDs `4..=11`),
+/// and `[pl_odo_cnt, pl_alp, pl_nat]` places.
+///
+/// # Arguments
+///
+/// * `sub_sym` - Item [`SymbolId`].
+/// * `sp` - Source span.
 ///
 /// # Errors
 ///
-/// Returns [`coblang_common::CoblangError`] if HIR construction or MLIR lowering fails.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exercises M11 ODO/local-index edges and M12 TRIM fast-path variants in one self-contained test."
-)]
-fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let nl = char::from(10_u8);
-    let fid = sm.add_file(String::from("m11k.cob"), format!("a{nl}"))?;
-    let sp = mk_span_at(fid, 0, 1);
-    let mut interner = SymbolInterner::new();
-    let psym = interner.intern("   ")?;
-    let sub_sym = interner.intern("SUB")?;
-    let lead_sym = interner.intern("LEADING")?;
-    let trail_sym = interner.intern("TRAILING")?;
-    let both_sym = interner.intern("BOTH")?;
-    let one_sym = interner.intern("1")?;
-
+/// Propagates [`coblang_common::CoblangError`] if bounded `DigitCount` construction fails.
+fn build_s11k_odo_group_items(
+    sub_sym: SymbolId,
+    sp: SourceSpan,
+) -> Result<(Vec<HirDataItem>, [HirPlace; 3])> {
     let a4 = HirType::Alphanumeric {
         byte_len: 4,
         justified: JustifiedSpec::Left,
@@ -677,21 +702,6 @@ fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
         trunc: TruncationPolicy::FullBinaryRange,
     };
 
-    let idx_owned = mk_item(0, Some(sub_sym), 0, 8, HirType::Index, sp);
-    let mut ls_tbl = mk_item(1, Some(sub_sym), 0, 8, a4.clone(), sp);
-    ls_tbl.section = HirStorageSection::LocalStorage;
-    ls_tbl.dimensions = vec![HirOccursDim {
-        min: 1,
-        max: 2,
-        element_byte_stride: 4,
-        depending_on: None,
-        keys: Vec::new(),
-        indexed_by: vec![DataItemId::new(0)],
-    }];
-    let idx_unowned = mk_item(2, Some(sub_sym), 8, 8, HirType::Index, sp);
-    let mut ls_plain = mk_item(3, Some(sub_sym), 8, 4, a4.clone(), sp);
-    ls_plain.section = HirStorageSection::LocalStorage;
-
     let mut grp_st = mk_item(4, Some(sub_sym), 16, 8, g_static.clone(), sp);
     grp_st.children = vec![DataItemId::new(5)];
     let mut ch_st = mk_item(5, Some(sub_sym), 16, 8, g_static.clone(), sp);
@@ -710,7 +720,7 @@ fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
     gch_st.level = LevelNumber::Hierarchy(10);
     gch_st.parent = Some(DataItemId::new(5));
 
-    let mut grp_odo_ch = mk_item(7, Some(sub_sym), 24, 8, g_static.clone(), sp);
+    let mut grp_odo_ch = mk_item(7, Some(sub_sym), 24, 8, g_static, sp);
     grp_odo_ch.children = vec![DataItemId::new(8)];
     let mut ch_odo = mk_item(8, Some(sub_sym), 24, 8, a4, sp);
     ch_odo.level = LevelNumber::Hierarchy(5);
@@ -726,12 +736,63 @@ fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
     let odo_cnt = mk_item(9, Some(sub_sym), 32, 4, bin_u32.clone(), sp);
     let alp_item = mk_item(10, Some(sub_sym), 36, 8, a8.clone(), sp);
     let nat_item = mk_item(11, Some(sub_sym), 44, 8, nat4.clone(), sp);
+    let places = [
+        mk_pl(9, 32, bin_u32, sp),
+        mk_pl(10, 36, a8, sp),
+        mk_pl(11, 44, nat4, sp),
+    ];
 
-    let pl_grp_st = mk_pl(4, 16, g_static.clone(), sp);
-    let pl_grp_odo = mk_pl(7, 24, g_static, sp);
-    let pl_odo_cnt = mk_pl(9, 32, bin_u32, sp);
-    let pl_alp = mk_pl(10, 36, a8.clone(), sp);
-    let pl_nat = mk_pl(11, 44, nat4, sp);
+    Ok((
+        vec![
+            grp_st, ch_st, gch_st, grp_odo_ch, ch_odo, odo_cnt, alp_item, nat_item,
+        ],
+        places,
+    ))
+}
+
+/// Builds an `M12Call` `HirExpr` invoking `IntrinsicId::Trim` returning an 8-byte alphanumeric type.
+///
+/// # Arguments
+///
+/// * `args` - Intrinsic [`HirM12Arg`] list.
+/// * `refmod` - Optional [`HirRefMod`].
+/// * `lead_sym` - Location [`SymbolId`].
+/// * `sp` - Source span.
+fn mk_s11k_trim_call(
+    args: Vec<HirM12Arg>,
+    refmod: Option<HirRefMod>,
+    lead_sym: SymbolId,
+    sp: SourceSpan,
+) -> HirExpr {
+    HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic {
+            abi_code: IntrinsicId::Trim.to_abi_code(),
+        },
+        args,
+        refmod,
+        return_ty: HirType::Alphanumeric {
+            byte_len: 8,
+            justified: JustifiedSpec::Left,
+        },
+        location_sym: lead_sym,
+        span: sp,
+    }))
+}
+
+/// Builds the `HirStmt::Display` exercising all 5 `IntrinsicId::Trim` fast-path and `OdoLengthProbe` arms.
+///
+/// # Arguments
+///
+/// * `syms` - `[lead_sym, trail_sym, both_sym, one_sym]`.
+/// * `places` - `[pl_odo_cnt, pl_alp, pl_nat]`.
+/// * `sp` - Source span.
+fn build_s11k_trim_display_stmt(
+    syms: [SymbolId; 4],
+    places: [HirPlace; 3],
+    sp: SourceSpan,
+) -> HirStmt {
+    let [lead_sym, trail_sym, both_sym, one_sym] = syms;
+    let [pl_odo_cnt, pl_alp, pl_nat] = places;
     let one_e = HirExpr::Const {
         value: HirConstValue::Decimal {
             text: one_sym,
@@ -740,38 +801,97 @@ fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
         },
         span: sp,
     };
-    let mk_trim = |args: Vec<HirM12Arg>, rm: Option<HirRefMod>| {
-        HirExpr::M12Call(Box::new(HirM12FunctionCall {
-            callee: HirM12Callee::Intrinsic {
-                abi_code: IntrinsicId::Trim.to_abi_code(),
-            },
-            args,
-            refmod: rm,
-            return_ty: a8.clone(),
-            location_sym: lead_sym,
-            span: sp,
-        }))
-    };
 
-    let mut prog = mk_prog(
-        psym,
-        HirProgramFormatting::default(),
-        vec![
-            idx_owned,
-            ls_tbl,
-            idx_unowned,
-            ls_plain,
-            grp_st,
-            ch_st,
-            gch_st,
-            grp_odo_ch,
-            ch_odo,
-            odo_cnt,
-            alp_item,
-            nat_item,
+    HirStmt::Display {
+        operands: vec![
+            mk_s11k_trim_call(vec![HirM12Arg::RawStoragePlace(pl_nat)], None, lead_sym, sp),
+            mk_s11k_trim_call(
+                vec![
+                    HirM12Arg::RawStoragePlace(pl_alp.clone()),
+                    HirM12Arg::Keyword(lead_sym),
+                ],
+                None,
+                lead_sym,
+                sp,
+            ),
+            mk_s11k_trim_call(
+                vec![
+                    HirM12Arg::RawStoragePlace(pl_alp.clone()),
+                    HirM12Arg::Keyword(trail_sym),
+                ],
+                None,
+                lead_sym,
+                sp,
+            ),
+            mk_s11k_trim_call(
+                vec![
+                    HirM12Arg::RawStoragePlace(pl_alp.clone()),
+                    HirM12Arg::Keyword(both_sym),
+                ],
+                Some(HirRefMod {
+                    offset: Box::new(one_e.clone()),
+                    length: Some(Box::new(one_e.clone())),
+                }),
+                lead_sym,
+                sp,
+            ),
+            mk_s11k_trim_call(
+                vec![
+                    HirM12Arg::RawStoragePlace(pl_alp),
+                    HirM12Arg::Expr(one_e),
+                    HirM12Arg::OdoLengthProbe {
+                        base_bytes: 4,
+                        odo_place: pl_odo_cnt,
+                        elem_stride: 4,
+                    },
+                ],
+                None,
+                lead_sym,
+                sp,
+            ),
         ],
-        sp,
-    );
+        device: HirDisplayDevice::Stdout,
+        advancing: HirAdvancing::AdvanceLine,
+        span: sp,
+    }
+}
+
+/// Covers `lower_m11.rs` (`LOCAL-STORAGE` `INDEXED BY`, whitespace `PROGRAM-ID`, static vs dynamic
+/// ODO `BY CONTENT`/`BY VALUE` `LENGTH OF`), `lower_m12.rs` (`TRIM` fast-path arms), and `lower_m20.rs`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if HIR construction or MLIR lowering fails.
+#[test]
+fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let nl = char::from(10_u8);
+    let fid = sm.add_file(String::from("m11k.cob"), format!("a{nl}"))?;
+    let sp = mk_span_at(fid, 0, 1);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("   ")?;
+    let sub_sym = interner.intern("SUB")?;
+    let lead_sym = interner.intern("LEADING")?;
+    let trail_sym = interner.intern("TRAILING")?;
+    let both_sym = interner.intern("BOTH")?;
+    let one_sym = interner.intern("1")?;
+
+    let a4 = HirType::Alphanumeric {
+        byte_len: 4,
+        justified: JustifiedSpec::Left,
+    };
+    let g_static = HirType::Group {
+        static_byte_len: 8,
+        odo_presence: DynamicOdoPresence::StaticSize,
+    };
+    let mut items = build_s11k_local_index_items(sub_sym, &a4, sp);
+    let (odo_items, trim_places) = build_s11k_odo_group_items(sub_sym, sp)?;
+    items.extend(odo_items);
+
+    let pl_grp_st = mk_pl(4, 16, g_static.clone(), sp);
+    let pl_grp_odo = mk_pl(7, 24, g_static, sp);
+
+    let mut prog = mk_prog(psym, HirProgramFormatting::default(), items, sp);
     prog.entry_statements = vec![
         HirStmt::Call(Box::new(HirCallSpec {
             callee: HirExpr::Const {
@@ -789,56 +909,13 @@ fn stage11k_m11_m12_m20_odo_trim_and_local_index_edges() -> Result<()> {
             not_on_exception: Vec::new(),
             span: sp,
         })),
-        HirStmt::Display {
-            operands: vec![
-                mk_trim(vec![HirM12Arg::RawStoragePlace(pl_nat)], None),
-                mk_trim(
-                    vec![
-                        HirM12Arg::RawStoragePlace(pl_alp.clone()),
-                        HirM12Arg::Keyword(lead_sym),
-                    ],
-                    None,
-                ),
-                mk_trim(
-                    vec![
-                        HirM12Arg::RawStoragePlace(pl_alp.clone()),
-                        HirM12Arg::Keyword(trail_sym),
-                    ],
-                    None,
-                ),
-                mk_trim(
-                    vec![
-                        HirM12Arg::RawStoragePlace(pl_alp.clone()),
-                        HirM12Arg::Keyword(both_sym),
-                    ],
-                    Some(HirRefMod {
-                        offset: Box::new(one_e.clone()),
-                        length: Some(Box::new(one_e.clone())),
-                    }),
-                ),
-                mk_trim(
-                    vec![
-                        HirM12Arg::RawStoragePlace(pl_alp),
-                        HirM12Arg::Expr(one_e),
-                        HirM12Arg::OdoLengthProbe {
-                            base_bytes: 4,
-                            odo_place: pl_odo_cnt,
-                            elem_stride: 4,
-                        },
-                    ],
-                    None,
-                ),
-            ],
-            device: HirDisplayDevice::Stdout,
-            advancing: HirAdvancing::AdvanceLine,
-            span: sp,
-        },
+        build_s11k_trim_display_stmt([lead_sym, trail_sym, both_sym, one_sym], trim_places, sp),
     ];
     let hir_mod = ResolvedHirModule(HirModule {
         programs: vec![prog],
         ..HirModule::default()
     });
     let ctx = CobolMlirContext::new();
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     Ok(())
 }

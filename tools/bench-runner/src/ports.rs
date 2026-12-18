@@ -87,7 +87,7 @@ impl BenchCommandOutput {
 }
 
 /// Hexagonal filesystem port isolating `coblang-bench` from direct host disk I/O.
-pub trait BenchmarkFsPort {
+pub trait BenchmarkFsPort: std::fmt::Debug {
     /// Reads an entire UTF-8 text file into a `String`.
     ///
     /// # Arguments
@@ -153,7 +153,7 @@ pub trait BenchmarkFsPort {
 }
 
 /// Hexagonal subprocess port isolating `coblang-bench` from direct OS process spawning.
-pub trait BenchmarkProcessPort {
+pub trait BenchmarkProcessPort: std::fmt::Debug {
     /// Spawns `spec` in an isolated process group and captures its output up to `spec.timeout`.
     ///
     /// # Arguments
@@ -386,12 +386,12 @@ pub fn drain_bounded_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
     let Some(mut reader) = pipe else {
         return buf;
     };
-    let _ = reader
+    let _ignored = reader
         .by_ref()
         .take(MAX_BENCH_PIPE_BYTES)
         .read_to_end(&mut buf);
     let mut sink = std::io::sink();
-    let _ = std::io::copy(&mut reader, &mut sink);
+    let _ignored = std::io::copy(&mut reader, &mut sink);
     buf
 }
 
@@ -421,10 +421,7 @@ impl ToolSearchEnv {
         ambient_env: Vec<(String, String)>,
     ) -> Self {
         let sibling_bin_dir = current_exe.and_then(|p| p.parent().map(Path::to_path_buf));
-        let path_dirs = match raw_path {
-            Some(raw) => std::env::split_paths(raw).collect(),
-            None => Vec::new(),
-        };
+        let path_dirs = raw_path.map_or_else(Vec::new, |raw| std::env::split_paths(raw).collect());
         Self {
             sibling_bin_dir,
             path_dirs,
@@ -512,7 +509,7 @@ impl ToolSearchEnv {
     /// Returns [`CoblangError::BenchmarkToolMissing`] if no executable matching the request exists.
     pub fn resolve_binary(
         &self,
-        role: &str,
+        role: coblang_common::BenchmarkToolRole,
         default_name: &str,
         explicit: Option<&Path>,
         fs: &dyn BenchmarkFsPort,
@@ -524,7 +521,7 @@ impl ToolSearchEnv {
     ///
     /// # Arguments
     ///
-    /// * `role` - Logical tool name reported in [`CoblangError::BenchmarkToolMissing`].
+    /// * `role` - Logical tool role reported in [`CoblangError::BenchmarkToolMissing`].
     /// * `default_name` - Default executable filename searched when `explicit` is `None`.
     /// * `explicit` - Optional user-supplied path override.
     /// * `fs` - [`BenchmarkFsPort`] used to verify executable file presence.
@@ -535,7 +532,7 @@ impl ToolSearchEnv {
     /// Returns [`CoblangError::BenchmarkToolMissing`] if no executable matching the request exists.
     pub fn resolve_binary_for_os(
         &self,
-        role: &str,
+        role: coblang_common::BenchmarkToolRole,
         default_name: &str,
         explicit: Option<&Path>,
         fs: &dyn BenchmarkFsPort,
@@ -546,7 +543,7 @@ impl ToolSearchEnv {
                 return Ok(ov.to_path_buf());
             }
             return Err(CoblangError::BenchmarkToolMissing {
-                tool: role.to_owned(),
+                tool: role,
                 reason: format!(
                     "explicit binary path `{}` does not exist or is not executable",
                     ov.display()
@@ -574,7 +571,7 @@ impl ToolSearchEnv {
         }
 
         Err(CoblangError::BenchmarkToolMissing {
-            tool: role.to_owned(),
+            tool: role,
             reason: format!("`{default_name}` was not found in sibling bin dir or PATH"),
         })
     }

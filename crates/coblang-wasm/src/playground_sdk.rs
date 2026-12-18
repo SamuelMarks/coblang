@@ -77,10 +77,12 @@ pub fn coblang_wasm_preprocess(
         &mut sink,
     )?;
     if sink.has_errors() {
-        let rendered = sink.render_all(&source_map)?;
-        return Err(CoblangError::SemanticError {
-            diagnostic_count: sink.error_count(),
-            first_message: rendered,
+        let diag_cnt = sink.error_count();
+        return sink.render_all(&source_map).and_then(|rendered| {
+            Err(CoblangError::SemanticError {
+                diagnostic_count: diag_cnt,
+                first_message: rendered,
+            })
         });
     }
     Ok(emit_preprocessed_source(virtual_filename, &unit.tokens))
@@ -126,20 +128,24 @@ pub fn coblang_wasm_check_source(
         &mut source_map,
         &mut sink,
     )?;
-    let group = parse_preprocessed_unit(&pp_unit, &dialect, &mut interner, &mut sink)?;
-    let unit_names = collect_ast_unit_names(&group.units, &interner);
+    parse_preprocessed_unit(&pp_unit, &dialect, &mut interner, &mut sink).and_then(|group| {
+        let unit_names = collect_ast_unit_names(&group.units, &interner);
 
-    if !sink.has_errors() {
-        let _ = lower_compilation_group(&group, &dialect, &mut interner, &mut sink);
-    }
+        if !sink.has_errors() {
+            let _ignored = lower_compilation_group(&group, &dialect, &mut interner, &mut sink);
+        }
 
-    let rendered = sink.render_all(&source_map)?;
-    Ok(FrontendCheckReport {
-        ok: !sink.has_errors(),
-        error_count: sink.error_count(),
-        warning_count: sink.warning_count(),
-        unit_names,
-        rendered_diagnostics: rendered,
+        let ok = !sink.has_errors();
+        let error_count = sink.error_count();
+        let warning_count = sink.warning_count();
+        sink.render_all(&source_map)
+            .map(|rendered| FrontendCheckReport {
+                ok,
+                error_count,
+                warning_count,
+                unit_names,
+                rendered_diagnostics: rendered,
+            })
     })
 }
 
@@ -207,16 +213,16 @@ pub fn run_coblang_wasm_cli(
     stderr: &mut dyn Write,
 ) -> i32 {
     let Some(subcmd) = args.first().map(String::as_str) else {
-        let _ = write!(stderr, "{}", cli_usage_text());
+        let _ignored = write!(stderr, "{}", cli_usage_text());
         return 2;
     };
     match subcmd {
         "--help" | "-h" | "help" => {
-            let _ = write!(stdout, "{}", cli_usage_text());
+            let _ignored = write!(stdout, "{}", cli_usage_text());
             0
         }
         "--version" | "-V" | "version" => {
-            let _ = writeln!(stdout, "coblang-wasm {}", env!("CARGO_PKG_VERSION"));
+            let _ignored = writeln!(stdout, "coblang-wasm {}", env!("CARGO_PKG_VERSION"));
             0
         }
         "check" | "preprocess" | "layout-json" | "emit-wit" | "emit-js-glue" => {
@@ -228,7 +234,7 @@ pub fn run_coblang_wasm_cli(
             dispatch_inspect_wasm_subcommand(tail, stdout, stderr)
         }
         other => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 stderr,
                 "coblang-wasm: unknown subcommand `{other}` (try `--help`)"
             );
@@ -241,8 +247,7 @@ pub fn run_coblang_wasm_cli(
 pub fn main_entry() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run_coblang_wasm_cli(&args, &mut std::io::stdout(), &mut std::io::stderr());
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let clamped = code.clamp(0, 255) as u8;
+    let clamped = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
     ExitCode::from(clamped)
 }
 
@@ -325,14 +330,14 @@ fn dispatch_frontend_subcommand(
     let flags = match parse_frontend_cli_flags(tail) {
         Ok(parsed) => parsed,
         Err(err) => {
-            let _ = writeln!(stderr, "coblang-wasm: {err}");
+            let _ignored = writeln!(stderr, "coblang-wasm: {err}");
             return 2;
         }
     };
     let source_text = match fs::read_to_string(&flags.input_path) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 stderr,
                 "coblang-wasm: failed to read `{}`: {err}",
                 flags.input_path.display()
@@ -370,7 +375,7 @@ fn execute_loaded_frontend_action(
             flags.pointer_width,
         ) {
             Ok(rep) if rep.ok => {
-                let _ = writeln!(
+                let _ignored = writeln!(
                     stdout,
                     "OK: {} unit(s) verified ({} warning(s))",
                     rep.unit_names.len(),
@@ -379,11 +384,11 @@ fn execute_loaded_frontend_action(
                 0
             }
             Ok(rep) => {
-                let _ = write!(stderr, "{}", rep.rendered_diagnostics);
+                let _ignored = write!(stderr, "{}", rep.rendered_diagnostics);
                 1
             }
             Err(err) => {
-                let _ = writeln!(stderr, "coblang-wasm: {err}");
+                let _ignored = writeln!(stderr, "coblang-wasm: {err}");
                 1
             }
         },
@@ -441,20 +446,20 @@ fn emit_js_glue_cli_action(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("cobol_module");
-    let out_dir = match &flags.output_path {
-        Some(explicit) => explicit.clone(),
-        None => match flags.input_path.parent() {
+    let out_dir = flags.output_path.as_ref().map_or_else(
+        || match flags.input_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         },
-    };
+        Clone::clone,
+    );
     let result =
         lower_in_memory_to_hir(display_name, source_text, flags.format, flags.pointer_width)
             .and_then(|(hir, interner)| generate_js_ts_glue_for_hir(&hir, &interner, stem, false))
             .and_then(|glue| write_js_ts_glue_files(&glue, &out_dir));
     match result {
         Ok((mjs_path, dts_path)) => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 stdout,
                 "wrote `{}` and `{}`",
                 mjs_path.display(),
@@ -463,7 +468,7 @@ fn emit_js_glue_cli_action(
             0
         }
         Err(err) => {
-            let _ = writeln!(stderr, "coblang-wasm: {err}");
+            let _ignored = writeln!(stderr, "coblang-wasm: {err}");
             1
         }
     }
@@ -487,7 +492,7 @@ fn write_or_print_result(
         Ok(text) => {
             if let Some(dest) = out_file {
                 if let Err(err) = fs::write(dest, text.as_bytes()) {
-                    let _ = writeln!(
+                    let _ignored = writeln!(
                         stderr,
                         "coblang-wasm: failed to write `{}`: {err}",
                         dest.display()
@@ -495,12 +500,12 @@ fn write_or_print_result(
                     return 1;
                 }
             } else {
-                let _ = write!(stdout, "{text}");
+                let _ignored = write!(stdout, "{text}");
             }
             0
         }
         Err(err) => {
-            let _ = writeln!(stderr, "coblang-wasm: {err}");
+            let _ignored = writeln!(stderr, "coblang-wasm: {err}");
             1
         }
     }
@@ -519,12 +524,12 @@ fn dispatch_inspect_wasm_subcommand(
     stderr: &mut dyn Write,
 ) -> i32 {
     let Some(wasm_arg) = tail.first() else {
-        let _ = writeln!(stderr, "coblang-wasm: inspect-wasm requires a `.wasm` path");
+        let _ignored = writeln!(stderr, "coblang-wasm: inspect-wasm requires a `.wasm` path");
         return 2;
     };
     match validate_and_profile_wasm_file(Path::new(wasm_arg)) {
         Ok(summary) => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 stdout,
                 "format: {:?}\ntotal_bytes: {}\nsections: {}\nimports: {}\nexports: {}\ndwarf_debug: {}",
                 summary.format,
@@ -537,7 +542,7 @@ fn dispatch_inspect_wasm_subcommand(
             0
         }
         Err(err) => {
-            let _ = writeln!(stderr, "coblang-wasm: {err}");
+            let _ignored = writeln!(stderr, "coblang-wasm: {err}");
             1
         }
     }
@@ -595,23 +600,29 @@ fn lower_in_memory_to_hir(
         &mut source_map,
         &mut sink,
     )?;
-    let group = parse_preprocessed_unit(&pp_unit, &dialect, &mut interner, &mut sink)?;
-    if sink.has_errors() {
-        let rendered = sink.render_all(&source_map)?;
-        return Err(CoblangError::SemanticError {
-            diagnostic_count: sink.error_count(),
-            first_message: rendered,
-        });
-    }
-    if let Ok(hir_mod) = lower_compilation_group(&group, &dialect, &mut interner, &mut sink) {
-        Ok((hir_mod, interner))
-    } else {
-        let rendered = sink.render_all(&source_map)?;
-        Err(CoblangError::SemanticError {
-            diagnostic_count: sink.error_count().max(1),
-            first_message: rendered,
-        })
-    }
+    parse_preprocessed_unit(&pp_unit, &dialect, &mut interner, &mut sink).and_then(|group| {
+        if sink.has_errors() {
+            let diag_cnt = sink.error_count();
+            return sink.render_all(&source_map).and_then(|rendered| {
+                Err(CoblangError::SemanticError {
+                    diagnostic_count: diag_cnt,
+                    first_message: rendered,
+                })
+            });
+        }
+        lower_compilation_group(&group, &dialect, &mut interner, &mut sink).map_or_else(
+            |_| {
+                let diag_cnt = sink.error_count().max(1);
+                sink.render_all(&source_map).and_then(|rendered| {
+                    Err(CoblangError::SemanticError {
+                        diagnostic_count: diag_cnt,
+                        first_message: rendered,
+                    })
+                })
+            },
+            |hir_mod| Ok((hir_mod, interner)),
+        )
+    })
 }
 
 /// Collects canonical names of top-level `PROGRAM-ID`, `FUNCTION-ID`, `CLASS-ID`, and `INTERFACE-ID` AST units.
@@ -648,7 +659,7 @@ pub fn render_hir_layout_json(resolved: &ResolvedHirModule, interner: &SymbolInt
         collect_programs_depth_first(prog, &mut flat_progs);
     }
     let mut out = String::with_capacity(1024);
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "{{\n  \"pointer_width_bytes\": {},\n  \"programs\": [",
         ptr_width.as_u32()
@@ -693,7 +704,7 @@ fn render_program_layout_json(
     interner: &SymbolInterner,
 ) {
     let prog_name = interner.resolve_canonical(prog.name).unwrap_or("UNNAMED");
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "    {{\n      \"program_id\": \"{}\",\n      \"data_items\": [",
         escape_json_str(prog_name)
@@ -710,7 +721,7 @@ fn render_program_layout_json(
             .unwrap_or("FILLER");
         let single_bytes = item.ty.static_byte_size_for_target(ptr_width);
         let comma = if idx + 1 < user_items.len() { "," } else { "" };
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "        {{\"name\": \"{}\", \"level\": {}, \"section\": \"{sec_label}\", \"byte_offset\": {}, \"single_byte_size\": {}, \"total_byte_size\": {}, \"category\": \"{:?}\"}}{comma}",
             escape_json_str(name),
@@ -755,7 +766,7 @@ fn escape_json_str(raw: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                let _ignored = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
         }

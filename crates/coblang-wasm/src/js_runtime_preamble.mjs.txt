@@ -1,40 +1,126 @@
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 
+/**
+ * Internal control-flow error raised by `wasi_snapshot_preview1.proc_exit`.
+ */
 class WasiProcExit extends Error {
+  /**
+   * Constructs a `WasiProcExit` carrying integer `code`.
+   * @param {number} code - Exit status passed to `proc_exit`.
+   */
   constructor(code) {
     super(`WASI proc_exit(${code})`);
+    /** @type {number} */
     this.code = code | 0;
   }
 }
 
+/**
+ * In-memory virtual filesystem backing freestanding COBOL `SEQUENTIAL`, `RELATIVE`, and `INDEXED` files.
+ */
 export class MemoryVfs {
+  /**
+   * Creates an empty `MemoryVfs`.
+   */
   constructor() {
+    /** @type {Map<string, Uint8Array>} */
     this._files = new Map();
   }
+
+  /**
+   * Mounts or overwrites `path` with UTF-8 string or raw byte `data`.
+   * @param {string} path - Virtual filesystem path.
+   * @param {Uint8Array | string} data - File payload as UTF-8 text or raw bytes.
+   * @returns {void}
+   */
   mountFile(path, data) {
     const bytes = typeof data === "string" ? UTF8_ENCODER.encode(data) : new Uint8Array(data);
     this._files.set(String(path), new Uint8Array(bytes));
   }
+
+  /**
+   * Reads a defensive copy of `path`, or returns `null` when absent.
+   * @param {string} path - Virtual filesystem path.
+   * @returns {Uint8Array | null} Cloned file contents or `null`.
+   */
   readFile(path) {
     const hit = this._files.get(String(path));
     return hit ? new Uint8Array(hit) : null;
   }
+
+  /**
+   * Removes `path` from the virtual filesystem.
+   * @param {string} path - Virtual filesystem path.
+   * @returns {boolean} `true` if `path` existed and was deleted.
+   */
   unlinkFile(path) {
     return this._files.delete(String(path));
   }
+
+  /**
+   * Clears all mounted virtual files.
+   * @returns {void}
+   */
   reset() {
     this._files.clear();
   }
+
+  /**
+   * Returns an iterator over `[path, bytes]` pairs currently mounted.
+   * @returns {IterableIterator<[string, Uint8Array]>} Virtual file entries iterator.
+   */
   entries() {
     return this._files.entries();
   }
 }
 
+/**
+ * Normalizes an optional environment record by dropping keys mapped to `undefined`.
+ * @param {Readonly<Record<string, string | undefined>> | undefined} rawEnv - Candidate environment map.
+ * @returns {Array<[string, string]>} Defined `[key, value]` pairs.
+ */
+function normalizeEnvEntries(rawEnv) {
+  /** @type {Array<[string, string]>} */
+  const out = [];
+  if (rawEnv && typeof rawEnv === "object") {
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (v !== undefined) {
+        out.push([k, String(v)]);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * @typedef {object} WasiRuntimeState
+ * @property {() => WebAssembly.Memory} getMemory - Accessor returning validated guest linear memory.
+ * @property {string[]} args - Guest `argv` strings.
+ * @property {Array<[string, string]>} envEntries - Defined `[KEY, VALUE]` environment pairs.
+ * @property {Uint8Array} stdinBuf - Buffered `stdin` bytes.
+ * @property {number} stdinOffset - Read cursor within `stdinBuf`.
+ * @property {Uint8Array[]} stdoutChunks - Captured `fd 1` chunks.
+ * @property {Uint8Array[]} stderrChunks - Captured `fd 2` chunks.
+ * @property {bigint | null} fixedClockNs - Optional deterministic UTC timestamp in nanoseconds.
+ * @property {boolean} reactorInit - Whether `_initialize` has already executed.
+ */
+
+/**
+ * Creates a zero-dependency `wasi_snapshot_preview1` import namespace bound to `state`.
+ * @param {WasiRuntimeState} state - Mutable per-instance WASI state.
+ * @returns {WebAssembly.ModuleImports} WASI Preview 1 syscall table.
+ */
 function createWasiPreview1Imports(state) {
-  const view = () => new DataView(state.memory.buffer);
-  const u8 = () => new Uint8Array(state.memory.buffer);
+  const view = () => new DataView(state.getMemory().buffer);
+  const u8 = () => new Uint8Array(state.getMemory().buffer);
   return {
+    /**
+     * Writes `argc` and total `argv` UTF-8 byte size.
+     * @param {number} argcPtr - Guest `u32` pointer for argument count.
+     * @param {number} argvBufSizePtr - Guest `u32` pointer for total buffer size.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     args_sizes_get(argcPtr, argvBufSizePtr) {
       let total = 0;
       for (const a of state.args) total += UTF8_ENCODER.encode(a).length + 1;
@@ -42,6 +128,12 @@ function createWasiPreview1Imports(state) {
       view().setUint32(argvBufSizePtr, total, true);
       return 0;
     },
+    /**
+     * Copies NUL-terminated `argv` strings and pointer table into guest memory.
+     * @param {number} argvPtr - Guest `u32*` pointer array base.
+     * @param {number} argvBufPtr - Guest byte buffer base.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     args_get(argvPtr, argvBufPtr) {
       let p = argvPtr;
       let b = argvBufPtr;
@@ -57,20 +149,31 @@ function createWasiPreview1Imports(state) {
       }
       return 0;
     },
+    /**
+     * Writes environment variable count and total `KEY=VALUE\0` byte size.
+     * @param {number} countPtr - Guest `u32` pointer for variable count.
+     * @param {number} bufSizePtr - Guest `u32` pointer for total byte length.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     environ_sizes_get(countPtr, bufSizePtr) {
-      const entries = Object.entries(state.env);
       let total = 0;
-      for (const [k, v] of entries) total += UTF8_ENCODER.encode(`${k}=${v}`).length + 1;
-      view().setUint32(countPtr, entries.length, true);
+      for (const [k, v] of state.envEntries) total += UTF8_ENCODER.encode(`${k}=${v}`).length + 1;
+      view().setUint32(countPtr, state.envEntries.length, true);
       view().setUint32(bufSizePtr, total, true);
       return 0;
     },
+    /**
+     * Copies NUL-terminated `KEY=VALUE` strings and pointer array into guest memory.
+     * @param {number} environPtr - Guest `u32*` pointer array base.
+     * @param {number} environBufPtr - Guest byte buffer base.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     environ_get(environPtr, environBufPtr) {
       let p = environPtr;
       let b = environBufPtr;
       const mem = u8();
       const dv = view();
-      for (const [k, v] of Object.entries(state.env)) {
+      for (const [k, v] of state.envEntries) {
         const enc = UTF8_ENCODER.encode(`${k}=${v}`);
         dv.setUint32(p, b, true);
         mem.set(enc, b);
@@ -80,11 +183,24 @@ function createWasiPreview1Imports(state) {
       }
       return 0;
     },
+    /**
+     * Reads current or pinned wall-clock nanoseconds into `outPtr`.
+     * @param {number} _id - WASI clock identifier.
+     * @param {bigint} _precision - Requested clock precision.
+     * @param {number} outPtr - Guest `u64` timestamp output pointer.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     clock_time_get(_id, _precision, outPtr) {
       const ns = state.fixedClockNs !== null ? state.fixedClockNs : BigInt(Date.now()) * 1000000n;
       view().setBigUint64(outPtr, ns, true);
       return 0;
     },
+    /**
+     * Fills `bufPtr[0..bufLen]` with cryptographic or deterministic fallback entropy.
+     * @param {number} bufPtr - Guest destination buffer pointer.
+     * @param {number} bufLen - Byte count to fill.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     random_get(bufPtr, bufLen) {
       const slice = u8().subarray(bufPtr, bufPtr + bufLen);
       if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
@@ -94,6 +210,14 @@ function createWasiPreview1Imports(state) {
       }
       return 0;
     },
+    /**
+     * Writes scatter-gather `ciovec` slices to virtual `stdout` (`1`) or `stderr` (`2`).
+     * @param {number} fd - Target file descriptor.
+     * @param {number} iovsPtr - Guest `ciovec` array pointer.
+     * @param {number} iovsLen - Number of `ciovec` descriptors.
+     * @param {number} nwrittenPtr - Guest `u32` bytes-written output pointer.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
       const dv = view();
       const mem = u8();
@@ -109,6 +233,14 @@ function createWasiPreview1Imports(state) {
       dv.setUint32(nwrittenPtr, total, true);
       return 0;
     },
+    /**
+     * Reads buffered virtual `stdin` (`fd === 0`) into guest `iovec` descriptors.
+     * @param {number} fd - Source file descriptor.
+     * @param {number} iovsPtr - Guest `iovec` array pointer.
+     * @param {number} iovsLen - Number of `iovec` descriptors.
+     * @param {number} nreadPtr - Guest `u32` bytes-read output pointer.
+     * @returns {number} WASI `ESUCCESS` (`0`) or `EBADF` (`8`).
+     */
     fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
       if (fd !== 0) return 8;
       const dv = view();
@@ -125,32 +257,66 @@ function createWasiPreview1Imports(state) {
       dv.setUint32(nreadPtr, total, true);
       return 0;
     },
+    /** @returns {number} WASI `ESUCCESS` (`0`). */
     fd_close() { return 0; },
+    /**
+     * Zero-fills a 24-byte `fdstat` structure at `statPtr`.
+     * @param {number} _fd - Queried file descriptor.
+     * @param {number} statPtr - Guest `fdstat` buffer pointer.
+     * @returns {number} WASI `ESUCCESS` (`0`).
+     */
     fd_fdstat_get(_fd, statPtr) {
-      const mem = u8();
-      mem.fill(0, statPtr, statPtr + 24);
+      u8().fill(0, statPtr, statPtr + 24);
       return 0;
     },
+    /** @returns {number} WASI `ESUCCESS` (`0`). */
     fd_fdstat_set_flags() { return 0; },
+    /** @returns {number} WASI `EBADF` (`8`). */
     fd_prestat_get() { return 8; },
+    /** @returns {number} WASI `EBADF` (`8`). */
     fd_prestat_dir_name() { return 8; },
+    /** @returns {number} WASI `ESPIPE` (`70`). */
     fd_seek() { return 70; },
+    /** @returns {number} WASI `ESUCCESS` (`0`). */
     fd_sync() { return 0; },
+    /** @returns {number} WASI `ESPIPE` (`70`). */
     fd_tell() { return 70; },
+    /** @returns {number} WASI `EBADF` (`8`). */
     fd_filestat_get() { return 8; },
+    /** @returns {number} WASI `EBADF` (`8`). */
     fd_filestat_set_size() { return 8; },
+    /** @returns {number} WASI `EBADF` (`8`). */
+    fd_readdir() { return 8; },
+    /** @returns {number} WASI `ENOENT` (`44`). */
     path_open() { return 44; },
+    /** @returns {number} WASI `ENOENT` (`44`). */
     path_filestat_get() { return 44; },
+    /** @returns {number} WASI `ENOENT` (`44`). */
     path_unlink_file() { return 44; },
+    /** @returns {number} WASI `ENOENT` (`44`). */
     path_rename() { return 44; },
+    /** @returns {number} WASI `ENOENT` (`44`). */
     path_create_directory() { return 44; },
+    /** @returns {number} WASI `ENOENT` (`44`). */
     path_remove_directory() { return 44; },
+    /** @returns {number} WASI `ESUCCESS` (`0`). */
     sched_yield() { return 0; },
+    /** @returns {number} WASI `ENOSYS` (`52`). */
     poll_oneoff() { return 52; },
+    /**
+     * Terminates WASI command execution with `code`.
+     * @param {number} code - Exit status code.
+     * @returns {never} Always throws `WasiProcExit`.
+     */
     proc_exit(code) { throw new WasiProcExit(code); },
   };
 }
 
+/**
+ * Concatenates and drains an array of `Uint8Array` chunks into a single buffer.
+ * @param {Uint8Array[]} chunks - Mutable array of byte chunks drained in place.
+ * @returns {Uint8Array} Concatenated byte array.
+ */
 function concatChunks(chunks) {
   let len = 0;
   for (const c of chunks) len += c.length;

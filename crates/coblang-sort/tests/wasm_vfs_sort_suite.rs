@@ -15,6 +15,10 @@ use coblang_sort::{
 };
 
 /// Builds a 4-byte ASCII ascending primary-key [`SortComparator`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn ascii4_comparator() -> Result<SortComparator> {
     SortComparator::try_new(
         vec![SortKeySpec::try_new(
@@ -29,6 +33,14 @@ fn ascii4_comparator() -> Result<SortComparator> {
 }
 
 /// Exercises multi-run external `SORT` with multi-pass compaction (`fan_in = 2`) purely in [`MemoryVfs`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn external_sort_and_merge_over_memory_vfs() -> Result<()> {
     let vfs = MemoryVfs::new();
@@ -90,6 +102,14 @@ fn external_sort_and_merge_over_memory_vfs() -> Result<()> {
 use std::path::Path;
 
 /// Exercises automatic fallback from an unavailable OS `spill_dir` to [`MemoryVfs`] (`WASI` without `/tmp`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn automatic_wasi_style_fallback_to_memory_vfs_and_missing_run_guard() -> Result<()> {
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -125,6 +145,6 @@ fn automatic_wasi_style_fallback_to_memory_vfs_and_missing_run_guard() -> Result
     vfs.reset_all();
     assert!(broken.finish_input().is_err());
 
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ignored = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }

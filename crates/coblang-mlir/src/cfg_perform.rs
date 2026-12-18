@@ -88,14 +88,14 @@ pub fn collect_program_perform_plans(module: &Module<'_>) -> BTreeMap<String, Pr
         let op_name = name_id.as_string_ref().as_str().unwrap_or("");
         if op_name == CobolOpKind::Storage.op_name() {
             let sym = read_str_attr(op, "sym_name");
-            let _ = storage_syms.insert(sym);
+            let _ignored = storage_syms.insert(sym);
         } else if op_name == CobolOpKind::Program.op_name() {
             let sym = read_str_attr(op, "sym_name");
             if let Some(rest) = sym.strip_prefix("__cobol_proc_")
                 && let Some((base, suffix)) = rest.rsplit_once('_')
             {
                 if suffix == "entry" {
-                    let _ = entry_helpers.insert(String::from(base));
+                    let _ignored = entry_helpers.insert(String::from(base));
                 } else if let Ok(pid) = suffix.parse::<u32>() {
                     let count_slot = proc_indices.entry(String::from(base)).or_insert(0);
                     *count_slot = (*count_slot).max(pid + 1);
@@ -221,7 +221,7 @@ fn emit_single_perform_dispatcher<'ctx>(plan: &ProgramPerformPlan, rw: &LlvmRewr
             loc,
         );
 
-        let _ = ret_ok_blk.append_operation(func::r#return(&[zero_i32], loc));
+        let _ignored = ret_ok_blk.append_operation(func::r#return(&[zero_i32], loc));
         emit_unwind_and_return_goback(plan, rw, ret_end_blk, (base_ptr, end_arg, zero_i32), loc);
     }
 
@@ -238,7 +238,7 @@ fn emit_single_perform_dispatcher<'ctx>(plan: &ProgramPerformPlan, rw: &LlvmRewr
         &priv_attr,
         loc,
     );
-    let _ = rw.out_module.body().append_operation(fn_op);
+    let _ignored = rw.out_module.body().append_operation(fn_op);
 }
 
 /// Emits an `i32` constant in `blk` and returns its SSA [`Value`].
@@ -349,7 +349,7 @@ fn emit_arm_continuation<'a, 'ctx>(
                 arith::select(is_bounded, end_arg, prev_frame, loc),
                 zero_i32,
             );
-            let _ = entry_blk.append_operation(llvm::store(
+            let _ignored = entry_blk.append_operation(llvm::store(
                 raw,
                 written_frame,
                 frame_ptr,
@@ -362,7 +362,7 @@ fn emit_arm_continuation<'a, 'ctx>(
                 arith::select(is_bounded, sp_inc, sp_old, loc),
                 zero_i32,
             );
-            let _ = entry_blk.append_operation(llvm::store(
+            let _ignored = entry_blk.append_operation(llvm::store(
                 raw,
                 sp_new,
                 base_ptr,
@@ -392,7 +392,7 @@ fn emit_arm_continuation<'a, 'ctx>(
                 arith::select(is_bounded, inc_cnt, cur_cnt, loc),
                 zero_i32,
             );
-            let _ = entry_blk.append_operation(llvm::store(
+            let _ignored = entry_blk.append_operation(llvm::store(
                 raw,
                 new_cnt,
                 slot_ptr,
@@ -402,7 +402,7 @@ fn emit_arm_continuation<'a, 'ctx>(
         }
     }
 
-    let _ = entry_blk.append_operation(cf::br(&loop_blk, &[start_arg], loc));
+    let _ignored = entry_blk.append_operation(cf::br(&loop_blk, &[start_arg], loc));
 }
 
 /// Emits an `O(1)` `cf.switch` (`br_table` on WebAssembly) over `0..plan.proc_count` calling `@__cobol_proc_<sym>_<pid>()`.
@@ -447,24 +447,26 @@ fn emit_dispatch_switch<'a, 'ctx>(
             ),
             zero_i32,
         );
-        let _ = call_blk.append_operation(cf::br(&after_call_blk, &[cur_pid, act_val], loc));
+        let _ignored = call_blk.append_operation(cf::br(&after_call_blk, &[cur_pid, act_val], loc));
         case_blocks.push(call_blk);
     }
 
     let empty_args: &[Value<'ctx, 'a>] = &[];
     let case_dests: Vec<(&Block<'ctx>, &[Value<'ctx, 'a>])> =
         case_blocks.iter().map(|blk| (&**blk, empty_args)).collect();
-    let sw_op = cf::switch(
-        raw,
-        &case_values,
-        cur_pid,
-        i32_ty,
-        (&ret_end_blk, empty_args),
-        &case_dests,
+    let sw_op = crate::ops::unwrap_built_op(
+        cf::switch(
+            raw,
+            &case_values,
+            cur_pid,
+            i32_ty,
+            (&ret_end_blk, empty_args),
+            &case_dests,
+            loc,
+        ),
         loc,
-    )
-    .unwrap_or(cf::br(&ret_end_blk, empty_args, loc));
-    let _ = loop_blk.append_operation(sw_op);
+    );
+    let _ignored = loop_blk.append_operation(sw_op);
 }
 
 /// Routes paragraph return code `%act` (`0` normal, `-1` goback, `>= 1` goto, `<= -2` exit section).
@@ -499,7 +501,7 @@ fn emit_action_router<'a, 'ctx>(
         zero_i32,
     );
     let non_normal_blk = region.append_block(Block::new(&[]));
-    let _ = after_call_blk.append_operation(cf::cond_br(
+    let _ignored = after_call_blk.append_operation(cf::cond_br(
         raw,
         is_normal,
         &epilogue_blk,
@@ -516,7 +518,7 @@ fn emit_action_router<'a, 'ctx>(
         zero_i32,
     );
     let goto_or_sec_blk = region.append_block(Block::new(&[]));
-    let _ = non_normal_blk.append_operation(cf::cond_br(
+    let _ignored = non_normal_blk.append_operation(cf::cond_br(
         raw,
         is_goback,
         &ret_end_blk,
@@ -541,7 +543,7 @@ fn emit_action_router<'a, 'ctx>(
         loc,
     );
     let sec_end = append_res0(goto_or_sec_blk, arith::subi(neg_two, act, loc), zero_i32);
-    let _ = goto_or_sec_blk.append_operation(cf::cond_br(
+    let _ignored = goto_or_sec_blk.append_operation(cf::cond_br(
         raw,
         is_goto,
         &loop_blk,
@@ -611,7 +613,7 @@ fn emit_epilogue_checker<'a, 'ctx>(
             let should_ret = append_res0(epilogue_blk, arith::andi(active, eq_end, loc), zero_i32);
 
             let pop_blk = region.append_block(Block::new(&[]));
-            let _ = epilogue_blk.append_operation(cf::cond_br(
+            let _ignored = epilogue_blk.append_operation(cf::cond_br(
                 raw,
                 should_ret,
                 &pop_blk,
@@ -621,14 +623,14 @@ fn emit_epilogue_checker<'a, 'ctx>(
                 loc,
             ));
             let sp_dec = append_res0(pop_blk, arith::subi(sp_cur, one, loc), zero_i32);
-            let _ = pop_blk.append_operation(llvm::store(
+            let _ignored = pop_blk.append_operation(llvm::store(
                 raw,
                 sp_dec,
                 base_ptr,
                 loc,
                 LoadStoreOptions::new(),
             ));
-            let _ = pop_blk.append_operation(cf::br(&ret_ok_blk, &[], loc));
+            let _ignored = pop_blk.append_operation(cf::br(&ret_ok_blk, &[], loc));
         }
         PerformContinuationModel::PerformContinuationSlot => {
             let slot_ptr = gep_i32_slot(rw, epilogue_blk, base_ptr, done_pid, loc);
@@ -643,7 +645,7 @@ fn emit_epilogue_checker<'a, 'ctx>(
                 zero_i32,
             );
             let disarm_blk = region.append_block(Block::new(&[]));
-            let _ = epilogue_blk.append_operation(cf::cond_br(
+            let _ignored = epilogue_blk.append_operation(cf::cond_br(
                 raw,
                 armed,
                 &disarm_blk,
@@ -653,14 +655,14 @@ fn emit_epilogue_checker<'a, 'ctx>(
                 loc,
             ));
             let dec = append_res0(disarm_blk, arith::subi(cnt, one, loc), zero_i32);
-            let _ = disarm_blk.append_operation(llvm::store(
+            let _ignored = disarm_blk.append_operation(llvm::store(
                 raw,
                 dec,
                 slot_ptr,
                 loc,
                 LoadStoreOptions::new(),
             ));
-            let _ = disarm_blk.append_operation(cf::br(&ret_ok_blk, &[], loc));
+            let _ignored = disarm_blk.append_operation(cf::br(&ret_ok_blk, &[], loc));
         }
     }
 }
@@ -705,7 +707,7 @@ fn emit_unwind_and_return_goback<'a, 'ctx>(
                 arith::select(is_bounded, clamped, sp, loc),
                 zero_i32,
             );
-            let _ = ret_end_blk.append_operation(llvm::store(
+            let _ignored = ret_end_blk.append_operation(llvm::store(
                 raw,
                 next_sp,
                 base_ptr,
@@ -736,7 +738,7 @@ fn emit_unwind_and_return_goback<'a, 'ctx>(
                 arith::select(is_bounded, clamped, cnt, loc),
                 zero_i32,
             );
-            let _ = ret_end_blk.append_operation(llvm::store(
+            let _ignored = ret_end_blk.append_operation(llvm::store(
                 raw,
                 next_cnt,
                 slot_ptr,
@@ -747,7 +749,7 @@ fn emit_unwind_and_return_goback<'a, 'ctx>(
     }
 
     let neg_one = emit_const_i32(raw, ret_end_blk, ACTION_GOBACK, zero_i32, loc);
-    let _ = ret_end_blk.append_operation(func::r#return(&[neg_one], loc));
+    let _ignored = ret_end_blk.append_operation(func::r#return(&[neg_one], loc));
 }
 
 /// Lowers `cobol.perform_range` via `@__cobol_dispatch_<prog>(start, end)`.
@@ -810,7 +812,7 @@ pub fn lower_perform_range_cfg<'a, 'ctx>(
     );
     let prop_blk = cursor.region.append_block(Block::new(&[]));
     let cont_blk = cursor.region.append_block(Block::new(&[]));
-    let _ = cursor.current_block.append_operation(cf::cond_br(
+    let _ignored = cursor.current_block.append_operation(cf::cond_br(
         raw,
         did_terminate,
         &prop_blk,
@@ -821,7 +823,7 @@ pub fn lower_perform_range_cfg<'a, 'ctx>(
     ));
     if let Some(slot) = cursor.para_goback_slot {
         let neg_one = emit_const_i32(raw, prop_blk, ACTION_GOBACK, cursor.zero_i32, loc);
-        let _ = prop_blk.append_operation(llvm::store(
+        let _ignored = prop_blk.append_operation(llvm::store(
             raw,
             neg_one,
             slot,
@@ -829,7 +831,7 @@ pub fn lower_perform_range_cfg<'a, 'ctx>(
             LoadStoreOptions::new(),
         ));
     }
-    let _ = prop_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
+    let _ignored = prop_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
     cursor.current_block = cont_blk;
     cursor.termination = BlockTermination::Open;
 }
@@ -878,7 +880,7 @@ fn lower_entry_helper_fallthrough<'ctx>(
     );
     let run_disp_blk = cursor.region.append_block(Block::new(&[]));
     let cont_blk = cursor.region.append_block(Block::new(&[]));
-    let _ = cursor.current_block.append_operation(cf::cond_br(
+    let _ignored = cursor.current_block.append_operation(cf::cond_br(
         raw,
         is_goback,
         &cursor.exit_block,
@@ -904,14 +906,14 @@ fn lower_entry_helper_fallthrough<'ctx>(
         cursor.zero_i32,
     );
     let unb = emit_const_i32(raw, run_disp_blk, -1, cursor.zero_i32, loc);
-    let _ = run_disp_blk.append_operation(func::call(
+    let _ignored = run_disp_blk.append_operation(func::call(
         raw,
         FlatSymbolRefAttribute::new(raw, disp_sym),
         &[eff_start, unb],
         &[i32_ty],
         loc,
     ));
-    let _ = run_disp_blk.append_operation(cf::br(&cont_blk, &[], loc));
+    let _ignored = run_disp_blk.append_operation(cf::br(&cont_blk, &[], loc));
     cursor.current_block = cont_blk;
     cursor.termination = BlockTermination::Open;
 }
@@ -962,14 +964,14 @@ pub fn lower_goto_cfg<'a, 'ctx>(
             arith::addi(loaded_pid, one, loc),
             cursor.zero_i32,
         );
-        let _ = cursor.current_block.append_operation(llvm::store(
+        let _ignored = cursor.current_block.append_operation(llvm::store(
             raw,
             act_val,
             slot,
             loc,
             LoadStoreOptions::new(),
         ));
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(cf::br(&cursor.exit_block, &[], loc));
         cursor.termination = BlockTermination::Terminated;
@@ -984,14 +986,14 @@ pub fn lower_goto_cfg<'a, 'ctx>(
             cursor.zero_i32,
             loc,
         );
-        let _ = cursor.current_block.append_operation(llvm::store(
+        let _ignored = cursor.current_block.append_operation(llvm::store(
             raw,
             act_val,
             slot,
             loc,
             LoadStoreOptions::new(),
         ));
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(cf::br(&cursor.exit_block, &[], loc));
         cursor.termination = BlockTermination::Terminated;
@@ -1038,7 +1040,7 @@ fn lower_goto_depending_on<'a, 'ctx>(
         } else {
             fall_blk
         };
-        let _ = check_blk.append_operation(cf::cond_br(
+        let _ignored = check_blk.append_operation(cf::cond_br(
             raw,
             matched,
             &jump_blk,
@@ -1054,18 +1056,18 @@ fn lower_goto_depending_on<'a, 'ctx>(
             cursor.zero_i32,
             loc,
         );
-        let _ = jump_blk.append_operation(llvm::store(
+        let _ignored = jump_blk.append_operation(llvm::store(
             raw,
             act_val,
             slot,
             loc,
             LoadStoreOptions::new(),
         ));
-        let _ = jump_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
+        let _ignored = jump_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
         check_blk = next_blk;
     }
     if targets.is_empty() {
-        let _ = check_blk.append_operation(cf::br(&fall_blk, &[], loc));
+        let _ignored = check_blk.append_operation(cf::br(&fall_blk, &[], loc));
     }
     cursor.current_block = fall_blk;
     cursor.termination = BlockTermination::Open;
@@ -1100,7 +1102,7 @@ pub fn lower_alter_cfg<'a, 'ctx>(
         loc,
     );
     let val = emit_const_i32(raw, cursor.current_block, new_target, cursor.zero_i32, loc);
-    let _ = cursor.current_block.append_operation(llvm::store(
+    let _ignored = cursor.current_block.append_operation(llvm::store(
         raw,
         val,
         ptr,
@@ -1133,7 +1135,7 @@ pub fn lower_loop_cfg<'a, 'ctx>(
     let after_blk = cursor.region.append_block(Block::new(&[]));
 
     let entry_target = if is_before { &cond_blk } else { &body_blk };
-    let _ = cursor
+    let _ignored = cursor
         .current_block
         .append_operation(cf::br(entry_target, &[], loc));
 
@@ -1145,7 +1147,7 @@ pub fn lower_loop_cfg<'a, 'ctx>(
             extract_block_yield_val(src_cblk, cursor)
         });
     let on_false_blk = if is_before { &body_blk } else { &step_blk };
-    let _ = cursor.current_block.append_operation(cf::cond_br(
+    let _ignored = cursor.current_block.append_operation(cf::cond_br(
         raw,
         until_val,
         &after_blk,
@@ -1166,9 +1168,9 @@ pub fn lower_loop_cfg<'a, 'ctx>(
 
     cursor.current_block = body_blk;
     cursor.termination = BlockTermination::Open;
-    let _ = rewrite_first_region_block(op, 1, cursor, rw);
+    let _ignored = rewrite_first_region_block(op, 1, cursor, rw);
     if cursor.termination == BlockTermination::Open {
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(cf::br(&cycle_target, &[], loc));
     }
@@ -1179,9 +1181,9 @@ pub fn lower_loop_cfg<'a, 'ctx>(
     // Step block: execute augmentation statements and loop back (`cond_blk` for Before, `body_blk` for After).
     cursor.current_block = step_blk;
     cursor.termination = BlockTermination::Open;
-    let _ = rewrite_first_region_block(op, 2, cursor, rw);
+    let _ignored = rewrite_first_region_block(op, 2, cursor, rw);
     let back_target = if is_before { &cond_blk } else { &body_blk };
-    let _ = cursor
+    let _ignored = cursor
         .current_block
         .append_operation(cf::br(back_target, &[], loc));
 
@@ -1203,10 +1205,10 @@ fn rewrite_first_region_block<'a, 'ctx>(
     cursor: &mut FnCursor<'a, 'ctx>,
     rw: &mut LlvmRewriteState<'ctx>,
 ) -> Option<BlockRef<'ctx, 'a>> {
-    let reg = op.region(reg_idx).ok()?;
-    let blk = reg.first_block()?;
-    rewrite_cobol_block(blk, cursor, rw);
-    Some(blk)
+    op.region(reg_idx)
+        .ok()
+        .and_then(|reg| reg.first_block())
+        .inspect(|&blk| rewrite_cobol_block(blk, cursor, rw))
 }
 
 /// Scans `blk` for its trailing `cobol.yield` operation and remaps its yielded SSA operand.
@@ -1250,9 +1252,9 @@ pub fn lower_sentence_cfg<'a, 'ctx>(
     let prev_sent = cursor.sentence_exit_block;
     cursor.sentence_exit_block = Some(sent_after);
 
-    let _ = rewrite_first_region_block(op, 0, cursor, rw);
+    let _ignored = rewrite_first_region_block(op, 0, cursor, rw);
     if cursor.termination == BlockTermination::Open {
-        let _ = cursor
+        let _ignored = cursor
             .current_block
             .append_operation(cf::br(&sent_after, &[], loc));
     }
@@ -1281,7 +1283,7 @@ pub fn lower_flow_exit_cfg<'a, 'ctx>(
     match kind.as_str() {
         "perform_break" => {
             if let Some(target) = cursor.perform_break_block {
-                let _ = cursor
+                let _ignored = cursor
                     .current_block
                     .append_operation(cf::br(&target, &[], loc));
                 cursor.termination = BlockTermination::Terminated;
@@ -1289,7 +1291,7 @@ pub fn lower_flow_exit_cfg<'a, 'ctx>(
         }
         "perform_cycle" => {
             if let Some(target) = cursor.perform_cycle_block {
-                let _ = cursor
+                let _ignored = cursor
                     .current_block
                     .append_operation(cf::br(&target, &[], loc));
                 cursor.termination = BlockTermination::Terminated;
@@ -1297,7 +1299,7 @@ pub fn lower_flow_exit_cfg<'a, 'ctx>(
         }
         "next_sentence" => {
             let target = cursor.sentence_exit_block.unwrap_or(cursor.exit_block);
-            let _ = cursor
+            let _ignored = cursor
                 .current_block
                 .append_operation(cf::br(&target, &[], loc));
             cursor.termination = BlockTermination::Terminated;
@@ -1307,7 +1309,7 @@ pub fn lower_flow_exit_cfg<'a, 'ctx>(
                 let sec_end = i32::try_from(read_i64_attr(op, "section_end")).unwrap_or(0);
                 let code = ACTION_EXIT_SECTION_BASE.saturating_sub(sec_end);
                 let val = emit_const_i32(raw, cursor.current_block, code, cursor.zero_i32, loc);
-                let _ = cursor.current_block.append_operation(llvm::store(
+                let _ignored = cursor.current_block.append_operation(llvm::store(
                     raw,
                     val,
                     slot,
@@ -1315,16 +1317,18 @@ pub fn lower_flow_exit_cfg<'a, 'ctx>(
                     LoadStoreOptions::new(),
                 ));
             }
-            let _ = cursor
-                .current_block
-                .append_operation(cf::br(&cursor.exit_block, &[], loc));
+            let _ignored =
+                cursor
+                    .current_block
+                    .append_operation(cf::br(&cursor.exit_block, &[], loc));
             cursor.termination = BlockTermination::Terminated;
         }
         _ => {
             // `"paragraph"` -> normal fallthrough (`0`) to paragraph epilogue!
-            let _ = cursor
-                .current_block
-                .append_operation(cf::br(&cursor.exit_block, &[], loc));
+            let _ignored =
+                cursor
+                    .current_block
+                    .append_operation(cf::br(&cursor.exit_block, &[], loc));
             cursor.termination = BlockTermination::Terminated;
         }
     }

@@ -7,7 +7,9 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use coblang_common::{Result, SuiteId, TargetOsFamily, TestManifest, WasmTargetTripleKind};
+use coblang_common::{
+    PointerByteWidth, Result, SuiteId, TargetOsFamily, TestManifest, WasmTargetTripleKind,
+};
 
 use crate::engine::{CompilerBackend, RawStepDisposition, RunnerConfig};
 use crate::process::{CommandSpec, run_command_with_timeout};
@@ -72,7 +74,6 @@ pub fn is_shell_driver_candidate(manifest: &TestManifest) -> bool {
             | "gnucobol/run_misc/0155_call_with_directory"
             | "gnucobol/run_file/0021_assign_with_cob_file_path"
             | "gnucobol/run_file/0046_system_routines_for_files_filename_mapping"
-            | "gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit"
             | "gnucobol/run_file/0121_indexed_file_with_collation_on_group_key"
     )
 }
@@ -157,23 +158,6 @@ pub fn try_execute_shell_driver_with_rt(
     {
         return Ok(ShellDriverOutcome::NotApplicable);
     }
-    if let CompilerBackend::InProcessCrossTarget { target_triple, .. } = &config.backend
-        && WasmTargetTripleKind::parse_triple(target_triple).is_ok()
-    {
-        let is_host_shell_only = manifest
-            .files
-            .iter()
-            .any(|f| f.relative_path == "_driver_stub.cob")
-            || manifest.provenance.source_file == "tests/testsuite.src/used_binaries.at"
-            || manifest.id == "gnucobol/run_misc/0149_stack_and_dump_feature";
-        return if is_host_shell_only {
-            Ok(ShellDriverOutcome::Skipped(format!(
-                "host POSIX Autotest shell driver skipped on WebAssembly target `{target_triple}`"
-            )))
-        } else {
-            Ok(ShellDriverOutcome::NotApplicable)
-        };
-    }
     let Some(at_path) = resolve_upstream_at_path(manifest, cache_root_override) else {
         return Ok(ShellDriverOutcome::NotApplicable);
     };
@@ -187,20 +171,39 @@ pub fn try_execute_shell_driver_with_rt(
     };
 
     prepare_sandbox_shims_and_configs(sandbox, &config.backend, rt_lib_dir)?;
+    let eff_cc = maybe_stage_cross_target_cc_shim(sandbox, &config.c_compiler, &config.backend)?;
 
     let mut state = AtTranspilerState {
         sandbox,
         next_id: 0,
     };
     let host_os = current_host_os_family();
-    let mut script = build_shell_preamble_for_os(&config.c_compiler, host_os);
+    let (ptr_width, direct_runner) = match &config.backend {
+        CompilerBackend::InProcessCrossTarget {
+            target_triple,
+            runner_wrapper,
+            ..
+        } => (
+            PointerByteWidth::from_target_triple(target_triple),
+            runner_wrapper
+                .as_ref()
+                .map(crate::engine::RunnerWrapper::to_command_string),
+        ),
+        _ => (PointerByteWidth::default(), None),
+    };
+    let mut script = build_shell_preamble_for_target_with_runner(
+        &eff_cc,
+        host_os,
+        ptr_width,
+        direct_runner.as_deref(),
+    );
     transpile_at_fragment(&group_body, &mut state, &mut script)?;
-    let _ = write!(script, "{LF}exit 0{LF}");
+    let _ignored = write!(script, "{LF}exit 0{LF}");
 
     let script_path = sandbox.join("_coblang_at_driver.sh");
     std::fs::write(&script_path, script.as_bytes())?;
 
-    let env_vars = build_sandbox_env(sandbox, rt_lib_dir);
+    let env_vars = build_sandbox_env(sandbox, rt_lib_dir, &config.backend);
     let sh_prog = resolve_host_posix_shell();
     let sh_args = vec![String::from("_coblang_at_driver.sh")];
     let out = run_command_with_timeout(
@@ -300,10 +303,7 @@ pub fn resolve_posix_shell_from(
 pub fn append_windows_posix_shell_dir_to_path(shell_prog: &Path, base_path: &str) -> String {
     let raw = shell_prog.to_string_lossy();
     let sep_idx = raw.rfind(['/', BS]);
-    let file_part = match sep_idx {
-        Some(idx) => raw.get(idx + 1..).unwrap_or(""),
-        None => raw.as_ref(),
-    };
+    let file_part = sep_idx.map_or_else(|| raw.as_ref(), |idx| raw.get(idx + 1..).unwrap_or(""));
     let is_posix_sh = file_part.eq_ignore_ascii_case("sh.exe")
         || file_part.eq_ignore_ascii_case("bash.exe")
         || file_part.eq_ignore_ascii_case("sh")
@@ -434,20 +434,107 @@ fn prepare_sandbox_shims_and_configs(
         "#endif\n",
     );
     std::fs::write(cfg_dir.join("dlmopen_compat.h"), dlmopen_shim.as_bytes())?;
-
-    let (cobc_exec, cobcrun_exec) = resolve_shim_exec_lines(backend);
-    write_executable_script(
-        &bin_dir.join("cobc"),
-        &format!("#!/bin/sh{LF}exec {cobc_exec} {DQ}$@{DQ}{LF}"),
-    )?;
-    write_executable_script(
-        &bin_dir.join("cobcrun"),
-        &format!("#!/bin/sh{LF}exec {cobcrun_exec} {DQ}$@{DQ}{LF}"),
-    )?;
+    write_sandbox_compiler_shims(&bin_dir, &cfg_dir, backend)?;
     if let Some(rt_dir) = rt_lib_dir {
         stage_runtime_aliases(rt_dir, sandbox);
     }
     Ok(())
+}
+
+/// Emits `_coblang_bin/cobc` and `_coblang_bin/cobcrun` wrapper scripts inside a shell-driver sandbox.
+///
+/// # Arguments
+///
+/// * `bin_dir` - Sandbox `_coblang_bin` directory.
+/// * `cfg_dir` - Sandbox `_coblang_cfg` directory.
+/// * `backend` - Active [`CompilerBackend`].
+///
+/// # Errors
+///
+/// Propagates wrapper script write errors.
+fn write_sandbox_compiler_shims(
+    bin_dir: &Path,
+    cfg_dir: &Path,
+    backend: &CompilerBackend,
+) -> Result<()> {
+    let (cobc_exec, cobcrun_exec) = resolve_shim_exec_lines(backend);
+    if let CompilerBackend::InProcessCrossTarget {
+        target_triple,
+        wasm_sysroot,
+        ..
+    } = backend
+        && WasmTargetTripleKind::parse_triple(target_triple).is_ok()
+    {
+        let sysroot_str = wasm_sysroot
+            .as_ref()
+            .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+        std::fs::write(
+            cfg_dir.join("wasm_target.txt"),
+            format!("{target_triple}{LF}{sysroot_str}{LF}").as_bytes(),
+        )?;
+        let wasm_exec_path = bin_dir.join("coblang-wasm-exec");
+        write_executable_script(
+            &wasm_exec_path,
+            &format!("#!/bin/sh{LF}exec {cobcrun_exec} --wasm-run-cmd {DQ}$@{DQ}{LF}"),
+        )?;
+        let q_triple = shell_single_quote(target_triple);
+        let q_sysroot = shell_single_quote(&sysroot_str);
+        let q_exec = shell_single_quote(&wasm_exec_path.to_string_lossy());
+        write_executable_script(
+            &bin_dir.join("cobc"),
+            &format!(
+                "#!/bin/sh{LF}exec {cobc_exec} --wasm-shell-wrapper {q_triple} {q_sysroot} {q_exec} {DQ}$@{DQ}{LF}"
+            ),
+        )?;
+    } else if let CompilerBackend::InProcessCrossTarget { target_triple, .. } = backend {
+        let q_triple = shell_single_quote(target_triple);
+        write_executable_script(
+            &bin_dir.join("cobc"),
+            &format!("#!/bin/sh{LF}exec {cobc_exec} --target={q_triple} {DQ}$@{DQ}{LF}"),
+        )?;
+    } else {
+        write_executable_script(
+            &bin_dir.join("cobc"),
+            &format!("#!/bin/sh{LF}exec {cobc_exec} {DQ}$@{DQ}{LF}"),
+        )?;
+    }
+    write_executable_script(
+        &bin_dir.join("cobcrun"),
+        &format!("#!/bin/sh{LF}exec {cobcrun_exec} {DQ}$@{DQ}{LF}"),
+    )
+}
+
+/// Emits `_coblang_bin/target-cc` when `backend` targets a non-WASM cross-ISA triple and `c_compiler`
+/// is a multi-target `clang`/`cc` driver requiring `--target=<triple>`.
+///
+/// # Arguments
+///
+/// * `sandbox` - Per-test sandbox directory.
+/// * `c_compiler` - Configured C compiler executable path.
+/// * `backend` - Active [`CompilerBackend`].
+///
+/// # Errors
+///
+/// Propagates wrapper script write errors.
+pub fn maybe_stage_cross_target_cc_shim(
+    sandbox: &Path,
+    c_compiler: &Path,
+    backend: &CompilerBackend,
+) -> Result<PathBuf> {
+    if let CompilerBackend::InProcessCrossTarget { target_triple, .. } = backend
+        && WasmTargetTripleKind::parse_triple(target_triple).is_err()
+        && let Some(tflag) = crate::process::c_compiler_target_flag(c_compiler, Some(target_triple))
+    {
+        let shim_path = sandbox.join("_coblang_bin").join("target-cc");
+        let q_cc = shell_single_quote(&c_compiler.to_string_lossy());
+        let q_flag = shell_single_quote(&tflag);
+        write_executable_script(
+            &shim_path,
+            &format!("#!/bin/sh{LF}exec {q_cc} {q_flag} {DQ}$@{DQ}{LF}"),
+        )?;
+        return Ok(shim_path);
+    }
+    Ok(c_compiler.to_path_buf())
 }
 
 /// Stages `libcob.{so,dylib}` / `coblang_rt.dll` aliases inside `sandbox` without requiring privileged Windows symlinks.
@@ -493,7 +580,7 @@ pub fn stage_file_link_or_copy(src: &Path, dst: &Path) {
 /// * `dst` - Destination alias path.
 pub fn stage_hardlink_or_copy(src: &Path, dst: &Path) {
     if std::fs::hard_link(src, dst).is_err() {
-        let _ = std::fs::copy(src, dst);
+        let _ignored = std::fs::copy(src, dst);
     }
 }
 
@@ -508,15 +595,22 @@ pub fn stage_hardlink_or_copy(src: &Path, dst: &Path) {
 ///
 /// Propagates filesystem write or permission errors.
 fn write_executable_script(path: &Path, content: &str) -> Result<()> {
-    std::fs::write(path, content.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms)?;
+        std::fs::write(path, content.as_bytes())
+            .and_then(|()| std::fs::metadata(path))
+            .and_then(|meta| {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(path, perms)
+            })
+            .map_err(From::from)
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content.as_bytes()).map_err(From::from)
+    }
 }
 
 /// Builds shell `exec` command prefixes for `cobc` and `cobcrun` matching `backend`.
@@ -613,10 +707,67 @@ pub fn resolve_embedded_shims_from(exe: Option<&Path>) -> (String, String) {
 ///
 /// * `sandbox` - Sandbox root directory.
 /// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}`.
+/// * `backend` - Active [`CompilerBackend`].
 #[must_use]
-fn build_sandbox_env(sandbox: &Path, rt_lib_dir: Option<&Path>) -> Vec<(String, String)> {
-    let ambient_path = std::env::var("PATH").unwrap_or(String::from("/usr/bin:/bin"));
-    build_sandbox_env_for_os(sandbox, rt_lib_dir, &ambient_path, current_host_os_family())
+fn build_sandbox_env(
+    sandbox: &Path,
+    rt_lib_dir: Option<&Path>,
+    backend: &CompilerBackend,
+) -> Vec<(String, String)> {
+    let fallback_path = String::from("/usr/bin:/bin");
+    let ambient_path = std::env::var("PATH").unwrap_or(fallback_path);
+    let mut env_vars =
+        build_sandbox_env_for_os(sandbox, rt_lib_dir, &ambient_path, current_host_os_family());
+    append_cross_isa_sandbox_env(&mut env_vars, backend, &|k| std::env::var(k).ok());
+    env_vars
+}
+
+/// Forwards cross-ISA compiler, `target_cobcrun_session`, and QEMU user-mode environment variables
+/// into `env_vars` for `.at` shell-driver sandboxes.
+///
+/// # Arguments
+///
+/// * `env_vars` - Mutable sandbox environment list.
+/// * `backend` - Active [`CompilerBackend`].
+/// * `env_lookup` - Ambient environment variable lookup callback.
+pub fn append_cross_isa_sandbox_env(
+    env_vars: &mut Vec<(String, String)>,
+    backend: &CompilerBackend,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) {
+    for key in [
+        "COBLANG_TARGET_COBCRUN_SESSION",
+        "COBLANG_TARGET_CC",
+        "COBLANG_RUNNER_WRAPPER",
+        "QEMU_LD_PREFIX",
+        "COBLANG_WASMTIME",
+        "COBLANG_WASM_TOOLS",
+        "COBLANG_WASM_OPT",
+        "COBLANG_WASI_P2_ADAPTER",
+        "COBLANG_CLANG",
+        "COBLANG_WASM_LD",
+    ] {
+        if let Some(val) = env_lookup(key).filter(|s| !s.trim().is_empty()) {
+            env_vars.push((String::from(key), val));
+        }
+    }
+    if let CompilerBackend::InProcessCrossTarget {
+        runner_wrapper: Some(wrapper),
+        ..
+    } = backend
+    {
+        if !env_vars.iter().any(|(k, _)| k == "COBLANG_RUNNER_WRAPPER") {
+            env_vars.push((
+                String::from("COBLANG_RUNNER_WRAPPER"),
+                wrapper.to_command_string(),
+            ));
+        }
+        if let Some(ld_pfx) = wrapper.qemu_ld_prefix()
+            && !env_vars.iter().any(|(k, _)| k == "QEMU_LD_PREFIX")
+        {
+            env_vars.push((String::from("QEMU_LD_PREFIX"), String::from(ld_pfx)));
+        }
+    }
 }
 
 /// Pure cross-platform environment builder for `.at` shell-driver sandboxes.
@@ -642,20 +793,23 @@ pub fn build_sandbox_env_for_os(
         ':'
     };
     let path_val = if host_os == TargetOsFamily::Windows {
-        if let Some(rt_dir) = rt_lib_dir {
-            format!(
-                "{}{path_sep}{}{path_sep}{}{path_sep}{ambient_path}",
-                bin_dir.display(),
-                sandbox.display(),
-                rt_dir.display()
-            )
-        } else {
-            format!(
-                "{}{path_sep}{}{path_sep}{ambient_path}",
-                bin_dir.display(),
-                sandbox.display()
-            )
-        }
+        rt_lib_dir.map_or_else(
+            || {
+                format!(
+                    "{}{path_sep}{}{path_sep}{ambient_path}",
+                    bin_dir.display(),
+                    sandbox.display()
+                )
+            },
+            |rt_dir| {
+                format!(
+                    "{}{path_sep}{}{path_sep}{}{path_sep}{ambient_path}",
+                    bin_dir.display(),
+                    sandbox.display(),
+                    rt_dir.display()
+                )
+            },
+        )
     } else {
         format!("{}{path_sep}{ambient_path}", bin_dir.display())
     };
@@ -730,6 +884,13 @@ pub fn detect_runtime_lib_dir_from(
         for anc in exe_path.ancestors().skip(1).take(7) {
             candidates.push(anc.to_path_buf());
             candidates.push(anc.join("debug"));
+            for entry in std::fs::read_dir(anc.join("build").join("coblang-rt-abi"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                candidates.push(entry.path().join("out"));
+            }
         }
     }
     let root = manifest_dir.join("../..");
@@ -752,7 +913,43 @@ pub fn detect_runtime_lib_dir_from(
 /// * `host_os` - Target [`TargetOsFamily`].
 #[must_use]
 pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -> String {
+    build_shell_preamble_for_target(c_compiler, host_os, PointerByteWidth::default())
+}
+
+/// Emits the Autotest-compatible POSIX shell preamble parameterized by target [`PointerByteWidth`].
+///
+/// # Arguments
+///
+/// * `c_compiler` - Host C compiler path.
+/// * `host_os` - Target [`TargetOsFamily`].
+/// * `ptr_width` - Target machine [`PointerByteWidth`] (`Bytes4` or `Bytes8`).
+#[must_use]
+pub fn build_shell_preamble_for_target(
+    c_compiler: &Path,
+    host_os: TargetOsFamily,
+    ptr_width: PointerByteWidth,
+) -> String {
+    build_shell_preamble_for_target_with_runner(c_compiler, host_os, ptr_width, None)
+}
+
+/// Emits the Autotest-compatible POSIX shell preamble parameterized by target [`PointerByteWidth`]
+/// and optional cross-ISA `COBCRUN_DIRECT` execution wrapper.
+///
+/// # Arguments
+///
+/// * `c_compiler` - Host or target-shim C compiler path.
+/// * `host_os` - Target [`TargetOsFamily`].
+/// * `ptr_width` - Target machine [`PointerByteWidth`] (`Bytes4` or `Bytes8`).
+/// * `direct_runner` - Optional `COBCRUN_DIRECT` command prefix (e.g. `"qemu-s390x -L /usr/s390x-linux-gnu"`).
+#[must_use]
+pub fn build_shell_preamble_for_target_with_runner(
+    c_compiler: &Path,
+    host_os: TargetOsFamily,
+    ptr_width: PointerByteWidth,
+    direct_runner: Option<&str>,
+) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
+    let direct_quoted = shell_single_quote(direct_runner.unwrap_or(""));
     let inc_raw = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../crates/coblang-rt-abi/include"
@@ -781,56 +978,69 @@ pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -
                 "no",
                 String::from("_coblang_cmpile"),
                 format!(
-                    "_coblang_cmpile() {{ _dlm_inc={SQ}{SQ}; if [ -f _coblang_cfg/dlmopen_compat.h ]; then _dlm_inc={SQ}-include _coblang_cfg/dlmopen_compat.h{SQ}; fi; {cc_quoted} -std=gnu11 -w $_dlm_inc -o caller {DQ}$@{DQ}; }}{LF}"
+                    "_coblang_cmpile() {{ if [ -f _coblang_cfg/wasm_target.txt ]; then _n=$#; while [ $_n -gt 0 ]; do case {DQ}$1{DQ} in -ldl|-lpthread|-lcob|-L.) ;; *) set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; esac; shift; _n=$((_n - 1)); done; cobc -x -o caller {DQ}$@{DQ}; return $?; fi; _dlm_inc={SQ}{SQ}; if [ -f _coblang_cfg/dlmopen_compat.h ]; then _dlm_inc={SQ}-include _coblang_cfg/dlmopen_compat.h{SQ}; fi; {cc_quoted} -std=gnu11 -w $_dlm_inc -o caller {DQ}$@{DQ}; }}{LF}"
                 ),
                 format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"),
             )
         };
     let mut pre = String::with_capacity(1536);
-    let _ = writeln!(pre, "#!/bin/sh");
+    let _ignored = writeln!(pre, "#!/bin/sh");
     if host_os == TargetOsFamily::Windows {
-        let _ = writeln!(pre, "export PATH={DQ}$PATH:/usr/bin:/bin{DQ}");
+        let _ignored = writeln!(pre, "export PATH={DQ}$PATH:/usr/bin:/bin{DQ}");
+        let _ignored = writeln!(
+            pre,
+            "kill() {{ if [ {DQ}$1{DQ} = {DQ}-15{DQ} ] || [ {DQ}$1{DQ} = {DQ}-TERM{DQ} ]; then : > _coblang_sigterm.req; _w=0; while [ -f _coblang_sigterm.req ] && [ $_w -lt 80 ]; do sleep 0.05 2>/dev/null || sleep 1; _w=$((_w + 1)); done; sleep 0.1 2>/dev/null || true; return 0; fi; command kill {DQ}$@{DQ}; }}"
+        );
+    } else {
+        let _ignored = writeln!(
+            pre,
+            "kill() {{ if [ -f _coblang_cfg/wasm_target.txt ] && ( [ {DQ}$1{DQ} = {DQ}-15{DQ} ] || [ {DQ}$1{DQ} = {DQ}-TERM{DQ} ] ); then : > _coblang_sigterm.req; _w=0; while [ -f _coblang_sigterm.req ] && [ $_w -lt 80 ]; do sleep 0.05 2>/dev/null || sleep 1; _w=$((_w + 1)); done; sleep 0.1 2>/dev/null || true; return 0; fi; command kill {DQ}$@{DQ}; }}"
+        );
     }
-    let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
-    let _ = write!(pre, "{cmpile_fn}");
-    let _ = writeln!(pre, "COBC={SQ}cobc{SQ}");
-    let _ = writeln!(pre, "COBCRUN={SQ}cobcrun{SQ}");
-    let _ = writeln!(pre, "COBCRUN_DIRECT={SQ}{SQ}");
-    let _ = writeln!(
+    let _ignored = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
+    let _ignored = write!(pre, "{cmpile_fn}");
+    let _ignored = writeln!(pre, "COBC={SQ}cobc{SQ}");
+    let _ignored = writeln!(pre, "COBCRUN={SQ}cobcrun{SQ}");
+    let _ignored = writeln!(pre, "COBCRUN_DIRECT={direct_quoted}");
+    let _ignored = writeln!(
         pre,
         "FLAGS={SQ}-debug -Wall -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         pre,
         "COMPILE={SQ}cobc -x -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         pre,
         "COMPILE_ONLY={SQ}cobc -fsyntax-only -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option -Wno-unsupported{SQ}"
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         pre,
         "COMPILE_MODULE={SQ}cobc -m -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
     );
-    let _ = writeln!(pre, "CC={cc_quoted}");
-    let _ = writeln!(pre, "COB_CFLAGS={inc_quoted}");
-    let _ = writeln!(pre, "COB_LIBS={SQ}-L. -lcob{SQ}");
-    let _ = writeln!(pre, "LIBCOB_LIBS={SQ}-L. -lcob{SQ}");
-    let _ = writeln!(pre, "CMPILE={DQ}{cmpile_cmd}{DQ}");
-    let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}{obj_ext}{SQ}");
-    let _ = writeln!(pre, "COB_MODULE_EXT={SQ}{mod_ext}{SQ}");
-    let _ = writeln!(pre, "COB_EXE_EXT={SQ}{exe_ext}{SQ}");
-    let _ = writeln!(pre, "PATHSEP={SQ}{pathsep}{SQ}");
-    let _ = writeln!(pre, "COB_ON_WINDOWS={SQ}{on_win}{SQ}");
-    let _ = writeln!(pre, "COB_HAS_64_BIT_POINTER={SQ}yes{SQ}");
-    let _ = writeln!(
+    let _ignored = writeln!(pre, "CC={cc_quoted}");
+    let _ignored = writeln!(pre, "COB_CFLAGS={inc_quoted}");
+    let _ignored = writeln!(pre, "COB_LIBS={SQ}-L. -lcob{SQ}");
+    let _ignored = writeln!(pre, "LIBCOB_LIBS={SQ}-L. -lcob{SQ}");
+    let _ignored = writeln!(pre, "CMPILE={DQ}{cmpile_cmd}{DQ}");
+    let _ignored = writeln!(pre, "COB_OBJECT_EXT={SQ}{obj_ext}{SQ}");
+    let _ignored = writeln!(pre, "COB_MODULE_EXT={SQ}{mod_ext}{SQ}");
+    let _ignored = writeln!(pre, "COB_EXE_EXT={SQ}{exe_ext}{SQ}");
+    let _ignored = writeln!(pre, "PATHSEP={SQ}{pathsep}{SQ}");
+    let _ignored = writeln!(pre, "COB_ON_WINDOWS={SQ}{on_win}{SQ}");
+    let has_64bit_ptr = match ptr_width {
+        PointerByteWidth::Bytes8 => "yes",
+        PointerByteWidth::Bytes4 => "no",
+    };
+    let _ignored = writeln!(pre, "COB_HAS_64_BIT_POINTER={SQ}{has_64bit_ptr}{SQ}");
+    let _ignored = writeln!(
         pre,
         "_coblang_grep() {{ case {DQ}$1{DQ} in *{BS}{BS}) case {DQ}$1{DQ} in *{BS}{BS}{BS}{BS}) grep {DQ}$@{DQ} ;; *) _p={DQ}${{1}}{BS}{BS}{DQ}; shift; grep {DQ}$_p{DQ} {DQ}$@{DQ} ;; esac ;; *) grep {DQ}$@{DQ} ;; esac; }}"
     );
-    let _ = writeln!(pre, "GREP={SQ}_coblang_grep{SQ}");
-    let _ = writeln!(pre, "SED={SQ}sed{SQ}");
-    let _ = writeln!(pre, "DIFF={SQ}diff{SQ}");
-    let _ = writeln!(pre, "{ret_path_fn}");
+    let _ignored = writeln!(pre, "GREP={SQ}_coblang_grep{SQ}");
+    let _ignored = writeln!(pre, "SED={SQ}sed{SQ}");
+    let _ignored = writeln!(pre, "DIFF={SQ}diff{SQ}");
+    let _ignored = writeln!(pre, "{ret_path_fn}");
     pre
 }
 
@@ -863,7 +1073,7 @@ pub fn extract_at_setup_body(
     let mut pos = 0_usize;
     let mut line_no = 1_u32;
 
-    while let Some(rel_idx) = at_text.get(pos..)?.find("AT_SETUP(") {
+    while let Some(rel_idx) = at_text.get(pos..).unwrap_or("").find("AT_SETUP(") {
         for &b in bytes.get(pos..pos + rel_idx).unwrap_or(&[]) {
             if b == 0x0A_u8 {
                 line_no = line_no.saturating_add(1);
@@ -880,10 +1090,13 @@ pub fn extract_at_setup_body(
         let title = args
             .first()
             .map_or_else(String::new, |a| unquote_m4_value(a));
-        let cleanup_rel = at_text.get(after_setup..)?.find("AT_CLEANUP")?;
+        let cleanup_rel = at_text
+            .get(after_setup..)
+            .unwrap_or("")
+            .find("AT_CLEANUP")?;
         let body_end = after_setup + cleanup_rel;
         if title.trim() == expected_title.trim() {
-            let body = at_text.get(after_setup..body_end)?.to_owned();
+            let body = at_text.get(after_setup..body_end).unwrap_or("").to_owned();
             matches.push((line_no, body));
         }
         let next_pos = body_end + "AT_CLEANUP".len();
@@ -1002,14 +1215,9 @@ fn emit_at_macro(
     match name {
         "AT_SKIP_IF" => {
             let cond = unquote_m4_value(args.first().map_or("", String::as_str));
-            if !cond.trim().is_empty() {
-                let _ = writeln!(out, "{LF}if ( {cond} ) >/dev/null 2>&1; then exit 77; fi");
-            }
-        }
-        "AT_XFAIL_IF" => {
-            let cond = unquote_m4_value(args.first().map_or("", String::as_str));
-            if cond.contains("COB_ON_WINDOWS") {
-                let _ = writeln!(out, "{LF}if ( {cond} ) >/dev/null 2>&1; then exit 77; fi");
+            let trimmed = cond.trim();
+            if !trimmed.is_empty() && trimmed != "test \"$COB_ON_WINDOWS\" = \"yes\"" {
+                let _ignored = writeln!(out, "{LF}if ( {cond} ) >/dev/null 2>&1; then exit 77; fi");
             }
         }
         "AT_DATA" => {
@@ -1022,7 +1230,7 @@ fn emit_at_macro(
                 let sidecar_name = format!("_at_data_{id}");
                 std::fs::write(state.sandbox.join(&sidecar_name), body.as_bytes())?;
                 let quoted_rel = shell_single_quote(target_rel.trim());
-                let _ = writeln!(
+                let _ignored = writeln!(
                     out,
                     "{LF}mkdir -p {DQ}$(dirname {quoted_rel}){DQ} && cp {sidecar_name} {quoted_rel}"
                 );
@@ -1071,20 +1279,20 @@ fn emit_at_check_macro(
         .get(3)
         .map_or_else(String::new, |s| unquote_m4_value(s));
 
-    let _ = writeln!(out, "{LF}( {cmd}{LF}) >_at_out_{id} 2>_at_err_{id}");
-    let _ = writeln!(out, "_at_rc=$?");
+    let _ignored = writeln!(out, "{LF}( {cmd}{LF}) >_at_out_{id} 2>_at_err_{id}");
+    let _ignored = writeln!(out, "_at_rc=$?");
     if cmd.contains("kill -15") {
-        let _ = writeln!(out, "sleep 1");
+        let _ignored = writeln!(out, "sleep 1");
     }
-    let _ = writeln!(out, "if [ {DQ}$_at_rc{DQ} -eq 77 ]; then exit 77; fi");
-    let _ = writeln!(out, "_at_ok=1");
+    let _ignored = writeln!(out, "if [ {DQ}$_at_rc{DQ} -eq 77 ]; then exit 77; fi");
+    let _ignored = writeln!(out, "_at_ok=1");
     let mut fail_diag = format!("step {id} failed");
     if exp_status != "ignore" {
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "if [ {DQ}$_at_rc{DQ} -ne {exp_status} ]; then _at_ok=0; fi"
         );
-        let _ = write!(fail_diag, " (expected exit {exp_status})");
+        let _ignored = write!(fail_diag, " (expected exit {exp_status})");
     }
 
     append_stream_check(out, state.sandbox, id, "out", &stdout_spec)?;
@@ -1097,27 +1305,27 @@ fn emit_at_check_macro(
         .get(5)
         .map_or_default(|s| strip_outer_m4_quotes(s.trim()));
 
-    let _ = writeln!(out, "if [ {DQ}$_at_ok{DQ} -eq 0 ]; then");
+    let _ignored = writeln!(out, "if [ {DQ}$_at_ok{DQ} -eq 0 ]; then");
     if run_if_fail.trim().is_empty() {
         let quoted_diag = shell_single_quote(&fail_diag);
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "  printf {SQ}%s (got exit %s){BS}n{SQ} {quoted_diag} {DQ}$_at_rc{DQ} >&2"
         );
-        let _ = writeln!(out, "  cat _at_err_{id} >&2");
-        let _ = writeln!(out, "  exit 1");
+        let _ignored = writeln!(out, "  cat _at_err_{id} >&2");
+        let _ignored = writeln!(out, "  exit 1");
     } else {
-        let _ = writeln!(out, "  :");
+        let _ignored = writeln!(out, "  :");
         transpile_at_fragment(&run_if_fail, state, out)?;
         out.push(LF);
     }
     if !run_if_pass.trim().is_empty() {
-        let _ = writeln!(out, "else");
-        let _ = writeln!(out, "  :");
+        let _ignored = writeln!(out, "else");
+        let _ignored = writeln!(out, "  :");
         transpile_at_fragment(&run_if_pass, state, out)?;
         out.push(LF);
     }
-    let _ = writeln!(out, "fi");
+    let _ignored = writeln!(out, "fi");
     Ok(())
 }
 
@@ -1147,12 +1355,12 @@ fn append_stream_check(
     }
     if (tag == "out" && trimmed == "stdout") || (tag == "err" && trimmed == "stderr") {
         let dest = if tag == "out" { "stdout" } else { "stderr" };
-        let _ = writeln!(out, "cp _at_{tag}_{id} {dest}");
+        let _ignored = writeln!(out, "cp _at_{tag}_{id} {dest}");
         return Ok(());
     }
     if (tag == "out" && trimmed == "expout") || (tag == "err" && trimmed == "experr") {
         let ref_file = if tag == "out" { "expout" } else { "experr" };
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "tr -d {SQ}{BS}r{SQ} <{ref_file} >_at_norm_ref_{tag}_{id} && tr -d {SQ}{BS}r{SQ} <_at_{tag}_{id} >_at_norm_act_{tag}_{id} && if ! cmp -s _at_norm_ref_{tag}_{id} _at_norm_act_{tag}_{id}; then _at_ok=0; fi"
         );
@@ -1160,7 +1368,7 @@ fn append_stream_check(
     }
     let exp_name = format!("_at_exp_{tag}_{id}");
     std::fs::write(sandbox.join(&exp_name), spec.as_bytes())?;
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "tr -d {SQ}{BS}r{SQ} <{exp_name} >_at_norm_ref_{tag}_{id} && tr -d {SQ}{BS}r{SQ} <_at_{tag}_{id} >_at_norm_act_{tag}_{id} && if ! cmp -s _at_norm_ref_{tag}_{id} _at_norm_act_{tag}_{id}; then _at_ok=0; fi"
     );

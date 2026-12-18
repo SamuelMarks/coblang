@@ -133,6 +133,10 @@ unsafe extern "C" {
 /// * `_file` - Ignored wide source path string.
 /// * `_line` - Ignored source line number.
 /// * `_reserved` - Ignored reserved word.
+///
+/// # Safety
+///
+/// Invoked exclusively by the Windows UCRT invalid-parameter dispatcher; does not dereference any pointer argument.
 #[expect(
     unsafe_code,
     reason = "Audited stateless no-op UCRT `_invalid_parameter_handler` C-ABI callback."
@@ -161,7 +165,7 @@ pub(crate) fn with_suppressed_ucrt_invalid_param<R>(op: impl FnOnce() -> R) -> R
     unsafe {
         let prev = _set_thread_local_invalid_parameter_handler(Some(noop_ucrt_invalid_param));
         let out = op();
-        let _ = _set_thread_local_invalid_parameter_handler(prev);
+        let _ignored = _set_thread_local_invalid_parameter_handler(prev);
         out
     }
 }
@@ -250,12 +254,12 @@ pub unsafe fn gg_display_to_writer(
     if len > 0 && !ptr.is_null() {
         // SAFETY: Validated `len > 0` and non-null `ptr`.
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        let _ = writer.write_all(bytes);
+        let _ignored = writer.write_all(bytes);
     }
     if newline != 0 {
-        let _ = writer.write_all(&[0x0A]);
+        let _ignored = writer.write_all(&[0x0A]);
     }
-    let _ = writer.flush();
+    let _ignored = writer.flush();
 }
 
 /// `libgcobol` compatibility `DISPLAY` shim (`__gg__display`).
@@ -607,7 +611,7 @@ impl VirtualPosixFdTable {
             }
             vfs.mount_file(path, &[]);
         } else if trunc && writable {
-            let _ = vfs.truncate_file(path, 0);
+            let _ignored = vfs.truncate_file(path, 0);
         }
         let cursor = if append {
             vfs.file_len(path).unwrap_or(0)
@@ -743,6 +747,9 @@ pub fn virtual_posix_fd_table() -> &'static Mutex<VirtualPosixFdTable> {
 #[unsafe(no_mangle)]
 #[expect(unsafe_code, reason = "Exported clean-room `posix_exit` C-ABI symbol.")]
 pub extern "C" fn posix_exit(status: i32) {
+    if crate::cob_lifecycle_abi::has_pending_wasm_exception_jump() {
+        return;
+    }
     let should_exit = with_c_abi_state(|st| st.stop_run_exit_enabled);
     if should_exit {
         crate::exit_process_flushing_coverage(status);
@@ -769,7 +776,7 @@ pub unsafe extern "C" fn posix_open(path: *const c_char, flags: i32, mode: u32) 
     // SAFETY: Validated non-null `path`.
     let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
     if crate::wasm_host_abi::is_memory_vfs_mode_active() {
-        let _ = mode;
+        _ = mode;
         let mut guard = virtual_posix_fd_table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -802,23 +809,42 @@ pub unsafe extern "C" fn posix_open(path: *const c_char, flags: i32, mode: u32) 
         opts.mode(mode);
     }
     #[cfg(not(unix))]
-    let _ = mode;
-    match opts.open(path_str.as_ref()) {
-        #[cfg(unix)]
-        Ok(file) => file.into_raw_fd(),
-        #[cfg(windows)]
-        Ok(file) => {
-            use std::os::windows::io::IntoRawHandle as _;
-            let raw_h = file.into_raw_handle() as isize;
-            // SAFETY: `raw_h` is a newly opened Win32 `HANDLE` transferred exclusively to UCRT `_open_osfhandle`.
-            unsafe { _open_osfhandle(raw_h, 0) }
+    {
+        _ = mode;
+    }
+    opts.open(path_str.as_ref())
+        .map_or(-1, file_to_posix_or_virtual_fd)
+}
+
+/// Converts an opened [`File`] into a raw POSIX/UCRT file descriptor or virtual WASM descriptor.
+///
+/// # Arguments
+///
+/// * `file` - Newly opened [`File`] handle.
+fn file_to_posix_or_virtual_fd(file: File) -> i32 {
+    #[cfg(unix)]
+    {
+        file.into_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle as _;
+        let raw_h = file.into_raw_handle() as isize;
+        #[expect(
+            unsafe_code,
+            reason = "Transfers newly opened Win32 `HANDLE` ownership to UCRT `_open_osfhandle`."
+        )]
+        // SAFETY: `raw_h` is a newly opened Win32 `HANDLE` transferred exclusively to UCRT `_open_osfhandle`.
+        unsafe {
+            _open_osfhandle(raw_h, 0)
         }
-        #[cfg(target_family = "wasm")]
-        Ok(file) => virtual_posix_fd_table()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        virtual_posix_fd_table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_os_file(file),
-        Err(_) => -1,
+            .register_os_file(file)
     }
 }
 
@@ -869,20 +895,11 @@ pub unsafe extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isiz
         // SAFETY: Validated non-null `buf` and `count > 0`.
         let dst = unsafe { core::slice::from_raw_parts_mut(buf, count) };
         if fd == 0 {
-            if crate::wasm_host_abi::is_virtual_stdio_enabled() {
-                let mut reader = crate::wasm_host_abi::VirtualStdinReader::default();
-                reader
-                    .read(dst)
-                    .ok()
-                    .and_then(|n| isize::try_from(n).ok())
-                    .unwrap_or(-1)
-            } else {
-                io::stdin()
-                    .read(dst)
-                    .ok()
-                    .and_then(|n| isize::try_from(n).ok())
-                    .unwrap_or(-1)
-            }
+            crate::rt_pal::rt_stdin()
+                .read(dst)
+                .ok()
+                .and_then(|n| isize::try_from(n).ok())
+                .unwrap_or(-1)
         } else {
             virtual_posix_fd_table()
                 .lock()
@@ -942,22 +959,14 @@ pub unsafe extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> i
         // SAFETY: Validated non-null `buf` and `count > 0`.
         let src = unsafe { core::slice::from_raw_parts(buf, count) };
         if fd == 1 {
-            let res = if crate::wasm_host_abi::is_virtual_stdio_enabled() {
-                crate::wasm_host_abi::VirtualStdoutWriter.write_all(src)
-            } else {
-                io::stdout().write_all(src)
-            };
+            let res = crate::rt_pal::rt_stdout().write_all(src);
             if res.is_ok() {
                 isize::try_from(count).unwrap_or(-1)
             } else {
                 -1
             }
         } else if fd == 2 {
-            let res = if crate::wasm_host_abi::is_virtual_stdio_enabled() {
-                crate::wasm_host_abi::VirtualStderrWriter.write_all(src)
-            } else {
-                io::stderr().write_all(src)
-            };
+            let res = crate::rt_pal::rt_stderr().write_all(src);
             if res.is_ok() {
                 isize::try_from(count).unwrap_or(-1)
             } else {
@@ -1053,8 +1062,32 @@ pub const fn synthesize_windows_stat_mode(file_attrs: u32, is_dir: bool) -> u64 
 /// * `path` - Virtual file path.
 #[must_use]
 fn stat_buf_from_memory_vfs(path: &Path) -> Option<CobPosixStatBuf> {
-    use coblang_fileio::VirtualFsBackend as _;
-    let len = coblang_fileio::global_memory_vfs().file_len(path)?;
+    crate::rt_pal::ensure_wasi_pal_initialized();
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    if crate::wasi_pal::has_preopened_host_dir() {
+        let st = crate::wasi_pal::fs_stat(path).ok()?;
+        let fsize = i64::try_from(st.size).unwrap_or(i64::MAX);
+        let mtime = i64::try_from(st.mtime_ns / 1_000_000_000).unwrap_or(0);
+        return Some(CobPosixStatBuf {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: synthesize_windows_stat_mode(0, st.is_dir),
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: fsize,
+            st_blksize: 4096,
+            st_blocks: (fsize.saturating_add(511)) / 512,
+            st_atime: mtime,
+            st_mtime: mtime,
+            st_ctime: mtime,
+        });
+    }
+    let len = {
+        use coblang_fileio::VirtualFsBackend as _;
+        coblang_fileio::global_memory_vfs().file_len(path)?
+    };
     let fsize = i64::try_from(len).unwrap_or(i64::MAX);
     let (ts, _) = coblang_common::current_unix_timestamp_utc();
     Some(CobPosixStatBuf {
@@ -1256,9 +1289,13 @@ unsafe extern "C" {
     static mut stderr: *mut c_void;
 }
 
-#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+#[cfg(all(
+    target_family = "wasm",
+    not(target_os = "wasi"),
+    not(target_os = "unknown")
+))]
 thread_local! {
-    /// Thread-local virtual `errno` slot used on freestanding WebAssembly targets.
+    /// Thread-local virtual `errno` slot used on non-WASI/non-unknown WebAssembly targets.
     static WASM_THREAD_ERRNO: core::cell::UnsafeCell<i32> = const { core::cell::UnsafeCell::new(0) };
 }
 
@@ -1285,7 +1322,15 @@ pub fn hosted_errno_ptr() -> *mut i32 {
             _errno()
         }
     }
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        crate::wasi_pal::__errno_location()
+    }
+    #[cfg(all(
+        target_family = "wasm",
+        not(target_os = "wasi"),
+        not(target_os = "unknown")
+    ))]
     {
         WASM_THREAD_ERRNO.with(core::cell::UnsafeCell::get)
     }
@@ -1342,7 +1387,20 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
             __acrt_iob_func(ix)
         }
     }
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        let idx = match kind {
+            HostedStdioKind::Stdin => 0,
+            HostedStdioKind::Stdout => 1,
+            HostedStdioKind::Stderr => 2,
+        };
+        crate::wasi_pal::coblang_rt_freestanding_stdio_stream(idx)
+    }
+    #[cfg(all(
+        target_family = "wasm",
+        not(target_os = "wasi"),
+        not(target_os = "unknown")
+    ))]
     {
         /// Static sentinel tokens representing `stdin`, `stdout`, and `stderr` handles on freestanding WASM.
         static WASM_STDIO_TOKENS: [u8; 3] = [0, 1, 2];
@@ -1366,7 +1424,10 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
 /// * `raw_tz` - Raw `TZ` environment variable string (leading `:` stripped if present).
 #[must_use]
 pub fn parse_posix_tz_spec(raw_tz: &str) -> (String, String, isize, i32) {
-    let s = raw_tz.trim().strip_prefix(':').unwrap_or(raw_tz.trim());
+    let s = raw_tz
+        .trim()
+        .strip_prefix(':')
+        .unwrap_or_else(|| raw_tz.trim());
     if s.is_empty() {
         return (String::from("UTC"), String::from("UTC"), 0, 0);
     }
@@ -1421,14 +1482,15 @@ pub fn parse_posix_tz_spec(raw_tz: &str) -> (String, String, isize, i32) {
     let [hh, mm, ss] = parts;
     let tz_secs = sign.saturating_mul(hh * 3600 + mm * 60 + ss);
     let rem = s.get(i..).unwrap_or("");
-    let dst_raw = if let Some(rest) = rem.strip_prefix('<') {
-        rest.split('>').next().unwrap_or("")
-    } else {
-        let end = rem
-            .find(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | ','))
-            .unwrap_or(rem.len());
-        rem.get(..end).unwrap_or("")
-    };
+    let dst_raw = rem.strip_prefix('<').map_or_else(
+        || {
+            let end = rem
+                .find(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | ','))
+                .unwrap_or(rem.len());
+            rem.get(..end).unwrap_or("")
+        },
+        |rest| rest.split('>').next().unwrap_or(""),
+    );
     if dst_raw.is_empty() {
         (String::from(std_name), String::from(std_name), tz_secs, 0)
     } else {
@@ -1478,13 +1540,13 @@ pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
             };
         }
         let raw_tz = crate::with_global_runtime(|rt| rt.lookup_env("TZ"))
-            .or_else(|| std::env::var("TZ").ok())
+            .or_else(|| crate::rt_pal::rt_env_var("TZ"))
             .unwrap_or_default();
         let (std_s, dst_s, tz_sec, dst_flag) = parse_posix_tz_spec(&raw_tz);
         let ptr = WASM_TZ_STRS.with(|strs| {
             let mut guard = strs.borrow_mut();
-            guard.0 = CString::new(std_s).unwrap_or_else(|_| CString::from(c"UTC"));
-            guard.1 = CString::new(dst_s).unwrap_or_else(|_| CString::from(c"UTC"));
+            guard.0 = CString::new(std_s).unwrap_or_default();
+            guard.1 = CString::new(dst_s).unwrap_or_default();
             let p0 = guard.0.as_ptr().cast_mut();
             let p1 = guard.1.as_ptr().cast_mut();
             WASM_TZNAME.with(|slot| {
@@ -1506,8 +1568,8 @@ pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
 /// Flushes Rust and C standard streams and invokes POSIX `fork()` (returns `-1` with `ENOSYS` on Windows/WASM).
 #[must_use]
 pub fn posix_fork_flushed() -> i32 {
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    let _ignored = crate::rt_pal::rt_stdout().flush();
+    let _ignored = crate::rt_pal::rt_stderr().flush();
     #[cfg(unix)]
     #[expect(
         unsafe_code,
@@ -1515,7 +1577,7 @@ pub fn posix_fork_flushed() -> i32 {
     )]
     // SAFETY: `fflush(NULL)` flushes all open C output streams; `fork()` duplicates the process.
     unsafe {
-        let _ = fflush(core::ptr::null_mut());
+        let _ignored = fflush(core::ptr::null_mut());
         fork()
     }
     #[cfg(windows)]
@@ -1525,12 +1587,15 @@ pub fn posix_fork_flushed() -> i32 {
     )]
     // SAFETY: `fflush(NULL)` is valid in UCRT and `_errno()` returns the thread's writable `errno` slot.
     unsafe {
-        let _ = fflush(core::ptr::null_mut());
+        let _ignored = fflush(core::ptr::null_mut());
         *_errno() = 40;
         -1
     }
     #[cfg(target_family = "wasm")]
     {
+        if let Some(fork_rc) = crate::wasm_host_abi::try_wasm_host_rpc_fork() {
+            return fork_rc;
+        }
         #[expect(
             unsafe_code,
             reason = "Sets thread-local WASM `errno = ENOSYS` (`52` in WASI) when `fork` is unsupported."
@@ -1578,6 +1643,13 @@ pub fn posix_waitpid_status(pid: i32) -> i32 {
     }
     #[cfg(target_family = "wasm")]
     {
+        if let Some(wait_rc) = crate::wasm_host_abi::try_wasm_host_rpc_waitpid(pid) {
+            return if wait_rc < 0 {
+                -1
+            } else {
+                decode_wait_status(wait_rc)
+            };
+        }
         #[expect(
             unsafe_code,
             reason = "Sets thread-local WASM `errno = ENOSYS` (`52` in WASI) when `waitpid` is unsupported."
@@ -1602,5 +1674,377 @@ pub const fn decode_wait_status(raw_status: i32) -> i32 {
         (raw_status >> 8) & 0xFF
     } else {
         -sig
+    }
+}
+
+#[cfg(target_family = "wasm")]
+/// Audited WebAssembly C runtime compatibility layer.
+///
+/// Provides `<stdio.h>` `--wrap=fopen` errno normalization (WASI), userspace `<signal.h>` (`signal`/`raise`),
+/// static `<dlfcn.h>` compatibility, and cooperative single-threaded `<pthread.h>` shims (`0078`, `0101`, `0226`, `0227`).
+pub mod wasi_c_compat {
+    use core::ffi::{CStr, c_char, c_int, c_long, c_void};
+    use std::collections::BTreeMap;
+    #[cfg(target_os = "wasi")]
+    use std::fs::OpenOptions;
+    #[cfg(target_os = "wasi")]
+    use std::io::ErrorKind;
+    #[cfg(target_os = "wasi")]
+    use std::os::fd::IntoRawFd as _;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    /// Userspace WASI signal disposition table (`null = SIG_DFL`, `__SIG_IGN` pointer = `SIG_IGN`, else `extern "C" fn(c_int)` pointer).
+    static WASI_SIGNAL_TABLE: [AtomicPtr<()>; 64] =
+        [const { AtomicPtr::new(core::ptr::null_mut()) }; 64];
+
+    /// Sentinel no-op handler exported for `wasi-sdk` `<signal.h>` `SIG_IGN` (`#define SIG_IGN (&__SIG_IGN)`).
+    ///
+    /// # Arguments
+    ///
+    /// * `_sig` - Ignored POSIX signal number.
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported `wasi-libc` `__SIG_IGN` sentinel symbol."
+    )]
+    pub const extern "C" fn __SIG_IGN(_sig: c_int) {}
+
+    /// Sentinel error handler exported for `wasi-sdk` `<signal.h>` `SIG_ERR` (`#define SIG_ERR (&__SIG_ERR)`).
+    ///
+    /// # Arguments
+    ///
+    /// * `_sig` - Ignored POSIX signal number.
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported `wasi-libc` `__SIG_ERR` sentinel symbol."
+    )]
+    pub const extern "C" fn __SIG_ERR(_sig: c_int) {}
+
+    /// Installs userspace emulated signal handler `handler` for `sig`, returning the previous disposition (`SIG_ERR` on invalid `sig`).
+    ///
+    /// # Arguments
+    ///
+    /// * `sig` - POSIX signal number (`1..64`).
+    /// * `handler` - Handler function address (`0` for `SIG_DFL`, `__SIG_IGN` for `SIG_IGN`).
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room WASI `signal` C-ABI symbol."
+    )]
+    pub extern "C" fn signal(sig: c_int, handler: *mut ()) -> *mut () {
+        let wasi_err_ptr = (__SIG_ERR as *const ()).cast_mut();
+        if !(1..64).contains(&sig)
+            || core::ptr::eq(handler, wasi_err_ptr)
+            || handler.addr() == usize::MAX
+        {
+            return wasi_err_ptr;
+        }
+        let idx = usize::try_from(sig).unwrap_or(0);
+        WASI_SIGNAL_TABLE
+            .get(idx)
+            .map_or(wasi_err_ptr, |slot| slot.swap(handler, Ordering::SeqCst))
+    }
+
+    /// Delivers userspace emulated signal `sig` (`1..64`) to the active handler in `WASI_SIGNAL_TABLE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sig` - POSIX signal number (`11` for `SIGSEGV`, etc.).
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room WASI `raise` C-ABI symbol invoking registered `extern \"C\" fn(c_int)`."
+    )]
+    pub extern "C" fn raise(sig: c_int) -> c_int {
+        if !(1..64).contains(&sig) {
+            return -1;
+        }
+        let idx = usize::try_from(sig).unwrap_or(0);
+        let disp = WASI_SIGNAL_TABLE
+            .get(idx)
+            .map_or(core::ptr::null_mut(), |slot| slot.load(Ordering::SeqCst));
+        let ign_ptr = (__SIG_IGN as *const ()).cast_mut();
+        if core::ptr::eq(disp, ign_ptr) {
+            return 0;
+        }
+        if disp.is_null() {
+            super::posix_exit(128_i32.saturating_add(sig));
+            return 0;
+        }
+        // SAFETY: Non-sentinel `disp` was registered via `signal(sig, fn_ptr)` with signature `extern "C" fn(c_int)`.
+        let handler: extern "C" fn(c_int) =
+            unsafe { core::mem::transmute::<*mut (), extern "C" fn(c_int)>(disp) };
+        handler(sig);
+        0
+    }
+
+    #[cfg(target_os = "wasi")]
+    #[expect(
+        unsafe_code,
+        reason = "Audited `wasi-libc` `fdopen` and `__errno_location` declarations for `--wrap=fopen`."
+    )]
+    unsafe extern "C" {
+        /// Associates a C `FILE *` stream with open WASI file descriptor `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Open WASI file descriptor.
+        /// * `mode` - NUL-terminated stdio mode string.
+        fn fdopen(fd: c_int, mode: *const c_char) -> *mut c_void;
+        /// Returns the calling thread's `wasi-libc` `errno` pointer.
+        fn __errno_location() -> *mut c_int;
+    }
+
+    /// Linker-wrapped `fopen` opening via `std::fs::OpenOptions` + `fdopen` and normalizing WASI `ENOENT` to POSIX `2`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pathname` - NUL-terminated file path.
+    /// * `mode` - NUL-terminated open mode string.
+    ///
+    /// # Safety
+    ///
+    /// Non-null `pathname` and `mode` must reference valid NUL-terminated C strings.
+    #[cfg(target_os = "wasi")]
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported `wasm-ld --wrap=fopen` shim normalizing WASI `ENOENT` (`44` -> `2`)."
+    )]
+    pub unsafe extern "C" fn __wrap_fopen(
+        pathname: *const c_char,
+        mode: *const c_char,
+    ) -> *mut c_void {
+        if pathname.is_null() || mode.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: Validated non-null C string pointers from C caller.
+        let path_str = unsafe { CStr::from_ptr(pathname) }.to_string_lossy();
+        // SAFETY: Validated non-null C mode string pointer from C caller.
+        let mode_str = unsafe { CStr::from_ptr(mode) }.to_string_lossy();
+        let plus = mode_str.contains('+');
+        let mut opts = OpenOptions::new();
+        if mode_str.starts_with('w') {
+            opts.write(true).create(true).truncate(true).read(plus);
+        } else if mode_str.starts_with('a') {
+            opts.append(true).create(true).read(plus);
+        } else {
+            opts.read(true).write(plus);
+        }
+        match opts.open(path_str.as_ref()) {
+            Ok(file) => {
+                let fd = file.into_raw_fd();
+                // SAFETY: `fd` is a valid newly opened descriptor and `mode` is a valid C string.
+                unsafe { fdopen(fd, mode) }
+            }
+            Err(err) => {
+                let posix_err: c_int = if err.kind() == ErrorKind::NotFound {
+                    2
+                } else {
+                    err.raw_os_error().unwrap_or(5)
+                };
+                // SAFETY: `__errno_location()` returns the valid thread-local `errno` slot in `wasi-libc`.
+                unsafe {
+                    *__errno_location() = posix_err;
+                }
+                crate::cob_builtins_abi::sync_hosted_errno_after_c_call();
+                core::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Non-null opaque handle token returned by static WASI [`dlopen`] / [`dlmopen`].
+    static STATIC_DL_HANDLE_TOKEN: u8 = 1;
+
+    /// Clean-room WASI `dlopen` returning a valid handle to the linked runtime symbol table.
+    ///
+    /// # Arguments
+    ///
+    /// * `_filename` - Requested shared library path (ignored in static WASI image).
+    /// * `_flags` - `RTLD_*` mode bitmask.
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room WASI `dlopen` C-ABI symbol."
+    )]
+    pub extern "C" fn dlopen(_filename: *const c_char, _flags: c_int) -> *mut c_void {
+        core::ptr::from_ref(&STATIC_DL_HANDLE_TOKEN)
+            .cast_mut()
+            .cast::<c_void>()
+    }
+
+    /// Clean-room WASI `dlmopen` returning an isolated-semantics handle to the linked runtime symbol table.
+    ///
+    /// # Arguments
+    ///
+    /// * `_lmid` - Link-map namespace identifier (`LM_ID_NEWLM`).
+    /// * `filename` - Requested shared library path.
+    /// * `flags` - `RTLD_*` mode bitmask.
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room WASI `dlmopen` C-ABI symbol."
+    )]
+    pub extern "C" fn dlmopen(_lmid: c_long, filename: *const c_char, flags: c_int) -> *mut c_void {
+        dlopen(filename, flags)
+    }
+
+    /// Clean-room WASI `dlsym` resolving `libcob` entrypoints and registered COBOL/C symbols.
+    ///
+    /// # Arguments
+    ///
+    /// * `_handle` - Handle returned by [`dlopen`] / [`dlmopen`].
+    /// * `symbol` - NUL-terminated symbol name to resolve.
+    ///
+    /// # Safety
+    ///
+    /// When non-null, `symbol` must reference a valid NUL-terminated C string.
+    #[unsafe(no_mangle)]
+    #[expect(unsafe_code, reason = "Exported clean-room WASI `dlsym` C-ABI symbol.")]
+    pub unsafe extern "C" fn dlsym(_handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+        if symbol.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: Validated non-null `symbol` C string.
+        let name = unsafe { CStr::from_ptr(symbol) }.to_string_lossy();
+        match name.as_ref() {
+            "cob_init" => crate::cob_lifecycle_abi::cob_init_c_abi as *const () as *mut c_void,
+            "cob_init_nomain" => crate::cob_init_nomain as *const () as *mut c_void,
+            "cob_resolve" => crate::cob_lifecycle_abi::cob_resolve as *const () as *mut c_void,
+            "cob_tidy" => crate::cob_tidy as *const () as *mut c_void,
+            "cob_stop_run" => crate::cob_lifecycle_abi::cob_stop_run as *const () as *mut c_void,
+            "cob_call" => crate::cob_lifecycle_abi::cob_call as *const () as *mut c_void,
+            other => std::ffi::CString::new(other).map_or(core::ptr::null_mut(), |cs| {
+                // SAFETY: `cs` is a valid NUL-terminated CString.
+                unsafe { crate::cob_lifecycle_abi::cob_resolve(cs.as_ptr()) }
+            }),
+        }
+    }
+
+    /// Clean-room WASI `dlclose` resetting static in-binary module Working-Storage so subsequent
+    /// `dlmopen` sessions observe freshly initialized state (`0101`).
+    ///
+    /// # Arguments
+    ///
+    /// * `_handle` - Handle returned by [`dlopen`] / [`dlmopen`].
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room WASI `dlclose` C-ABI symbol."
+    )]
+    pub extern "C" fn dlclose(_handle: *mut c_void) -> c_int {
+        crate::cob_lifecycle_abi::reset_all_static_tu_entries();
+        coblang_dynload::clear_dynamic_module_registry();
+        crate::cob_lifecycle_abi::restore_static_tu_entries();
+        crate::cob_builtins_abi::ensure_all_runtime_builtins_registered();
+        0
+    }
+
+    /// Clean-room WASI `dlerror` returning null (no pending dynamic linker error).
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room WASI `dlerror` C-ABI symbol."
+    )]
+    pub const extern "C" fn dlerror() -> *mut c_char {
+        core::ptr::null_mut()
+    }
+
+    #[cfg(not(target_feature = "atomics"))]
+    /// Completed cooperative thread return pointers keyed by synthetic `pthread_t` ID on single-threaded `wasm32-wasip1`.
+    static COOP_PTHREAD_RESULTS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+    #[cfg(not(target_feature = "atomics"))]
+    /// Active cooperative `pthread_self()` identifier on single-threaded `wasm32-wasip1`.
+    static ACTIVE_COOP_PTHREAD_ID: AtomicUsize = AtomicUsize::new(1);
+    #[cfg(not(target_feature = "atomics"))]
+    /// Monotonic counter allocating synthetic `pthread_t` handles on single-threaded `wasm32-wasip1`.
+    static NEXT_COOP_PTHREAD_ID: AtomicUsize = AtomicUsize::new(2);
+
+    /// Cooperative single-threaded `pthread_self` shim for `wasm32-wasip1`.
+    #[cfg(not(target_feature = "atomics"))]
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room single-threaded WASI `pthread_self` C-ABI shim."
+    )]
+    pub extern "C" fn pthread_self() -> usize {
+        ACTIVE_COOP_PTHREAD_ID.load(Ordering::SeqCst)
+    }
+
+    /// Cooperative single-threaded `pthread_create` shim executing `start_routine(arg)` deterministically
+    /// on `wasm32-wasip1` and recording its return pointer for [`pthread_join`].
+    ///
+    /// # Arguments
+    ///
+    /// * `thread_out` - Non-null output `pthread_t` (`usize`) pointer.
+    /// * `_attr` - Optional `pthread_attr_t` pointer (ignored).
+    /// * `start_routine` - Thread entry callback `void *(*)(void *)`.
+    /// * `arg` - Opaque argument forwarded to `start_routine`.
+    ///
+    /// # Safety
+    ///
+    /// `thread_out` must be writable and `start_routine` must be a valid C function pointer.
+    #[cfg(not(target_feature = "atomics"))]
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room single-threaded WASI `pthread_create` C-ABI shim."
+    )]
+    pub unsafe extern "C" fn pthread_create(
+        thread_out: *mut usize,
+        _attr: *const c_void,
+        start_routine: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+        arg: *mut c_void,
+    ) -> c_int {
+        let (Some(func), false) = (start_routine, thread_out.is_null()) else {
+            return 22;
+        };
+        let tid = NEXT_COOP_PTHREAD_ID.fetch_add(1, Ordering::SeqCst);
+        let prev = ACTIVE_COOP_PTHREAD_ID.swap(tid, Ordering::SeqCst);
+        // SAFETY: Caller guarantees `func` is a valid `void *(*)(void *)` C callback.
+        let ret = unsafe { func(arg) };
+        ACTIVE_COOP_PTHREAD_ID.store(prev, Ordering::SeqCst);
+        let _ignored = COOP_PTHREAD_RESULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tid, ret as usize);
+        // SAFETY: Validated non-null `thread_out`.
+        unsafe {
+            *thread_out = tid;
+        }
+        0
+    }
+
+    /// Cooperative single-threaded `pthread_join` shim retrieving the result stored by [`pthread_create`].
+    ///
+    /// # Arguments
+    ///
+    /// * `thread` - Synthetic `pthread_t` handle returned by [`pthread_create`].
+    /// * `retval` - Optional output `void **` receiving the thread's return value.
+    ///
+    /// # Safety
+    ///
+    /// When non-null, `retval` must reference a writable `*mut c_void` slot.
+    #[cfg(not(target_feature = "atomics"))]
+    #[unsafe(no_mangle)]
+    #[expect(
+        unsafe_code,
+        reason = "Exported clean-room single-threaded WASI `pthread_join` C-ABI shim."
+    )]
+    pub unsafe extern "C" fn pthread_join(thread: usize, retval: *mut *mut c_void) -> c_int {
+        let res = COOP_PTHREAD_RESULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&thread)
+            .unwrap_or(0);
+        if !retval.is_null() {
+            // SAFETY: Validated non-null `retval`.
+            unsafe {
+                *retval = res as *mut c_void;
+            }
+        }
+        0
     }
 }

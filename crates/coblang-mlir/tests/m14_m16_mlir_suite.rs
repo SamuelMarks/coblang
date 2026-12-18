@@ -22,6 +22,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Test `&str` src argument.
 /// * `dialect` - Test `Dialect` dialect argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
 fn lower_all_to_llvm_ir(src: &str, dialect: Dialect) -> Result<String> {
     let dcfg = DialectConfig::for_dialect(dialect);
     let resolver = InMemoryCopybookResolver::new();
@@ -75,6 +79,14 @@ fn lower_all_to_llvm_ir(src: &str, dialect: Dialect) -> Result<String> {
 }
 
 /// Verifies full MLIR lowering & verification of `SEQUENTIAL`, `LINE SEQUENTIAL`, `RELATIVE`, `INDEXED`, `LINAGE`, and `DECLARATIVES`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lower_m14_m15_all_file_verbs_and_declaratives_to_llvm() -> Result<()> {
     let src = "
@@ -174,6 +186,14 @@ END PROGRAM MLIR-M14.
 }
 
 /// Verifies full MLIR lowering & verification of `SORT` (`USING`/`INPUT PROCEDURE` -> `GIVING`/`OUTPUT PROCEDURE`), `MERGE`, `RELEASE`, `RETURN`, and `SORT-RETURN`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lower_m16_sort_and_merge_to_llvm() -> Result<()> {
     let src = "
@@ -258,6 +278,14 @@ P-OUT.
 }
 
 /// Covers remaining `OPEN`/`CLOSE`/`READ`/`START`/`ASSIGN` options, dynamic `LINAGE` footing/top, and mode declaratives in `lower_m14`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lower_m14_all_assign_open_close_lock_start_variants() -> Result<()> {
     let src = "\

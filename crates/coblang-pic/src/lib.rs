@@ -2,7 +2,9 @@
 
 /// Numeric-edited and alphanumeric string de-editing into exact `FixedDecimal`.
 pub mod de_edit;
-/// Strongly-typed `PictureProgram` bytecode VM (`DecimalPointKind`, `CurrencySignSpec`, multi-byte `CURRENCY SIGN`).
+/// Strongly-typed `PictureProgram` bytecode VM (`DecimalPointKind`, `CurrencySignSpec`,
+///
+/// multi-byte `CURRENCY SIGN`).
 pub mod edit;
 /// Alphanumeric, alphabetic, alphanumeric-edited, and UTF-16LE national formatting.
 pub mod edit_alpha;
@@ -14,7 +16,9 @@ pub mod initialize;
 pub mod inspect;
 /// Category-by-category ISO COBOL `MOVE` engine with overlap-safe buffer execution and `ALL` tiling.
 pub mod move_engine;
-/// Strongly-typed `(SourceCategory, DestCategory)` `MOVE` matrix, `Justification`, and M17 transcoding helpers.
+/// Strongly-typed `(SourceCategory, DestCategory)` `MOVE` matrix, `Justification`,
+///
+/// and M17 transcoding helpers.
 pub mod move_matrix;
 /// ISO COBOL `STRING` and `UNSTRING` execution engines.
 pub mod string_verbs;
@@ -57,8 +61,9 @@ pub use move_matrix::{
     ALL_DEST_CATEGORIES, ALL_SOURCE_CATEGORIES, DestCategory, Justification, MoveConversionKind,
     SourceCategory, classify_move, encoding_space_byte, pad_or_truncate_national_utf16be,
     pad_or_truncate_national_utf16le, pad_or_truncate_sbcs, pad_or_truncate_utf8,
-    pad_or_truncate_utf8_bytes_lossless, transcode_national_utf16le_to_sbcs,
-    transcode_to_national_utf16le, transcode_to_utf8,
+    pad_or_truncate_utf8_bytes_lossless, pad_or_truncate_utf8_chars_lossless,
+    transcode_national_utf16le_to_sbcs, transcode_to_national_utf16le, transcode_to_utf8,
+    utf8_active_prefix,
 };
 pub use string_verbs::{
     StringDelimiter, StringFlowOutcome, StringSourcePiece, UnstringByteScanner, UnstringDelimSpec,

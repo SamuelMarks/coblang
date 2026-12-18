@@ -205,7 +205,7 @@ pub fn discover_msvc_environment(
         | TargetArch::Wasm64
         | TargetArch::Other => {
             return Err(CoblangError::MsvcToolchainDiscovery {
-                component: "arch",
+                component: coblang_common::MsvcDiscoveryComponent::Arch,
                 reason: String::from(
                     "MSVC toolchain requires `x86_64` or `aarch64` target architecture",
                 ),
@@ -352,7 +352,7 @@ fn resolve_msvc_lib_dirs(
 
     if vc_dirs.is_empty() || ucrt_dir.is_none() {
         return Err(CoblangError::MsvcToolchainDiscovery {
-            component: "windows-sdk-ucrt",
+            component: coblang_common::MsvcDiscoveryComponent::WindowsSdkUcrt,
             reason: format!(
                 "missing VC `lib/{arch_sub}` or Windows SDK `ucrt/{arch_sub}` (set `LIB` or install VS C++ Build Tools)"
             ),
@@ -522,7 +522,7 @@ fn resolve_msvc_linker(
         return Ok((LinkerFlavor::LldLink, lld));
     }
     Err(CoblangError::MsvcToolchainDiscovery {
-        component: "linker",
+        component: coblang_common::MsvcDiscoveryComponent::Linker,
         reason: String::from("neither `lld-link.exe` nor `link.exe` found in VC tools or `PATH`"),
     })
 }
@@ -564,7 +564,7 @@ fn resolve_msvc_c_compiler(
         }
     }
     Err(CoblangError::MsvcToolchainDiscovery {
-        component: "cl",
+        component: coblang_common::MsvcDiscoveryComponent::Cl,
         reason: String::from("neither `cl.exe` nor `clang-cl.exe` found in VC tools or `PATH`"),
     })
 }

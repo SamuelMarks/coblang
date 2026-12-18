@@ -58,6 +58,7 @@ fn with_wasm_host_io<R>(f: impl FnOnce(&mut WasmHostIoState) -> R) -> R {
 /// Returns `true` when `fileio_abi` connectors should route through [`global_memory_vfs`].
 #[must_use]
 pub fn is_memory_vfs_mode_active() -> bool {
+    crate::rt_pal::ensure_wasi_pal_initialized();
     FORCE_MEMORY_VFS.load(Ordering::SeqCst)
 }
 
@@ -73,6 +74,7 @@ pub fn set_force_memory_vfs_mode(enabled: bool) {
 /// Returns `true` when `DISPLAY` and `ACCEPT` should route through virtual stdio buffers.
 #[must_use]
 pub fn is_virtual_stdio_enabled() -> bool {
+    crate::rt_pal::ensure_wasi_pal_initialized();
     VIRTUAL_STDIO_ENABLED.load(Ordering::SeqCst)
 }
 
@@ -228,7 +230,7 @@ impl Read for VirtualStdinReader {
         self.refill_if_empty();
         let avail = self.local.get(self.pos..).unwrap_or(&[]);
         let n = avail.len().min(buf.len());
-        let _ = buf
+        let _ignored = buf
             .get_mut(..n)
             .zip(avail.get(..n))
             .map(|(dst, src)| dst.copy_from_slice(src));
@@ -262,6 +264,10 @@ impl BufRead for VirtualStdinReader {
 /// * `dst_ptr` - Destination byte buffer (may be null only when `dst_cap == 0`).
 /// * `dst_cap` - Destination buffer capacity in bytes.
 /// * `out_len` - Non-null output slot receiving available length (on probe) or drained byte count.
+///
+/// # Safety
+///
+/// Non-null `out_len` must be writable for `u64`, and when `dst_cap > 0`, non-null `dst_ptr` must reference at least `dst_cap` writable bytes.
 #[expect(
     unsafe_code,
     reason = "Audited shared ring-buffer drain helper for C-ABI virtual stdio exports."
@@ -312,15 +318,18 @@ unsafe fn drain_deque_to_raw(
 ///
 /// * `path_ptr` - UTF-8 path bytes pointer.
 /// * `path_len` - Byte length of `path_ptr` (`> 0`).
+///
+/// # Safety
+///
+/// When `path_len > 0` and `path_ptr` is non-null, `path_ptr` must reference `path_len` readable bytes valid for lifetime `'a`.
 #[expect(
     unsafe_code,
     reason = "Audited UTF-8 path extraction for `coblang_rt_vfs_*` C-ABI exports."
 )]
 unsafe fn decode_vfs_path<'a>(path_ptr: *const u8, path_len: u64) -> Option<&'a Path> {
-    let len = usize::try_from(path_len).ok()?;
-    if len == 0 || path_ptr.is_null() {
-        return None;
-    }
+    let len = usize::try_from(path_len)
+        .ok()
+        .filter(|&n| n > 0 && !path_ptr.is_null())?;
     // SAFETY: Caller guarantees non-null `path_ptr` points to `len` readable bytes.
     let raw = unsafe { core::slice::from_raw_parts(path_ptr, len) };
     let text = core::str::from_utf8(raw).ok()?.trim();
@@ -621,9 +630,10 @@ pub unsafe extern "C" fn coblang_rt_wasm_screen_snapshot_utf8(
     0
 }
 
-/// Pre-initializes all built-in `CBL_*` / `C$*` subroutines, file-handler hooks, and static TU
-/// registrations so build-time WebAssembly snapshotters (`-fwasm-preinit` / `wizer.initialize`)
-/// can snapshot linear memory for sub-50-microsecond cold starts.
+/// Pre-initializes all built-in `CBL_*` / `C$*` subroutines, file-handler hooks, and static TU registrations.
+///
+/// Allows build-time WebAssembly snapshotters (`-fwasm-preinit` / `wizer.initialize`)
+/// to snapshot linear memory for sub-50-microsecond cold starts.
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
@@ -631,4 +641,557 @@ pub unsafe extern "C" fn coblang_rt_wasm_screen_snapshot_utf8(
 )]
 pub extern "C" fn coblang_rt_wasm_preinit() {
     crate::cob_builtins_abi::ensure_all_runtime_builtins_registered();
+}
+
+/// Atomic counter monotonically identifying `CBL_GC_FORK` invocations within a WebAssembly guest.
+static WASM_FORK_CALL_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Latch suppressing `DISPLAY` / `printf` output while a forked child WebAssembly instance replays up to its target `CBL_GC_FORK`.
+static WASM_FORK_REPLAY_SUPPRESS_IO: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic nonce disambiguating guest-to-host RPC request filenames inside `COBLANG_WASM_HOST_RPC_DIR`.
+static WASM_RPC_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic token counter disambiguating file-level advisory locks held within or across WebAssembly sandboxes.
+static WASM_FLOCK_TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Maximum 1ms poll spins waiting for `<req>.done` inside [`send_wasm_host_rpc_full_in_dir`].
+static WASM_RPC_MAX_SPINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60_000);
+
+/// Maximum 1ms poll spins waiting for `<lock_root>/.mtx` inside [`with_wasm_fs_lock_table`].
+static WASM_LOCK_MAX_SPINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5_000);
+
+/// Optional virtual guest PID override (`0` = unset) honored on both native test harnesses and WebAssembly guests.
+static WASM_GUEST_PID_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets or clears (`0`) the virtual guest PID override used by WebAssembly RPC and lock-table coordinators.
+///
+/// # Arguments
+///
+/// * `pid` - Non-zero virtual PID override, or `0` to fall back to [`coblang_common::current_process_id_or_sandbox`].
+pub fn set_wasm_guest_pid_override(pid: u32) {
+    WASM_GUEST_PID_OVERRIDE.store(pid, Ordering::SeqCst);
+    coblang_common::set_wasm_virtual_pid_override(pid);
+}
+
+/// Returns the active WebAssembly virtual guest PID override when non-zero, or [`coblang_common::current_process_id_or_sandbox`].
+#[must_use]
+pub fn active_wasm_guest_pid() -> u32 {
+    let ov = WASM_GUEST_PID_OVERRIDE.load(Ordering::SeqCst);
+    if ov != 0 {
+        ov
+    } else {
+        coblang_common::current_process_id_or_sandbox()
+    }
+}
+
+/// Overrides the RPC response and filesystem mutex spin-wait thresholds for deterministic testing.
+///
+/// # Arguments
+///
+/// * `rpc_max_spins` - Maximum 1ms spins before [`send_wasm_host_rpc_full_in_dir`] times out (`60_000` default).
+/// * `lock_max_spins` - Maximum 1ms spins before [`with_wasm_fs_lock_table`] breaks a stale `.mtx` (`5_000` default).
+#[doc(hidden)]
+pub fn set_wasm_host_spin_limits(rpc_max_spins: u32, lock_max_spins: u32) {
+    WASM_RPC_MAX_SPINS.store(rpc_max_spins, Ordering::SeqCst);
+    WASM_LOCK_MAX_SPINS.store(lock_max_spins, Ordering::SeqCst);
+}
+
+/// Returns `true` when this WebAssembly guest is currently replaying pre-fork initialization statements
+/// prior to reaching its target `CBL_GC_FORK` call (`COBLANG_WASM_FORK_TARGET_SEQ`).
+#[must_use]
+pub fn is_wasm_fork_replay_io_suppressed() -> bool {
+    WASM_FORK_REPLAY_SUPPRESS_IO.load(Ordering::SeqCst)
+}
+
+/// Initializes WebAssembly fork-child replay state from `COBLANG_WASM_FORK_TARGET_SEQ` and
+/// `COBLANG_WASM_FORK_PARENT_PID` at `cob_init` startup.
+pub fn init_wasm_fork_replay_from_env() {
+    WASM_FORK_CALL_SEQ.store(0, Ordering::SeqCst);
+    let target_seq = crate::rt_pal::rt_env_var("COBLANG_WASM_FORK_TARGET_SEQ")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if target_seq > 0 {
+        WASM_FORK_REPLAY_SUPPRESS_IO.store(true, Ordering::SeqCst);
+        if let Some(parent_pid) = crate::rt_pal::rt_env_var("COBLANG_WASM_FORK_PARENT_PID")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&p| p != 0)
+        {
+            set_wasm_guest_pid_override(parent_pid);
+        }
+    } else {
+        WASM_FORK_REPLAY_SUPPRESS_IO.store(false, Ordering::SeqCst);
+        set_wasm_guest_pid_override(0);
+    }
+}
+
+/// Encodes raw bytes as lowercase hexadecimal ASCII digits for safe TSV RPC framing.
+///
+/// # Arguments
+///
+/// * `bytes` - Arbitrary payload bytes to hex-encode.
+#[must_use]
+pub fn hex_encode_rpc_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let hi = b >> 4;
+        let lo = b & 0x0F;
+        out.push(char::from(if hi < 10 {
+            b'0' + hi
+        } else {
+            b'a' + (hi - 10)
+        }));
+        out.push(char::from(if lo < 10 {
+            b'0' + lo
+        } else {
+            b'a' + (lo - 10)
+        }));
+    }
+    out
+}
+
+/// Decodes a lowercase/uppercase hexadecimal string emitted by [`hex_encode_rpc_bytes`].
+///
+/// # Arguments
+///
+/// * `hex` - Even-length ASCII hex string.
+#[must_use]
+pub fn hex_decode_rpc_bytes(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.trim().as_bytes();
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut iter = bytes.iter().copied();
+    while let Some(hi_ch) = iter.next() {
+        let lo_ch = iter.next()?;
+        out.push((nibble(hi_ch)? << 4) | nibble(lo_ch)?);
+    }
+    Some(out)
+}
+
+/// Sends a single preopened-directory RPC request into `rpc_dir` and blocks until the host watcher writes `<req>.done`,
+/// returning `(status_or_pid, stdout_bytes, stderr_bytes)`.
+///
+/// # Arguments
+///
+/// * `rpc_dir` - Host-watched `.coblang_host_rpc` directory path.
+/// * `op` - Operation verb (`"EXEC"`, `"FORK"`, or `"WAITPID"`).
+/// * `arg` - Primary string operand.
+/// * `stdin_bytes` - Optional stdin bytes piped into `"EXEC"`.
+/// * `capture_stdout` - Whether `"EXEC"` captures child stdout for the caller rather than forwarding to guest stdout.
+#[must_use]
+pub fn send_wasm_host_rpc_full_in_dir(
+    rpc_dir: &Path,
+    op: &str,
+    arg: &str,
+    stdin_bytes: Option<&[u8]>,
+    capture_stdout: bool,
+) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    let _ignored = crate::rt_pal::rt_fs_create_dir_all(rpc_dir);
+    let pid = active_wasm_guest_pid();
+    let seq = WASM_RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("req_{pid}_{seq}");
+    let tmp_path = rpc_dir.join(format!("{stem}.tmp"));
+    let req_path = rpc_dir.join(format!("{stem}.req"));
+    let done_path = rpc_dir.join(format!("{stem}.done"));
+
+    let stdin_field = stdin_bytes.map_or_else(|| String::from("-"), hex_encode_rpc_bytes);
+    let cap_field = if capture_stdout { "1" } else { "0" };
+    let mut payload = format!(
+        "{op}\n{}\n{cap_field}\n{stdin_field}\n",
+        hex_encode_rpc_bytes(arg.as_bytes())
+    );
+    let env_snap: Vec<(String, String)> = coblang_rt_core::with_global_runtime(|rt| {
+        rt.env_overrides()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    for (k, v) in env_snap {
+        payload.push_str("ENV\t");
+        payload.push_str(&hex_encode_rpc_bytes(k.as_bytes()));
+        payload.push('\t');
+        payload.push_str(&hex_encode_rpc_bytes(v.as_bytes()));
+        payload.push('\n');
+    }
+    crate::rt_pal::rt_fs_write(&tmp_path, payload.as_bytes())
+        .and_then(|()| crate::rt_pal::rt_fs_rename(&tmp_path, &req_path))
+        .ok()?;
+
+    let max_spins = WASM_RPC_MAX_SPINS.load(Ordering::Relaxed);
+    let mut spins = 0_u32;
+    while !crate::rt_pal::rt_fs_is_file(&done_path) {
+        spins = spins.saturating_add(1);
+        if spins > max_spins {
+            let _ignored = crate::rt_pal::rt_fs_remove_file(&req_path);
+            return None;
+        }
+        crate::rt_pal::rt_sleep_ms(1);
+    }
+    let resp_text = crate::rt_pal::rt_fs_read_to_string(&done_path).ok()?;
+    let _ignored = crate::rt_pal::rt_fs_remove_file(&done_path);
+    let mut lines = resp_text.lines();
+    let rc = lines.next()?.trim().parse::<i32>().ok()?;
+    let out_bytes = lines
+        .next()
+        .and_then(hex_decode_rpc_bytes)
+        .unwrap_or_default();
+    let err_bytes = lines
+        .next()
+        .and_then(hex_decode_rpc_bytes)
+        .unwrap_or_default();
+    Some((rc, out_bytes, err_bytes))
+}
+
+/// Sends a single preopened-directory RPC request into `rpc_dir` and blocks until the host watcher writes `<req>.done`.
+///
+/// # Arguments
+///
+/// * `rpc_dir` - Host-watched `.coblang_host_rpc` directory path.
+/// * `op` - Operation verb (`"EXEC"`, `"FORK"`, or `"WAITPID"`).
+/// * `arg` - Primary string operand.
+/// * `stdin_bytes` - Optional stdin bytes piped into `"EXEC"`.
+/// * `capture_stdout` - Whether `"EXEC"` captures child stdout into the response.
+#[must_use]
+pub fn send_wasm_host_rpc_in_dir(
+    rpc_dir: &Path,
+    op: &str,
+    arg: &str,
+    stdin_bytes: Option<&[u8]>,
+    capture_stdout: bool,
+) -> Option<(i32, Vec<u8>)> {
+    let (rc, out, _) =
+        send_wasm_host_rpc_full_in_dir(rpc_dir, op, arg, stdin_bytes, capture_stdout)?;
+    Some((rc, out))
+}
+
+/// Executes a host command (`CALL "SYSTEM"` or `<`/`>`/`|` pipe) via `COBLANG_WASM_HOST_RPC_DIR` when active.
+///
+/// # Arguments
+///
+/// * `command` - Shell command string.
+/// * `stdin_bytes` - Optional stdin bytes to feed into `command`.
+/// * `capture_stdout` - `true` to capture and return stdout bytes; `false` to write child stdout to guest stdout.
+#[must_use]
+pub fn try_wasm_host_rpc_exec(
+    command: &str,
+    stdin_bytes: Option<&[u8]>,
+    capture_stdout: bool,
+) -> Option<(i32, Vec<u8>)> {
+    let dir = crate::rt_pal::rt_env_var("COBLANG_WASM_HOST_RPC_DIR")?;
+    if dir.trim().is_empty() {
+        return None;
+    }
+    let _ignored = crate::rt_pal::rt_stdout().flush();
+    let _ignored = crate::rt_pal::rt_stderr().flush();
+    let (rc, out_bytes, err_bytes) = send_wasm_host_rpc_full_in_dir(
+        Path::new(dir.trim()),
+        "EXEC",
+        command,
+        stdin_bytes,
+        capture_stdout,
+    )?;
+    if !capture_stdout && !out_bytes.is_empty() {
+        let _ignored = crate::rt_pal::rt_stdout().write_all(&out_bytes);
+        let _ignored = crate::rt_pal::rt_stdout().flush();
+    }
+    if !err_bytes.is_empty() {
+        let _ignored = crate::rt_pal::rt_stderr().write_all(&err_bytes);
+        let _ignored = crate::rt_pal::rt_stderr().flush();
+    }
+    Some((rc, out_bytes))
+}
+
+/// Performs deterministic WebAssembly `CBL_GC_FORK` via pre-fork replay (`COBLANG_WASM_FORK_TARGET_SEQ`).
+///
+/// Coordinates through `COBLANG_WASM_HOST_RPC_DIR`, returning `0` in the child, `child_pid > 0` in the parent,
+/// or `-1` when unavailable.
+#[must_use]
+pub fn try_wasm_host_rpc_fork() -> Option<i32> {
+    let seq = WASM_FORK_CALL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let target_seq = crate::rt_pal::rt_env_var("COBLANG_WASM_FORK_TARGET_SEQ")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if target_seq > 0 && seq == target_seq {
+        WASM_FORK_REPLAY_SUPPRESS_IO.store(false, Ordering::SeqCst);
+        set_wasm_guest_pid_override(0);
+        return Some(0);
+    }
+    let dir = crate::rt_pal::rt_env_var("COBLANG_WASM_HOST_RPC_DIR")?;
+    if dir.trim().is_empty() {
+        return None;
+    }
+    let parent_pid = active_wasm_guest_pid();
+    let arg = format!("{seq}:{parent_pid}");
+    let (child_pid, _) =
+        send_wasm_host_rpc_in_dir(Path::new(dir.trim()), "FORK", &arg, None, false)?;
+    (child_pid > 0).then_some(child_pid)
+}
+
+/// Joins a forked WebAssembly child instance (`CBL_GC_WAITPID`) via `COBLANG_WASM_HOST_RPC_DIR`.
+///
+/// # Arguments
+///
+/// * `child_pid` - Positive child PID returned by [`try_wasm_host_rpc_fork`].
+#[must_use]
+pub fn try_wasm_host_rpc_waitpid(child_pid: i32) -> Option<i32> {
+    if child_pid <= 0 {
+        return None;
+    }
+    let dir = crate::rt_pal::rt_env_var("COBLANG_WASM_HOST_RPC_DIR")?;
+    if dir.trim().is_empty() {
+        return None;
+    }
+    let _ignored = crate::rt_pal::rt_stdout().flush();
+    let _ignored = crate::rt_pal::rt_stderr().flush();
+    let (status, out_bytes, err_bytes) = send_wasm_host_rpc_full_in_dir(
+        Path::new(dir.trim()),
+        "WAITPID",
+        &child_pid.to_string(),
+        None,
+        false,
+    )?;
+    if !out_bytes.is_empty() {
+        let _ignored = crate::rt_pal::rt_stdout().write_all(&out_bytes);
+        let _ignored = crate::rt_pal::rt_stdout().flush();
+    }
+    if !err_bytes.is_empty() {
+        let _ignored = crate::rt_pal::rt_stderr().write_all(&err_bytes);
+        let _ignored = crate::rt_pal::rt_stderr().flush();
+    }
+    Some(status)
+}
+
+/// Flushes any `fork_stdio_<pid>.done` sidecars written by completed unwaited WebAssembly fork children
+/// into the parent guest's `stdout` and `stderr` streams.
+pub fn drain_completed_wasm_fork_stdio() {
+    if crate::rt_pal::rt_env_var("COBLANG_WASM_FORK_TARGET_SEQ")
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
+    let Some(dir) = crate::rt_pal::rt_env_var("COBLANG_WASM_HOST_RPC_DIR") else {
+        return;
+    };
+    let rpc_dir = Path::new(dir.trim());
+    if dir.trim().is_empty() || !crate::rt_pal::rt_fs_is_dir(rpc_dir) {
+        return;
+    }
+    let entries = crate::rt_pal::rt_fs_read_dir(rpc_dir).unwrap_or_default();
+    let mut sidecars: Vec<std::path::PathBuf> = entries
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("fork_stdio_"))
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("done"))
+        })
+        .collect();
+    sidecars.sort();
+    for path in sidecars {
+        let claim = path.with_extension("drain");
+        if crate::rt_pal::rt_fs_rename(&path, &claim).is_err() {
+            continue;
+        }
+        let text_opt = crate::rt_pal::rt_fs_read_to_string(&claim).ok();
+        let _cleanup: io::Result<()> = crate::rt_pal::rt_fs_remove_file(&claim);
+        let Some(text) = text_opt else {
+            continue;
+        };
+        let mut lines = text.lines();
+        if let Some(out_b) = lines.next().and_then(hex_decode_rpc_bytes)
+            && !out_b.is_empty()
+        {
+            let _ignored = crate::rt_pal::rt_stdout().write_all(&out_b);
+            let _ignored = crate::rt_pal::rt_stdout().flush();
+        }
+        if let Some(err_b) = lines.next().and_then(hex_decode_rpc_bytes)
+            && !err_b.is_empty()
+        {
+            let _ignored = crate::rt_pal::rt_stderr().write_all(&err_b);
+            let _ignored = crate::rt_pal::rt_stderr().flush();
+        }
+    }
+}
+
+/// Acquires the atomic directory spin-lock `<lock_root>/.mtx`, executes `f` over `<lock_root>/locks.tsv`,
+/// and releases `<lock_root>/.mtx`.
+///
+/// # Arguments
+///
+/// * `lock_root` - Shared `.coblang_locks` directory path.
+/// * `f` - Closure mutating the parsed `(kind, key, owner_pid, token, exclusive)` lock rows.
+fn with_wasm_fs_lock_table<R>(
+    lock_root: &Path,
+    f: impl FnOnce(&mut Vec<(String, String, u32, u64, bool)>) -> R,
+) -> Option<R> {
+    crate::rt_pal::rt_fs_create_dir_all(lock_root).ok()?;
+    let mtx_dir = lock_root.join(".mtx");
+    let max_spins = WASM_LOCK_MAX_SPINS.load(Ordering::Relaxed);
+    let mut spins = 0_u32;
+    while crate::rt_pal::rt_fs_create_dir(&mtx_dir).is_err() {
+        spins = spins.saturating_add(1);
+        if spins > max_spins {
+            let _ignored = crate::rt_pal::rt_fs_remove_dir(&mtx_dir);
+        }
+        crate::rt_pal::rt_sleep_ms(1);
+    }
+    let table_path = lock_root.join("locks.tsv");
+    let mut rows: Vec<(String, String, u32, u64, bool)> =
+        crate::rt_pal::rt_fs_read_to_string(&table_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split('\t');
+                let kind = String::from(it.next().unwrap_or_default());
+                let key = String::from(it.next()?);
+                let pid = it.next()?.parse::<u32>().ok()?;
+                let tok = it.next()?.parse::<u64>().ok()?;
+                let excl = it.next()? == "1";
+                Some((kind, key, pid, tok, excl))
+            })
+            .collect();
+    let out = f(&mut rows);
+    let mut serialized = String::new();
+    for (kind, key, pid, tok, excl) in &rows {
+        serialized.push_str(kind);
+        serialized.push('\t');
+        serialized.push_str(key);
+        serialized.push('\t');
+        serialized.push_str(&pid.to_string());
+        serialized.push('\t');
+        serialized.push_str(&tok.to_string());
+        serialized.push('\t');
+        serialized.push_str(if *excl { "1\n" } else { "0\n" });
+    }
+    let _ignored = crate::rt_pal::rt_fs_write(&table_path, serialized.as_bytes());
+    let _ignored = crate::rt_pal::rt_fs_remove_dir(&mtx_dir);
+    Some(out)
+}
+
+/// Normalizes a filesystem path into a deterministic lock-table key (`hex`-encoded relative/canonical path).
+///
+/// # Arguments
+///
+/// * `path` - Target data or write-gate path.
+#[must_use]
+pub fn normalize_wasm_lock_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix("./").unwrap_or(&raw);
+    hex_encode_rpc_bytes(trimmed.as_bytes())
+}
+
+/// Acquires a cross-process / multi-connector advisory file lock (`"FLOCK"`) inside `lock_root`,
+/// returning `Some(token)` on grant or `None` on sharing contention.
+///
+/// # Arguments
+///
+/// * `lock_root` - Shared `.coblang_locks` directory.
+/// * `key` - Normalized lock target key (`primary` or `wgate:...`).
+/// * `exclusive` - `true` for exclusive (`LOCK_EX`), `false` for shared (`LOCK_SH`).
+#[must_use]
+pub fn acquire_wasm_fs_flock_in(lock_root: &Path, key: &str, exclusive: bool) -> Option<u64> {
+    let pid = active_wasm_guest_pid();
+    let tok = WASM_FLOCK_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    with_wasm_fs_lock_table(lock_root, |rows| {
+        let conflict = rows
+            .iter()
+            .any(|(kind, k, _, _, ex)| kind == "F" && k == key && (exclusive || *ex));
+        if conflict {
+            None
+        } else {
+            rows.push((String::from("F"), String::from(key), pid, tok, exclusive));
+            Some(tok)
+        }
+    })
+    .flatten()
+}
+
+/// Releases a previously granted advisory file lock `token` from `lock_root`.
+///
+/// # Arguments
+///
+/// * `lock_root` - Shared `.coblang_locks` directory.
+/// * `token` - Lock token returned by [`acquire_wasm_fs_flock_in`].
+pub fn release_wasm_fs_flock_in(lock_root: &Path, token: u64) {
+    if token == 0 {
+        return;
+    }
+    let _ignored = with_wasm_fs_lock_table(lock_root, |rows| {
+        rows.retain(|(kind, _, _, tok, _)| !(kind == "F" && *tok == token));
+    });
+}
+
+/// Acquires a non-blocking cross-process record byte-slot lock (`"R"`) inside `lock_root`.
+///
+/// # Arguments
+///
+/// * `lock_root` - Shared `.coblang_locks` directory.
+/// * `path` - Target COBOL data file path.
+/// * `slot_offset` - Byte-range record lock slot offset.
+/// * `exclusive` - `true` for exclusive record lock, `false` for shared.
+#[must_use]
+pub fn try_acquire_wasm_fs_record_lock_in(
+    lock_root: &Path,
+    path: &Path,
+    slot_offset: u64,
+    exclusive: bool,
+) -> bool {
+    let pid = active_wasm_guest_pid();
+    let key = format!("{}:{slot_offset}", normalize_wasm_lock_key(path));
+    with_wasm_fs_lock_table(lock_root, |rows| {
+        let conflict = rows.iter().any(|(kind, k, owner_pid, _, ex)| {
+            kind == "R" && k == &key && *owner_pid != pid && (exclusive || *ex)
+        });
+        if conflict {
+            return false;
+        }
+        if !rows.iter().any(|(kind, k, owner_pid, _, ex)| {
+            kind == "R" && k == &key && *owner_pid == pid && *ex >= exclusive
+        }) {
+            rows.retain(|(kind, k, owner_pid, _, _)| {
+                !(kind == "R" && k == &key && *owner_pid == pid)
+            });
+            rows.push((String::from("R"), key, pid, slot_offset, exclusive));
+        }
+        true
+    })
+    .unwrap_or(true)
+}
+
+/// Releases a cross-process record byte-slot lock (`"R"`) owned by the active virtual PID from `lock_root`.
+///
+/// # Arguments
+///
+/// * `lock_root` - Shared `.coblang_locks` directory.
+/// * `path` - Target COBOL data file path.
+/// * `slot_offset` - Byte-range record lock slot offset.
+pub fn release_wasm_fs_record_lock_in(lock_root: &Path, path: &Path, slot_offset: u64) {
+    let pid = active_wasm_guest_pid();
+    let key = format!("{}:{slot_offset}", normalize_wasm_lock_key(path));
+    let _ignored = with_wasm_fs_lock_table(lock_root, |rows| {
+        rows.retain(|(kind, k, owner_pid, _, _)| !(kind == "R" && k == &key && *owner_pid == pid));
+    });
+}
+
+/// Purges all file and record locks owned by the current WebAssembly virtual PID on run-unit exit.
+///
+/// # Arguments
+///
+/// * `lock_root` - Shared `.coblang_locks` directory.
+pub fn purge_current_pid_wasm_fs_locks_in(lock_root: &Path) {
+    if !crate::rt_pal::rt_fs_is_dir(lock_root) {
+        return;
+    }
+    let pid = active_wasm_guest_pid();
+    let _ignored = with_wasm_fs_lock_table(lock_root, |rows| {
+        rows.retain(|(_, _, owner_pid, _, _)| *owner_pid != pid);
+    });
 }

@@ -2,13 +2,12 @@
 //! `XML-*`/`JSON-*` special registers, and Object-Oriented COBOL `CLASS-ID` / `INVOKE` dispatch).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::sync::{Mutex, OnceLock};
 
 use coblang_common::{CoblangError, CodepageId, Result};
 use coblang_decimal::{FixedDecimal, HighOrderPolicy, RoundingMode};
 use coblang_diag::codepage::{UnmappedCodepagePolicy, decode_codepage_to_utf8};
-use coblang_fileio::{VirtualFsBackend as _, global_memory_vfs};
 use coblang_hir::HirType;
 use coblang_intrinsics::strings::{CurrencyCasePolicy, str_numval, str_numval_c};
 use coblang_pic::{
@@ -54,6 +53,10 @@ pub const M20_REG_XML_NNAMESPACE_PREFIX: i32 = 8;
 pub const M20_REG_JSON_CODE: i32 = 9;
 /// Register ID for `JSON-STATUS` (`4`-byte native `i32`).
 pub const M20_REG_JSON_STATUS: i32 = 10;
+/// Register ID for `EXCEPTION-OBJECT` (`8`-byte OO object handle).
+pub const M20_REG_EXCEPTION_OBJECT: i32 = 11;
+/// Register ID for `MCS-STATUS` (`2`-byte ISO/IEC 1989:2023 MCS status code).
+pub const M20_REG_MCS_STATUS: i32 = 12;
 
 /// Non-null 1-byte sentinel returned when a dynamic `XML-*` register has length `0`.
 static EMPTY_SENTINEL: u8 = b' ';
@@ -70,10 +73,14 @@ struct PinnedFixedRegisters {
     json_code: Box<[u8; 4]>,
     /// Stable 4-byte native `i32` backing `JSON-STATUS`.
     json_status: Box<[u8; 4]>,
+    /// Stable 8-byte handle buffer backing `EXCEPTION-OBJECT`.
+    exception_object: Box<[u8; 8]>,
+    /// Stable 2-byte ASCII buffer backing `MCS-STATUS`.
+    mcs_status: Box<[u8; 2]>,
 }
 
 impl Default for PinnedFixedRegisters {
-    /// Returns zero-initialized `XML-CODE`, `XML-INFORMATION`, `JSON-CODE`, `JSON-STATUS`, and blank `XML-EVENT`.
+    /// Returns zero-initialized `XML-CODE`, `XML-INFORMATION`, `JSON-CODE`, `JSON-STATUS`, `EXCEPTION-OBJECT`, `MCS-STATUS`, and blank `XML-EVENT`.
     fn default() -> Self {
         Self {
             xml_code: Box::new(0_i32.to_ne_bytes()),
@@ -81,6 +88,8 @@ impl Default for PinnedFixedRegisters {
             xml_event: Box::new([b' '; 30]),
             json_code: Box::new(0_i32.to_ne_bytes()),
             json_status: Box::new(0_i32.to_ne_bytes()),
+            exception_object: Box::new([0_u8; 8]),
+            mcs_status: Box::new(*b"00"),
         }
     }
 }
@@ -124,6 +133,7 @@ impl DynamicRegBuffer {
 
 /// Staged `COUNT IN` destination descriptor and buffer pointer.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct StagedCountTarget {
     /// Destination field pointer.
     pub ptr: usize,
@@ -133,6 +143,9 @@ pub struct StagedCountTarget {
     pub desc: MoveFieldDesc,
 }
 
+/// Compiled OO method entrypoint signature (`extern "C" fn() -> i32`).
+type OoMethodEntryFn = extern "C" fn() -> i32;
+
 /// Registered OO class runtime entry.
 struct RegisteredOoClass {
     /// Ordered immediate superclass external names.
@@ -140,7 +153,7 @@ struct RegisteredOoClass {
     /// Initial instance byte template for `"new"`.
     init_template: Vec<u8>,
     /// Method function pointers keyed by `(comp: i32, UPPERCASE_METHOD_NAME)`.
-    methods: BTreeMap<(i32, String), usize>,
+    methods: BTreeMap<(i32, String), OoMethodEntryFn>,
 }
 
 /// Allocated OO instance or factory singleton entry.
@@ -212,7 +225,7 @@ impl M20RuntimeState {
     /// # Arguments
     ///
     /// * `buf` - 4-byte native-endian register array.
-    fn get_i32_reg(buf: [u8; 4]) -> i32 {
+    const fn get_i32_reg(buf: [u8; 4]) -> i32 {
         i32::from_ne_bytes(buf)
     }
 
@@ -222,7 +235,7 @@ impl M20RuntimeState {
     ///
     /// * `buf` - Destination 4-byte native-endian register array.
     /// * `val` - Signed 32-bit integer value to store.
-    fn set_i32_reg(buf: &mut [u8; 4], val: i32) {
+    const fn set_i32_reg(buf: &mut [u8; 4], val: i32) {
         *buf = val.to_ne_bytes();
     }
 
@@ -346,14 +359,16 @@ pub extern "C" fn coblang_rt_m20_reg_ptr(reg_id: i32) -> *mut u8 {
         M20_REG_XML_NNAMESPACE_PREFIX => st.xml_npfx.as_ptr(),
         M20_REG_JSON_CODE => st.fixed.json_code.as_mut_ptr(),
         M20_REG_JSON_STATUS => st.fixed.json_status.as_mut_ptr(),
+        M20_REG_EXCEPTION_OBJECT => st.fixed.exception_object.as_mut_ptr(),
+        M20_REG_MCS_STATUS => st.fixed.mcs_status.as_mut_ptr(),
         _ => core::ptr::addr_of!(EMPTY_SENTINEL).cast_mut(),
     })
 }
 
-/// Returns the active byte length of an M20 `XML-*` / `JSON-*` special register.
+/// Returns the active byte length of an M20 `XML-*` / `JSON-*` / `EXCEPTION-OBJECT` special register.
 ///
 /// # Arguments
-/// * `reg_id` - One of `M20_REG_*` (`0..=10`).
+/// * `reg_id` - One of `M20_REG_*` (`0..=11`).
 #[expect(
     unsafe_code,
     reason = "Exported `coblang_rt_m20_reg_len` C-ABI entrypoint."
@@ -366,6 +381,8 @@ pub extern "C" fn coblang_rt_m20_reg_len(reg_id: i32) -> i64 {
             | M20_REG_XML_INFORMATION
             | M20_REG_JSON_CODE
             | M20_REG_JSON_STATUS => 4,
+            M20_REG_EXCEPTION_OBJECT => 8,
+            M20_REG_MCS_STATUS => 2,
             M20_REG_XML_EVENT => 30,
             M20_REG_XML_TEXT => st.xml_text.len(),
             M20_REG_XML_NTEXT => st.xml_ntext.len(),
@@ -377,6 +394,17 @@ pub extern "C" fn coblang_rt_m20_reg_len(reg_id: i32) -> i64 {
         };
         i64::try_from(n).unwrap_or(0)
     })
+}
+
+/// Updates the 2-byte `MCS-STATUS` special register (`M20_REG_MCS_STATUS`).
+///
+/// # Arguments
+///
+/// * `status` - Two-byte ASCII status code (e.g. `*b"00"`, `*b"10"`, `*b"21"`, `*b"24"`).
+pub(crate) fn set_mcs_status_bytes(status: [u8; 2]) {
+    with_m20_state(|st| {
+        *st.fixed.mcs_status = status;
+    });
 }
 
 /// Stages optional `NAMESPACE` and `NAMESPACE-PREFIX` operands for the next `XML GENERATE`.
@@ -472,7 +500,7 @@ pub extern "C" fn coblang_rt_m20_push_odo(item_id: i32, count_val: i64) {
 
 /// Decoded binary tree schema node for `XML`/`JSON` record traversal.
 #[doc(hidden)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SchemaNode {
     /// `DataItemId`.
     pub field_id: u32,
@@ -492,7 +520,7 @@ pub struct SchemaNode {
 
 /// Leaf vs group payload of [`SchemaNode`].
 #[doc(hidden)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum SchemaPayload {
     /// Elementary field with category tag and runtime `MoveFieldDesc`.
     Elementary {
@@ -778,7 +806,7 @@ pub fn write_staged_count(target: Option<StagedCountTarget>, count: usize) {
     // SAFETY: `t.ptr` and `t.len` were validated in `coblang_rt_m20_set_count_dst`.
     let dst = unsafe { core::slice::from_raw_parts_mut(t.ptr as *mut u8, t.len) };
     let dec = FixedDecimal::from_i64(i64::try_from(count).unwrap_or(0));
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &dec,
         dst,
         &t.desc,
@@ -1259,7 +1287,7 @@ pub fn apply_single_parsed_target(
             };
             if *cat_tag == 2 {
                 if let Ok(dec) = de_edit_to_decimal(value.as_bytes(), b'.', desc.currency_symbol) {
-                    let _ = store_decimal_to_field(
+                    let _ignored = store_decimal_to_field(
                         &dec,
                         dst_slice,
                         desc,
@@ -1269,7 +1297,7 @@ pub fn apply_single_parsed_target(
                 }
             } else {
                 let src = MoveSource::AlphanumericLiteral(value.as_bytes());
-                let _ = execute_move(src, dst_slice, desc);
+                let _ignored = execute_move(src, dst_slice, desc);
             }
         }
         (
@@ -1396,27 +1424,24 @@ fn load_external_xml_schema(raw_ref: &str) -> Result<String> {
     if raw_ref.is_empty() {
         return Err(CoblangError::XmlSchemaValidation {
             schema_label: String::from("<empty>"),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             reason: String::from("empty VALIDATING WITH FILE schema path"),
         });
     }
-    if crate::is_memory_vfs_mode_active() {
-        return global_memory_vfs()
-            .read_file(std::path::Path::new(raw_ref))
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .ok_or_else(|| CoblangError::XmlSchemaValidation {
-                schema_label: raw_ref.to_owned(),
-                line: 1,
-                reason: format!("missing VFS XML schema `{raw_ref}`"),
-            });
-    }
-    let resolved = std::env::var(raw_ref)
-        .or_else(|_| std::env::var(format!("DD_{raw_ref}")))
-        .unwrap_or_else(|_| raw_ref.to_owned());
-    std::fs::read_to_string(&resolved).map_err(|e| CoblangError::XmlSchemaValidation {
-        schema_label: resolved.clone(),
-        line: 1,
-        reason: format!("failed to read XML schema file `{resolved}`: {e}"),
+    let resolved = with_global_runtime(|rt| rt.lookup_env(raw_ref))
+        .or_else(|| crate::rt_pal::rt_env_var(raw_ref))
+        .or_else(|| {
+            let dd_key = format!("DD_{raw_ref}");
+            with_global_runtime(|rt| rt.lookup_env(&dd_key))
+                .or_else(|| crate::rt_pal::rt_env_var(&dd_key))
+        })
+        .unwrap_or_else(|| raw_ref.to_owned());
+    crate::rt_pal::rt_fs_read_to_string(std::path::Path::new(&resolved)).map_err(|e| {
+        CoblangError::XmlSchemaValidation {
+            schema_label: resolved.clone(),
+            line: coblang_common::LineNumber::ONE,
+            reason: format!("failed to read XML schema file `{resolved}`: {e}"),
+        }
     })
 }
 
@@ -1497,9 +1522,9 @@ pub extern "C" fn coblang_rt_m20_xml_parse_next(session_id: i32) -> i32 {
         1
     });
     if let Some(msg) = stderr_msg {
-        let mut err = io::stderr().lock();
-        let _ = writeln!(err, "{msg}");
-        let _ = err.flush();
+        let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
+        let _ignored = writeln!(err, "{msg}");
+        let _ignored = err.flush();
     }
     ready
 }
@@ -1616,10 +1641,10 @@ pub unsafe extern "C" fn coblang_rt_m20_oo_reg_class(
 /// * `comp` - `0` = `Factory`, `1` = `Object`.
 /// * `meth_ptr` - External method name UTF-8 bytes.
 /// * `meth_len` - External method name byte length.
-/// * `fn_ptr` - Compiled `extern "C" fn() -> i32` function pointer.
+/// * `fn_ptr` - Compiled `extern "C" fn() -> i32` function pointer (nullable).
 ///
 /// # Safety
-/// String slices must be readable and `fn_ptr` must be a valid `extern "C" fn() -> i32` pointer.
+/// String slices must be readable and `fn_ptr`, when non-null, must be a valid `extern "C" fn() -> i32` pointer.
 #[expect(
     unsafe_code,
     reason = "Exported `coblang_rt_m20_oo_reg_method` C-ABI entrypoint."
@@ -1631,11 +1656,11 @@ pub unsafe extern "C" fn coblang_rt_m20_oo_reg_method(
     comp: i32,
     meth_ptr: *const u8,
     meth_len: i64,
-    fn_ptr: *const u8,
+    fn_ptr: Option<OoMethodEntryFn>,
 ) {
-    if fn_ptr.is_null() {
+    let Some(entry_fn) = fn_ptr else {
         return;
-    }
+    };
     // SAFETY: Caller guarantees valid slices.
     let cls_key =
         String::from_utf8_lossy(unsafe { slice_in(cls_ptr, cls_len) }).to_ascii_uppercase();
@@ -1651,7 +1676,7 @@ pub unsafe extern "C" fn coblang_rt_m20_oo_reg_method(
                 init_template: Vec::new(),
                 methods: BTreeMap::new(),
             });
-        entry.methods.insert((comp, meth_key), fn_ptr as usize);
+        entry.methods.insert((comp, meth_key), entry_fn);
     });
 }
 
@@ -1755,6 +1780,20 @@ pub unsafe extern "C" fn coblang_rt_m20_oo_invoke(
         .trim()
         .to_ascii_uppercase();
 
+    if recv_kind == -1 {
+        return with_m20_state(|st| {
+            let h = if recv_handle != 0 {
+                recv_handle
+            } else {
+                i64::from_ne_bytes(*st.fixed.exception_object)
+            };
+            let matched = st.oo_instances.get(&h).is_some_and(|inst| {
+                is_oo_instance_of_type(&st.oo_classes, &inst.class_ext, &cls_upper)
+            });
+            i32::from(matched)
+        });
+    }
+
     let (args, ret_opt, dispatch_info) = with_m20_state(|st| {
         let args = std::mem::take(&mut st.oo_staged_args);
         let ret_opt = st.oo_staged_ret.take();
@@ -1763,12 +1802,12 @@ pub unsafe extern "C" fn coblang_rt_m20_oo_invoke(
         (args, ret_opt, info)
     });
 
-    let Some((fn_addr, self_handle, self_data_ptr)) = dispatch_info else {
+    let Some((callee_opt, self_handle, self_data_ptr)) = dispatch_info else {
         return 0;
     };
-    if fn_addr == 0 {
+    let Some(callee) = callee_opt else {
         return 0;
-    }
+    };
 
     let mut scratch_ret = vec![0_u8; 256];
     let fallback_ret = (scratch_ret.as_mut_ptr() as usize, scratch_ret.len());
@@ -1788,20 +1827,41 @@ pub unsafe extern "C" fn coblang_rt_m20_oo_invoke(
         });
     });
 
-    // SAFETY: `fn_addr` was registered by `coblang_rt_m20_oo_reg_method` as `extern "C" fn() -> i32`.
-    let callee: extern "C" fn() -> i32 = unsafe { core::mem::transmute(fn_addr) };
     let rc = callee();
 
     with_c_abi_state(|cst| {
-        let _ = cst.module_stack.pop();
+        let _ignored = cst.module_stack.pop();
     });
     with_m20_state(|st| {
-        let _ = st.oo_self_stack.pop();
+        let _ignored = st.oo_self_stack.pop();
     });
     rc
 }
 
-/// Resolves `(fn_addr, self_handle, self_data_ptr)` or handles `"NEW"` instance allocation.
+/// Writes `h` into a `1..=8`-byte `OBJECT REFERENCE` buffer `out` in target-native byte order.
+///
+/// # Arguments
+///
+/// * `out` - Destination `OBJECT REFERENCE` byte slice (`len <= 8`).
+/// * `h` - Positive 64-bit object or factory handle.
+/// * `target_is_be` - `true` when compiled for a big-endian target architecture.
+#[doc(hidden)]
+pub fn encode_native_oo_handle(out: &mut [u8], h: i64, target_is_be: bool) {
+    if target_is_be {
+        let be = h.to_be_bytes();
+        let start = 8_usize.saturating_sub(out.len());
+        for (dst, &src) in out.iter_mut().zip(be.get(start..).unwrap_or(&[])) {
+            *dst = src;
+        }
+    } else {
+        let le = h.to_le_bytes();
+        for (dst, &src) in out.iter_mut().zip(&le) {
+            *dst = src;
+        }
+    }
+}
+
+/// Resolves `(callee_opt, self_handle, self_data_ptr)` or handles `"NEW"` instance allocation.
 ///
 /// # Arguments
 ///
@@ -1822,7 +1882,7 @@ fn resolve_oo_dispatch(
     cls_upper: &str,
     meth_upper: &str,
     ret_opt: Option<(usize, usize)>,
-) -> Option<(usize, i64, usize)> {
+) -> Option<(Option<OoMethodEntryFn>, i64, usize)> {
     if recv_kind == 0 {
         if meth_upper == "NEW" {
             let tmpl = st.oo_classes.get(cls_upper).map_or_else(
@@ -1849,31 +1909,39 @@ fn resolve_oo_dispatch(
                 let copy_len = rl.min(8);
                 // SAFETY: Validated non-null `rp` with `copy_len <= rl` writable bytes.
                 let out = unsafe { core::slice::from_raw_parts_mut(rp as *mut u8, copy_len) };
-                for (dst, &src) in out.iter_mut().zip(&h.to_le_bytes()) {
-                    *dst = src;
-                }
+                encode_native_oo_handle(out, h, cfg!(target_endian = "big"));
             }
-            return Some((0, h, 0));
+            return Some((None, h, 0));
+        }
+        if meth_upper == "FACTORY-OBJECT" {
+            let fac_h = ensure_factory_singleton(st, cls_upper);
+            if let Some((rp, rl)) = ret_opt {
+                let copy_len = rl.min(8);
+                // SAFETY: Validated non-null `rp` with `copy_len <= rl` writable bytes.
+                let out = unsafe { core::slice::from_raw_parts_mut(rp as *mut u8, copy_len) };
+                encode_native_oo_handle(out, fac_h, cfg!(target_endian = "big"));
+            }
+            return Some((None, fac_h, 0));
         }
         let fac_h = ensure_factory_singleton(st, cls_upper);
-        let fn_addr = lookup_vtable_fn(&st.oo_classes, cls_upper, 0, meth_upper)?;
-        return Some((fn_addr, fac_h, 0));
+        let callee = lookup_vtable_fn(&st.oo_classes, cls_upper, 0, meth_upper)?;
+        return Some((Some(callee), fac_h, 0));
     }
 
     if recv_kind == 2 {
         let &(cur_h, cur_ptr) = st.oo_self_stack.last()?;
         let comp = st.oo_instances.get(&cur_h).map_or(1, |i| i.comp);
-        let fn_addr = lookup_vtable_fn(&st.oo_classes, cls_upper, comp, meth_upper)?;
-        return Some((fn_addr, cur_h, cur_ptr));
+        let callee = lookup_vtable_fn(&st.oo_classes, cls_upper, comp, meth_upper)?;
+        return Some((Some(callee), cur_h, cur_ptr));
     }
 
     let inst = st.oo_instances.get_mut(&recv_handle)?;
     let inst_cls = inst.class_ext.clone();
     let inst_comp = inst.comp;
     let data_ptr = inst.storage.as_mut_ptr() as usize;
-    let fn_addr = lookup_vtable_fn(&st.oo_classes, &inst_cls, inst_comp, meth_upper)
+    let callee = lookup_vtable_fn(&st.oo_classes, &inst_cls, inst_comp, meth_upper)
         .or_else(|| lookup_vtable_fn(&st.oo_classes, &inst_cls, 0, meth_upper))?;
-    Some((fn_addr, recv_handle, data_ptr))
+    Some((Some(callee), recv_handle, data_ptr))
 }
 
 /// Ensures a singleton handle exists for factory receiver `cls_upper`.
@@ -1913,7 +1981,7 @@ fn lookup_vtable_fn(
     cls_upper: &str,
     comp: i32,
     meth_upper: &str,
-) -> Option<usize> {
+) -> Option<OoMethodEntryFn> {
     let mut visited = BTreeSet::new();
     lookup_vtable_rec(classes, cls_upper, comp, meth_upper, &mut visited)
 }
@@ -1933,20 +2001,50 @@ fn lookup_vtable_rec(
     comp: i32,
     meth_upper: &str,
     visited: &mut BTreeSet<String>,
-) -> Option<usize> {
+) -> Option<OoMethodEntryFn> {
     if !visited.insert(cls_upper.to_owned()) {
         return None;
     }
     let cls = classes.get(cls_upper)?;
-    if let Some(&addr) = cls.methods.get(&(comp, meth_upper.to_owned())) {
-        return Some(addr);
+    if let Some(&entry_fn) = cls.methods.get(&(comp, meth_upper.to_owned())) {
+        return Some(entry_fn);
     }
     for parent in &cls.parents {
-        if let Some(addr) = lookup_vtable_rec(classes, parent, comp, meth_upper, visited) {
-            return Some(addr);
+        if let Some(entry_fn) = lookup_vtable_rec(classes, parent, comp, meth_upper, visited) {
+            return Some(entry_fn);
         }
     }
     None
+}
+
+/// Returns `true` when `actual_cls` equals `target_upper` or transitively inherits/implements `target_upper`.
+///
+/// # Arguments
+///
+/// * `classes` - Registered OO class hierarchy table.
+/// * `actual_cls` - Uppercase external class name of the live instance.
+/// * `target_upper` - Uppercase external class or interface name being tested.
+fn is_oo_instance_of_type(
+    classes: &BTreeMap<String, RegisteredOoClass>,
+    actual_cls: &str,
+    target_upper: &str,
+) -> bool {
+    let mut stack = vec![actual_cls.to_owned()];
+    let mut visited = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == target_upper {
+            return true;
+        }
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(cls) = classes.get(&cur) {
+            for p in &cls.parents {
+                stack.push(p.clone());
+            }
+        }
+    }
+    false
 }
 
 /// Evaluates `NUMVAL` (`mode == 0`) or `NUMVAL-C` (`mode == 1`) on `(ptr, len)` and pushes onto `DecimalEvalStack`.
@@ -1982,7 +2080,7 @@ pub unsafe extern "C" fn coblang_rt_m20_dec_push_numval(
     };
     let dec = parsed.unwrap_or(FixedDecimal::ZERO);
     let ascii = dec.to_string();
-    let _ = with_global_runtime(|rt| rt.decimal_stack_mut().push_ascii(ascii.as_bytes()));
+    let _ignored = with_global_runtime(|rt| rt.decimal_stack_mut().push_ascii(ascii.as_bytes()));
     0
 }
 
@@ -2275,10 +2373,16 @@ pub mod test_support {
     ) {
         let cls_len = i64::try_from(cls.len()).unwrap_or(0);
         let meth_len = i64::try_from(meth.len()).unwrap_or(0);
-        let fp = func.map_or(ptr::null(), |f| (f as *const ()).cast::<u8>());
-        // SAFETY: `cls` and `meth` are valid slices and `fp` is null or a valid `extern "C"` fn.
+        // SAFETY: `cls` and `meth` are valid slices and `func` is `None` or a valid `extern "C"` fn.
         unsafe {
-            coblang_rt_m20_oo_reg_method(cls.as_ptr(), cls_len, comp, meth.as_ptr(), meth_len, fp);
+            coblang_rt_m20_oo_reg_method(
+                cls.as_ptr(),
+                cls_len,
+                comp,
+                meth.as_ptr(),
+                meth_len,
+                func,
+            );
         }
     }
 

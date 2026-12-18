@@ -20,11 +20,23 @@ use coblang_xml_json::{
 /// # Arguments
 ///
 /// * `raw` - Test `&str` raw argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn fname(raw: &str) -> Result<CobolFieldName> {
     CobolFieldName::try_new(raw)
 }
 
 /// Verifies `XmlEventKind` round-trip string/register conversions, register newtypes, and field names.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn types_registers_events_and_identifiers() -> Result<()> {
     let all_events = [
@@ -102,6 +114,14 @@ fn types_registers_events_and_identifiers() -> Result<()> {
 }
 
 /// Verifies `SuppressCondition` and `SuppressCategoryFilter` predicates across categories.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn types_suppression_predicates_and_rules() -> Result<()> {
     assert!(SuppressCondition::Always.matches(ValueCategory::Alphanumeric, "anything"));
@@ -204,6 +224,14 @@ fn types_suppression_predicates_and_rules() -> Result<()> {
 }
 
 /// Verifies `JsonBooleanMapping`, numeric normalization, and `ParseTargetNode` inspection helpers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn types_boolean_mappings_numbers_and_target_helpers() -> Result<()> {
     let f_a = fname("A")?;
@@ -229,18 +257,19 @@ fn types_boolean_mappings_numbers_and_target_helpers() -> Result<()> {
     assert!(!is_zero_numeric_str("0.0.0"));
     assert!(!is_zero_numeric_str("05"));
 
-    assert_eq!(normalize_cobol_number("XML", " -0042.50 ")?, "-42.50");
-    assert_eq!(normalize_cobol_number("XML", "+007")?, "7");
-    assert_eq!(normalize_cobol_number("XML", "19-")?, "-19");
-    assert_eq!(normalize_cobol_number("XML", "19+")?, "19");
-    assert_eq!(normalize_cobol_number("XML", ".25")?, "0.25");
-    assert_eq!(normalize_cobol_number("XML", "-00.00")?, "0.00");
-    assert_eq!(normalize_cobol_number("XML", "-0")?, "0");
-    assert!(normalize_cobol_number("XML", "").is_err());
-    assert!(normalize_cobol_number("XML", ".").is_err());
-    assert!(normalize_cobol_number("XML", "12.").is_err());
-    assert!(normalize_cobol_number("XML", "12.x").is_err());
-    assert!(normalize_cobol_number("XML", "x12").is_err());
+    let xml_k = coblang_common::MarkupFormatKind::Xml;
+    assert_eq!(normalize_cobol_number(xml_k, " -0042.50 ")?, "-42.50");
+    assert_eq!(normalize_cobol_number(xml_k, "+007")?, "7");
+    assert_eq!(normalize_cobol_number(xml_k, "19-")?, "-19");
+    assert_eq!(normalize_cobol_number(xml_k, "19+")?, "19");
+    assert_eq!(normalize_cobol_number(xml_k, ".25")?, "0.25");
+    assert_eq!(normalize_cobol_number(xml_k, "-00.00")?, "0.00");
+    assert_eq!(normalize_cobol_number(xml_k, "-0")?, "0");
+    assert!(normalize_cobol_number(xml_k, "").is_err());
+    assert!(normalize_cobol_number(xml_k, ".").is_err());
+    assert!(normalize_cobol_number(xml_k, "12.").is_err());
+    assert!(normalize_cobol_number(xml_k, "12.x").is_err());
+    assert!(normalize_cobol_number(xml_k, "x12").is_err());
 
     let mappings = vec![NameMapping::new(f_a.clone(), NameOverride::Omitted)];
     assert_eq!(
@@ -273,6 +302,14 @@ fn types_boolean_mappings_numbers_and_target_helpers() -> Result<()> {
 }
 
 /// Verifies streaming `XML PARSE` across declarations, DOCTYPE, comments, PIs, CDATA, entities, and namespaces.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_parse_well_formed_prolog_and_elements() -> Result<()> {
     let doc = concat!(
@@ -348,6 +385,14 @@ fn xml_parse_well_formed_prolog_and_elements() -> Result<()> {
 }
 
 /// Verifies `XML PARSE` with disabled namespaces, self-closing root, Unicode names, and user termination.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_parse_disabled_namespaces_unicode_and_user_abort() -> Result<()> {
     let disabled = XmlParseOptions::new().with_namespace_mode(XmlNamespaceMode::Disabled);
@@ -397,7 +442,7 @@ fn xml_parse_disabled_namespaces_unicode_and_user_abort() -> Result<()> {
         session
             .next_event(XmlCode::ZERO)
             .ok_or_else(|| CoblangError::XmlJsonProcess {
-                kind: "XML",
+                kind: coblang_common::MarkupFormatKind::Xml,
                 offset: 0,
                 message: "expected StartOfElement".to_owned(),
             })?;
@@ -423,7 +468,7 @@ fn xml_parse_disabled_namespaces_unicode_and_user_abort() -> Result<()> {
     let shared_cb = |regs: &mut coblang_xml_json::XmlRegisters| -> Result<()> {
         if regs.xml_text == "boom" {
             return Err(CoblangError::XmlJsonProcess {
-                kind: "XML",
+                kind: coblang_common::MarkupFormatKind::Xml,
                 offset: 0,
                 message: "callback error".to_owned(),
             });
@@ -441,6 +486,14 @@ fn xml_parse_disabled_namespaces_unicode_and_user_abort() -> Result<()> {
 }
 
 /// Verifies `XML PARSE` exception detection across malformed prolog, element, attribute, entity, and namespace inputs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_parse_malformed_exception_matrix() -> Result<()> {
     let bad_inputs = [
@@ -531,6 +584,14 @@ fn xml_parse_malformed_exception_matrix() -> Result<()> {
 }
 
 /// Verifies `XML GENERATE` across `WITH ATTRIBUTES`, `WITH XML-DECLARATION`, `NAMESPACE`, `TYPE OF`, `NAME OF`, and `SUPPRESS`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_happy_paths_and_buffers() -> Result<()> {
     let tree = DataNode::group(
@@ -627,6 +688,14 @@ fn xml_generate_happy_paths_and_buffers() -> Result<()> {
 }
 
 /// Verifies `XML GENERATE` scalar root, default namespace, suppressed root, and fixed-buffer overflow.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_scalar_root_and_buffers() -> Result<()> {
     let scalar_root = DataNode::elementary(fname("MSG")?, ValueCategory::National, "Hello  ");
@@ -665,6 +734,14 @@ fn xml_generate_scalar_root_and_buffers() -> Result<()> {
 }
 
 /// Verifies `XML GENERATE` suppression edge cases and invalid configuration/data errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_suppression_edges_and_errors() -> Result<()> {
     let grp_misc = DataNode::group(
@@ -769,6 +846,14 @@ fn xml_generate_suppression_edges_and_errors() -> Result<()> {
 }
 
 /// Verifies `XML GENERATE` placement, numeric, and buffer error propagation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_generate_placement_and_numeric_errors() -> Result<()> {
     let misc_opts = XmlGenerateOptions::new().with_suppress_rule(SuppressRule::for_field(
@@ -859,6 +944,10 @@ fn xml_generate_placement_and_numeric_errors() -> Result<()> {
 }
 
 /// Verifies RFC 8259 string escaping for control characters, quotes, and backslashes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_escape_control_chars_and_quotes() {
     let mut esc = String::new();
@@ -873,6 +962,14 @@ fn json_escape_control_chars_and_quotes() {
 }
 
 /// Verifies `JSON GENERATE` happy paths, `NAME OF ... OMITTED`, `SUPPRESS`, and `CONVERTING`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_generate_happy_paths() -> Result<()> {
     let record = DataNode::group(
@@ -978,6 +1075,14 @@ fn json_generate_happy_paths() -> Result<()> {
 }
 
 /// Verifies `JSON GENERATE` root variants, fixed-buffer overflow, and error propagation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_generate_buffers_and_error_cases() -> Result<()> {
     let msg_node = DataNode::elementary(fname("MSG")?, ValueCategory::Alphanumeric, "hi");
@@ -1073,6 +1178,14 @@ fn json_generate_buffers_and_error_cases() -> Result<()> {
 }
 
 /// Verifies `JSON GENERATE` invalid numeric and `OMITTED` error propagation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_generate_numeric_error_propagation() -> Result<()> {
     let bad_num_node = DataNode::elementary(fname("N")?, ValueCategory::Numeric, "xyz");
@@ -1132,6 +1245,14 @@ fn json_generate_numeric_error_propagation() -> Result<()> {
 }
 
 /// Verifies strict RFC 8259 `parse_json_document` grammar, escapes, surrogate pairs, and syntax errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn rfc8259_document_parser_grammar_and_errors() -> Result<()> {
     let doc = parse_json_document(concat!(
@@ -1152,7 +1273,7 @@ fn rfc8259_document_parser_grammar_and_errors() -> Result<()> {
         "@",
         "[1 2]",
         "[1,]",
-        "{1:2}",
+        concat!("{1", ":2}"),
         "{\u{0022}a\u{0022} 1}",
         "{\u{0022}a\u{0022}:1 \u{0022}b\u{0022}:2}",
         "{\u{0022}a\u{0022}:1,}",
@@ -1184,6 +1305,10 @@ fn rfc8259_document_parser_grammar_and_errors() -> Result<()> {
 }
 
 /// Builds the rich `CLIENT` receiving hierarchy for `JSON PARSE` tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fname` or a downstream fallible operation fails.
 fn build_client_target() -> Result<ParseTargetNode> {
     Ok(ParseTargetNode::group(
         fname("CLIENT")?,
@@ -1252,6 +1377,14 @@ fn build_client_target() -> Result<ParseTargetNode> {
 }
 
 /// Verifies `JSON PARSE` mapping, `NAME OF` / `OMITTED`, `SUPPRESS`, `CONVERTING`, `WITH DETAIL`, and truncation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_parse_mapping_and_detail_warnings() -> Result<()> {
     let mut target = build_client_target()?;
@@ -1308,6 +1441,10 @@ fn json_parse_mapping_and_detail_warnings() -> Result<()> {
 /// # Arguments
 ///
 /// * `target` - Test `&ParseTargetNode` target argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_populated_client(target: &ParseTargetNode) {
     let val = |k: &str| target.child(k).and_then(ParseTargetNode::elementary_value);
     assert_eq!(val("NAME"), Some("Alexa"));
@@ -1353,6 +1490,14 @@ fn verify_populated_client(target: &ParseTargetNode) {
 }
 
 /// Verifies `JSON PARSE` clean completion, syntax errors, conversion exceptions, and invalid option validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_parse_exceptions_and_validation() -> Result<()> {
     let mut simple = ParseTargetNode::elementary(fname("X")?, ValueCategory::Numeric, "0", None);
@@ -1419,6 +1564,14 @@ fn json_parse_exceptions_and_validation() -> Result<()> {
 }
 
 /// Verifies `JSON PARSE` type-conversion errors and invalid `OMITTED` target option rejection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn json_parse_conversion_errors_and_invalid_options() -> Result<()> {
     let mut simple = ParseTargetNode::elementary(fname("X")?, ValueCategory::Numeric, "0", None);

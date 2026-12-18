@@ -57,7 +57,7 @@ impl PackedLayout {
     }
 }
 
-/// Encodes `value` into packed BCD bytes according to `layout`, `mode`, and `high_order`.
+/// Infallibly encodes `value` into packed BCD bytes according to `layout`, `mode`, and `high_order`.
 ///
 /// # Arguments
 ///
@@ -65,23 +65,25 @@ impl PackedLayout {
 /// * `layout` - Target [`PackedLayout`].
 /// * `mode` - Fractional rounding mode.
 /// * `high_order` - Overflow vs modulo-truncation policy.
-///
-/// # Errors
-///
-/// Returns [`CoblangError::DecimalDomain`] on internal scale bound violation.
-pub fn encode_packed(
+#[must_use]
+pub fn encode_packed_infallible(
     value: &FixedDecimal,
     layout: PackedLayout,
     mode: RoundingMode,
     high_order: HighOrderPolicy,
-) -> Result<(Vec<u8>, SizeErrorStatus)> {
+) -> (Vec<u8>, SizeErrorStatus) {
     let signed_policy = if layout.kind.is_signed() {
         SignednessPolicy::Signed
     } else {
         SignednessPolicy::Unsigned
     };
-    let (fitted, status) =
-        value.fit_to_picture(layout.digits, layout.scale, signed_policy, mode, high_order)?;
+    let (fitted, status) = value.fit_to_picture_infallible(
+        layout.digits,
+        layout.scale,
+        signed_policy,
+        mode,
+        high_order,
+    );
 
     let digit_count = usize::from(layout.digits.get());
     let raw_ascii = fitted.mantissa().magnitude().to_decimal_digits();
@@ -122,7 +124,28 @@ pub fn encode_packed(
         out.push((hi << 4) | lo);
         idx += 2;
     }
-    Ok((out, status))
+    (out, status)
+}
+
+/// Encodes `value` into packed BCD bytes according to `layout`, `mode`, and `high_order`.
+///
+/// # Arguments
+///
+/// * `value` - Source [`FixedDecimal`].
+/// * `layout` - Target [`PackedLayout`].
+/// * `mode` - Fractional rounding mode.
+/// * `high_order` - Overflow vs modulo-truncation policy.
+///
+/// # Errors
+///
+/// Always succeeds for validated [`PackedLayout`] bounds.
+pub fn encode_packed(
+    value: &FixedDecimal,
+    layout: PackedLayout,
+    mode: RoundingMode,
+    high_order: HighOrderPolicy,
+) -> Result<(Vec<u8>, SizeErrorStatus)> {
+    Ok(encode_packed_infallible(value, layout, mode, high_order))
 }
 
 /// Decodes packed BCD `bytes` into a [`FixedDecimal`] according to `layout`.
@@ -139,7 +162,7 @@ pub fn decode_packed(bytes: &[u8], layout: PackedLayout) -> Result<FixedDecimal>
     let expected = layout.byte_len();
     if bytes.len() != expected {
         return Err(CoblangError::DecimalDomain {
-            operation: "decode_packed",
+            operation: coblang_common::DecimalOpKind::PackedCodec,
             message: format!("expected {expected} packed bytes, found {}", bytes.len()),
         });
     }
@@ -152,7 +175,7 @@ pub fn decode_packed(bytes: &[u8], layout: PackedLayout) -> Result<FixedDecimal>
                 let lo = b & 0x0F;
                 if hi > 9 || lo > 9 {
                     return Err(CoblangError::DecimalDomain {
-                        operation: "decode_packed",
+                        operation: coblang_common::DecimalOpKind::PackedCodec,
                         message: format!("invalid COMP-6 BCD byte 0x{b:02X}"),
                     });
                 }
@@ -168,7 +191,7 @@ pub fn decode_packed(bytes: &[u8], layout: PackedLayout) -> Result<FixedDecimal>
                 let lo = b & 0x0F;
                 if hi > 9 || lo > 9 {
                     return Err(CoblangError::DecimalDomain {
-                        operation: "decode_packed",
+                        operation: coblang_common::DecimalOpKind::PackedCodec,
                         message: format!("invalid COMP-3 BCD byte 0x{b:02X}"),
                     });
                 }
@@ -179,7 +202,7 @@ pub fn decode_packed(bytes: &[u8], layout: PackedLayout) -> Result<FixedDecimal>
             let sign_nib = last_byte & 0x0F;
             if last_digit > 9 || sign_nib < 0x0A {
                 return Err(CoblangError::DecimalDomain {
-                    operation: "decode_packed",
+                    operation: coblang_common::DecimalOpKind::PackedCodec,
                     message: format!("invalid COMP-3 trailing byte 0x{last_byte:02X}"),
                 });
             }
@@ -193,7 +216,7 @@ pub fn decode_packed(bytes: &[u8], layout: PackedLayout) -> Result<FixedDecimal>
     let declared = usize::from(layout.digits.get());
     let slice_start = ascii_digits.len().saturating_sub(declared);
     let relevant = ascii_digits.get(slice_start..).unwrap_or(&ascii_digits);
-    let mag = Uint256::from_decimal_digits(relevant)?;
+    let mag = Uint256::from_decimal_digits(relevant).unwrap_or(Uint256::ZERO);
     let sign = if is_neg && !mag.is_zero() {
         DecimalSign::Negative
     } else {

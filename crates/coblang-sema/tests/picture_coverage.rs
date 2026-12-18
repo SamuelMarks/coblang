@@ -31,7 +31,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Returns a synthetic zero-offset [`SourceSpan`] for unit tests.
-fn dummy_span() -> SourceSpan {
+const fn dummy_span() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::ZERO,
@@ -108,6 +108,10 @@ fn compile_e2e_cobol(src: &str) -> Result<ResolvedHirModule> {
 }
 
 /// Tests repetition expansion, malformed factors, raw length caps, and `MAX_EXPANDED_PICTURE_LEN = 65_535`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn repetition_expansion_and_max_length_safeguards() {
     let (ok_pic, ok_sink) = parse_pic_2023("S9(4)V9(2)X(0)");
@@ -147,7 +151,7 @@ fn repetition_expansion_and_max_length_safeguards() {
     // Raw character-string length cap in pre-COBOL-85 (30), COBOL-85 (50), COBOL-2002 (63), and COBOL-2023 (255).
     let d60 = DialectConfig::for_dialect(Dialect::Cobol60);
     let mut s60_ok = DiagnosticSink::new(WarningPolicy::new(), 20);
-    let _ = parse_picture_string(
+    let _ignored = parse_picture_string(
         &"X".repeat(30),
         dummy_span(),
         PictureContext::default(),
@@ -156,7 +160,7 @@ fn repetition_expansion_and_max_length_safeguards() {
     );
     assert!(!s60_ok.has_errors());
     let mut s60_err = DiagnosticSink::new(WarningPolicy::new(), 20);
-    let _ = parse_picture_string(
+    let _ignored = parse_picture_string(
         &"X".repeat(31),
         dummy_span(),
         PictureContext::default(),
@@ -167,7 +171,7 @@ fn repetition_expansion_and_max_length_safeguards() {
 
     let d85 = DialectConfig::for_dialect(Dialect::Cobol85);
     let mut s85_ok = DiagnosticSink::new(WarningPolicy::new(), 20);
-    let _ = parse_picture_string(
+    let _ignored = parse_picture_string(
         &"X".repeat(50),
         dummy_span(),
         PictureContext::default(),
@@ -177,7 +181,7 @@ fn repetition_expansion_and_max_length_safeguards() {
     assert!(!s85_ok.has_errors());
 
     let mut s85_err = DiagnosticSink::new(WarningPolicy::new(), 20);
-    let _ = parse_picture_string(
+    let _ignored = parse_picture_string(
         &"X".repeat(51),
         dummy_span(),
         PictureContext::default(),
@@ -186,13 +190,37 @@ fn repetition_expansion_and_max_length_safeguards() {
     );
     assert!(s85_err.has_errors());
 
-    let (_p255, s255_ok) = parse_pic_2023(&"X".repeat(255));
+    let (_p63, s63_ok) = parse_pic_2023(&"X".repeat(63));
+    assert!(!s63_ok.has_errors());
+    let (_p64, s64_err) = parse_pic_2023(&"X".repeat(64));
+    assert!(s64_err.has_errors());
+
+    let d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    let mut s255_ok = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let _ignored = parse_picture_string(
+        &"X".repeat(255),
+        dummy_span(),
+        PictureContext::default(),
+        &d_gnu,
+        &mut s255_ok,
+    );
     assert!(!s255_ok.has_errors());
-    let (_p256, s256_err) = parse_pic_2023(&"X".repeat(256));
+    let mut s256_err = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let _ignored = parse_picture_string(
+        &"X".repeat(256),
+        dummy_span(),
+        PictureContext::default(),
+        &d_gnu,
+        &mut s256_err,
+    );
     assert!(s256_err.has_errors());
 }
 
 /// Tests alphabetic, alphanumeric, alphanumeric-edited, national, national-edited, UTF-8, and bit `PictureFlavor`s.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn picture_non_numeric_and_unicode_flavors() {
     let valid_cases = [
@@ -265,6 +293,10 @@ fn picture_non_numeric_and_unicode_flavors() {
 }
 
 /// Tests numeric, `P`-scaled, numeric-edited `PictureFlavor`s, and invalid symbol mixtures.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn picture_numeric_scaling_and_invalid_combinations() {
     let valid_cases = [
@@ -336,6 +368,10 @@ fn picture_numeric_scaling_and_invalid_combinations() {
 }
 
 /// Tests editing signs (`+`, `-`, `CR`, `DB`), currency symbols, and `DECIMAL-POINT IS COMMA`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn editing_signs_currency_and_comma_context() {
     let (cr_ok, s_cr) = parse_pic_2023("99cr");
@@ -376,6 +412,10 @@ fn editing_signs_currency_and_comma_context() {
 }
 
 /// Tests all pictureless `USAGE` representations and picture-forbidding `USAGE` diagnostics.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pictureless_usages_and_forbidden_picture_combinations() {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -502,25 +542,24 @@ fn mk_clauses<'a>(
 }
 
 /// Tests `resolve_alphanumeric_with_usage` across `COMP-X`, `COMP-N`, `NATIONAL`, `UTF-8`, and `DISPLAY`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn combine_alphanumeric_picture_with_usages_and_justification() {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
     let span = dummy_span();
-    let mk = |pic: &'static str,
-              usage: Option<&'static UsageKind>,
-              sign_clause: Option<SignClause>,
-              justified: JustificationMode,
-              blank_zero: BlankWhenZeroMode| {
-        mk_clauses(pic, span, usage, sign_clause, justified, blank_zero)
-    };
+    let mk =
+        |pic: &'static str, usage: Option<&'static UsageKind>, justified: JustificationMode| {
+            mk_clauses(pic, span, usage, None, justified, BlankWhenZeroMode::Normal)
+        };
 
     let (tx_cx, s1) = compile_elem(
         &mk(
             "X(4)",
             Some(&UsageKind::CompX),
-            None,
             JustificationMode::StandardLeft,
-            BlankWhenZeroMode::Normal,
         ),
         &dialect,
     );
@@ -538,9 +577,7 @@ fn combine_alphanumeric_picture_with_usages_and_justification() {
         &mk(
             "X(2)",
             Some(&UsageKind::CompN),
-            None,
             JustificationMode::StandardLeft,
-            BlankWhenZeroMode::Normal,
         ),
         &dialect,
     );
@@ -558,9 +595,7 @@ fn combine_alphanumeric_picture_with_usages_and_justification() {
         &mk(
             "X(3)",
             Some(&UsageKind::National),
-            None,
             JustificationMode::JustifiedRight,
-            BlankWhenZeroMode::Normal,
         ),
         &dialect,
     );
@@ -577,22 +612,24 @@ fn combine_alphanumeric_picture_with_usages_and_justification() {
         &mk(
             "X(5)",
             Some(&UsageKind::Utf8),
-            None,
             JustificationMode::StandardLeft,
-            BlankWhenZeroMode::Normal,
         ),
         &dialect,
     );
     assert!(!s4.has_errors());
-    assert_eq!(tx_utf8, HirType::Utf8 { byte_len: 5 });
+    assert_eq!(
+        tx_utf8,
+        HirType::Utf8Chars {
+            max_chars: 5,
+            byte_len: 20,
+        }
+    );
 
     let (tx_disp, s5) = compile_elem(
         &mk(
             "X(5)",
             Some(&UsageKind::Display),
-            None,
             JustificationMode::JustifiedRight,
-            BlankWhenZeroMode::Normal,
         ),
         &dialect,
     );
@@ -607,6 +644,10 @@ fn combine_alphanumeric_picture_with_usages_and_justification() {
 }
 
 /// Tests `JUSTIFIED RIGHT` diagnostics on numeric/edited items and `NumericEdited` `USAGE` checks.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn combine_picture_justified_restrictions_and_numeric_edited_usages() {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -666,6 +707,10 @@ fn combine_picture_justified_restrictions_and_numeric_edited_usages() {
 }
 
 /// Tests `PACKED-DECIMAL` (`COMP-3`) and unsigned `COMP-6` sign validation rules.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn combine_picture_packed_decimal_and_comp6_clauses() {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -730,6 +775,10 @@ fn combine_picture_packed_decimal_and_comp6_clauses() {
 }
 
 /// Tests all four `SignClause` placement and separation combinations on zoned decimal items.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn zoned_sign_clause_placements_and_separations() {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -777,6 +826,10 @@ fn zoned_sign_clause_placements_and_separations() {
 }
 
 /// Tests `SIGN` on unsigned items, `BLANK WHEN ZERO` on signed items, and `clamp_digits` limits.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn zoned_blank_zero_restrictions_and_digit_clamping() {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -854,6 +907,10 @@ fn zoned_blank_zero_restrictions_and_digit_clamping() {
 }
 
 /// Tests `BinaryInt` endianness (`BigEndian` vs `Native`) and truncation modes (`TruncateToPic` vs `NoTrunc`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn binary_endianness_and_truncation_modes() {
     let span = dummy_span();
@@ -928,6 +985,10 @@ fn binary_endianness_and_truncation_modes() {
 }
 
 /// Tests `BinaryInt` sizing policies (`2-4-8`, `1-2-4-8`, `1--8`) across all digit buckets.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn binary_size_policies_across_digit_buckets() {
     let span = dummy_span();
@@ -1005,6 +1066,10 @@ fn binary_size_policies_across_digit_buckets() {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn end_to_end_cobol_picture_and_usage_lowering() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.

@@ -111,9 +111,9 @@ END PROGRAM PM13U2.
     )?;
 
     let c85_cfg = DialectConfig::for_dialect(Dialect::Cobol85);
-    let _ = lower_free_with_cfg(
+    let _ignored = lower_free_with_cfg(
         "m13_c85_dbg.cob",
-        "IDENTIFICATION DIVISION.\nPROGRAM-ID. PC85.\nPROCEDURE DIVISION.\n    GOBACK.\n",
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. PC85.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
         &c85_cfg,
     )?;
 
@@ -144,7 +144,7 @@ P1.
 
     let mut acu_relaxed = DialectConfig::for_dialect(Dialect::Acu);
     acu_relaxed.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-    let _ = lower_free_with_cfg("m13_acu_relaxed.cob", acu_dbg_src, &acu_relaxed)?;
+    let _ignored = lower_free_with_cfg("m13_acu_relaxed.cob", acu_dbg_src, &acu_relaxed)?;
 
     for dial in [
         Dialect::Cobol2002,
@@ -155,14 +155,14 @@ P1.
         Dialect::XOpen,
     ] {
         let dcfg = DialectConfig::for_dialect(dial);
-        let _ = lower_free_with_cfg("m13_dial_lbl.cob", acu_dbg_src, &dcfg)?;
+        let _ignored = lower_free_with_cfg("m13_dial_lbl.cob", acu_dbg_src, &dcfg)?;
     }
 
     for disp in [FeatureDisposition::Archaic, FeatureDisposition::Warning] {
         let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
         dcfg.feature_rules
-            .insert(String::from("use-for-debugging"), disp);
-        let _ = lower_free_with_cfg("m13_ufd_disp.cob", acu_dbg_src, &dcfg)?;
+            .insert(coblang_diag::FeatureRuleKey::UseForDebugging, disp);
+        let _ignored = lower_free_with_cfg("m13_ufd_disp.cob", acu_dbg_src, &dcfg)?;
     }
     Ok(())
 }
@@ -198,9 +198,10 @@ MAIN-P.
     GOBACK.
 ";
     let mut wno_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    wno_cfg
-        .feature_rules
-        .insert(String::from("__wno_dialect"), FeatureDisposition::Ok);
+    wno_cfg.driver_flags.set(
+        coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+        true,
+    );
     let sink_wno = lower_free_with_cfg("m13_wno_decl.cob", decl_jump_src, &wno_cfg)?;
     ensure_cond(
         !sink_wno.has_errors(),
@@ -209,10 +210,10 @@ MAIN-P.
 
     let mut ign_decl_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     ign_decl_cfg.feature_rules.insert(
-        String::from("reference-out-of-declaratives"),
+        coblang_diag::FeatureRuleKey::ReferenceOutOfDeclaratives,
         FeatureDisposition::Ignore,
     );
-    let _ = lower_free_with_cfg("m13_ign_decl.cob", decl_jump_src, &ign_decl_cfg)?;
+    let _ignored = lower_free_with_cfg("m13_ign_decl.cob", decl_jump_src, &ign_decl_cfg)?;
 
     let flow_src = "
 IDENTIFICATION DIVISION.
@@ -230,15 +231,16 @@ P1.
 ";
     let mut imp_only = DialectConfig::for_dialect(Dialect::Gnu);
     imp_only.feature_rules.insert(
-        String::from("implicit-goback-check"),
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
         FeatureDisposition::Ok,
     );
-    let _ = lower_free_with_cfg("m13_imp_only.cob", flow_src, &imp_only)?;
+    let _ignored = lower_free_with_cfg("m13_imp_only.cob", flow_src, &imp_only)?;
 
     let mut sec_only = DialectConfig::for_dialect(Dialect::Gnu);
-    sec_only
-        .feature_rules
-        .insert(String::from("section-exit-check"), FeatureDisposition::Ok);
+    sec_only.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        FeatureDisposition::Ok,
+    );
     let sink_sec = lower_free_with_cfg("m13_sec_only.cob", flow_src, &sec_only)?;
     ensure_cond(!sink_sec.has_errors(), "expected clean section-exit-check")
 }
@@ -280,7 +282,8 @@ PROCEDURE DIVISION.
     END-IF.
     GOBACK.
 ";
-    let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    iso_cfg.enable_gcobol_flavor();
     let sink_odo = lower_free_with_cfg("m13_iso_odo.cob", iso_odo_src, &iso_cfg)?;
     ensure_cond(!sink_odo.has_errors(), "expected clean Cobol2023 ODO remap")
 }
@@ -316,9 +319,10 @@ PROCEDURE DIVISION.
     GOBACK.
 ";
     let mut osvs_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    osvs_cfg
-        .feature_rules
-        .insert(String::from("arithmetic-osvs"), FeatureDisposition::Ok);
+    osvs_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ArithmeticOsvs,
+        FeatureDisposition::Ok,
+    );
     let sink_osvs = lower_free_with_cfg("m13_osvs.cob", osvs_src, &osvs_cfg)?;
     ensure_cond(!sink_osvs.has_errors(), "expected clean OSVS EC lowering")?;
 
@@ -337,8 +341,8 @@ PROCEDURE DIVISION.
     GOBACK.
 ";
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = lower_free_with_cfg("m13_std_hoist.cob", std_hoist_src, &gnu_cfg)?;
-    let _ = lower_free_with_cfg("m13_iso_flneg.cob", osvs_src, &iso_cfg)?;
+    let _ignored = lower_free_with_cfg("m13_std_hoist.cob", std_hoist_src, &gnu_cfg)?;
+    let _ignored = lower_free_with_cfg("m13_iso_flneg.cob", osvs_src, &iso_cfg)?;
 
     let dump_src = "
 IDENTIFICATION DIVISION.
@@ -353,21 +357,13 @@ PROCEDURE DIVISION.
 ";
     let mut fdump_ws_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     fdump_ws_cfg
-        .feature_rules
-        .insert(String::from("fdump"), FeatureDisposition::Ok);
-    fdump_ws_cfg
-        .feature_rules
-        .insert(String::from("fdump-ws"), FeatureDisposition::Ok);
+        .dump_divisions_mask
+        .enable_scope(coblang_diag::DumpDivisionScope::WorkingStorage);
     let sink_dump = lower_free_with_cfg("m13_fdump_ws.cob", dump_src, &fdump_ws_cfg)?;
     ensure_cond(!sink_dump.has_errors(), "expected clean fdump-ws lowering")?;
 
     let mut mem_ptr_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    mem_ptr_cfg
-        .feature_rules
-        .insert(String::from("memory-check"), FeatureDisposition::Ok);
-    mem_ptr_cfg
-        .feature_rules
-        .insert(String::from("memory-check-pointer"), FeatureDisposition::Ok);
+    mem_ptr_cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::PointerOnly;
     let sink_mem = lower_free_with_cfg("m13_mem_ptr.cob", dump_src, &mem_ptr_cfg)?;
     ensure_cond(
         !sink_mem.has_errors(),
@@ -376,6 +372,7 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `proc_div_observes_last_exception` across `COMPUTE` (`expr` and `ON SIZE ERROR`), `IF`,
+///
 /// `EVALUATE` (`subject` and `WHEN` body), `PERFORM` (`UNTIL`, `FROM`, `BY`), combined/abbreviated
 /// conditions, binary `lhs`, and `EXCEPTION-OBJECT` under `Cobol2023`.
 ///
@@ -411,7 +408,6 @@ DATA DIVISION.
 WORKING-STORAGE SECTION.
 01 WS-N PIC S9(4) VALUE 1.
 01 WS-E PIC X(32).
-01 EXCEPTION-OBJECT USAGE OBJECT REFERENCE.
 PROCEDURE DIVISION.
 MAIN-P.
     {stmt_txt}
@@ -474,9 +470,10 @@ PROCEDURE DIVISION.
 ";
     let mut dyn_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     dyn_cfg.assign_clause = AssignClauseDefault::Dynamic;
-    dyn_cfg
-        .feature_rules
-        .insert(String::from("assign-variable"), FeatureDisposition::Ok);
+    dyn_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AssignVariable,
+        FeatureDisposition::Ok,
+    );
     let sink_df = lower_free_with_cfg("m14_df_vo.cob", df_src, &dyn_cfg)?;
     ensure_cond(
         sink_df.has_errors(),
@@ -484,11 +481,12 @@ PROCEDURE DIVISION.
     )?;
 
     let mut strict_asn_cfg = dyn_cfg;
-    strict_asn_cfg
-        .feature_rules
-        .insert(String::from("assign-variable"), FeatureDisposition::Error);
     strict_asn_cfg.feature_rules.insert(
-        String::from("implicit-assign-dynamic-var"),
+        coblang_diag::FeatureRuleKey::AssignVariable,
+        FeatureDisposition::Error,
+    );
+    strict_asn_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar,
         FeatureDisposition::Error,
     );
     let strict_asn_src = "
@@ -536,7 +534,7 @@ FD.
 PROCEDURE DIVISION.
     GOBACK.
 ";
-    let _ = lower_free_with_cfg("m14_miss_sel_fd.cob", miss_src, &dyn_cfg)?;
+    let _ignored = lower_free_with_cfg("m14_miss_sel_fd.cob", miss_src, &dyn_cfg)?;
 
     let ibm_lbl_src = "
 IDENTIFICATION DIVISION.
@@ -552,7 +550,7 @@ FD F-IBM LABEL RECORDS ARE STANDARD DATA RECORDS ARE R-IBM.
 PROCEDURE DIVISION.
     GOBACK.
 ";
-    let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let iso_cfg = DialectConfig::for_dialect(Dialect::Ibm);
     let sink_ibm = lower_free_with_cfg("m14_ibm_lbl.cob", ibm_lbl_src, &iso_cfg)?;
     ensure_cond(!sink_ibm.has_errors(), "expected clean LABEL/DATA RECORDS")?;
 
@@ -612,16 +610,16 @@ PROCEDURE DIVISION.
     GOBACK.
 ";
     let mut unsup_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    unsup_cfg.feature_rules.insert(
-        String::from("__wunsupported_explicit"),
-        FeatureDisposition::Ok,
+    unsup_cfg.driver_flags.set(
+        coblang_diag::DriverDialectFlag::ExplicitWarnUnsupported,
+        true,
     );
-    let _ = lower_free_with_cfg("m14_unsup_no_cfh.cob", idx_src, &unsup_cfg)?;
+    let _ignored = lower_free_with_cfg("m14_unsup_no_cfh.cob", idx_src, &unsup_cfg)?;
 
     unsup_cfg
-        .feature_rules
-        .insert(String::from("__has_callfh"), FeatureDisposition::Ok);
-    let _ = lower_free_with_cfg("m14_unsup_with_cfh.cob", idx_src, &unsup_cfg)?;
+        .driver_flags
+        .set(coblang_diag::DriverDialectFlag::HasCallfh, true);
+    let _ignored = lower_free_with_cfg("m14_unsup_with_cfh.cob", idx_src, &unsup_cfg)?;
 
     let nodata_src = "
 IDENTIFICATION DIVISION.
@@ -634,19 +632,15 @@ PROCEDURE DIVISION.
     GOBACK.
 ";
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = lower_free_with_cfg("m14_nodata.cob", nodata_src, &gnu_cfg)?;
+    let _ignored = lower_free_with_cfg("m14_nodata.cob", nodata_src, &gnu_cfg)?;
 
     let mut mf_fmt_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    mf_fmt_cfg
-        .feature_rules
-        .insert(String::from("__file-format-mf"), FeatureDisposition::Ok);
-    let _ = lower_free_with_cfg("m14_fmt_mf.cob", idx_src, &mf_fmt_cfg)?;
+    mf_fmt_cfg.file_format_profile = coblang_diag::FileFormatProfile::MicroFocus;
+    let _ignored = lower_free_with_cfg("m14_fmt_mf.cob", idx_src, &mf_fmt_cfg)?;
 
     let mut gc_fmt_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    gc_fmt_cfg
-        .feature_rules
-        .insert(String::from("__file-format-gc"), FeatureDisposition::Ok);
-    let _ = lower_free_with_cfg("m14_fmt_gc.cob", idx_src, &gc_fmt_cfg)?;
+    gc_fmt_cfg.file_format_profile = coblang_diag::FileFormatProfile::GcIsam;
+    let _ignored = lower_free_with_cfg("m14_fmt_gc.cob", idx_src, &gc_fmt_cfg)?;
 
     let delim_src = "
 IDENTIFICATION DIVISION.
@@ -691,7 +685,7 @@ PROCEDURE DIVISION.
     GOBACK.
 ";
     for _ in 0..24 {
-        let _ = lower_free_with_cfg("m14_delims.cob", delim_src, &gnu_cfg)?;
+        let _ignored = lower_free_with_cfg("m14_delims.cob", delim_src, &gnu_cfg)?;
     }
     let sink_delim = lower_free_with_cfg("m14_delims.cob", delim_src, &gnu_cfg)?;
     ensure_cond(
@@ -766,7 +760,7 @@ PROCEDURE DIVISION.
     let mut ebc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     ebc_cfg.default_file_colseq = DefaultColSeqMode::Ebcdic;
     for _ in 0..9 {
-        let _ = lower_free_with_cfg("m14_cs_col.cob", cs_col_src, &ebc_cfg)?;
+        let _ignored = lower_free_with_cfg("m14_cs_col.cob", cs_col_src, &ebc_cfg)?;
     }
     let sink_cs = lower_free_with_cfg("m14_cs_col.cob", cs_col_src, &ebc_cfg)?;
     ensure_cond(
@@ -813,7 +807,7 @@ PROCEDURE DIVISION.
 ";
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     for _ in 0..20 {
-        let _ = lower_free_with_cfg("m14_rpt_start.cob", rpt_start_src, &gnu_cfg)?;
+        let _ignored = lower_free_with_cfg("m14_rpt_start.cob", rpt_start_src, &gnu_cfg)?;
     }
     Ok(())
 }
@@ -880,7 +874,7 @@ MAIN-P.
     ] {
         let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
         cfg.assign_clause = mode;
-        let _ = lower_free_with_cfg("m14_asnm.cob", assign_modes_src, &cfg)?;
+        let _ignored = lower_free_with_cfg("m14_asnm.cob", assign_modes_src, &cfg)?;
     }
     Ok(())
 }
@@ -975,7 +969,7 @@ PROCEDURE DIVISION.
 ";
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     for _ in 0..20 {
-        let _ = lower_free_with_cfg("m20_xml_diag.cob", xml_src, &gnu_cfg)?;
+        let _ignored = lower_free_with_cfg("m20_xml_diag.cob", xml_src, &gnu_cfg)?;
     }
     let sink = lower_free_with_cfg("m20_xml_diag.cob", xml_src, &gnu_cfg)?;
     ensure_cond(
@@ -985,6 +979,7 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `Cobol60..=Cobol74` semantic branches across `layout` (`RENAMES` uncommon levels),
+///
 /// `m09a_verbs` (`STOP identifier` dialect label), `m13_exceptions` (`USE FOR DEBUGGING` label),
 /// and `m14_fileio` (`vsam-status` standard vs vendor error prose).
 ///
@@ -1033,16 +1028,291 @@ MAIN-P.
         Dialect::Cobol74,
     ] {
         let mut dcfg = DialectConfig::for_dialect(dial);
-        dcfg.feature_rules
-            .insert(String::from("use-for-debugging"), FeatureDisposition::Error);
+        dcfg.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::UseForDebugging,
+            FeatureDisposition::Error,
+        );
         let sink = lower_free_with_cfg("era_sema.cob", era_src, &dcfg)?;
         ensure_cond(sink.has_errors(), "expected era non-conformance errors")?;
     }
 
     let mut gnu_vsam_err = DialectConfig::for_dialect(Dialect::Gnu);
-    gnu_vsam_err
-        .feature_rules
-        .insert(String::from("vsam-status"), FeatureDisposition::Error);
+    gnu_vsam_err.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::VsamStatus,
+        FeatureDisposition::Error,
+    );
     let sink_gnu = lower_free_with_cfg("gnu_vsam_err.cob", era_src, &gnu_vsam_err)?;
     ensure_cond(sink_gnu.has_errors(), "expected vendor vsam-status error")
+}
+
+/// Covers `COBOL-60`/`61` elementary clause synthesis, `CONSTANT SECTION` immutability, and `SEEK`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if lowering fails unexpectedly.
+#[test]
+fn cobol60_to_68_sema_elementary_constant_immutability_and_seek_actual_key() -> Result<()> {
+    let d60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    let s60_ok = lower_free_with_cfg(
+        "c60_sema_ok.cob",
+        "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. C60SOK.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO 'f1.dat' FILE-LIMIT IS 1 THRU 5.
+I-O-CONTROL.
+    MULTIPLE FILE TAPE CONTAINS F1.
+DATA DIVISION.
+FILE SECTION.
+FD F1 LABEL RECORDS ARE STANDARD VALUE OF FILE-ID IS 'f1.dat'.
+01 R1 SIZE IS 4 CHARACTERS CLASS IS ALPHANUMERIC.
+WORKING-STORAGE SECTION.
+01 G-SYNC OCCURS 2.
+   05 S-CH SIZE IS 4 DIGITS USAGE COMPUTATIONAL SYNCHRONIZED.
+01 N-ALL.
+   05 P-EQ SIZE 3 POINT LEFT 3.
+   05 P-GT SIZE 2 POINT LEFT 4.
+   05 P-LB SIZE 4 POINT LEFT 6 BITS.
+   05 P-RP SIZE 3 POINT RIGHT 2 PLACES.
+   05 P-RB SIZE 3 POINT RIGHT 6 BITS.
+   05 E-Z1 SIZE 4 POINT LEFT 2 ZERO SUPPRESS.
+   05 E-C1 SIZE 4 POINT LEFT 2 CHECK PROTECT.
+   05 E-F1 SIZE 4 POINT LEFT 2 FLOAT DOLLAR SIGN.
+   05 E-D1 SIZE 4 POINT LEFT 2 DOLLAR SIGN.
+   05 E-Z0 SIZE 4 ZERO SUPPRESS.
+   05 E-C0 SIZE 4 CHECK PROTECT.
+   05 E-F0 SIZE 4 FLOAT DOLLAR SIGN.
+   05 E-D0 SIZE 4 DOLLAR SIGN.
+   05 A-AL SIZE 3 CLASS ALPHABETIC.
+   05 S-ONLY SIZE 3 SIGNED.
+   05 B-CMP SIZE 4 USAGE COMPUTATIONAL.
+   05 B-FLT SIGNED USAGE COMPUTATIONAL-1.
+CONSTANT SECTION.
+01 K-GRP.
+   05 K-NUM SIZE IS 3 DIGITS VALUE 10.
+   05 K-TXT SIZE IS 4 CHARACTERS VALUE 'ABCD'.
+PROCEDURE DIVISION.
+    DISPLAY K-NUM K-TXT R1 S-CH(1) N-ALL.
+    STOP RUN.
+",
+        &d60,
+    )?;
+    ensure_cond(
+        !s60_ok.has_errors() && s60_ok.warning_count() == 0,
+        &format!(
+            "expected clean COBOL-60 sema without obsolete warnings: {:?}",
+            s60_ok.diagnostics()
+        ),
+    )?;
+
+    verify_cobol61_65_constant_mutations_and_seek_sema()?;
+    verify_modern_constant_mutations_and_obsolete_file_clauses()
+}
+
+/// Exercises `CONSTANT SECTION` write-rejection across `COBOL-61`/`65` verbs, `SIZE`/`PIC` cross-checks,
+/// and `ACTUAL KEY` + `SEEK` error/success branches.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if lowering fails unexpectedly.
+fn verify_cobol61_65_constant_mutations_and_seek_sema() -> Result<()> {
+    let d61 = DialectConfig::for_dialect(Dialect::Cobol61);
+    let s_mut = lower_free_with_cfg(
+        "c61_const_mut.cob",
+        "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. C61MUT.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO 'f1.dat'.
+DATA DIVISION.
+FILE SECTION.
+FD F1.
+01 R1 SIZE 4.
+WORKING-STORAGE SECTION.
+01 NO-SZ SIGNED.
+01 ZERO-SZ SIZE 0.
+01 W1 SIZE 4 DIGITS VALUE 1.
+CONSTANT SECTION.
+01 K-GRP.
+   05 K1 SIZE 4 DIGITS VALUE 5.
+   05 K2 SIZE 4 CHARACTERS VALUE 'ABCD'.
+66 KR RENAMES K1.
+PROCEDURE DIVISION.
+P1.
+    MOVE 1 TO K1.
+    ADD 1 TO K1 GIVING KR.
+    SUBTRACT 1 FROM K1 GIVING KR.
+    MULTIPLY 2 BY K1 GIVING KR.
+    DIVIDE 2 INTO K1 GIVING KR REMAINDER K1.
+    COMPUTE K1 EQUALS 3.
+    ACCEPT K2.
+    EXAMINE K2 REPLACING ALL 'A' BY 'B'.
+    READ F1 INTO K2.
+    PERFORM P2 VARYING K1 FROM 1 BY 1 UNTIL K1 = 3.
+P2.
+    STOP RUN.
+",
+        &d61,
+    )?;
+    ensure_cond(
+        s_mut.error_count() >= 12,
+        "expected CONSTANT SECTION mutation and missing LABEL RECORDS errors",
+    )?;
+
+    let d65 = DialectConfig::for_dialect(Dialect::Cobol65);
+    let s65_mut2 = lower_free_with_cfg(
+        "c65_more_mut.cob",
+        "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. C65MUT2.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-OK ASSIGN 'ok.dat' ACCESS RANDOM ACTUAL KEY IS AK-OK.
+    SELECT F-BAD1 ASSIGN 'b1.dat' ACCESS RANDOM ACTUAL KEY IS R-KEY.
+    SELECT F-BAD2 ASSIGN 'b2.dat' ACCESS RANDOM ACTUAL KEY IS AK-TXT.
+    SELECT SF1 ASSIGN 'sf.dat'.
+DATA DIVISION.
+FILE SECTION.
+FD F-OK LABEL RECORDS STANDARD.
+01 R-OK PIC X(4).
+FD F-BAD1 LABEL RECORDS STANDARD.
+01 R-BAD1.
+   05 R-KEY PIC 99.
+FD F-BAD2 LABEL RECORDS STANDARD.
+01 R-BAD2 PIC X(4).
+SD SF1.
+01 SR1 PIC X(4).
+WORKING-STORAGE SECTION.
+01 AK-OK PIC 99 SIZE IS 2 DIGITS CLASS IS NUMERIC SIGNED POINT LEFT 0.
+01 AK-TXT PIC XX SIZE IS 2 CHARACTERS CLASS IS ALPHANUMERIC.
+01 C1-BAD1 PIC 999 SIZE IS 2 DIGITS CLASS IS ALPHABETIC POINT LEFT 1.
+01 C1-BAD2 PIC X(2) SIZE IS 4 CHARACTERS SIGNED.
+01 C1-BAD3 PIC 9V99 POINT LEFT 1.
+01 C1-OK2 PIC 99 POINT RIGHT 1.
+01 C1-OK3 PIC A(2) SIZE 2 CLASS ALPHABETIC.
+CONSTANT SECTION.
+01 K-IDX USAGE INDEX.
+01 K-STR PIC X(4) VALUE 'ABCD'.
+01 K-NUM PIC 99 VALUE 1.
+PROCEDURE DIVISION.
+    SET K-IDX TO 1.
+    SET K-IDX UP BY 1.
+    SEEK F-OK RECORD.
+    SEEK UNDEF-FILE RECORD.
+    SEEK AK-OK RECORD.
+    SEEK SF1 RECORD.
+    STOP RUN.
+",
+        &d65,
+    )?;
+    ensure_cond(
+        s65_mut2.error_count() >= 8,
+        "expected COBOL-61/65 cross-check & SEEK errors",
+    )
+}
+
+/// Exercises `CONSTANT SECTION` write-rejection on modern string/call/loop verbs and era-specific
+/// obsolete file-clause diagnostics in `COBOL-74` and `COBOL-85`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if lowering fails unexpectedly.
+fn verify_modern_constant_mutations_and_obsolete_file_clauses() -> Result<()> {
+    let mut d_modern = DialectConfig::for_dialect(Dialect::Gnu);
+    d_modern.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ConstantSection,
+        FeatureDisposition::Ok,
+    );
+    let s_mod_mut = lower_free_with_cfg(
+        "gnu_const_mut.cob",
+        "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. GMUT.
+DATA DIVISION.
+CONSTANT SECTION.
+01 K-S PIC X(4) VALUE 'A,B'.
+01 K-N PIC 99 VALUE 1.
+PROCEDURE DIVISION.
+    INITIALIZE K-S.
+    INSPECT K-S TALLYING K-N FOR ALL 'A' REPLACING ALL 'A' BY 'B'.
+    STRING 'X' DELIMITED BY SIZE INTO K-S WITH POINTER K-N.
+    UNSTRING 'A,B' DELIMITED BY ',' INTO K-S DELIMITER IN K-S COUNT IN K-N WITH POINTER K-N TALLYING IN K-N.
+    TRANSFORM K-S FROM 'A' TO 'B'.
+    CALL 'SUB' USING BY REFERENCE K-S BY CONTENT K-N RETURNING K-N.
+    PERFORM VARYING K-N FROM 1 BY 1 UNTIL K-N = 2
+        CONTINUE
+    END-PERFORM.
+    STOP RUN.
+",
+        &d_modern,
+    )?;
+    ensure_cond(
+        s_mod_mut.error_count() >= 10,
+        "expected STRING/UNSTRING/INSPECT/CALL/PERFORM CONSTANT SECTION errors",
+    )?;
+
+    let d74 = DialectConfig::for_dialect(Dialect::Cobol74);
+    let s74_obs = lower_free_with_cfg(
+        "c74_flim_ak.cob",
+        "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. C74FL.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN 'a.dat' FILE-LIMIT IS 1 THRU 5 ACTUAL KEY IS K1.
+    SELECT F-RPT ASSIGN 'r.dat'.
+DATA DIVISION.
+FILE SECTION.
+FD F1 LABEL RECORDS STANDARD.
+01 R1 PIC X(4).
+FD F-RPT REPORT IS RP1.
+WORKING-STORAGE SECTION.
+01 K1 PIC 99.
+REPORT SECTION.
+RD RP1 PAGE LIMIT 20.
+01 RL TYPE DETAIL LINE PLUS 1.
+   05 COLUMN 1 PIC X VALUE 'A'.
+PROCEDURE DIVISION.
+    STOP RUN.
+",
+        &d74,
+    )?;
+    ensure_cond(
+        s74_obs.error_count() >= 2,
+        "expected FILE-LIMIT & ACTUAL KEY rejected in COBOL-74",
+    )?;
+
+    let d85 = DialectConfig::for_dialect(Dialect::Cobol85);
+    let s85_obs = lower_free_with_cfg(
+        "c85_vo.cob",
+        "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. C85VO.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN 'a.dat' TRACK-AREA IS 10.
+I-O-CONTROL.
+    MULTIPLE FILE TAPE CONTAINS F1.
+DATA DIVISION.
+FILE SECTION.
+FD F1 VALUE OF FILE-ID IS 'a.dat' OWNER IS WS-OWN.
+01 R1 PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-OWN PIC X(4) VALUE 'ROOT'.
+PROCEDURE DIVISION.
+    STOP RUN.
+",
+        &d85,
+    )?;
+    ensure_cond(
+        s85_obs.warning_count() >= 2,
+        "expected COBOL-85 obsolete warnings",
+    )
 }

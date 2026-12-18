@@ -33,6 +33,10 @@ use coblang_rt_core::{
 /// # Errors
 ///
 /// Returns an error if descriptor or init-plan decoding fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn desc_codec_header_guards_value_only_plan_and_currency_prefix_op() -> Result<()> {
     let alpha_gnu = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
@@ -106,13 +110,17 @@ fn desc_codec_header_guards_value_only_plan_and_currency_prefix_op() -> Result<(
 }
 
 /// Covers non-printable prefixes followed by trailing NULs in `format_dump_raw_bytes` and cross-module section lookup.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exceptions_dump_nonprintable_nul_tail_and_section_module_mismatch() {
     assert_eq!(format_dump_raw_bytes(&[0x01, 0x00, 0x00]), "0x010000");
     assert_eq!(format_dump_raw_bytes(&[0x80, 0x00, 0x00]), "0x800000");
 
     let mut prof = RuntimeProfiler::new();
-    let _ = prof.register_full_frame(ProfileFrameSpec {
+    let _ignored = prof.register_full_frame(ProfileFrameSpec {
         module_id: "MOD_A",
         section_name: "SEC_MAIN",
         paragraph_name: "",
@@ -130,6 +138,10 @@ fn exceptions_dump_nonprintable_nul_tail_and_section_module_mismatch() {
 /// # Errors
 ///
 /// Returns an error if an expected valid move or class check fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_move_fastpaths_comp2_scientific_and_alpha_numeric_class() -> Result<()> {
     let alpha4 = encode_field_spec(&RuntimeFieldSpec {
@@ -241,6 +253,10 @@ fn field_ops_move_fastpaths_comp2_scientific_and_alpha_numeric_class() -> Result
 /// # Errors
 ///
 /// Returns an error if stack push, binop, compare, or store fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_decimal_eval_stack_edge_branches() -> Result<()> {
     let zoned1 = encode_field_spec(&RuntimeFieldSpec {
@@ -324,7 +340,7 @@ fn field_ops_decimal_eval_stack_edge_branches() -> Result<()> {
     st.push_ascii(b"2.5E+01")?;
     st.apply_binop(DecimalArithOp::Add)?;
     let mut out_f64 = [0_u8; 8];
-    let _ = st.store_top(
+    let _ignored = st.store_top(
         &mut out_f64,
         &comp2,
         RoundingMode::Truncation,
@@ -347,6 +363,10 @@ fn field_ops_decimal_eval_stack_edge_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `push_ascii` or `store_top_with_cause` fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_store_top_zoned_and_packed_edges(
     st: &mut DecimalEvalStack,
     zoned1: &[u8],
@@ -378,7 +398,7 @@ fn exercise_store_top_zoned_and_packed_edges(
     st.begin();
     st.push_ascii(b"7")?;
     let mut dst39 = [b'0'; 39];
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst39,
         zoned1,
         RoundingMode::Truncation,
@@ -386,7 +406,7 @@ fn exercise_store_top_zoned_and_packed_edges(
         NegZeroPolicy::NormalizePositiveZero,
     )?;
     let mut dst_dot = *b"0.0";
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst_dot,
         zoned1,
         RoundingMode::Truncation,
@@ -394,7 +414,7 @@ fn exercise_store_top_zoned_and_packed_edges(
         NegZeroPolicy::NormalizePositiveZero,
     )?;
     let mut dst_z2 = *b"05";
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst_z2,
         gnu_z2_v1,
         RoundingMode::Truncation,
@@ -409,6 +429,10 @@ fn exercise_store_top_zoned_and_packed_edges(
 /// # Errors
 ///
 /// Returns an error if an expected valid `INITIALIZE` plan execution fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_streaming_initialize_edge_branches() -> Result<()> {
     let alpha4_desc = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
@@ -479,6 +503,10 @@ fn field_ops_streaming_initialize_edge_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if an expected valid `execute_plan` call fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_streaming_init_clamp_and_splat(
     init: &mut InitStagingState,
     alpha4_desc: &MoveFieldDesc,
@@ -541,6 +569,10 @@ fn exercise_streaming_init_clamp_and_splat(
 /// # Errors
 ///
 /// Returns an error if an expected valid `execute_plan` call fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_streaming_init_value_index_and_3d(
     init: &mut InitStagingState,
     alpha4_desc: &MoveFieldDesc,
@@ -617,6 +649,10 @@ fn exercise_streaming_init_value_index_and_3d(
 /// # Errors
 ///
 /// Returns an error if an expected valid codec or Unicode operation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn rt_core_desc_exceptions_m10_and_m17_rlib_closure() -> Result<()> {
     use coblang_pic::{InspectMatchKind, UnstringMatchMode};
@@ -635,7 +671,7 @@ fn rt_core_desc_exceptions_m10_and_m17_rlib_closure() -> Result<()> {
         [32_u8, 0, 0, 0, 0, 0, 12, 4, 0, 0, 0, 0],
         [2_u8, 0, 0, 0, 0, 0, 12, 4, 0, 0, 0, 0],
     ] {
-        let _ = is_ascii_alpha_or_group_spec(core::hint::black_box(&grp));
+        let _ignored = is_ascii_alpha_or_group_spec(core::hint::black_box(&grp));
     }
     let non_data_plan = DecodedInitPlan {
         filler_policy: FillerPolicy::IncludeFiller,
@@ -679,7 +715,7 @@ fn rt_core_desc_exceptions_m10_and_m17_rlib_closure() -> Result<()> {
 
     exercise_exceptions_dump_and_recursive_prof();
     let op_all = StagedInspectOperand::from_raw(2, b"XY", None)?;
-    let _ = op_all.as_ref();
+    let _ignored = op_all.as_ref();
     exercise_m17_unicode_rlib_boost(
         &StagedInspectOperand::FigurativeByte(b'A'),
         CharUnitMode::Utf8Scalars,
@@ -690,7 +726,7 @@ fn rt_core_desc_exceptions_m10_and_m17_rlib_closure() -> Result<()> {
     );
     exercise_m17_unicode_backward_and_fig_all();
     exercise_m17_unicode_unstring_boost(UnstringMatchMode::AllRepeated, step_unicode_unstring)?;
-    let _ = (
+    let _ignored = core::hint::black_box(&(
         DumpSectionKind::WorkingStorage,
         DumpItemRow {
             level: 2,
@@ -706,11 +742,15 @@ fn rt_core_desc_exceptions_m10_and_m17_rlib_closure() -> Result<()> {
             after: None,
             before: None,
         },
-    );
+    ));
     Ok(())
 }
 
 /// Covers `exceptions` `format_dump_section` (`level == 2`, `lhs.len() >= 41`), `format_dump_raw_bytes`, and recursive `RuntimeProfiler`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_exceptions_dump_and_recursive_prof() {
     use coblang_rt_core::exceptions::{DumpItemRow, DumpSectionKind, format_dump_section};
 
@@ -736,7 +776,7 @@ fn exercise_exceptions_dump_and_recursive_prof() {
         },
     ];
     for _ in 0..4 {
-        let _ = format_dump_section(DumpSectionKind::WorkingStorage, &rows);
+        let _ignored = format_dump_section(DumpSectionKind::WorkingStorage, &rows);
     }
     assert_eq!(format_dump_raw_bytes(b"000"), "ALL ZEROES");
     assert_eq!(format_dump_raw_bytes(&[0]), "LOW-VALUE");
@@ -755,10 +795,10 @@ fn exercise_exceptions_dump_and_recursive_prof() {
         line: 10,
         kind: ProfileNodeKind::Paragraph,
     });
-    let _ = prof.enter_frame_tick(pf, "m.cob", 10);
-    let _ = prof.enter_frame_tick(pf, "m.cob", 11);
-    let _ = prof.pop_top_frame_tick();
-    let _ = prof.pop_top_frame_tick();
+    let _ignored = prof.enter_frame_tick(pf, "m.cob", 10);
+    let _ignored = prof.enter_frame_tick(pf, "m.cob", 11);
+    let _ignored = prof.pop_top_frame_tick();
+    let _ignored = prof.pop_top_frame_tick();
 }
 
 /// Exercises `m17_unicode_ops` tallying helpers across `rlib` so `rlib` wins all `InstantiationGroup`s with 0 gaps.
@@ -870,8 +910,8 @@ fn exercise_m17_unicode_unstring_boost(
         let mut p = 1_i64;
         let mut into_n = [0_u8; 4];
         let mut dbuf = [0_u8; 2];
-        let _ = unstr_fn(&chars, &[], &mut p, (&mut into_n, &nat2), None)?;
-        let _ = unstr_fn(
+        let _ignored = unstr_fn(&chars, &[], &mut p, (&mut into_n, &nat2), None)?;
+        let _ignored = unstr_fn(
             &chars,
             &[],
             &mut p,
@@ -884,15 +924,15 @@ fn exercise_m17_unicode_unstring_boost(
             (UnstringMatchMode::Single, vec![';']),
             (all_rep, vec![',']),
         ];
-        let _ = unstr_fn(&chars, &delims, &mut p, (&mut into_n, &nat2), None)?;
-        let _ = unstr_fn(
+        let _ignored = unstr_fn(&chars, &delims, &mut p, (&mut into_n, &nat2), None)?;
+        let _ignored = unstr_fn(
             &chars,
             &delims,
             &mut p,
             (&mut into_n, &nat2),
             Some((&mut dbuf, &alpha2)),
         )?;
-        let _ = unstr_fn(&chars, &delims, &mut p, (&mut into_n, &nat2), None)?;
+        let _ignored = unstr_fn(&chars, &delims, &mut p, (&mut into_n, &nat2), None)?;
     }
     Ok(())
 }
@@ -1012,6 +1052,10 @@ fn exercise_field_ops_moves_and_alpha_cmp() -> Result<()> {
 /// # Arguments
 ///
 /// * `z4` - Serialized `PIC 9(4)` descriptor.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_field_ops_alpha_cmp_branches(z4: &[u8]) {
     use coblang_rt_core::field_ops::{AlphaCmpOperand, runtime_compare_alphanumeric_ex};
 
@@ -1064,8 +1108,8 @@ fn exercise_field_ops_alpha_cmp_branches(z4: &[u8]) {
         None
     ));
     let ranks = [0_u8; 256];
-    let _ = runtime_compare_alphanumeric_ex(&iso_op, &alpha_op, RelCmpOp::Eq, Some(&ranks));
-    let _ = runtime_compare_alphanumeric_ex(&alpha_op, &iso_op, RelCmpOp::Eq, Some(&ranks));
+    let _ignored = runtime_compare_alphanumeric_ex(&iso_op, &alpha_op, RelCmpOp::Eq, Some(&ranks));
+    let _ignored = runtime_compare_alphanumeric_ex(&alpha_op, &iso_op, RelCmpOp::Eq, Some(&ranks));
     let fig_sp = AlphaCmpOperand {
         kind: RuntimeMoveSourceKind::FigSpace,
         bytes: b"",
@@ -1076,9 +1120,9 @@ fn exercise_field_ops_alpha_cmp_branches(z4: &[u8]) {
         bytes: b"",
         spec_bytes: &[],
     };
-    let _ = runtime_compare_alphanumeric_ex(&fig_sp, &empty_lit, RelCmpOp::Eq, None);
-    let _ = runtime_compare_alphanumeric_ex(&empty_lit, &fig_sp, RelCmpOp::Eq, None);
-    let _ = runtime_compare_alphanumeric_ex(&fig_sp, &fig_sp, RelCmpOp::Eq, None);
+    let _ignored = runtime_compare_alphanumeric_ex(&fig_sp, &empty_lit, RelCmpOp::Eq, None);
+    let _ignored = runtime_compare_alphanumeric_ex(&empty_lit, &fig_sp, RelCmpOp::Eq, None);
+    let _ignored = runtime_compare_alphanumeric_ex(&fig_sp, &fig_sp, RelCmpOp::Eq, None);
 }
 
 /// Helper boosting `DecimalEvalStack` `push_field`, `negate_top`, `apply_binop`, `compare_top_two`, and `store_top_with_cause` on `rlib`.
@@ -1086,6 +1130,10 @@ fn exercise_field_ops_alpha_cmp_branches(z4: &[u8]) {
 /// # Errors
 ///
 /// Returns an error if an expected valid stack operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_field_ops_stack_boost_and_neg_zero() -> Result<()> {
     let z1_v1 = encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
@@ -1140,7 +1188,7 @@ fn exercise_field_ops_stack_boost_and_neg_zero() -> Result<()> {
         st.negate_top();
         st.push_field(b"50", &z2)?;
         st.apply_binop(DecimalArithOp::Add)?;
-        let _ = st.store_top_with_cause(
+        let _ignored = st.store_top_with_cause(
             &mut dst2,
             &z2,
             RoundingMode::Truncation,
@@ -1148,7 +1196,7 @@ fn exercise_field_ops_stack_boost_and_neg_zero() -> Result<()> {
             NegZeroPolicy::NormalizePositiveZero,
         )?;
         st.push_ascii(b"125")?;
-        let _ = st.store_top_with_cause(
+        let _ignored = st.store_top_with_cause(
             &mut dst2,
             &z2,
             RoundingMode::Truncation,
@@ -1156,7 +1204,7 @@ fn exercise_field_ops_stack_boost_and_neg_zero() -> Result<()> {
             NegZeroPolicy::NormalizePositiveZero,
         )?;
         st.push_ascii(b"150")?;
-        let _ = st.compare_top_two(RelCmpOp::Lt)?;
+        let _ignored = st.compare_top_two(RelCmpOp::Lt)?;
     }
     exercise_neg_zero_store_variants(&mut st, &z1_signed_desc, &z1_signed, &z1)
 }
@@ -1184,14 +1232,14 @@ fn exercise_neg_zero_store_variants(
     let mut s_buf = *b"0";
     st.begin();
     st.push_ascii(b"0")?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut s_buf,
         z1_signed,
         RoundingMode::NearestEven,
         HighOrderPolicy::ModuloTruncate,
         NegZeroPolicy::PreserveExistingNegZero,
     )?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut s_buf,
         z1_signed,
         RoundingMode::Truncation,
@@ -1199,7 +1247,7 @@ fn exercise_neg_zero_store_variants(
         NegZeroPolicy::PreserveExistingNegZero,
     )?;
     encode_zoned_negative_zero(&mut s_buf, z1_signed_desc);
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut s_buf,
         z1_signed,
         RoundingMode::Truncation,
@@ -1209,7 +1257,7 @@ fn exercise_neg_zero_store_variants(
 
     st.begin();
     st.push_ascii(b"-3")?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut s_buf,
         z1_signed,
         RoundingMode::Truncation,
@@ -1217,7 +1265,7 @@ fn exercise_neg_zero_store_variants(
         NegZeroPolicy::PreserveExistingNegZero,
     )?;
     let mut u1 = *b"0";
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut u1,
         z1,
         RoundingMode::Truncation,
@@ -1232,6 +1280,10 @@ fn exercise_neg_zero_store_variants(
 /// # Errors
 ///
 /// Returns an error if display staging or `INITIALIZE` plan execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_field_ops_display_init_and_bounds() -> Result<()> {
     use coblang_hir::DataCategory;
     use coblang_rt_core::field_ops::DisplayStagingBuffer;
@@ -1267,7 +1319,7 @@ fn exercise_field_ops_display_init_and_bounds() -> Result<()> {
                 byte_len: 4,
                 filler: FillerMembership::NamedField,
                 redefines: RedefinesMembership::PrimaryStorage,
-                desc: alpha4.clone(),
+                desc: alpha4,
                 value_bytes: None,
             },
             RuntimeInitEntry {
@@ -1327,14 +1379,14 @@ fn exercise_odo_refmod_and_non_numeric_diag() -> Result<()> {
     };
 
     let mut sink = Vec::new();
-    let _ = evaluate_subscript_bound(
+    let _ignored = evaluate_subscript_bound(
         5,
         3,
         RuntimeBoundFailureMode::RecordOnly,
         "p.cob:1\tARR\todo",
         &mut sink,
     );
-    let _ = evaluate_refmod_bound(
+    let _ignored = evaluate_refmod_bound(
         4,
         1,
         RefModLengthArg::ExplicitZeroAllowed(-1),
@@ -1342,7 +1394,7 @@ fn exercise_odo_refmod_and_non_numeric_diag() -> Result<()> {
         "p.cob:1\tX",
         &mut sink,
     );
-    let _ = evaluate_refmod_bound(
+    let _ignored = evaluate_refmod_bound(
         4,
         1,
         RefModLengthArg::ExplicitZeroAllowed(0),
@@ -1350,7 +1402,7 @@ fn exercise_odo_refmod_and_non_numeric_diag() -> Result<()> {
         "p.cob:1\tX",
         &mut sink,
     );
-    let _ = evaluate_refmod_bound(
+    let _ignored = evaluate_refmod_bound(
         4,
         1,
         RefModLengthArg::ExplicitZeroAllowed(9),
@@ -1369,8 +1421,8 @@ fn exercise_odo_refmod_and_non_numeric_diag() -> Result<()> {
         packed_sign_rule: PackedSignPolicy::Gnu,
     });
     for b in [b"ABC".as_slice(), &[0x01, 0x02, 0x80]] {
-        let _ = format_non_numeric_error(b, &z3_sp, "p.cob:2\tNUM");
-        let _ = format_non_numeric_error(b, &z3_sp, "p.cob:2");
+        let _ignored = format_non_numeric_error(b, &z3_sp, "p.cob:2\tNUM");
+        let _ignored = format_non_numeric_error(b, &z3_sp, "p.cob:2");
     }
     Ok(())
 }
@@ -1604,6 +1656,10 @@ fn exercise_m17_unicode_backward_pairs(deltas: &mut [i64; 3]) {
 /// # Errors
 ///
 /// Returns an error if valid decimal/float push operations fail.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_field_ops_float_dec_and_neg_rlib() -> Result<()> {
     use coblang_hir::{Comp6Mode, FloatDecimalWidth};
 
@@ -1669,7 +1725,7 @@ fn exercise_field_ops_float_dec_and_neg_rlib() -> Result<()> {
     st.push_field(b"25", &z2)?;
     st.set_fast_compare(true);
     assert!(st.push_field(&[0; 7], &d64_s).is_err());
-    let _ = st.push_field(&0x7C00_0000_0000_0000_u64.to_ne_bytes(), &d64_s);
+    let _ignored = st.push_field(&0x7C00_0000_0000_0000_u64.to_ne_bytes(), &d64_s);
     st.push_field(&[0_u8; 8], &d64_s)?;
     assert!(st.push_field(&[0; 9], &d128_s).is_err());
     st.push_field(&[0_u8; 16], &d128_s)?;
@@ -1746,21 +1802,21 @@ fn exercise_field_ops_store_top_rlib_branches() -> Result<()> {
     let mut dst2 = *b"00";
     let mut dst8 = [0_u8; 8];
     st.push_ascii(b"123")?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst2,
         &z2,
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
         NegZeroPolicy::NormalizePositiveZero,
     )?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst8,
         &d64_s,
         RoundingMode::NearestEven,
         HighOrderPolicy::FlagOverflow,
         NegZeroPolicy::NormalizePositiveZero,
     )?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst2,
         &z2,
         RoundingMode::Prohibited,
@@ -1770,7 +1826,7 @@ fn exercise_field_ops_store_top_rlib_branches() -> Result<()> {
 
     st.begin();
     st.push_field(&f64::INFINITY.to_ne_bytes(), &f64_s)?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst2,
         &z2,
         RoundingMode::Truncation,
@@ -1779,7 +1835,7 @@ fn exercise_field_ops_store_top_rlib_branches() -> Result<()> {
     )?;
     st.begin();
     st.push_field(&1.5_f64.to_ne_bytes(), &f64_s)?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut dst2,
         &z2,
         RoundingMode::Prohibited,
@@ -1810,7 +1866,7 @@ fn exercise_field_ops_store_top_tail(
     st.begin();
     st.push_ascii(b"-3")?;
     for mut dyn_buf in [*b"00", *b"+0", *b"0."] {
-        let _ = st.store_top_with_cause(
+        let _ignored = st.store_top_with_cause(
             &mut dyn_buf,
             z1,
             RoundingMode::Truncation,
@@ -1822,7 +1878,7 @@ fn exercise_field_ops_store_top_tail(
     st.begin();
     st.push_ascii(b"5")?;
     let mut s1 = *b"0";
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut s1,
         z1_signed,
         RoundingMode::Truncation,
@@ -1830,7 +1886,7 @@ fn exercise_field_ops_store_top_tail(
         NegZeroPolicy::PackedIntByteCapacity,
     )?;
     let mut bad_pk = [0xFF_u8; 20];
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut bad_pk,
         comp3_38,
         RoundingMode::Truncation,
@@ -1841,7 +1897,7 @@ fn exercise_field_ops_store_top_tail(
     if let Some(last) = ok_pk38.last_mut() {
         *last = 0x0C;
     }
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut ok_pk38,
         comp3_38,
         RoundingMode::Truncation,
@@ -1851,7 +1907,7 @@ fn exercise_field_ops_store_top_tail(
 
     st.begin();
     st.push_ascii(b"-10")?;
-    let _ = st.store_top_with_cause(
+    let _ignored = st.store_top_with_cause(
         &mut s1,
         z1_signed,
         RoundingMode::Truncation,
@@ -1866,6 +1922,10 @@ fn exercise_field_ops_store_top_tail(
 /// # Errors
 ///
 /// Returns an error if valid float display formatting fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_display_staging_float_nan_and_ibm_styles() -> Result<()> {
     let mut disp = DisplayStagingBuffer::new();
     let gnu_ibm_f32 = encode_field_spec(&RuntimeFieldSpec {
@@ -1913,6 +1973,10 @@ fn exercise_display_staging_float_nan_and_ibm_styles() -> Result<()> {
 
 /// Covers all branches of `DumpValueSpec`, `format_dump_typed_bytes`, `format_gnu_dump_alphanumeric`,
 /// `format_dump_section_block`, and `format_rich_module_dump_report`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_dump_typed_values_and_rich_sections() {
     let specs = [
         DumpValueSpec::LegacyRaw { is_group: false },
@@ -1960,7 +2024,7 @@ fn exercise_gnu_dump_typed_values_and_rich_sections() {
     );
     assert_eq!(
         format_dump_typed_bytes(&0x1234_5678_u32.to_ne_bytes(), DumpValueSpec::Pointer).as_deref(),
-        Some("0x12345678")
+        Some(" 0x12345678")
     );
     assert_eq!(
         format_dump_typed_bytes(
@@ -1968,7 +2032,7 @@ fn exercise_gnu_dump_typed_values_and_rich_sections() {
             DumpValueSpec::Pointer
         )
         .as_deref(),
-        Some("0x0102030405060708")
+        Some(" 0x0102030405060708")
     );
     assert_eq!(
         format_dump_typed_bytes(b"XY", DumpValueSpec::Pointer).as_deref(),
@@ -1982,6 +2046,10 @@ fn exercise_gnu_dump_typed_values_and_rich_sections() {
 }
 
 /// Exercises all figurative, quoted, trailing-NUL, escaped, and 2-line hex-ruler paths in `format_gnu_dump_alphanumeric`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_dump_alphanumeric_variants() {
     assert_eq!(format_gnu_dump_alphanumeric(b""), "''");
     assert_eq!(format_gnu_dump_alphanumeric(b" "), "SPACE");
@@ -2019,6 +2087,10 @@ fn exercise_gnu_dump_alphanumeric_variants() {
 }
 
 /// Exercises zoned (`SEPARATE` and overpunch) formatting in `format_dump_typed_bytes`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_dump_zoned_packed_binary_variants() {
     let z_sep_lead = DumpValueSpec::ZonedDecimal {
         digits: 3,
@@ -2094,7 +2166,7 @@ fn exercise_gnu_dump_zoned_packed_binary_variants() {
         b"95",
         b"Z5",
     ] {
-        let _ = format_dump_typed_bytes(inp, z_ovp_lead);
+        let _ignored = format_dump_typed_bytes(inp, z_ovp_lead);
     }
     assert_eq!(
         format_dump_typed_bytes(b"1B", z_ovp_trail).as_deref(),
@@ -2114,6 +2186,10 @@ fn exercise_gnu_dump_zoned_packed_binary_variants() {
 }
 
 /// Exercises `COMP-3` and `COMP-6` packed BCD formatting in `format_dump_typed_bytes`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_dump_packed_variants() {
     let pk_s = DumpValueSpec::PackedDecimal {
         digits: 5,
@@ -2150,18 +2226,22 @@ fn exercise_gnu_dump_packed_variants() {
         format_dump_typed_bytes(&[0x00, 0x42, 0x5C], pk_s).as_deref(),
         Some(" +00425")
     );
-    let _ = format_dump_typed_bytes(&[0xA0, 0x1C], pk_s);
-    let _ = format_dump_typed_bytes(&[0x0A, 0x1C], pk_s);
-    let _ = format_dump_typed_bytes(&[0x01, 0xAC], pk_s);
+    let _ignored = format_dump_typed_bytes(&[0xA0, 0x1C], pk_s);
+    let _ignored = format_dump_typed_bytes(&[0x0A, 0x1C], pk_s);
+    let _ignored = format_dump_typed_bytes(&[0x01, 0xAC], pk_s);
     assert_eq!(
         format_dump_typed_bytes(&[0x12, 0x34], pk_c6).as_deref(),
         Some(" 01234")
     );
-    let _ = format_dump_typed_bytes(&[0xA2], pk_c6);
-    let _ = format_dump_typed_bytes(&[0x1A], pk_c6);
+    let _ignored = format_dump_typed_bytes(&[0xA2], pk_c6);
+    let _ignored = format_dump_typed_bytes(&[0x1A], pk_c6);
 }
 
 /// Exercises all signed/unsigned, big/little-endian, and `> 8`-byte one's-complement binary paths.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_dump_binary_variants() {
     let big_signed = DumpValueSpec::BinaryInt {
         digits: 4,
@@ -2191,7 +2271,7 @@ fn exercise_gnu_dump_binary_variants() {
         format_dump_typed_bytes(b"", big_signed).as_deref(),
         Some("''")
     );
-    let _ = format_dump_typed_bytes(&[0_u8; 17], big_signed);
+    let _ignored = format_dump_typed_bytes(&[0_u8; 17], big_signed);
     assert_eq!(
         format_dump_typed_bytes(&(-12_i16).to_be_bytes(), big_signed).as_deref(),
         Some(" -0012")
@@ -2390,6 +2470,10 @@ fn sample_rich_dump_edge_rows() -> Vec<DumpRichRow> {
 }
 
 /// Exercises `format_dump_section_block`, `format_rich_module_dump_report`, and empty-file skipping in `format_cob_stacktrace`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gnu_dump_rich_section_blocks() {
     let empty_blk = DumpSectionBlock {
         header_title: String::from("WORKING-STORAGE"),
@@ -2445,13 +2529,17 @@ fn exercise_gnu_dump_rich_section_blocks() {
 }
 
 /// Exercises `RuntimeProfiler::should_unwind_dangling_entry_module` and `record_float_to_dec_mantissa` / `is_non_digit_all_fill_float`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_dangling_entry_profiler_and_float_fill_display() {
     let mut prof = RuntimeProfiler::new();
     let mod_m1 = prof.register_frame("M1", "M1", "m1.cob", 1, ProfileNodeKind::Module);
     let mod_m2 = prof.register_frame("M2", "M2", "m2.cob", 1, ProfileNodeKind::Module);
-    let _ = prof.register_frame("M2", "S1", "m2.cob", 5, ProfileNodeKind::Section);
-    let _ = prof.register_frame("M1", "S2", "m1.cob", 6, ProfileNodeKind::Section);
-    let _ = prof.register_frame("M1", "S1", "m1.cob", 7, ProfileNodeKind::Section);
+    let _ignored = prof.register_frame("M2", "S1", "m2.cob", 5, ProfileNodeKind::Section);
+    let _ignored = prof.register_frame("M1", "S2", "m1.cob", 6, ProfileNodeKind::Section);
+    let _ignored = prof.register_frame("M1", "S1", "m1.cob", 7, ProfileNodeKind::Section);
     assert_eq!(prof.section_decl_line("M1", "S1"), Some(7));
     let par_m1_p1 = prof.register_full_frame(ProfileFrameSpec {
         module_id: "M1",
@@ -2524,6 +2612,10 @@ fn exercise_dangling_entry_profiler_and_float_fill_display() {
 }
 
 /// Exercises `record_float_to_dec_mantissa` and `is_non_digit_all_fill_float` across `Bits32`, `Bits64`, and `Bits128`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_float_to_dec_mantissa_and_all_fill_display() {
     let f64_spec = encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc::standard_gnu(HirType::FloatBinary {
@@ -2581,7 +2673,7 @@ fn exercise_float_to_dec_mantissa_and_all_fill_display() {
         .is_ok()
     );
     let mut dst_alpha = [b' '; 4];
-    let _ = runtime_execute_move(
+    let _ignored = runtime_execute_move(
         RuntimeMoveSourceKind::Field,
         &src_f64,
         &f64_spec,
@@ -2603,6 +2695,7 @@ fn exercise_float_to_dec_mantissa_and_all_fill_display() {
             .push_field(&1.5_f32.to_ne_bytes(), &f32_iso_ibm_spec)
             .is_ok()
     );
+    assert!(stage.push_field(&[0_u8; 2], &f32_iso_ibm_spec).is_err());
     assert!(stage.push_field(b"**", &f32_spec).is_err());
     assert!(stage.push_field(b"1111", &f32_spec).is_ok());
     assert!(stage.push_field(b"*1**", &f32_spec).is_ok());
@@ -2622,4 +2715,370 @@ fn exercise_float_to_dec_mantissa_and_all_fill_display() {
         )
         .is_ok()
     );
+}
+
+/// Covers `OutputDevice::{Printer, Syspunch}`, `*INIT` canary violation formatting, `INDEX` (`level == 0`) rows, and `<ABORTED_PARENT:...>`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn display_upon_devices_init_canary_and_aborted_parent_dump_coverage() {
+    use coblang_rt_core::{OutputDevice, exceptions::verify_memory_canary};
+
+    assert_eq!(OutputDevice::from_abi_code(2), OutputDevice::Printer);
+    assert_eq!(OutputDevice::from_abi_code(3), OutputDevice::Syspunch);
+    assert_eq!(OutputDevice::Printer.to_abi_code(), 2);
+    assert_eq!(OutputDevice::Syspunch.to_abi_code(), 3);
+
+    let bad_canary = [0_u8; 16];
+    let init_diag = verify_memory_canary("prog", "*INIT", "prog.cob", 12, &bad_canary);
+    assert!(
+        init_diag
+            .as_deref()
+            .is_some_and(|s| s.contains("after INIT CALL"))
+    );
+    let empty_diag = verify_memory_canary("prog", "", "prog.cob", 12, &bad_canary);
+    let star_diag = verify_memory_canary("prog", "*", "prog.cob", 12, &bad_canary);
+    assert_eq!(empty_diag, star_diag);
+
+    let dump_rows = vec![
+        DumpRichRow {
+            level: 0,
+            name: String::from("GIDX"),
+            subscripts: Vec::new(),
+            is_group: false,
+            formatted_value: Some(String::from("+000000002")),
+        },
+        DumpRichRow {
+            level: 1,
+            name: String::from("BUGGY"),
+            subscripts: Vec::new(),
+            is_group: true,
+            formatted_value: None,
+        },
+        DumpRichRow {
+            level: 5,
+            name: String::from("BUGGY-CHILD"),
+            subscripts: vec![1],
+            is_group: false,
+            formatted_value: Some(String::from("<ABORTED_PARENT:BUGGY>")),
+        },
+        DumpRichRow {
+            level: 5,
+            name: String::from("BUGGY-CHILD"),
+            subscripts: vec![2],
+            is_group: false,
+            formatted_value: Some(String::from("<ABORTED_PARENT:BUGGY>")),
+        },
+    ];
+    let block = DumpSectionBlock {
+        header_title: String::from("WORKING-STORAGE"),
+        preamble: String::new(),
+        rows: dump_rows,
+    };
+    let rendered_dump = format_dump_section_block(&block);
+    assert!(rendered_dump.contains("   INDEX  GIDX"));
+    assert!(rendered_dump.contains(">>>> Dump of BUGGY aborted! <<<<"));
+}
+
+/// Covers all `step_unicode_unstring` and `M10StringInspectStaging::unstring_step_into` error propagation paths in `rlib`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if valid test descriptor setup fails.
+///
+/// # Panics
+///
+/// Panics if any expected error propagation unexpectedly succeeds.
+#[test]
+fn rt_core_unicode_unstring_error_propagations() -> Result<()> {
+    use coblang_hir::{BinaryEndianness, TruncationPolicy};
+    use coblang_pic::UnstringMatchMode;
+    use coblang_rt_core::{
+        m10_staging::M10StringInspectStaging, m17_unicode_ops::step_unicode_unstring,
+    };
+
+    let zoned = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let bad_bin = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 0,
+        digits: DigitCount::ONE,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+    let alpha = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    let comma = vec![(UnstringMatchMode::Single, vec![','])];
+    let mut into = [b'0'; 2];
+    let mut short_p3 = [0_u8; 1];
+
+    let mut p = 1_i64;
+    assert!(step_unicode_unstring(&['A'], &[], &mut p, (&mut into, &zoned), None).is_err());
+    p = 1;
+    assert!(
+        step_unicode_unstring(
+            &['1'],
+            &[],
+            &mut p,
+            (&mut into, &alpha),
+            Some((&mut short_p3, &bad_bin))
+        )
+        .is_err()
+    );
+    p = 1;
+    assert!(step_unicode_unstring(&['A'], &comma, &mut p, (&mut into, &zoned), None).is_err());
+    p = 1;
+    assert!(
+        step_unicode_unstring(
+            &['1'],
+            &comma,
+            &mut p,
+            (&mut into, &alpha),
+            Some((&mut short_p3, &bad_bin))
+        )
+        .is_err()
+    );
+    p = 1;
+    assert!(
+        step_unicode_unstring(&['A', ',', 'B'], &comma, &mut p, (&mut into, &zoned), None).is_err()
+    );
+    p = 1;
+    assert!(
+        step_unicode_unstring(
+            &['1', ',', '2'],
+            &comma,
+            &mut p,
+            (&mut into, &alpha),
+            Some((&mut short_p3, &bad_bin))
+        )
+        .is_err()
+    );
+
+    let utf8_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let zoned_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: zoned,
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let mut staging = M10StringInspectStaging::new();
+    staging.unstring_begin(b"AB", Some(&utf8_spec), 1)?;
+    assert!(
+        staging
+            .unstring_step_into(&mut into, &zoned_spec, None)
+            .is_err()
+    );
+    Ok(())
+}
+
+/// Covers remaining `field_ops` `rlib` error propagation and `ArithmeticDialectMode` / `Utf8Chars` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if valid test setup or expected `Ok` arithmetic fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn rt_core_field_ops_rlib_region_and_branch_closure() -> Result<()> {
+    use coblang_hir::FloatDecimalWidth;
+    use coblang_rt_core::field_ops::{AlphaCmpOperand, runtime_compare_alphanumeric_ex};
+
+    let f64_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+            width: FloatBinaryWidth::Bits64,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let d64_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+            width: FloatDecimalWidth::Decimal64,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let d128_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+            width: FloatDecimalWidth::Decimal128,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let zoned_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let u8c_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::Utf8Chars {
+            max_chars: 2,
+            byte_len: 8,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+
+    assert!(
+        runtime_execute_move(
+            RuntimeMoveSourceKind::DecimalAscii,
+            b"1E+",
+            &[],
+            &mut [0_u8; 8],
+            &f64_spec
+        )
+        .is_err()
+    );
+    assert!(
+        runtime_execute_move(
+            RuntimeMoveSourceKind::DecimalAscii,
+            b"1E+",
+            &[],
+            &mut [b'0'; 4],
+            &zoned_spec
+        )
+        .is_err()
+    );
+    assert!(
+        runtime_execute_move(
+            RuntimeMoveSourceKind::DecimalAscii,
+            b"1E+2000",
+            &[],
+            &mut [b'0'; 4],
+            &zoned_spec
+        )
+        .is_err()
+    );
+
+    let lhs_u8 = AlphaCmpOperand {
+        kind: RuntimeMoveSourceKind::Utf8Literal,
+        bytes: b"AB",
+        spec_bytes: &[],
+    };
+    let rhs_u8c = AlphaCmpOperand {
+        kind: RuntimeMoveSourceKind::Field,
+        bytes: b"AB      ",
+        spec_bytes: &u8c_spec,
+    };
+    assert!(runtime_compare_alphanumeric_ex(
+        &lhs_u8,
+        &rhs_u8c,
+        RelCmpOp::Eq,
+        None
+    ));
+
+    exercise_eval_stack_rlib_edges(&f64_spec, &d64_spec, &d128_spec, &zoned_spec)
+}
+
+/// Exercises `DecimalEvalStack` `push_ascii`, `IsoStandard*` binop sticky-status, `store_top_with_cause`, and `divide_remainder` error paths.
+///
+/// # Arguments
+///
+/// * `f64_spec` - Encoded `COMP-2` descriptor.
+/// * `d64_spec` - Encoded `FLOAT-DECIMAL-16` descriptor.
+/// * `d128_spec` - Encoded `FLOAT-DECIMAL-34` descriptor.
+/// * `zoned_spec` - Encoded `PIC 9(4)` descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an expected valid stack operation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn exercise_eval_stack_rlib_edges(
+    f64_spec: &[u8],
+    d64_spec: &[u8],
+    d128_spec: &[u8],
+    zoned_spec: &[u8],
+) -> Result<()> {
+    use coblang_decimal::ArithmeticDialectMode;
+
+    let mut st = DecimalEvalStack::new();
+    st.begin();
+    assert!(st.push_ascii(b"1e999999999999").is_err());
+
+    st.push_ascii(b"10")?;
+    st.push_ascii(b"3")?;
+    st.apply_binop_with_mode(DecimalArithOp::Div, ArithmeticDialectMode::IsoStandard)?;
+
+    for mode in [
+        ArithmeticDialectMode::IsoStandardDecimal,
+        ArithmeticDialectMode::IsoStandardBinary,
+    ] {
+        st.begin();
+        st.push_ascii(b"4")?;
+        st.push_ascii(b"2")?;
+        st.apply_binop_with_mode(DecimalArithOp::Add, mode)?;
+        st.push_ascii(b"0")?;
+        st.apply_binop_with_mode(DecimalArithOp::Div, mode)?;
+        st.push_ascii(b"0")?;
+        st.apply_binop_with_mode(DecimalArithOp::Div, mode)?;
+    }
+
+    st.begin();
+    st.push_field(&[0xFF; 16], d128_spec)?;
+    assert!(
+        st.store_top_with_cause(
+            &mut [0_u8; 8],
+            d64_spec,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        )
+        .is_err()
+    );
+
+    let bad_bin_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+            byte_width: 0,
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: coblang_hir::BinaryEndianness::Native,
+            trunc: coblang_hir::TruncationPolicy::FullBinaryRange,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    st.begin();
+    st.push_ascii(b"-1")?;
+    assert!(
+        st.store_top_with_cause(
+            &mut [0_u8; 1],
+            &bad_bin_spec,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        )
+        .is_err()
+    );
+
+    let q_init = (&b"0000"[..], zoned_spec, RoundingMode::Truncation);
+    let r_init = (&b"0000"[..], zoned_spec);
+    st.begin();
+    st.push_ascii(b"10")?;
+    st.push_field(&f64::NAN.to_ne_bytes(), f64_spec)?;
+    assert!(
+        st.divide_remainder(q_init, r_init, HighOrderPolicy::FlagOverflow)
+            .is_err()
+    );
+    st.begin();
+    st.push_field(&f64::NAN.to_ne_bytes(), f64_spec)?;
+    st.push_ascii(b"2")?;
+    assert!(
+        st.divide_remainder(q_init, r_init, HighOrderPolicy::FlagOverflow)
+            .is_err()
+    );
+    Ok(())
 }

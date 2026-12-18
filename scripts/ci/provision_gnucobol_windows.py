@@ -494,14 +494,20 @@ def run_self_test() -> int:
 
     Returns:
         Exit code `0` on success.
+
+    Raises:
+        AssertionError: If any self-test assertion fails.
     """
     assert normalize_windows_arch("x86_64") == "x64"
     assert normalize_windows_arch("aarch64") == "arm64"
-    try:
+    import contextlib
+    import io
+    import unittest
+    import unittest.mock
+
+    tc = unittest.TestCase()
+    with tc.assertRaises(ValueError):
         normalize_windows_arch("mips")
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
 
     assert default_subprocess_runner([sys.executable, "-c", "print(1)"]).returncode == 0
 
@@ -535,15 +541,32 @@ def run_self_test() -> int:
 
         # 2. Pacman install on ARM64 falling back to UCRT64 x64 + syncing full bundle cache.
         msys = tmp / "msys64"
+        assert not install_msys2_profile(
+            tmp / "missing_msys", MSYS2_PROFILES["x64"], default_subprocess_runner
+        )
         (msys / "usr" / "bin").mkdir(parents=True)
         (msys / "usr" / "bin" / "pacman.exe").write_bytes(b"MZ")
+        assert not install_msys2_profile(
+            msys,
+            MSYS2_PROFILES["x64"],
+            lambda cmd: subprocess.CompletedProcess(list(cmd), 1, "", ""),
+        )
         synced_cache = tmp / "synced_cache"
         (synced_cache / "bin").mkdir(parents=True)
         (synced_cache / "stale_dir").mkdir(parents=True)
         (synced_cache / "stale_root.txt").write_text("old", encoding="utf-8")
+        (synced_cache / "root_marker.txt").write_text("existing_file", encoding="utf-8")
         (synced_cache / "bin" / "stale.txt").write_text("old", encoding="utf-8")
 
         def pacman_x64_only(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            """Simulates MSYS2 `pacman.exe` failing on `clang-aarch64` and succeeding on `ucrt64`.
+
+            Args:
+                cmd: Command token sequence.
+
+            Returns:
+                Simulated `CompletedProcess`.
+            """
             assert "-Sy" in cmd
             if cmd[-1] == "msys2-keyring":
                 return subprocess.CompletedProcess(list(cmd), 0, "keyring ok", "")
@@ -551,6 +574,7 @@ def run_self_test() -> int:
                 return subprocess.CompletedProcess(list(cmd), 1, "", "mirror 404")
             _seed_fake_cobc_tree(msys / "ucrt64", with_copy=True)
             (msys / "ucrt64" / "root_marker.txt").write_text("ok", encoding="utf-8")
+            (msys / "ucrt64" / "dangling_link").symlink_to(tmp / "nonexistent_target")
             return subprocess.CompletedProcess(list(cmd), 0, "installed", "")
 
         gh_env_arm = tmp / "github_arm.env"
@@ -578,9 +602,23 @@ def run_self_test() -> int:
         custom_msys = boot_parent / "custom_msys"
 
         def mock_sfx_dl(_url: str, dest: pathlib.Path) -> None:
+            """Writes a stub MSYS2 self-extracting archive payload to `dest`.
+
+            Args:
+                _url: Ignored source URL.
+                dest: Destination SFX binary path.
+            """
             dest.write_bytes(b"SFX")
 
         def mock_sfx_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            """Simulates MSYS2 SFX extraction and subsequent `pacman.exe` installation.
+
+            Args:
+                cmd: Command token sequence.
+
+            Returns:
+                Simulated `CompletedProcess`.
+            """
             if any(tok.startswith("-o") for tok in cmd):
                 extracted = boot_parent / "msys64"
                 (extracted / "usr" / "bin").mkdir(parents=True, exist_ok=True)
@@ -598,21 +636,47 @@ def run_self_test() -> int:
         )
         assert boot_res.cobc_bin.is_file()
 
-        try:
+        dl_dest = tmp / "dl_payload.bin"
+        with unittest.mock.patch(
+            "urllib.request.urlopen",
+            return_value=contextlib.closing(io.BytesIO(b"PAYLOAD")),
+        ):
+            default_file_downloader("https://example.invalid/msys.exe", dl_dest)
+        assert dl_dest.read_bytes() == b"PAYLOAD"
+
+        default_msys = tmp / "default_boot" / "msys64"
+
+        def mock_default_boot_runner(
+            cmd: Sequence[str],
+        ) -> subprocess.CompletedProcess[str]:
+            """Simulates SFX extraction directly into `<parent>/msys64` without `bash.exe`.
+
+            Args:
+                cmd: Command token sequence.
+
+            Returns:
+                Simulated `CompletedProcess`.
+            """
+            (default_msys / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+            (default_msys / "usr" / "bin" / "pacman.exe").write_bytes(b"MZ")
+            return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+        assert bootstrap_msys2_root(default_msys, mock_default_boot_runner, mock_sfx_dl)
+
+        with tc.assertRaises(RuntimeError):
             provision_windows_gnucobol(
                 WindowsGnucobolSpec("arm64", tmp / "no_msys", None, False, None),
                 lambda c: subprocess.CompletedProcess(list(c), 1, "", "sfx fail"),
                 mock_sfx_dl,
             )
-            raise AssertionError("expected RuntimeError")
-        except RuntimeError:
-            pass
 
-        try:
+        with tc.assertRaises(RuntimeError):
             sync_bundle_cache(tmp / "no_msys", tmp / "bad_sync")
-            raise AssertionError("expected RuntimeError")
-        except RuntimeError:
-            pass
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert main(["--arch", "x64", "--cache-dir", str(cdir)]) == 0
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(["--arch", "mips"]) == 1
 
         parsed_spec, is_st = build_spec_from_args(
             [

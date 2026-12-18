@@ -10,7 +10,7 @@ use coblang_hir::HirType;
 use coblang_pic::{
     InspectDirection, InspectMatchKind, Justification, MoveFieldDesc, MoveSource, StringDelimiter,
     StringFlowOutcome, StringSourcePiece, UnstringMatchMode, execute_move,
-    pad_or_truncate_utf8_bytes_lossless,
+    pad_or_truncate_utf8_bytes_lossless, pad_or_truncate_utf8_chars_lossless, utf8_active_prefix,
 };
 
 use crate::m10_staging::{
@@ -25,8 +25,10 @@ pub enum CharUnitMode {
     SingleByte,
     /// `NATIONAL` / `NATIONAL-EDITED` (`2` bytes per UTF-16LE code unit).
     NationalUtf16Le,
-    /// `UTF-8` (`PIC U`, variable-width Unicode scalar positions).
+    /// `UTF-8` (`USAGE UTF-8 [BYTE-LENGTH IS m]`, variable-width Unicode scalar positions).
     Utf8Scalars,
+    /// `PIC U(n)` (`USAGE UTF-8`) fixed-character-capacity buffer (`n` Unicode scalar positions in `4 * n` bytes).
+    Utf8FixedChars(u32),
 }
 
 impl CharUnitMode {
@@ -41,6 +43,7 @@ impl CharUnitMode {
             Some(d) => match d.ty {
                 HirType::National { .. } | HirType::NationalEdited { .. } => Self::NationalUtf16Le,
                 HirType::Utf8 { .. } => Self::Utf8Scalars,
+                HirType::Utf8Chars { max_chars, .. } => Self::Utf8FixedChars(max_chars),
                 _ => Self::SingleByte,
             },
             None => Self::SingleByte,
@@ -61,6 +64,15 @@ impl CharUnitMode {
 pub fn bytes_to_unit_chars(raw: &[u8], mode: CharUnitMode) -> Vec<char> {
     match mode {
         CharUnitMode::NationalUtf16Le => decode_utf16le_units_as_chars(raw),
+        CharUnitMode::Utf8FixedChars(max_chars) => {
+            let cap = max_chars as usize;
+            let active = utf8_active_prefix(raw, max_chars);
+            let mut chars: Vec<char> = String::from_utf8_lossy(active).chars().take(cap).collect();
+            while chars.len() < cap {
+                chars.push(' ');
+            }
+            chars
+        }
         CharUnitMode::Utf8Scalars | CharUnitMode::SingleByte => {
             String::from_utf8_lossy(raw).chars().collect()
         }
@@ -187,14 +199,15 @@ fn resolve_char_window(
 ) -> (usize, usize) {
     match direction {
         InspectDirection::Forward => {
-            let mut start = 0;
-            if let Some(af) = after {
+            let start = if let Some(af) = after {
                 let pat = materialize_operand_chars(af, 1, mode);
                 let Some(pos) = find_char_subslice(subject, &pat) else {
                     return (0, 0);
                 };
-                start = pos + pat.len();
-            }
+                pos + pat.len()
+            } else {
+                0
+            };
             let mut end = subject.len();
             if let Some(bf) = before {
                 let pat = materialize_operand_chars(bf, 1, mode);
@@ -207,14 +220,15 @@ fn resolve_char_window(
             if start >= end { (0, 0) } else { (start, end) }
         }
         InspectDirection::Backward => {
-            let mut end = subject.len();
-            if let Some(af) = after {
+            let end = if let Some(af) = after {
                 let pat = materialize_operand_chars(af, 1, mode);
                 let Some(pos) = rfind_char_subslice(subject, &pat) else {
                     return (0, 0);
                 };
-                end = pos;
-            }
+                pos
+            } else {
+                subject.len()
+            };
             let mut start = 0;
             if let Some(bf) = before {
                 let pat = materialize_operand_chars(bf, 1, mode);
@@ -720,6 +734,16 @@ fn write_back_unicode_chars(target: &mut [u8], chars: &[char], mode: CharUnitMod
                 .unwrap_or(&mut [])
                 .copy_from_slice(encoded.get(..n).unwrap_or(&[]));
         }
+        CharUnitMode::Utf8FixedChars(max_chars) => {
+            let raw = encode_chars_to_utf8(chars);
+            let padded = pad_or_truncate_utf8_chars_lossless(
+                &raw,
+                max_chars as usize,
+                target.len(),
+                Justification::Left,
+            );
+            target.copy_from_slice(&padded);
+        }
         CharUnitMode::Utf8Scalars | CharUnitMode::SingleByte => {
             let raw = encode_chars_to_utf8(chars);
             let padded =
@@ -957,10 +981,9 @@ pub fn eval_collated_ord(bytes: &[u8], collating_ranks: Option<&[u8; 256]>) -> R
             reason: String::from("ORD requires a non-empty character argument"),
         });
     };
-    let ord_zero = match collating_ranks {
-        Some(ranks) => ranks.get(usize::from(first)).copied().unwrap_or(first),
-        None => first,
-    };
+    let ord_zero = collating_ranks.map_or(first, |ranks| {
+        ranks.get(usize::from(first)).copied().unwrap_or(first)
+    });
     Ok(u16::from(ord_zero) + 1)
 }
 
@@ -983,13 +1006,12 @@ pub fn compare_alphanumeric_with_ranks(
     for idx in 0..len {
         let lb = lhs.get(idx).copied().unwrap_or(space_byte);
         let rb = rhs.get(idx).copied().unwrap_or(space_byte);
-        let (lw, rw) = match collating_ranks {
-            Some(ranks) => (
+        let (lw, rw) = collating_ranks.map_or((lb, rb), |ranks| {
+            (
                 ranks.get(usize::from(lb)).copied().unwrap_or(lb),
                 ranks.get(usize::from(rb)).copied().unwrap_or(rb),
-            ),
-            None => (lb, rb),
-        };
+            )
+        });
         if lw != rw {
             return lw.cmp(&rw);
         }
@@ -1095,7 +1117,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Verifies `eval_collated_char`, `eval_collated_ord`, `eval_collated_ord_min`, and `eval_collated_ord_max`.

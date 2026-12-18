@@ -126,6 +126,10 @@ const FREESTANDING_RT_STUB_ASM: &str = concat!(
 );
 
 /// Creates an isolated temporary directory for WebAssembly codegen/linker tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_temp_dir() -> Result<PathBuf> {
     let id = WASM_CG_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-wasm-cg-{}-{id}", std::process::id()));
@@ -188,6 +192,10 @@ impl WasmFsProbe for FakeWasmFsProbe {
 /// * `target_triple` - Target triple string.
 /// * `opt` - Active [`OptimizationLevel`].
 /// * `main_mode` - Whether to synthesize `@main`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
 fn compile_cobol_for_wasm_mod(
     src: &str,
     target_triple: &str,
@@ -256,6 +264,14 @@ fn build_minimal_ar_archive(member_name: &str, member_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Verifies WebAssembly triple normalization, subtarget feature selection, and MSVC SDK WASM rejection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llvm_wasm_triple_normalization_and_feature_resolution() -> Result<()> {
     assert_eq!(normalize_llvm_target_triple("wasm32-wasip1"), "wasm32-wasi");
@@ -271,6 +287,10 @@ fn llvm_wasm_triple_normalization_and_feature_resolution() -> Result<()> {
     assert_eq!(
         normalize_llvm_target_triple("x86_64-unknown-linux-gnu"),
         "x86_64-unknown-linux-gnu"
+    );
+    assert_eq!(
+        normalize_llvm_target_triple("riscv64gc-unknown-linux-gnu"),
+        "riscv64-unknown-linux-gnu"
     );
     assert!(
         select_baseline_features_for_triple("wasm32-wasip1")
@@ -320,6 +340,14 @@ fn llvm_wasm_triple_normalization_and_feature_resolution() -> Result<()> {
 }
 
 /// Verifies LLVM 20/23 WebAssembly `TargetMachine` object, assembly, `-Oz`, and LTO bitcode emission across all 5 WASM triples.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llvm_wasm_targets_object_assembly_oz_and_lto_emission() -> Result<()> {
     let cob_src = concat!(
@@ -393,6 +421,14 @@ fn llvm_wasm_targets_object_assembly_oz_and_lto_emission() -> Result<()> {
 }
 
 /// Covers [`HostWasmFsProbe`] and [`discover_wasm_ld`] across explicit, environment, SDK, `rustup`, and `PATH` tiers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_ld_discovery_all_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -474,6 +510,14 @@ fn wasm_ld_discovery_all_branches() -> Result<()> {
 }
 
 /// Exercises `rustc --print sysroot` (`rust-lld.exe`), Unix `PATH`, and missing-linker error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_wasm_ld_rustup_and_path_fallbacks() -> Result<()> {
     let mut fake = FakeWasmFsProbe::default();
     let sysroot_p = PathBuf::from("C:/rustup/stable");
@@ -532,6 +576,14 @@ fn exercise_wasm_ld_rustup_and_path_fallbacks() -> Result<()> {
 }
 
 /// Covers [`discover_wasm_sysroot`] on freestanding `wasm32-unknown-unknown` layouts.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_sysroot_discovery_freestanding_layouts() -> Result<()> {
     let mut fake = FakeWasmFsProbe::default();
@@ -600,6 +652,14 @@ fn wasm_sysroot_discovery_freestanding_layouts() -> Result<()> {
 }
 
 /// Covers [`discover_wasm_sysroot`] on WASI layouts (including `rustup` self-contained) and [`WasmLinkerSpec::build_args`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_sysroot_discovery_wasi_and_linker_spec_args() -> Result<()> {
     let mut fake = FakeWasmFsProbe::default();
@@ -688,6 +748,10 @@ fn wasm_sysroot_discovery_wasi_and_linker_spec_args() -> Result<()> {
 /// # Arguments
 ///
 /// * `wasi_sys` - Sample discovered WASI sysroot.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
     for (target_kind, exec_model, opt, lto, dbg, has_reactor_crt) in [
         (
@@ -770,6 +834,14 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
 /// # Arguments
 ///
 /// * `wasi_sys` - Sample discovered WASI sysroot.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_custom_initial_memory_pages(wasi_sys: &DiscoveredWasmSysroot) -> Result<()> {
     let pages = WasmMemoryPages::try_new(512, 2048, false)?;
     let custom_mem_spec = WasmLinkerSpec {
@@ -800,6 +872,14 @@ fn assert_custom_initial_memory_pages(wasi_sys: &DiscoveredWasmSysroot) -> Resul
 }
 
 /// Exercises [`invoke_wasm_linker`] spawn failure, non-zero exit failure, and real `.wasm` output link.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_linker_invocation_errors_and_real_link() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -888,6 +968,14 @@ fn wasm_linker_invocation_errors_and_real_link() -> Result<()> {
 /// * `dir` - Scratch directory.
 /// * `stem` - Binary stem.
 /// * `exit_code` - Exit code for the compiled stub (`0` or `1`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `status` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_exit_stub_binary(dir: &Path, stem: &str, exit_code: i32) -> Result<PathBuf> {
     let rs_path = dir.join(format!("{stem}.rs"));
     let exe_name = if cfg!(windows) {
@@ -910,6 +998,14 @@ fn compile_exit_stub_binary(dir: &Path, stem: &str, exit_code: i32) -> Result<Pa
 }
 
 /// Covers [`WasmOptSpec`], [`discover_wasm_opt`], [`invoke_wasm_opt`], and [`maybe_run_wasm_opt`] deterministically on all OSes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_opt_spec_and_discovery_all_branches() -> Result<()> {
     let features = WasmFeatureSet::from_profile(WasmFeatureProfile::HighPerfSimdTailCall);
@@ -980,6 +1076,14 @@ fn wasm_opt_spec_and_discovery_all_branches() -> Result<()> {
 }
 
 /// Covers [`invoke_wasm_opt`] and [`maybe_run_wasm_opt`] spawn-error, non-zero exit, and zero-exit branches deterministically.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_opt_invocation_and_maybe_run_all_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -994,11 +1098,13 @@ fn wasm_opt_invocation_and_maybe_run_all_branches() -> Result<()> {
         (WasmOptMode::Auto, OptimizationLevel::O3),
     ] {
         assert!(!maybe_run_wasm_opt(
-            mode,
-            &dummy_wasm,
-            opt,
-            features,
-            false,
+            &coblang_codegen::WasmOptRunRequest {
+                mode,
+                wasm_path: &dummy_wasm,
+                opt_level: opt,
+                features,
+                preserve_debug_info: false,
+            },
             None,
             TargetOsFamily::Linux,
             &|_| None,
@@ -1007,11 +1113,13 @@ fn wasm_opt_invocation_and_maybe_run_all_branches() -> Result<()> {
     }
     assert!(
         maybe_run_wasm_opt(
-            WasmOptMode::Required,
-            &dummy_wasm,
-            OptimizationLevel::O3,
-            features,
-            false,
+            &coblang_codegen::WasmOptRunRequest {
+                mode: WasmOptMode::Required,
+                wasm_path: &dummy_wasm,
+                opt_level: OptimizationLevel::O3,
+                features,
+                preserve_debug_info: false,
+            },
             None,
             TargetOsFamily::Linux,
             &|_| None,
@@ -1045,11 +1153,13 @@ fn wasm_opt_invocation_and_maybe_run_all_branches() -> Result<()> {
     let mut ok_probe = FakeWasmFsProbe::default();
     ok_probe.files.insert(ok_bin.clone());
     assert!(maybe_run_wasm_opt(
-        WasmOptMode::Required,
-        &dummy_wasm,
-        OptimizationLevel::Oz,
-        features,
-        true,
+        &coblang_codegen::WasmOptRunRequest {
+            mode: WasmOptMode::Required,
+            wasm_path: &dummy_wasm,
+            opt_level: OptimizationLevel::Oz,
+            features,
+            preserve_debug_info: true,
+        },
         None,
         host_os,
         &|k| (k == "COBLANG_WASM_OPT").then(|| ok_bin.display().to_string()),
@@ -1062,6 +1172,14 @@ fn wasm_opt_invocation_and_maybe_run_all_branches() -> Result<()> {
 
 /// Verifies [`is_auto_exportable_wasm_c_function`] and [`collect_llvm_module_wasm_exports`] across
 /// empty, intrinsic, internal, runtime ABI, CRT entry, and COBOL C-ABI wrapper symbols.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_llvm_module_c_export_collection_coverage() -> Result<()> {
     use coblang_codegen::{collect_llvm_module_wasm_exports, is_auto_exportable_wasm_c_function};
@@ -1095,6 +1213,14 @@ fn wasm_llvm_module_c_export_collection_coverage() -> Result<()> {
 }
 
 /// Covers [`discover_wasm_sysroot`] on WASI when `COBLANG_WASM_SYSROOT` is present but whitespace-only.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_sysroot_whitespace_coblang_env_coverage() -> Result<()> {
     let mut fake = FakeWasmFsProbe::default();

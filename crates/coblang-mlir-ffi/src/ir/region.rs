@@ -1,7 +1,7 @@
 //! Safe lifetime-branded MLIR `Region`, `RegionRef`, and `RegionLike` trait.
 
 use std::marker::PhantomData;
-use std::mem::forget;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
 use crate::context::Context;
@@ -70,7 +70,7 @@ impl Region<'_> {
     #[must_use]
     pub const fn into_raw(self) -> MlirRegion {
         let raw = self.raw;
-        forget(self);
+        let _consumed = ManuallyDrop::new(self);
         raw
     }
 }

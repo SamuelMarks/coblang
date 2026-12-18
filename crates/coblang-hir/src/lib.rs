@@ -1,10 +1,13 @@
 //! Canonical, strongly-typed, symbol-resolved High-Level IR for COBOL.
 
+/// ANSI COBOL-68/74/85 Communications Module HIR nodes.
+pub mod comm_hir;
 /// Milestone M18 (`REPORT SECTION`) and Milestone M19 (`SCREEN SECTION` & TUI) HIR nodes.
 pub mod m18_m19_hir;
 /// Milestone M20 HIR nodes for `XML`, `JSON`, and Object-Oriented COBOL (`CLASS-ID` / `INVOKE`).
 pub mod m20_hir;
 
+pub use comm_hir::*;
 pub use m18_m19_hir::*;
 pub use m20_hir::*;
 
@@ -298,9 +301,16 @@ pub enum HirType {
         /// Compiled editing ops.
         edit_ops: Vec<PicEditOp>,
     },
-    /// `USAGE UTF-8` string.
+    /// Fixed-byte `USAGE UTF-8 [BYTE-LENGTH IS m]` string.
     Utf8 {
         /// Maximum byte length.
+        byte_len: u32,
+    },
+    /// Fixed-character-capacity `PIC U(n)` (`USAGE UTF-8`) string (`byte_len = 4 * max_chars`).
+    Utf8Chars {
+        /// Maximum Unicode scalar character count (`n` in `PIC U(n)`).
+        max_chars: u32,
+        /// Physical storage capacity in bytes (`4 * max_chars`).
         byte_len: u32,
     },
     /// `USAGE BIT` boolean/bit string.
@@ -344,7 +354,7 @@ impl HirType {
             Self::NumericEdited { .. } => DataCategory::NumericEdited,
             Self::National { .. } => DataCategory::National,
             Self::NationalEdited { .. } => DataCategory::NationalEdited,
-            Self::Utf8 { .. } => DataCategory::Utf8,
+            Self::Utf8 { .. } | Self::Utf8Chars { .. } => DataCategory::Utf8,
             Self::Bit { .. } => DataCategory::BooleanBit,
             Self::Pointer | Self::ProgramPointer => DataCategory::Pointer,
             Self::Index => DataCategory::Index,
@@ -372,7 +382,8 @@ impl HirType {
             | Self::Alphanumeric { byte_len, .. }
             | Self::AlphanumericEdited { byte_len, .. }
             | Self::NumericEdited { byte_len, .. }
-            | Self::Utf8 { byte_len } => *byte_len,
+            | Self::Utf8 { byte_len }
+            | Self::Utf8Chars { byte_len, .. } => *byte_len,
             Self::ZonedDecimal { digits, sign, .. } => {
                 let d = digits.get() as u32;
                 match sign {
@@ -413,6 +424,15 @@ impl HirType {
             Self::Group {
                 static_byte_len, ..
             } => *static_byte_len,
+        }
+    }
+
+    /// Returns the fixed Unicode scalar character capacity `n` when `self` is [`Self::Utf8Chars`].
+    #[must_use]
+    pub const fn utf8_max_chars(&self) -> Option<u32> {
+        match self {
+            Self::Utf8Chars { max_chars, .. } => Some(*max_chars),
+            _ => None,
         }
     }
 }
@@ -521,6 +541,8 @@ pub struct HirDataItem {
     pub dimensions: Vec<HirOccursDim>,
     /// Optional `REDEFINES` target `DataItemId`.
     pub redefines: Option<DataItemId>,
+    /// Optional nominal type symbol when instantiated from an `IS TYPEDEF STRONG` declaration.
+    pub strong_typedef: Option<SymbolId>,
     /// Optional elementary `VALUE` literal/figurative initializer.
     pub initial_value: Option<HirConstValue>,
     /// Source span of the declaration.
@@ -752,6 +774,8 @@ pub enum HirFileFormatOverride {
     MicroFocus,
     /// Explicit `GnuCOBOL` GC-ISAM file format (`-ffile-format=gc`).
     GcIsam,
+    /// ANS X3.23-1974 (`-std=cobol74`) `FILE STATUS` profile (`00`/`10`/`30`/`9x`).
+    Cobol74,
 }
 
 /// Resolved `SELECT` + `FD`/`SD` file connector in HIR.
@@ -847,6 +871,10 @@ impl ExceptionCheckMask {
     pub const STATIC_PIC_L_LEN: Self = Self(1 << 7);
     /// IBM mainframe byte-by-byte forward `MVC` overlap (`-fmove-ibm`).
     pub const MOVE_IBM: Self = Self(1 << 8);
+    /// Micro Focus `$SET SSRANGE"1"` group-remaining reference-modification bound allowance.
+    pub const REF_MOD_GROUP_BOUNDS: Self = Self(1 << 9);
+    /// Receiving-place write flag for ISO-2014 `OCCURS DYNAMIC` automatic capacity expansion.
+    pub const DYN_TABLE_WRITE: Self = Self(1 << 10);
 
     /// Creates a mask from raw bit flags.
     ///
@@ -1025,15 +1053,15 @@ pub enum HirExpr {
         span: SourceSpan,
     },
     /// Unary negation (`-expr`).
-    Neg(Box<HirExpr>),
+    Neg(Box<Self>),
     /// Binary arithmetic or concatenation (`lhs op rhs`).
     Binary {
         /// Operator.
         op: HirBinOp,
         /// Left operand.
-        lhs: Box<HirExpr>,
+        lhs: Box<Self>,
         /// Right operand.
-        rhs: Box<HirExpr>,
+        rhs: Box<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1042,7 +1070,7 @@ pub enum HirExpr {
         /// Function symbol.
         name: SymbolId,
         /// Lowered argument expressions.
-        args: Vec<HirExpr>,
+        args: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1081,6 +1109,13 @@ pub enum HirM12Callee {
     UserDefined {
         /// External linkage symbol (`AS "ext"` if present, else canonical uppercase `name`).
         external_name: SymbolId,
+    },
+    /// Indirect User-Defined Function invocation through an ISO-2014 `USAGE FUNCTION-POINTER` place.
+    FunctionPointer {
+        /// Resolved `USAGE FUNCTION-POINTER` storage place.
+        ptr_place: Box<HirPlace>,
+        /// Optional external linkage symbol of the bound function prototype for argument coercion.
+        proto_external: Option<SymbolId>,
     },
 }
 
@@ -1221,11 +1256,13 @@ pub enum HirCondition {
         expected: HirTruthValue,
     },
     /// Logical negation (`!cond`).
-    Not(Box<HirCondition>),
+    Not(Box<Self>),
     /// Logical conjunction (`a && b`).
-    And(Box<HirCondition>, Box<HirCondition>),
+    And(Box<Self>, Box<Self>),
+    /// Logical exclusive disjunction (`a ^ b`, `ISO/IEC 1989:2023`).
+    Xor(Box<Self>, Box<Self>),
     /// Logical disjunction (`a || b`).
-    Or(Box<HirCondition>, Box<HirCondition>),
+    Or(Box<Self>, Box<Self>),
 }
 
 /// Distinguishes outermost user `PERFORM` loops from nested internal `AFTER` counter tiers.
@@ -1271,9 +1308,9 @@ pub enum HirStmt {
         /// Computed expression.
         expr: HirExpr,
         /// Optional `ON SIZE ERROR` handler statements.
-        on_size_error: Vec<HirStmt>,
+        on_size_error: Vec<Self>,
         /// Optional `NOT ON SIZE ERROR` handler statements.
-        not_on_size_error: Vec<HirStmt>,
+        not_on_size_error: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1281,10 +1318,25 @@ pub enum HirStmt {
     Display {
         /// Displayed expressions.
         operands: Vec<HirExpr>,
-        /// Output stream (`Stdout` vs `Stderr`).
+        /// Output stream (`Stdout`, `Stderr`, `Printer`, or `Syspunch`).
         device: HirDisplayDevice,
         /// Newline suppression (`HirAdvancing`).
         advancing: HirAdvancing,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `DISPLAY` output statement carrying `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
+    DisplayGuarded {
+        /// Displayed expressions.
+        operands: Vec<HirExpr>,
+        /// Output stream (`Stdout`, `Stderr`, `Printer`, or `Syspunch`).
+        device: HirDisplayDevice,
+        /// Newline suppression (`HirAdvancing`).
+        advancing: HirAdvancing,
+        /// Statements executed when output routing fails (`-1`, e.g. invalid `COB_DISPLAY_PUNCH_FILE`).
+        on_exception: Vec<Self>,
+        /// Statements executed when output routing succeeds (`0`).
+        not_on_exception: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1293,16 +1345,16 @@ pub enum HirStmt {
         /// Desugared condition.
         cond: HirCondition,
         /// True branch.
-        then_body: Vec<HirStmt>,
+        then_body: Vec<Self>,
         /// False branch.
-        else_body: Vec<HirStmt>,
+        else_body: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
     /// Sentence scope wrapper anchoring `NEXT SENTENCE` branch targets.
     Sentence {
         /// Statements belonging to this period-terminated sentence.
-        body: Vec<HirStmt>,
+        body: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1324,9 +1376,9 @@ pub enum HirStmt {
         /// Termination condition.
         until: HirCondition,
         /// Loop body statements.
-        body: Vec<HirStmt>,
+        body: Vec<Self>,
         /// End-of-iteration step statements executed on normal loop latch and `EXIT PERFORM CYCLE`.
-        cycle_step: Vec<HirStmt>,
+        cycle_step: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1397,6 +1449,8 @@ pub enum HirStmt {
     },
     /// In-memory table `SORT table-name [ON {ASCENDING|DESCENDING} KEY ...] [COLLATING SEQUENCE ...]`.
     SortTable(Box<HirSortTableSpec>),
+    /// ANSI COBOL-68 / 74 / 85 Communications Module statement (`ENABLE`, `DISABLE`, `SEND`, `RECEIVE`, `PURGE`, `ACCEPT ... COUNT`).
+    Comm(Box<HirCommStmt>),
     /// `DISPLAY operand ... UPON {ENVIRONMENT-NAME | ENVIRONMENT-VALUE | ARGUMENT-NUMBER | COMMAND-LINE}`.
     DisplayEnv {
         /// Displayed operand expressions.
@@ -2296,6 +2350,8 @@ pub enum HirFreeTarget {
     BasedItem(DataItemId),
     /// `FREE ptr` (frees heap block and resets `ptr` to `NULL`).
     PointerPlace(HirPlace),
+    /// `FREE dyn-tbl` (releases ISO-2014 dynamic-capacity table storage back to its `FROM` floor).
+    DynamicTable(DataItemId),
 }
 
 /// Destination of [`HirAcceptSpec`].
@@ -2657,6 +2713,8 @@ pub struct HirProgramFormatting {
     pub default_byte: Option<u8>,
     /// Active internal single-byte charset (`Ascii` vs `Ebcdic`).
     pub internal_charset: HirInternalCharset,
+    /// Target CPU native memory byte order (`Little` vs `Big` on `s390x`/`powerpc64`).
+    pub target_endianness: TargetEndianness,
 }
 
 impl Default for HirProgramFormatting {
@@ -2669,17 +2727,22 @@ impl Default for HirProgramFormatting {
             display_style: HirDisplayStyle::GnuPrettyWidth,
             default_byte: None,
             internal_charset: HirInternalCharset::Ascii,
+            target_endianness: TargetEndianness::default(),
         }
     }
 }
 
-/// Output device selector on [`HirStmt::Display`].
+/// Output device selector on [`HirStmt::Display`] and [`HirStmt::DisplayGuarded`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HirDisplayDevice {
     /// Standard output (`SYSOUT` / `CONSOLE`).
     Stdout,
-    /// Standard error (`SYSERR` / `STDERR` / `SYSPUNCH`).
+    /// Standard error (`SYSERR` / `STDERR`).
     Stderr,
+    /// Printer stream (`PRINTER` / `SYSLST`, routed via `COB_DISPLAY_PRINT_PIPE` / `COB_DISPLAY_PRINT_FILE`).
+    Printer,
+    /// Card punch stream (`SYSPUNCH` / `SYSPCH`, routed via `COB_DISPLAY_PUNCH_FILE`).
+    Syspunch,
 }
 
 /// Line advancing mode on [`HirStmt::Display`].
@@ -2940,6 +3003,20 @@ pub struct HirDeclarativeRule {
     pub trigger: HirDeclarativeTrigger,
 }
 
+/// Unit-level `OPTIONS. ARITHMETIC IS ...` intermediate precision mode on [`HirProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HirArithmeticMode {
+    /// Dialect / native intermediate arithmetic (`NATIVE` or omitted).
+    #[default]
+    Native,
+    /// ISO-2002 `ARITHMETIC IS STANDARD` (32+ decimal digit fixed-point with nearest-away-from-zero quotient rounding).
+    Standard,
+    /// ISO-2002 `ARITHMETIC IS STANDARD-BINARY` (IEEE-754 binary floating-point intermediates).
+    StandardBinary,
+    /// ISO-2014 `ARITHMETIC IS STANDARD-DECIMAL` (34-digit IEEE 754-2008 decimal floating-point intermediates).
+    StandardDecimal,
+}
+
 /// Resolved `PROGRAM-ID` unit in HIR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirProgram {
@@ -2951,6 +3028,8 @@ pub struct HirProgram {
     pub name: SymbolId,
     /// Program-level `SPECIAL-NAMES` and dialect formatting rules.
     pub formatting: HirProgramFormatting,
+    /// Unit-level `OPTIONS. ARITHMETIC` intermediate precision mode.
+    pub arithmetic_mode: HirArithmeticMode,
     /// Out-of-line `PERFORM` return discipline (`IsoStack` vs `OsVsContinuation`).
     pub perform_style: HirPerformStyle,
     /// COBOL-85 `SEGMENT-LIMIT` (`1..=50`; defaults to `50`).
@@ -2981,6 +3060,8 @@ pub struct HirProgram {
     pub conditions_88: Vec<HirCondition88>,
     /// Resolved `RD` report handles.
     pub reports: Vec<(ReportId, SymbolId)>,
+    /// Resolved `COMMUNICATION SECTION` `CD` descriptors.
+    pub comm_cds: Vec<HirCommCd>,
     /// Lowered Milestone M18 declarative report plans.
     pub report_plans: Vec<HirReportPlan>,
     /// Lowered Milestone M19 addressable screen plans.
@@ -3000,7 +3081,7 @@ pub struct HirProgram {
     /// Active (local + inherited `GLOBAL`) file `DECLARATIVES` rules.
     pub declaratives: Vec<HirDeclarativeRule>,
     /// Contained nested programs.
-    pub nested: Vec<HirProgram>,
+    pub nested: Vec<Self>,
     /// Source span.
     pub span: SourceSpan,
 }
@@ -3025,7 +3106,7 @@ pub enum HirDebugCompileMode {
     WithDebuggingMode,
 }
 
-/// Resolved `USE [GLOBAL] AFTER EXCEPTION CONDITION ec-name` rule on [`HirM13UnitSpec`].
+/// Resolved `USE [GLOBAL] AFTER EXCEPTION {CONDITION ec-name | OBJECT class-name}` rule on [`HirM13UnitSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirEcDeclarativeRule {
     /// Declarative section procedure range.
@@ -3034,6 +3115,8 @@ pub struct HirEcDeclarativeRule {
     pub visibility: HirGlobalFlag,
     /// Matched `ExceptionCode::to_abi_id()` codes (`0` = `EC-ALL`, category codes match descendants with lower specificity than leaf codes).
     pub ec_codes: Vec<u16>,
+    /// Matched uppercase OO external class/interface names (`USE AFTER EXCEPTION OBJECT class-name`).
+    pub oo_exception_classes: Vec<String>,
 }
 
 /// Per-unit Milestone M13 exception-declarative and NIST `DB` debug metadata stored on [`HirModule`].

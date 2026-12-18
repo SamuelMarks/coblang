@@ -122,7 +122,7 @@ impl ControlLevelIndex {
     ///
     /// Returns [`CoblangError::InvalidDomainValue`] if `index` exceeds `u16::MAX`.
     pub fn try_from_usize(index: usize) -> Result<Self> {
-        let converted = u16::try_from(index).map_err(|_| CoblangError::InvalidDomainValue {
+        let converted = u16::try_from(index).map_err(|_err| CoblangError::InvalidDomainValue {
             domain_type: "ControlLevelIndex",
             value: index.to_string(),
             reason: String::from("control hierarchy index exceeds u16::MAX"),

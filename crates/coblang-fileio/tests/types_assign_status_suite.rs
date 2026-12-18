@@ -20,6 +20,14 @@ use coblang_fileio::{
 };
 
 /// Verifies [`StartRelation`], [`LockSharingMode`], [`RecordByteLen`], [`RecordLayout`], [`LineTerminator`], and [`RelativeSlotKey`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn domain_types_validation_and_relations() -> Result<()> {
     assert_eq!(ASCII_NUL, 0x00);
@@ -97,10 +105,18 @@ fn domain_types_validation_and_relations() -> Result<()> {
 }
 
 /// Verifies `ASSIGN TO` device, dynamic variable, external `DD_*` priority, and literal resolution.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn assign_resolver_covers_all_priorities_and_policies() -> Result<()> {
     let proc_env = ProcessEnv;
-    let _ = proc_env.get_var("PATH");
+    let _ignored = proc_env.get_var("PATH");
     assert!(
         proc_env
             .get_var("COBLANG_DEFINITELY_UNSET_VAR_06D")
@@ -186,6 +202,14 @@ fn assign_resolver_covers_all_priorities_and_policies() -> Result<()> {
 }
 
 /// Verifies `ExternalName` and mainframe prefix (`UT-S-`, `AS-`, `S-`) resolution policies.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn assign_external_and_mainframe_prefix_policies() -> Result<()> {
     let cfg = AssignResolutionConfig::default();
@@ -298,6 +322,14 @@ fn assign_external_and_mainframe_prefix_policies() -> Result<()> {
 }
 
 /// Verifies literal `ASSIGN` environment policies and `LineSequentialEnvOptions` flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn assign_literal_policies_and_ls_env_options() -> Result<()> {
     let cfg = AssignResolutionConfig::default();
@@ -374,6 +406,10 @@ fn assign_literal_policies_and_ls_env_options() -> Result<()> {
 }
 
 /// Verifies all 28 [`FileStatusKind`] entries and `EC-I-O-*` exception class names.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exhaustive_status_table_and_ec_names() {
     assert_eq!(FileStatusKind::ALL.len(), 28);
@@ -411,6 +447,14 @@ fn exhaustive_status_table_and_ec_names() {
 }
 
 /// Verifies OS error classifiers and post-I/O handler dispatch matrix.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exhaustive_io_error_classifiers_and_dispatcher() -> Result<()> {
     assert_eq!(
@@ -499,6 +543,14 @@ fn exhaustive_io_error_classifiers_and_dispatcher() -> Result<()> {
 }
 
 /// Exercises every branch of [`resolve_post_io_action`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `resolve_post_io_action` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_post_io_dispatch_matrix() -> Result<()> {
     let bare = VerbHandlerConfig {
         at_end_clause: InlineClausePresence::Absent,
@@ -563,6 +615,10 @@ fn verify_post_io_dispatch_matrix() -> Result<()> {
 }
 
 /// Verifies [`ConnectorStateMachine`] mode matrices, reel media `"07"`/`"00"`, and cursor transitions.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn connector_state_machine_mode_and_reel_matrix() {
     let mut bad_seq = ConnectorStateMachine::new(
@@ -649,7 +705,7 @@ fn connector_state_machine_mode_and_reel_matrix() {
     };
     idx_rand.commit_read_success(rec, FileStatusKind::Success00);
     assert_eq!(idx_rand.prior_read(), Some(rec));
-    let _ = idx_rand.transition_close(CloseDisposition::WithLock);
+    let _ignored = idx_rand.transition_close(CloseDisposition::WithLock);
     assert_eq!(
         idx_rand.precheck_open(OpenMode::Input),
         PrecheckOutcome::Rejected(FileStatusKind::ClosedWithLock38)
@@ -657,6 +713,10 @@ fn connector_state_machine_mode_and_reel_matrix() {
 }
 
 /// Verifies sequential [`ConnectorStateMachine`] non-reel `"07"` and precheck rejections.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn connector_state_machine_sequential_non_reel_and_prechecks() {
     let mut seq_sm = ConnectorStateMachine::new(
@@ -685,4 +745,45 @@ fn connector_state_machine_sequential_non_reel_and_prechecks() {
         seq_sm.transition_close(CloseDisposition::NoRewind),
         CloseTransitionOutcome::ClosedHandle(FileStatusKind::SuccessNonReel07.code())
     );
+}
+
+/// Verifies ANS X3.23-1974 (`COBOL-74`) `FILE STATUS` mapping across `0x`, `1x`, `2x`, `3x`, `4x`, and `9x`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn cobol74_file_status_mapping_covers_all_classes() {
+    use coblang_fileio::{make_status_code, map_cobol74_file_status};
+    for (in_bytes, exp_bytes) in [
+        (*b"00", *b"00"),
+        (*b"02", *b"02"),
+        (*b"04", *b"00"),
+        (*b"05", *b"00"),
+        (*b"07", *b"00"),
+        (*b"10", *b"10"),
+        (*b"14", *b"10"),
+        (*b"21", *b"21"),
+        (*b"22", *b"22"),
+        (*b"23", *b"23"),
+        (*b"24", *b"24"),
+        (*b"30", *b"30"),
+        (*b"34", *b"34"),
+        (*b"35", *b"30"),
+        (*b"37", *b"30"),
+        (*b"38", *b"30"),
+        (*b"39", *b"30"),
+        (*b"41", *b"91"),
+        (*b"42", *b"92"),
+        (*b"43", *b"93"),
+        (*b"44", *b"94"),
+        (*b"46", *b"96"),
+        (*b"47", *b"97"),
+        (*b"48", *b"98"),
+        (*b"49", *b"99"),
+        (*b"91", *b"91"),
+    ] {
+        let mapped = map_cobol74_file_status(make_status_code(in_bytes));
+        assert_eq!(*mapped.as_bytes(), exp_bytes);
+    }
 }

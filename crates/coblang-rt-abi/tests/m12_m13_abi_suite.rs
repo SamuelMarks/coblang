@@ -69,6 +69,10 @@ unsafe extern "C" fn sample_udf_cb(
 /// # Arguments
 ///
 /// * `s` - Test `&str` s argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn stage_dec(s: &str) {
     let d = FixedDecimal::parse_str(s).unwrap_or(FixedDecimal::ZERO);
     with_global_runtime(|rt| rt.decimal_stack_mut().push_decimal(d));
@@ -90,6 +94,10 @@ fn pop_dec() -> FixedDecimal {
 ///
 /// * `b` - Test `&[u8]` b argument.
 /// * `cat` - Test `i32` cat argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Helper wrapping coblang_rt_m12_push_bytes_arg.")]
 fn stage_bytes(b: &[u8], cat: i32) {
     // SAFETY: `b` is a valid in-bounds slice for the duration of the FFI call.
@@ -108,6 +116,10 @@ fn stage_bytes(b: &[u8], cat: i32) {
 /// # Arguments
 ///
 /// * `kw` - Test `&str` kw argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn stage_kw(kw: &str) {
     // SAFETY: `kw` is a valid UTF-8 byte slice for the duration of the FFI call.
     unsafe {
@@ -116,6 +128,10 @@ fn stage_kw(kw: &str) {
 }
 
 /// Evaluates the active M12 numeric frame and pops the resulting `FixedDecimal`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn eval_num_ok() -> FixedDecimal {
     let rc = coblang_rt_m12_eval_to_dec();
     assert!(rc == 0 || rc == 1);
@@ -127,6 +143,10 @@ fn eval_num_ok() -> FixedDecimal {
 /// # Arguments
 ///
 /// * `expected_rc` - Test `i32` expected rc argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Helper wrapping coblang_rt_m12_eval_bytes.")]
 fn eval_bytes_vec(expected_rc: i32) -> Vec<u8> {
     // SAFETY: Output pointers reference local stack variables, and returned arena slice is copied immediately.
@@ -149,12 +169,16 @@ fn eval_bytes_vec(expected_rc: i32) -> Vec<u8> {
 }
 
 /// Exercises empty-stack guards on M12 C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Helper exercising M12 C-ABI guards.")]
 fn check_m12_guards() {
     // SAFETY: All pointer/length pairs passed to M12 C-ABI functions are valid stack buffers or intentional null checks.
     unsafe {
         assert_eq!(coblang_rt_m12_eval_to_dec(), -1);
-        let _ = pop_dec();
+        let _ignored = pop_dec();
         let mut out_p: *const u8 = ptr::null();
         let mut out_l: i64 = 0;
         assert_eq!(
@@ -207,6 +231,10 @@ fn check_m12_guards() {
 }
 
 /// Exercises UDF registration and invocation C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Helper exercising M12 UDF registration and invocation."
@@ -271,6 +299,10 @@ fn check_m12_udf_registration_and_call() {
 }
 
 /// Exercises `CONTENT-LENGTH` (`abi_code = -1`) and invalid `abi_code` numeric fallbacks.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_content_length_and_invalid_abi() {
     coblang_rt_m12_begin(-1, 0);
     stage_bytes(&0_usize.to_ne_bytes(), 3);
@@ -297,6 +329,10 @@ fn check_m12_content_length_and_invalid_abi() {
 }
 
 /// Exercises math, algebraic probe, and statistical series numeric intrinsics.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_math_alg_and_series_intrinsics() {
     for (id, a0) in [
         (IntrinsicId::Abs, "-5.25"),
@@ -319,7 +355,7 @@ fn check_m12_math_alg_and_series_intrinsics() {
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_dec(a0);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     for id in [
         IntrinsicId::E,
@@ -327,13 +363,13 @@ fn check_m12_math_alg_and_series_intrinsics() {
         IntrinsicId::SecondsPastMidnight,
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     for id in [IntrinsicId::Mod, IntrinsicId::Rem, IntrinsicId::Annuity] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_dec("11");
         stage_dec("4");
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::Sqrt.to_abi_code()), 0);
     stage_dec("-1");
@@ -363,7 +399,7 @@ fn check_m12_math_alg_and_series_intrinsics() {
         ] {
             coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
             coblang_rt_m12_push_alg_probe(digits, scale, signed);
-            let _ = eval_num_ok();
+            let _ignored = eval_num_ok();
         }
     }
     check_m12_statistical_series_and_random();
@@ -379,7 +415,7 @@ fn check_m12_statistical_series_and_random() {
     coblang_rt_m12_series_end();
     stage_dec("300");
     coblang_rt_m12_push_omitted_arg();
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     for id in [
         IntrinsicId::Max,
@@ -400,7 +436,7 @@ fn check_m12_statistical_series_and_random() {
         stage_dec("30");
         stage_dec("20");
         coblang_rt_m12_series_end();
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     for id in [IntrinsicId::OrdMax, IntrinsicId::OrdMin] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
@@ -410,19 +446,23 @@ fn check_m12_statistical_series_and_random() {
         coblang_rt_m12_series_end();
         stage_bytes(b"cc", 0);
         coblang_rt_m12_push_omitted_arg();
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::Random.to_abi_code()), 0);
     stage_dec("7");
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
     coblang_rt_m12_begin(i32::from(IntrinsicId::Random.to_abi_code()), 0);
     coblang_rt_m12_push_omitted_arg();
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
     coblang_rt_m12_begin(i32::from(IntrinsicId::Random.to_abi_code()), 0);
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 }
 
 /// Exercises calendar/date numeric intrinsics and sliding-window bounds.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_date_numeric_intrinsics() {
     for (id, arg) in [
         (IntrinsicId::IntegerOfDate, "20261120"),
@@ -434,7 +474,7 @@ fn check_m12_date_numeric_intrinsics() {
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_dec(arg);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     for (id, a0) in [
         (IntrinsicId::YearToYyyy, "26"),
@@ -443,19 +483,19 @@ fn check_m12_date_numeric_intrinsics() {
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_dec(a0);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
 
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_dec(a0);
         stage_dec("50");
         stage_dec("2020");
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::YearToYyyy.to_abi_code()), 0);
     stage_dec("26");
     stage_dec("50");
     coblang_rt_m12_push_omitted_arg();
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     for bad_yr in ["1200", "10000"] {
         coblang_rt_m12_begin(i32::from(IntrinsicId::YearToYyyy.to_abi_code()), 0);
@@ -463,18 +503,18 @@ fn check_m12_date_numeric_intrinsics() {
         coblang_rt_m12_push_omitted_arg();
         stage_dec(bad_yr);
         assert_eq!(coblang_rt_m12_eval_to_dec(), 1);
-        let _ = pop_dec();
+        let _ignored = pop_dec();
     }
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::IntegerOfDate.to_abi_code()), 0);
     stage_dec("999999999999999999999999999999");
     assert_eq!(coblang_rt_m12_eval_to_dec(), 1);
-    let _ = pop_dec();
+    let _ignored = pop_dec();
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::CombinedDatetime.to_abi_code()), 0);
     stage_dec("1");
     stage_dec("43200");
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     for (id, fmt, val) in [
         (
@@ -491,7 +531,7 @@ fn check_m12_date_numeric_intrinsics() {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes(fmt, 0);
         stage_bytes(val, 0);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     coblang_rt_m12_begin(
         i32::from(IntrinsicId::TestFormattedDatetime.to_abi_code()),
@@ -503,6 +543,10 @@ fn check_m12_date_numeric_intrinsics() {
 }
 
 /// Exercises string/Unicode numeric intrinsics (`BYTE-LENGTH`, `LENGTH`, `ORD`, `FIND-STRING`, `NUMVAL*`, `U*`).
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_set_context.")]
 fn check_m12_string_and_unicode_numeric_intrinsics() {
     coblang_rt_m12_begin(i32::from(IntrinsicId::ByteLength.to_abi_code()), 0);
@@ -522,7 +566,7 @@ fn check_m12_string_and_unicode_numeric_intrinsics() {
         if let Some(k) = kw {
             stage_kw(k);
         }
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::Length.to_abi_code()), 0);
     assert_eq!(eval_num_ok(), FixedDecimal::ZERO);
@@ -548,13 +592,13 @@ fn check_m12_string_and_unicode_numeric_intrinsics() {
         );
     }
     stage_bytes(b"A", 0);
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     for extra in [&custom_ranks[..], &b"short"[..]] {
         coblang_rt_m12_begin(i32::from(IntrinsicId::Ord.to_abi_code()), 0);
         stage_bytes(b"A", 0);
         stage_bytes(extra, 0);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::FindString.to_abi_code()), 0);
@@ -565,11 +609,15 @@ fn check_m12_string_and_unicode_numeric_intrinsics() {
     stage_kw("FIRST");
     stage_dec("1");
     coblang_rt_m12_push_omitted_arg();
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
     check_m12_numval_and_utf8_numeric();
 }
 
 /// Exercises `NUMVAL*`, `INTEGER-OF-BOOLEAN`, and UTF-8 `U*` numeric intrinsics.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_numval_and_utf8_numeric() {
     coblang_rt_m12_begin(i32::from(IntrinsicId::TestNumval.to_abi_code()), 1);
     stage_bytes(b"12,34", 0);
@@ -577,7 +625,7 @@ fn check_m12_numval_and_utf8_numeric() {
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::Numval.to_abi_code()), 1);
     stage_bytes(b"12,34", 0);
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::TestNumvalC.to_abi_code()), 0);
     stage_bytes(b"eur 12.34", 0);
@@ -591,7 +639,7 @@ fn check_m12_numval_and_utf8_numeric() {
     stage_bytes(b"   ", 0);
     coblang_rt_m12_push_omitted_arg();
     stage_dec("0");
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::TestNumvalF.to_abi_code()), 0);
     stage_bytes(b"1.5E+2", 0);
@@ -599,7 +647,7 @@ fn check_m12_numval_and_utf8_numeric() {
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::NumvalF.to_abi_code()), 0);
     stage_bytes(b"1.5E+2", 0);
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::IntegerOfBoolean.to_abi_code()), 0);
     stage_bytes(b"101", 0);
@@ -612,11 +660,11 @@ fn check_m12_numval_and_utf8_numeric() {
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes("A😀".as_bytes(), 2);
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::Ulength.to_abi_code()), 0);
     stage_bytes(&[0x00, b'A'], 1);
-    let _ = eval_num_ok();
+    let _ignored = eval_num_ok();
     coblang_rt_m12_begin(i32::from(IntrinsicId::Ulength.to_abi_code()), 0);
     assert_eq!(eval_num_ok(), FixedDecimal::ZERO);
 
@@ -624,17 +672,21 @@ fn check_m12_numval_and_utf8_numeric() {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes("A😀".as_bytes(), 2);
         stage_dec("1");
-        let _ = eval_num_ok();
+        let _ignored = eval_num_ok();
 
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-        stage_bytes("A".as_bytes(), 2);
+        stage_bytes(b"A", 2);
         stage_dec("-1");
         assert_eq!(coblang_rt_m12_eval_to_dec(), 1);
-        let _ = pop_dec();
+        let _ignored = pop_dec();
     }
 }
 
 /// Exercises `coblang_rt_m12_format_display_dec` modes and 256-slot arena ring wraparound.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_format_display_dec.")]
 fn check_m12_format_display_dec_and_ring_wrap() {
     let mut out_p: *const u8 = ptr::null();
@@ -722,6 +774,10 @@ fn m12_abi_all_numeric_intrinsics_udf_and_display_formatting() {
 }
 
 /// Exercises extension codes, `CONTENT-OF`, `CHAR*`, `DISPLAY-OF`, and `NATIONAL-OF`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_set_context.")]
 fn check_m12_content_of_and_char_transcode() {
     for &(code, comma, exp) in &[
@@ -779,13 +835,13 @@ fn check_m12_content_of_and_char_transcode() {
         coblang_rt_m12_set_context(b"$".as_ptr(), 1, ranks.as_ptr(), 256, b"L".as_ptr(), 1);
     }
     stage_dec("66");
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     for extra in [&ranks[..], &b"x"[..]] {
         coblang_rt_m12_begin(i32::from(IntrinsicId::Char.to_abi_code()), 0);
         stage_dec("66");
         stage_bytes(extra, 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::CharNational.to_abi_code()), 0);
@@ -795,6 +851,10 @@ fn check_m12_content_of_and_char_transcode() {
 }
 
 /// Exercises `DISPLAY-OF` and `NATIONAL-OF` byte intrinsics.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_display_of_and_national_of() {
     coblang_rt_m12_begin(i32::from(IntrinsicId::DisplayOf.to_abi_code()), 0);
     stage_bytes(&[0x00, b'H', 0x00, b'I'], 1);
@@ -836,6 +896,10 @@ fn check_m12_display_of_and_national_of() {
 }
 
 /// Exercises `CONCATENATE`, `REVERSE`, case conversion, `TRIM`, `SUBSTITUTE*`, and bit/hex/base conversions.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_string_transform_and_convert_bytes() {
     coblang_rt_m12_begin(i32::from(IntrinsicId::Concatenate.to_abi_code()), 0);
     stage_bytes(b"ab", 0);
@@ -867,13 +931,13 @@ fn check_m12_string_transform_and_convert_bytes() {
         stage_bytes(b"**hi**", 0);
         stage_kw(kw);
         stage_bytes(b"*", 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
 
         coblang_rt_m12_begin(i32::from(IntrinsicId::Trim.to_abi_code()), 0);
         stage_bytes(&[0x00, b'*', 0x00, b'A', 0x00, b'*'], 1);
         stage_kw(kw);
         stage_bytes(&[0x00, b'*'], 1);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::Trim.to_abi_code()), 0);
     stage_bytes(&[0x00, b' ', 0x00, b'A'], 1);
@@ -898,13 +962,17 @@ fn check_m12_string_transform_and_convert_bytes() {
 }
 
 /// Exercises `SUBSTITUTE*`, `BASECONVERT`, `BOOLEAN-OF-INTEGER`, `BIT-*`, `HEX-*`, `CONVERT`, and `*COMPARE`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m12_substitute_bit_hex_and_compare() {
     for id in [IntrinsicId::Substitute, IntrinsicId::SubstituteCase] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes(b"Hello World", 0);
         stage_bytes(b"world", 0);
         stage_bytes(b"COBOL", 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::BaseConvert.to_abi_code()), 0);
@@ -917,7 +985,7 @@ fn check_m12_substitute_bit_hex_and_compare() {
     stage_bytes(b"255", 0);
     stage_dec("99");
     stage_dec("16");
-    let _ = eval_bytes_vec(1);
+    let _ignored = eval_bytes_vec(1);
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::BooleanOfInteger.to_abi_code()), 0);
     stage_dec("5");
@@ -981,7 +1049,7 @@ fn check_m12_substitute_bit_hex_and_compare() {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes(b"x", 0);
         stage_bytes(b"z", 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
 }
 
@@ -991,7 +1059,7 @@ fn check_m12_datetime_locale_and_reflection_bytes() {
         coblang_rt_m12_begin(i32::from(IntrinsicId::FormattedDate.to_abi_code()), 0);
         stage_bytes(b"BAD-FMT", 0);
         stage_dec(bad_arg);
-        let _ = eval_bytes_vec(1);
+        let _ignored = eval_bytes_vec(1);
     }
     for id in [
         IntrinsicId::CurrentDate,
@@ -999,19 +1067,19 @@ fn check_m12_datetime_locale_and_reflection_bytes() {
         IntrinsicId::Uuid4,
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
     coblang_rt_m12_begin(
         i32::from(IntrinsicId::FormattedCurrentDate.to_abi_code()),
         0,
     );
     stage_bytes(b"YYYY-MM-DDThh:mm:ss+hh:mm", 0);
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::FormattedDate.to_abi_code()), 0);
     stage_bytes(b"YYYY-MM-DD", 0);
     stage_dec("155600");
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     for &(fmt, kw) in &[
         (&b"hh:mm:ssZ"[..], None),
@@ -1024,14 +1092,14 @@ fn check_m12_datetime_locale_and_reflection_bytes() {
         if let Some(k) = kw {
             stage_kw(k);
         }
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::FormattedTime.to_abi_code()), 0);
     stage_bytes(b"hh:mm:ssZ", 0);
     stage_dec("3600");
     stage_dec("0");
     coblang_rt_m12_push_omitted_arg();
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     for fmt in [
         &b"YYYY-MM-DDThh:mm:ss+hhmm"[..],
@@ -1042,26 +1110,30 @@ fn check_m12_datetime_locale_and_reflection_bytes() {
         stage_bytes(fmt, 0);
         stage_dec("1");
         stage_dec("3600");
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
     coblang_rt_m12_begin(i32::from(IntrinsicId::FormattedDatetime.to_abi_code()), 0);
     stage_bytes(b"YYYY-MM-DDThh:mm:ssZ", 0);
     stage_dec("1");
     stage_dec("3600");
     stage_dec("0");
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::FormattedDatetime.to_abi_code()), 0);
     stage_bytes(b"YYYY-MM-DDThh:mm:ss+hh:mm", 0);
     stage_dec("1");
     stage_dec("3600");
     stage_dec("999999999999999999999");
-    let _ = eval_bytes_vec(1);
+    let _ignored = eval_bytes_vec(1);
 
     check_m12_locale_module_and_exception_bytes();
 }
 
 /// Exercises `LOCALE-*`, `USUBSTR`, `CURRENCY-SYMBOL`, `MODULE-*`, and `EXCEPTION-*` byte intrinsics.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_enter_module.")]
 fn check_m12_locale_module_and_exception_bytes() {
     for (id, inp) in [
@@ -1070,25 +1142,25 @@ fn check_m12_locale_module_and_exception_bytes() {
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes(inp, 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
         stage_bytes(inp, 0);
         stage_bytes(b"C", 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
     coblang_rt_m12_begin(
         i32::from(IntrinsicId::LocaleTimeFromSeconds.to_abi_code()),
         0,
     );
     stage_dec("3661");
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
     coblang_rt_m12_begin(
         i32::from(IntrinsicId::LocaleTimeFromSeconds.to_abi_code()),
         0,
     );
     stage_dec("3661");
     stage_bytes(b"C", 0);
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     coblang_rt_m12_begin(i32::from(IntrinsicId::Usubstr.to_abi_code()), 0);
     stage_bytes("A😀B".as_bytes(), 2);
@@ -1109,7 +1181,7 @@ fn check_m12_locale_module_and_exception_bytes() {
         IntrinsicId::ModuleTime,
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
     // SAFETY: Static byte literal pointers and lengths are valid.
     unsafe {
@@ -1125,7 +1197,7 @@ fn check_m12_locale_module_and_exception_bytes() {
 
     coblang_rt_m13_last_exception_off();
     coblang_rt_m12_begin(i32::from(IntrinsicId::ExceptionStatus.to_abi_code()), 0);
-    let _ = eval_bytes_vec(0);
+    let _ignored = eval_bytes_vec(0);
 
     note_io_exception(*b"23", "IDX-F");
     note_runtime_exception(ExceptionCode::EcUserException, "RAISE", "M; P; 1", false);
@@ -1138,11 +1210,15 @@ fn check_m12_locale_module_and_exception_bytes() {
         IntrinsicId::ExceptionStatus,
     ] {
         coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-        let _ = eval_bytes_vec(0);
+        let _ignored = eval_bytes_vec(0);
     }
 }
 
 /// Exercises `coblang_rt_m12_apply_refmod` null pointers, National UTF-16 character slicing, and OOB exceptions.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_apply_refmod.")]
 fn check_m12_apply_refmod_branches() {
     let mut rm_p: *const u8 = ptr::null();
@@ -1235,6 +1311,10 @@ fn check_m12_apply_refmod_branches() {
 /// * `loc` - Test `&[u8]` loc argument.
 /// * `rm_p` - Test `*mut *const u8` rm p argument.
 /// * `rm_l` - Test `*mut i64` rm l argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_apply_refmod.")]
 fn check_m12_apply_refmod_oob_and_empty(loc: &[u8], rm_p: *mut *const u8, rm_l: *mut i64) {
     // SAFETY: Caller passes valid `loc` slice and stack output pointers `rm_p` and `rm_l`.
@@ -1346,6 +1426,10 @@ fn m12_abi_all_bytes_intrinsics_and_refmod_branches() {
 }
 
 /// Exercises `>>TURN`, `RAISE`, `take_pending_ec`, `match_ec`, `RESUME`, and `unhandled_ec` in `m13_abi.rs`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Exercises M13 exception C-ABI entrypoints.")]
 fn check_m13_turn_raise_resume_and_unhandled() {
     let loc = b"P1; S1; 10";
@@ -1427,6 +1511,10 @@ fn check_m13_turn_raise_resume_and_unhandled() {
 ///
 /// * `zd_id` - Test `i32` zd id argument.
 /// * `user_ec` - Test `i32` user ec argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_m13_match_decl_and_fatal(zd_id: i32, user_ec: i32) {
     let cat_size = i32::from(ExceptionCode::EcSize.to_abi_id());
     assert_eq!(coblang_rt_m13_match_ec(-5, 0), 0);
@@ -1463,6 +1551,10 @@ fn check_m13_match_decl_and_fatal(zd_id: i32, user_ec: i32) {
 }
 
 /// Exercises NIST `DB` `coblang_rt_m13_debug_prepare` env gates, invalid slices, and suppress modes `0..=5`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(unsafe_code, reason = "Exercises M13 debug C-ABI entrypoints.")]
 fn check_m13_debug_prepare_env_and_guards() {
     let mut dbg = [b' '; 132];
@@ -1564,6 +1656,10 @@ fn check_m13_debug_prepare_env_and_guards() {
 }
 
 /// Exercises `coblang_rt_m13_debug_set_suppress` modes `0..=5` and recursive frame save/restore.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Exercises M13 debug and recursive frame C-ABI entrypoints."

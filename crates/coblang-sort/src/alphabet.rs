@@ -109,7 +109,7 @@ impl AlphabetTable {
     ///
     /// Returns [`CoblangError::SortMerge`] if `ranks.len() != 256`.
     pub fn try_from_slice(ranks: &[u8]) -> Result<Self> {
-        let arr: [u8; 256] = ranks.try_into().map_err(|_| CoblangError::SortMerge {
+        let arr: [u8; 256] = ranks.try_into().map_err(|_err| CoblangError::SortMerge {
             message: format!(
                 "expected 256-byte ALPHABET rank table, found {} bytes",
                 ranks.len()
@@ -232,7 +232,7 @@ impl AssignedByteBitmap {
     /// # Arguments
     ///
     /// * `byte` - Target byte value in `0..=255`.
-    fn mark(&mut self, byte: u8) -> bool {
+    const fn mark(&mut self, byte: u8) -> bool {
         if byte < 128 {
             let bit = 1_u128 << byte;
             let was_unset = (self.lo & bit) == 0;
@@ -255,7 +255,7 @@ impl AssignedByteBitmap {
 /// * `byte` - Target byte slot (`0..=255`).
 /// * `rank` - Collation weight to store.
 fn set_rank_slot(ranks: &mut [u8; 256], byte: u8, rank: u8) {
-    let _ = ranks
+    let _ignored = ranks
         .get_mut(usize::from(byte))
         .map(|slot| core::mem::replace(slot, rank));
 }

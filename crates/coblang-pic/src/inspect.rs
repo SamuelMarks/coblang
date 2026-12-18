@@ -209,12 +209,12 @@ fn restore_target_zoned_sign(buf: &mut [u8], restore: ZonedSignRestore) {
     match restore {
         ZonedSignRestore::None => {}
         ZonedSignRestore::Leading(dialect, tag) => {
-            let _ = buf
+            let _ignored = buf
                 .first_mut()
                 .map(|first| *first = reapply_overpunch_digit(*first, tag, dialect));
         }
         ZonedSignRestore::Trailing(dialect, tag) => {
-            let _ = buf
+            let _ignored = buf
                 .last_mut()
                 .map(|last| *last = reapply_overpunch_digit(*last, tag, dialect));
         }
@@ -257,14 +257,15 @@ pub fn resolve_inspect_window(
 ) -> (usize, usize) {
     match direction {
         InspectDirection::Forward => {
-            let mut win_start = 0;
-            if let Some(after_op) = window.after {
+            let win_start = if let Some(after_op) = window.after {
                 let after_pat = after_op.materialize_for_len(1);
                 let Some(idx) = find_subslice(buf, &after_pat) else {
                     return (0, 0);
                 };
-                win_start = idx + after_pat.len();
-            }
+                idx + after_pat.len()
+            } else {
+                0
+            };
             let mut win_end = buf.len();
             if let Some(before_op) = window.before {
                 let before_pat = before_op.materialize_for_len(1);
@@ -281,14 +282,15 @@ pub fn resolve_inspect_window(
             }
         }
         InspectDirection::Backward => {
-            let mut win_end = buf.len();
-            if let Some(after_op) = window.after {
+            let win_end = if let Some(after_op) = window.after {
                 let after_pat = after_op.materialize_for_len(1);
                 let Some(idx) = rfind_subslice(buf, &after_pat) else {
                     return (0, 0);
                 };
-                win_end = idx;
-            }
+                idx
+            } else {
+                buf.len()
+            };
             let mut win_start = 0;
             if let Some(before_op) = window.before {
                 let before_pat = before_op.materialize_for_len(1);
@@ -722,7 +724,7 @@ fn try_execute_single_tally_fast(
     match c.kind {
         InspectMatchKind::Characters => {
             let n = i64::try_from(buf.len()).unwrap_or(0);
-            let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += n);
+            let _ignored = deltas.get_mut(c.counter_slot).map(|acc| *acc += n);
             true
         }
         InspectMatchKind::All => match c.pattern {
@@ -738,13 +740,13 @@ fn try_execute_single_tally_fast(
                         pos += 1;
                     }
                 }
-                let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
+                let _ignored = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
                 true
             }
             other => {
                 let b0 = single_byte_inspect_operand(other).unwrap_or(b' ');
                 let hits = count_byte_chunked_16(buf, b0);
-                let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
+                let _ignored = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
                 true
             }
         },
@@ -820,7 +822,7 @@ pub fn execute_inspect_tallying_with_direction(
         })
     ) {
         let mut owned = target.to_vec();
-        let _ = detach_target_zoned_sign(&mut owned, target_desc);
+        let _ignored = detach_target_zoned_sign(&mut owned, target_desc);
         std::borrow::Cow::Owned(owned)
     } else {
         std::borrow::Cow::Borrowed(target)
@@ -846,7 +848,7 @@ pub fn execute_inspect_tallying_with_direction(
                 let mut step = 1;
                 for (slot, prep) in &mut prepared {
                     if let Some(len) = try_match_forward(prep, buf, pos) {
-                        let _ = deltas.get_mut(*slot).map(|acc| *acc += 1);
+                        let _ignored = deltas.get_mut(*slot).map(|acc| *acc += 1);
                         step = len;
                         break;
                     }
@@ -859,9 +861,9 @@ pub fn execute_inspect_tallying_with_direction(
             for pos in (0..buf.len()).rev() {
                 for (slot, prep) in &mut prepared {
                     if let Some(len) = try_match_backward(prep, buf, pos, consumed_from) {
-                        let _ = deltas.get_mut(*slot).map(|acc| *acc += 1);
+                        let _ignored = deltas.get_mut(*slot).map(|acc| *acc += 1);
                         consumed_from = pos;
-                        let _ = len;
+                        _ = len;
                         break;
                     }
                 }
@@ -937,7 +939,7 @@ pub fn execute_inspect_replacing_with_direction(
                 let mut step = 1;
                 for (prep, rep) in &mut prepared {
                     if let Some(len) = try_match_forward(prep, &snapshot, pos) {
-                        let _ = target
+                        let _ignored = target
                             .get_mut(pos..pos + len)
                             .zip(rep.get(..len))
                             .map(|(dst_seg, src_seg)| dst_seg.copy_from_slice(src_seg));
@@ -953,7 +955,7 @@ pub fn execute_inspect_replacing_with_direction(
             for pos in (0..snapshot.len()).rev() {
                 for (prep, rep) in &mut prepared {
                     if let Some(len) = try_match_backward(prep, &snapshot, pos, consumed_from) {
-                        let _ = target
+                        let _ignored = target
                             .get_mut(pos..pos + len)
                             .zip(rep.get(..len))
                             .map(|(dst_seg, src_seg)| dst_seg.copy_from_slice(src_seg));
@@ -1008,7 +1010,7 @@ pub fn execute_inspect_converting_with_direction(
 
     let mut map = [None; 256];
     for (&f_b, &t_b) in from_bytes.iter().zip(to_bytes.iter()) {
-        let _ = map.get_mut(usize::from(f_b)).map(|entry| {
+        let _ignored = map.get_mut(usize::from(f_b)).map(|entry| {
             if entry.is_none() {
                 *entry = Some(t_b);
             }

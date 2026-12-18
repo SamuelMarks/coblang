@@ -140,7 +140,7 @@ fn lit_item(line: Option<LinePositionSpec>, col: u32, text: &[u8]) -> ReportNode
 /// * `col` - Test `u32` col argument.
 /// * `fid` - Test `FieldId` fid argument.
 /// * `indicate` - Test `GroupIndicatePolicy` indicate argument.
-fn src_item(
+const fn src_item(
     line: Option<LinePositionSpec>,
     col: u32,
     fid: FieldId,
@@ -177,6 +177,14 @@ fn minimal_valid_desc() -> ReportDesc {
 }
 
 /// Verifies identifier newtypes, `ControlDef`, `ReportGroupKind`, and positioning spec constructors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn domain_newtypes_and_positioning_specs() -> Result<()> {
     let fid = FieldId::new(7);
@@ -248,6 +256,14 @@ fn domain_newtypes_and_positioning_specs() -> Result<()> {
 }
 
 /// Verifies `PageLimits` default zone resolution and invalid ordering errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn page_limits_defaults_and_invariants() -> Result<()> {
     assert!(PageLimits::try_new(0, None, None, None, None).is_err());
@@ -319,6 +335,14 @@ fn sample_render_lines() -> Vec<ReportLine> {
 }
 
 /// Verifies `render_lines_to_bytes` and `write_rendered_lines` across all formats and writer failures.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn line_rendering_and_writer_io() -> Result<()> {
     assert_eq!(
@@ -418,6 +442,14 @@ fn line_rendering_and_writer_io() -> Result<()> {
 }
 
 /// Verifies `build_group_from_flat_entries` root and single-entry cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn flat_entries_root_and_single_entry_cases() -> Result<()> {
     assert!(build_group_from_flat_entries(&[], "REP").is_err());
@@ -476,6 +508,14 @@ fn flat_entries_root_and_single_entry_cases() -> Result<()> {
 }
 
 /// Verifies `build_group_from_flat_entries` nested hierarchy assembly and sub-group clause rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn flat_entries_nested_tree_and_errors() -> Result<()> {
     let root = FlatReportEntry {
@@ -561,6 +601,14 @@ fn flat_entries_nested_tree_and_errors() -> Result<()> {
 }
 
 /// Verifies `ReportDesc::validate` for controls, group multiplicities, and `NEXT GROUP` rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn descriptor_validate_controls_and_groups() -> Result<()> {
     let mut d = minimal_valid_desc();
@@ -672,6 +720,10 @@ fn simple_grp(
 }
 
 /// Verifies `ReportDesc::validate` for unpaged constraints, `LINE`, `COLUMN`, `GROUP INDICATE`, and formatters.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn descriptor_validate_lines_nodes_and_formatters() {
     for unpaged_kind in [ReportGroupKind::PageHeading, ReportGroupKind::PageFooting] {
@@ -756,6 +808,14 @@ fn descriptor_validate_lines_nodes_and_formatters() {
 }
 
 /// Verifies `ReportDesc::validate` for elementary item invariants and sub-group recursion.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn descriptor_validate_elementary_items() -> Result<()> {
     let mut d = minimal_valid_desc();
@@ -853,6 +913,10 @@ fn descriptor_validate_elementary_items() -> Result<()> {
 }
 
 /// Verifies `ReportDesc::validate` across all invalid `SumCounterDesc` configurations.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn descriptor_validate_sum_counters() {
     let mk_sum = |id: u32, owner: u16, reset: u16, addends: Vec<SumAddend>, upon: SumUponFilter| {
@@ -929,6 +993,14 @@ fn descriptor_validate_sum_counters() {
 }
 
 /// Verifies `MemoryReportEnv`, `FieldValue`, `ReportHookContext`, and lifecycle error handling.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn env_bindings_hook_context_and_lifecycle() -> Result<()> {
     let mut env = MemoryReportEnv::new();
@@ -1179,6 +1251,10 @@ fn sales_footing_groups() -> Vec<ReportGroupDesc> {
 }
 
 /// Builds the multi-level `SALES-REP` descriptor (`CONTROLS ARE FINAL DEPT TEAM`, rolling & `UPON` sums).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn build_sales_report_desc() -> Result<ReportDesc> {
     let (f_dept, f_team, f_amt, f_bonus) = (
         FieldId::new(1),
@@ -1253,6 +1329,14 @@ fn build_sales_report_desc() -> Result<ReportDesc> {
 }
 
 /// Verifies hierarchical `CONTROLS ARE FINAL DEPT TEAM`, rolling `SUM`, `UPON`, `GROUP INDICATE`, and control restoration.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hierarchical_controls_sum_rolling_and_group_indicate() -> Result<()> {
     let (f_dept, f_team, f_item, f_amt, f_bonus) = (
@@ -1365,7 +1449,7 @@ fn hierarchical_controls_sum_rolling_and_group_indicate() -> Result<()> {
 /// * `src` - Optional value source.
 /// * `fmt` - Field formatter specification.
 /// * `pw` - `PRESENT WHEN` predicate.
-fn fmt_elem_node(
+const fn fmt_elem_node(
     col: ColumnPositionSpec,
     src: Option<ItemValueSource>,
     fmt: FieldFormatter,
@@ -1550,6 +1634,10 @@ fn full_formatter_cf_items(pic_num: MoveFieldDesc, pic_alpha: MoveFieldDesc) -> 
 }
 
 /// Builds a descriptor exercising `Picture`, `FixedWidthAlpha`, `PRESENT WHEN` combinators, and `RF` before `PF`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
 fn build_full_formatter_desc() -> Result<ReportDesc> {
     let (f_num, sum_0) = (FieldId::new(2), SumCounterId::new(0));
     let pic_num = MoveFieldDesc::standard_gnu(HirType::NumericEdited {
@@ -1648,6 +1736,14 @@ fn build_full_formatter_desc() -> Result<ReportDesc> {
 }
 
 /// Executes `FULL-FMT` verifying cover `RH`, `PRESENT WHEN`, formatters, pagination, and `RF` preceding `PF`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn formatting_present_when_and_rf_preceding_pf() -> Result<()> {
     let (f_flag, f_num, f_txt, cond_1) = (
@@ -1690,6 +1786,14 @@ fn formatting_present_when_and_rf_preceding_pf() -> Result<()> {
 }
 
 /// Verifies unpaged reports, typed `SourceField` formatting, and `FixedWidthAlpha` left alignment.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn unpaged_reports_and_typed_sources() -> Result<()> {
     let f_zoned = FieldId::new(1);
@@ -1786,6 +1890,14 @@ fn unpaged_reports_and_typed_sources() -> Result<()> {
 }
 
 /// Verifies `NEXT GROUP` variants on paged reports (`Absolute`, `NextPage`, `RH` overlapping `PH`) and `RF ON NEXT PAGE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn paged_next_group_and_rf_on_next_page() -> Result<()> {
     let mut env = MemoryReportEnv::new();
@@ -1850,6 +1962,14 @@ fn paged_next_group_and_rf_on_next_page() -> Result<()> {
 }
 
 /// Verifies runtime overflow and non-monotonic line errors across `DE` and `RF`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_zone_overflow_and_non_monotonic_errors() -> Result<()> {
     let mut env = MemoryReportEnv::new();
@@ -1934,6 +2054,14 @@ fn runtime_zone_overflow_and_non_monotonic_errors() -> Result<()> {
 }
 
 /// Verifies suppressed (`PRESENT WHEN` false / `SUPPRESS PRINTING`) and empty `RH`, `PH`, `PF`, `RF`, and summary pages.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn suppressed_and_empty_singleton_groups() -> Result<()> {
     let cond_false = ConditionId::new(1);
@@ -2041,6 +2169,14 @@ fn suppressed_and_empty_singleton_groups() -> Result<()> {
 }
 
 /// Verifies multi-line items, `first_line_in_nodes` recursion, and `NEXT GROUP` footing overflow.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn multiline_items_and_first_line_in_nodes() -> Result<()> {
     let cond_false = ConditionId::new(1);
@@ -2141,6 +2277,14 @@ fn multiline_items_and_first_line_in_nodes() -> Result<()> {
 }
 
 /// Verifies `first_line_in_nodes` returning `None` (unprinted elementary/empty `RF`) and unpaged `CH`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn unpaged_controls_and_line_less_rf() -> Result<()> {
     let mut env = MemoryReportEnv::new();
@@ -2193,6 +2337,14 @@ fn unpaged_controls_and_line_less_rf() -> Result<()> {
 }
 
 /// Verifies non-monotonic and `PAGE LIMIT`-exceeding errors across `RH` and `PH`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn singleton_heading_overflow_and_non_monotonic_errors() -> Result<()> {
     let mut env = MemoryReportEnv::new();
@@ -2264,6 +2416,14 @@ fn singleton_heading_overflow_and_non_monotonic_errors() -> Result<()> {
 }
 
 /// Verifies overlapping and `PAGE LIMIT`-exceeding errors across `PF` and `RF`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn singleton_footing_overflow_and_non_monotonic_errors() -> Result<()> {
     let mut env = MemoryReportEnv::new();
@@ -2330,6 +2490,14 @@ fn singleton_footing_overflow_and_non_monotonic_errors() -> Result<()> {
 
 /// Covers `TERMINATE` when `PAGE FOOTING` uses relative positioning alongside `REPORT FOOTING`
 /// and when an absolute `REPORT FOOTING` line precedes the current `LINE-COUNTER`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn terminate_relative_pf_and_past_line_rf() -> Result<()> {
     let lim = PageLimits::try_new(12, Some(1), Some(2), Some(8), Some(9))?;
@@ -2407,5 +2575,431 @@ fn terminate_relative_pf_and_past_line_rf() -> Result<()> {
         st_past.emitted_lines().last().map(|l| l.line_number),
         Some(4)
     );
+    Ok(())
+}
+
+/// Step-counting [`ReportEnv`] wrapper around [`MemoryReportEnv`] that injects a fault at `fail_at`.
+struct FaultyReportEnv {
+    /// Underlying data/condition bindings.
+    inner: MemoryReportEnv,
+    /// Zero-based call ordinal at which to fail.
+    fail_at: usize,
+    /// Mutable call counter incremented on every `ReportEnv` query/mutation.
+    step: std::cell::Cell<usize>,
+}
+
+impl FaultyReportEnv {
+    /// Advances `self.step` and returns an injected error when `cur == self.fail_at`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::ReportEngine`] when the configured fault step is reached.
+    fn tick(&self) -> Result<()> {
+        let cur = self.step.get();
+        self.step.set(cur + 1);
+        if cur == self.fail_at {
+            return Err(CoblangError::ReportEngine {
+                report_name: String::from("FAULT-SWEEP"),
+                message: format!("injected env fault at step {cur}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl ReportEnv for FaultyReportEnv {
+    /// Injects a fault or forwards `read_field` to `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `field_id` - Requested [`FieldId`].
+    fn read_field(&self, field_id: FieldId) -> Result<FieldValue> {
+        self.tick()?;
+        self.inner.read_field(field_id)
+    }
+
+    /// Injects a fault or forwards `write_control_bytes` to `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `field_id` - Control [`FieldId`].
+    /// * `bytes` - Control bytes to restore.
+    fn write_control_bytes(&mut self, field_id: FieldId, bytes: &[u8]) -> Result<()> {
+        self.tick()?;
+        self.inner.write_control_bytes(field_id, bytes)
+    }
+
+    /// Injects a fault or forwards `eval_condition` to `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `condition_id` - Condition handle.
+    fn eval_condition(&self, condition_id: ConditionId) -> Result<bool> {
+        self.tick()?;
+        self.inner.eval_condition(condition_id)
+    }
+
+    /// Forwards `before_reporting` to `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Declarative hook context.
+    fn before_reporting(&mut self, ctx: &mut ReportHookContext<'_>) -> Result<()> {
+        self.inner.before_reporting(ctx)
+    }
+}
+
+/// Builds the nested `REPORT HEADING` sub-group tree for [`build_fault_sweep_report_desc`].
+fn build_fault_sweep_rh_node() -> ReportNode {
+    let c_ok = ConditionId::new(1);
+    let complex_pw = PresentWhenSpec::All(vec![PresentWhenSpec::Any(vec![
+        PresentWhenSpec::Not(Box::new(PresentWhenSpec::FieldEquals {
+            field: FieldId::new(4),
+            expected: b"OK".to_vec(),
+        })),
+        PresentWhenSpec::FieldNonZero(FieldId::new(5)),
+    ])]);
+    let rh_leaf = ReportNode::Elementary(ReportFieldItem {
+        name: None,
+        line: None,
+        column: Some(ColumnPositionSpec::Absolute(1)),
+        source: Some(ItemValueSource::SourceField(FieldId::new(3))),
+        formatter: FieldFormatter::FixedWidthAlpha {
+            width: 4,
+            justified: JustifiedSpec::Left,
+            space_byte: b' ',
+        },
+        group_indicate: GroupIndicatePolicy::AlwaysDisplay,
+        present_when: complex_pw,
+    });
+    let rh_inner = ReportNode::SubGroup(ReportSubGroup {
+        name: None,
+        line: Some(LinePositionSpec::Absolute(1)),
+        present_when: PresentWhenSpec::Condition(c_ok),
+        children: vec![rh_leaf],
+    });
+    ReportNode::SubGroup(ReportSubGroup {
+        name: None,
+        line: None,
+        present_when: PresentWhenSpec::Condition(c_ok),
+        children: vec![rh_inner],
+    })
+}
+
+/// Builds a multi-control paged [`ReportDesc`] exercising all `PRESENT WHEN`, sub-group, and page-break paths.
+///
+/// # Arguments
+///
+/// * `rf_line` - Absolute 1-based line number for `REPORT FOOTING` (`7` < `PF`, or `10` > `PF`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `PageLimits::try_new` or `DigitCount::try_new` fails.
+fn build_fault_sweep_report_desc(rf_line: u32) -> Result<ReportDesc> {
+    let lim = PageLimits::try_new(10, Some(1), Some(3), Some(5), Some(8))?;
+    let c_ok = ConditionId::new(1);
+    let f_ctrl = FieldId::new(1);
+    let f_amt = FieldId::new(2);
+    let z2 = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let mut cf_grp = simple_grp(
+        None,
+        ReportGroupKind::ControlFooting(ControlLevelIndex::new(1)),
+        Some(LinePositionSpec::relative(1)),
+        vec![lit_item(None, 1, b"CF")],
+    );
+    cf_grp.next_group = Some(NextGroupSpec::NextPage);
+    cf_grp.present_when = PresentWhenSpec::Condition(c_ok);
+    let mk_cond_grp = |kind: ReportGroupKind, line: LinePositionSpec, children: Vec<ReportNode>| {
+        let mut g = simple_grp(None, kind, Some(line), children);
+        g.present_when = PresentWhenSpec::Condition(c_ok);
+        g
+    };
+    let det_item = ReportNode::Elementary(ReportFieldItem {
+        name: None,
+        line: None,
+        column: Some(ColumnPositionSpec::Absolute(1)),
+        source: Some(ItemValueSource::SourceField(f_amt)),
+        formatter: FieldFormatter::Picture {
+            byte_len: 2,
+            desc: z2,
+        },
+        group_indicate: GroupIndicatePolicy::AlwaysDisplay,
+        present_when: PresentWhenSpec::Condition(c_ok),
+    });
+    Ok(ReportDesc {
+        report_name: String::from("FAULT-SWEEP"),
+        code_prefix: Vec::new(),
+        page_limits: Some(lim),
+        controls: vec![
+            ControlDef::final_control(),
+            ControlDef::field("DEPT", f_ctrl),
+        ],
+        groups: vec![
+            ReportGroupDesc {
+                name: None,
+                kind: ReportGroupKind::ReportHeading,
+                line: None,
+                next_group: None,
+                present_when: PresentWhenSpec::Condition(c_ok),
+                children: vec![build_fault_sweep_rh_node()],
+            },
+            mk_cond_grp(
+                ReportGroupKind::PageHeading,
+                LinePositionSpec::Absolute(2),
+                vec![lit_item(None, 1, b"PH")],
+            ),
+            mk_cond_grp(
+                ReportGroupKind::ControlHeading(ControlLevelIndex::new(1)),
+                LinePositionSpec::Absolute(3),
+                vec![lit_item(None, 1, b"CH")],
+            ),
+            simple_grp(
+                Some("D"),
+                ReportGroupKind::Detail,
+                Some(LinePositionSpec::relative(1)),
+                vec![det_item],
+            ),
+            cf_grp,
+            mk_cond_grp(
+                ReportGroupKind::PageFooting,
+                LinePositionSpec::Absolute(9),
+                vec![lit_item(None, 1, b"PF")],
+            ),
+            mk_cond_grp(
+                ReportGroupKind::ReportFooting,
+                LinePositionSpec::Absolute(rf_line),
+                vec![lit_item(None, 1, b"RF")],
+            ),
+        ],
+        sum_counters: vec![SumCounterDesc {
+            id: SumCounterId::new(0),
+            name: None,
+            owner_control_level: ControlLevelIndex::new(1),
+            reset_level: ControlLevelIndex::new(1),
+            addends: vec![SumAddend::SourceField(f_amt)],
+            upon: SumUponFilter::AllGenerations,
+        }],
+    })
+}
+
+/// Covers nested sub-group assembly and sub-group `ReportState::try_new` validation errors.
+///
+/// # Panics
+///
+/// Panics if any expected validation failure unexpectedly succeeds.
+#[test]
+fn report_descriptor_nested_subgroup_validation_errors() {
+    let mk_flat = |lvl: u8, kind: Option<ReportGroupKind>, col: Option<u32>| FlatReportEntry {
+        level: LevelNumber::Hierarchy(lvl),
+        name: None,
+        kind,
+        line: Some(LinePositionSpec::relative(1)),
+        next_group: None,
+        column: col.map(ColumnPositionSpec::Absolute),
+        source: None,
+        formatter: FieldFormatter::RawBytes,
+        group_indicate: GroupIndicatePolicy::AlwaysDisplay,
+        present_when: PresentWhenSpec::Always,
+    };
+    assert!(
+        build_group_from_flat_entries(
+            &[
+                mk_flat(1, Some(ReportGroupKind::Detail), None),
+                mk_flat(3, None, None),
+                mk_flat(5, None, Some(1)),
+                mk_flat(7, None, Some(2)),
+            ],
+            "NEST-ERR",
+        )
+        .is_err()
+    );
+
+    let mut bad_sub_line = minimal_valid_desc();
+    bad_sub_line.groups.push(simple_grp(
+        None,
+        ReportGroupKind::PageHeading,
+        None,
+        vec![ReportNode::SubGroup(ReportSubGroup {
+            name: None,
+            line: Some(LinePositionSpec::Absolute(0)),
+            present_when: PresentWhenSpec::Always,
+            children: vec![lit_item(None, 1, b"X")],
+        })],
+    ));
+    assert!(ReportState::try_new(bad_sub_line).is_err());
+
+    let mut bad_sub_child = minimal_valid_desc();
+    bad_sub_child.groups.push(simple_grp(
+        None,
+        ReportGroupKind::PageHeading,
+        None,
+        vec![ReportNode::SubGroup(ReportSubGroup {
+            name: None,
+            line: Some(LinePositionSpec::Absolute(1)),
+            present_when: PresentWhenSpec::Always,
+            children: vec![src_item(
+                None,
+                1,
+                FieldId::new(1),
+                GroupIndicatePolicy::GroupIndicate,
+            )],
+        })],
+    ));
+    assert!(ReportState::try_new(bad_sub_child).is_err());
+}
+
+/// Covers unpaged body emission failure and invalid numeric field decodes in `PRESENT WHEN`, `SUM`, and `Picture`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` or valid `ReportState::try_new` setup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn report_engine_unpaged_and_numeric_decode_errors() -> Result<()> {
+    let z2 = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    for (pw, sum_addends, item_src, fmt) in [
+        (
+            PresentWhenSpec::FieldNonZero(FieldId::new(1)),
+            Vec::new(),
+            ItemValueSource::Literal(b"1".to_vec()),
+            FieldFormatter::RawBytes,
+        ),
+        (
+            PresentWhenSpec::Always,
+            vec![SumAddend::SourceField(FieldId::new(1))],
+            ItemValueSource::Literal(b"1".to_vec()),
+            FieldFormatter::RawBytes,
+        ),
+        (
+            PresentWhenSpec::Always,
+            Vec::new(),
+            ItemValueSource::SourceField(FieldId::new(1)),
+            FieldFormatter::Picture {
+                byte_len: 2,
+                desc: z2.clone(),
+            },
+        ),
+        (
+            PresentWhenSpec::Always,
+            Vec::new(),
+            ItemValueSource::Literal(b"XX".to_vec()),
+            FieldFormatter::Picture {
+                byte_len: 2,
+                desc: z2,
+            },
+        ),
+        (
+            PresentWhenSpec::Always,
+            Vec::new(),
+            ItemValueSource::SourceField(FieldId::new(9)),
+            FieldFormatter::RawBytes,
+        ),
+    ] {
+        let mut g = simple_grp(
+            Some("D"),
+            ReportGroupKind::Detail,
+            Some(LinePositionSpec::relative(1)),
+            vec![ReportNode::Elementary(ReportFieldItem {
+                name: None,
+                line: None,
+                column: Some(ColumnPositionSpec::Absolute(1)),
+                source: Some(item_src),
+                formatter: fmt,
+                group_indicate: GroupIndicatePolicy::AlwaysDisplay,
+                present_when: PresentWhenSpec::Always,
+            })],
+        );
+        g.present_when = pw;
+        let sums = if sum_addends.is_empty() {
+            Vec::new()
+        } else {
+            vec![SumCounterDesc {
+                id: SumCounterId::new(0),
+                name: None,
+                owner_control_level: ControlLevelIndex::ZERO,
+                reset_level: ControlLevelIndex::ZERO,
+                addends: sum_addends,
+                upon: SumUponFilter::AllGenerations,
+            }]
+        };
+        let rd = ReportDesc {
+            report_name: String::from("UNPAGED-ERR"),
+            code_prefix: Vec::new(),
+            page_limits: None,
+            controls: if sums.is_empty() {
+                Vec::new()
+            } else {
+                vec![ControlDef::final_control()]
+            },
+            groups: vec![g],
+            sum_counters: sums,
+        };
+        let mut st = ReportState::try_new(rd)?;
+        st.initiate()?;
+        let mut env = MemoryReportEnv::new();
+        env.set_raw_field(FieldId::new(1), b"BAD");
+        assert!(
+            st.generate(&GenerateTarget::DetailName(String::from("D")), &mut env)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+/// Sweeps step-by-step [`FaultyReportEnv`] failures across `GENERATE` (initial, overflow, control break) and `TERMINATE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if constructing the baseline [`ReportDesc`] fails.
+///
+/// # Panics
+///
+/// Panics if the fault-free run fails unexpectedly.
+#[test]
+fn report_engine_step_counting_env_fault_sweep() -> Result<()> {
+    for rf_line in [10_u32, 7_u32] {
+        let rd = build_fault_sweep_report_desc(rf_line)?;
+        for fail_at in 0..95 {
+            let mut inner = MemoryReportEnv::new();
+            inner.set_condition(ConditionId::new(1), true);
+            inner.set_raw_field(FieldId::new(1), b"A");
+            inner.set_raw_field(FieldId::new(2), b"05");
+            inner.set_raw_field(FieldId::new(3), b"HEAD");
+            inner.set_raw_field(FieldId::new(4), b"OK");
+            inner.set_raw_field(FieldId::new(5), b"1");
+            let mut env = FaultyReportEnv {
+                inner,
+                fail_at,
+                step: std::cell::Cell::new(0),
+            };
+            let mut st = ReportState::try_new(rd.clone())?;
+            st.initiate()?;
+            let det = GenerateTarget::DetailName(String::from("D"));
+            let run = (|| -> Result<()> {
+                st.generate(&det, &mut env)?;
+                st.generate(&det, &mut env)?;
+                st.generate(&det, &mut env)?;
+                env.inner.set_raw_field(FieldId::new(1), b"B");
+                st.generate(&det, &mut env)?;
+                st.terminate(&mut env)
+            })();
+            if fail_at == 94 {
+                run?;
+            }
+        }
+    }
     Ok(())
 }

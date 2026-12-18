@@ -9,6 +9,7 @@
 /target
 /target/
 **/target/
+/.wasm-cache/
 **/*.rs.bk
 *.pdb
 Cargo.lock.bk

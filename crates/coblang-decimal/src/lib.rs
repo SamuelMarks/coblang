@@ -1,6 +1,8 @@
 //! Pure-Rust exact 38/76-digit fixed-point decimal arithmetic, ISO 2023 rounding, and storage codecs.
 
-/// Pure-Rust EBCDIC, ISO-8859, `CP1252`, `UTF-8`, and `UTF-16` codepage transcoding (`Milestone M17`).
+/// Pure-Rust EBCDIC, ISO-8859, `CP1252`, `UTF-8`,
+///
+/// and `UTF-16` codepage transcoding (`Milestone M17`).
 pub mod charset;
 /// Storage representation encoders, decoders, and `IS NUMERIC` validators (zoned, packed, binary, float).
 pub mod codecs;
@@ -30,7 +32,7 @@ pub use codecs::{
     },
     packed::{
         PackedKind, PackedLayout, PackedSignPolicy, all_bcd_digit_pairs_valid_16, decode_packed,
-        encode_packed, is_valid_packed_bcd,
+        encode_packed, encode_packed_infallible, is_valid_packed_bcd,
     },
     zoned::{
         BlankZeroMode, OverpunchDialect, SignPlacement, ZonedLayout,

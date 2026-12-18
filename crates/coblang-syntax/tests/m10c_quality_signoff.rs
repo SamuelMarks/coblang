@@ -47,7 +47,7 @@ fn parse_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<Di
     let unit =
         preprocess_source_file("q10c.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -68,6 +68,10 @@ fn has_msg(sink: &DiagnosticSink, needle: &str) -> bool {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn empty_unit_lexer_and_segmentation_conformance() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -89,7 +93,7 @@ fn empty_unit_lexer_and_segmentation_conformance() -> Result<()> {
         kind: TokenKind::Eof,
         span: eof_sp,
     }];
-    let _ = parse_tokens(&eof_toks, eof_sp, &relaxed_gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&eof_toks, eof_sp, &relaxed_gnu, &mut interner, &mut sink)?;
     assert_eq!(sink.error_count(), 0);
     assert!(has_msg(&sink, "PROGRAM-ID header missing - assumed"));
 
@@ -161,6 +165,10 @@ WORKING-STORAGE SECTION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn segmentation_module_priority_conformance() -> Result<()> {
     let seg_src = "
@@ -228,6 +236,10 @@ S4 SECTION 100.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn acucobol_window_graphical_message_and_cgi_conformance() -> Result<()> {
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
@@ -319,6 +331,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_78_continue_handler_order_and_duplicate_using() -> Result<()> {
     // 0100: 78 VALUE under IBM strict vs IBM relaxed.
@@ -348,7 +364,7 @@ PROCEDURE DIVISION.
         &c14_s,
         "AFTER phrase in CONTINUE statement does not conform to COBOL 2014"
     ));
-    let mut c14_rel = c14.clone();
+    let mut c14_rel = c14;
     c14_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let c14_r = parse_src(cont_src, SourceFormat::Free, &c14_rel)?;
     assert!(!has_msg(&c14_r, "does not conform to COBOL 2014"));
@@ -380,7 +396,7 @@ PROCEDURE DIVISION.
         &ord_c85,
         "NOT EXCEPTION before EXCEPTION does not conform to COBOL 85"
     ));
-    let mut c85_rel = c85.clone();
+    let mut c85_rel = c85;
     c85_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let ord_rel = parse_src(ord_src, SourceFormat::Free, &c85_rel)?;
     assert!(!has_msg(&ord_rel, "does not conform to COBOL 85"));
@@ -420,6 +436,10 @@ PROCEDURE DIVISION USING L1 L1 BY VALUE L2 L2.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso_validate_and_remaining_parser_branch_closure() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -500,6 +520,10 @@ WORKING-STORAGE SECTION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn final_micro_branch_closure() -> Result<()> {
     // 1. Lexer L948: Gnu with DefaultStandard + RelaxedSyntaxMode::Relaxed on >31-char word.
@@ -527,7 +551,7 @@ fn final_micro_branch_closure() -> Result<()> {
 
     // 2. Truncated DESTINATION '(' at EOF (data.rs L1937 !self.at_eof() false).
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_src(
+    let _ignored = parse_src(
         "PROGRAM-ID. EOF1.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 D PIC X DESTINATION OUT-D (",
         SourceFormat::Free,
         &gnu,
@@ -582,6 +606,6 @@ P-TAIL.
     Z SECTION + 1 Y.
     STOP RUN.
 ";
-    let _ = parse_src(edge_src, SourceFormat::Free, &gnu)?;
+    let _ignored = parse_src(edge_src, SourceFormat::Free, &gnu)?;
     Ok(())
 }

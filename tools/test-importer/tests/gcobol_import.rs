@@ -21,6 +21,10 @@ use coblang_test_runner::engine::{
 };
 
 /// Exercises `taxonomy.rs` tag inference and cross-suite equivalence linking.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn taxonomy_and_equivalence_coverage() {
     let empty_tags = infer_feature_tags(
@@ -112,6 +116,14 @@ MERGE REPORT SECTION SCREEN SECTION XML GENERATE CLASS-ID CBL_OPEN";
 }
 
 /// Exercises every `DejaGnu` Tcl tokenizer, line resolver, directive, and flag-mapping branch.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dejagnu_parser_and_flag_mapper_coverage() -> Result<()> {
     assert_eq!(importer_smoke_check("abc")?, 3);
@@ -147,6 +159,14 @@ fn dejagnu_parser_and_flag_mapper_coverage() -> Result<()> {
 }
 
 /// Tests all `dg-*` directive variants and error cases in `parse_dejagnu_directives`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_all_dg_directives() -> Result<()> {
     for (kw, act) in [
         ("preprocess", DgAction::Preprocess),
@@ -211,6 +231,10 @@ fn exercise_all_dg_directives() -> Result<()> {
 }
 
 /// Tests `apply_gcobol_options` across two-token, attached, trailing, and unrecognized options.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_gcobol_flag_options() {
     let mut spec = CompileCobolSpec {
         mode: CompilationMode::SyntaxOnly,
@@ -259,6 +283,14 @@ fn exercise_gcobol_flag_options() {
 }
 
 /// Imports synthetic multi-source / preprocess / assemble / link `.cob` files and the full 543-test `gcobol` cache!
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn import_full_gcobol_cache_and_synthetic_modes() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-gcob-imp-{}", std::process::id()));
@@ -360,8 +392,98 @@ fn import_full_gcobol_cache_and_synthetic_modes() -> Result<()> {
 
     let full_summary =
         import_and_write_all_ported_suites(&root.join(".upstream-cache"), &tmp_out.join("ported"))?;
-    let _ = std::fs::remove_dir_all(&tmp_out);
-    assert_eq!(full_summary.total_manifests, 2525);
+    let _ignored = std::fs::remove_dir_all(&tmp_out);
+    assert_eq!(full_summary.total_manifests, 2534);
     assert!(full_summary.linked_equivalents > 0);
+    Ok(())
+}
+
+/// Verifies every `DejaGnu` directive/filesystem error path in `gcobol.rs` and `lib.rs`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if temporary fixture setup fails.
+///
+/// # Panics
+///
+/// Panics if any malformed directive or missing/invalid directory unexpectedly succeeds.
+#[test]
+fn gcobol_and_full_importer_error_propagation_branches() -> Result<()> {
+    use coblang_common::NistModule;
+
+    let tmp = std::env::temp_dir().join(format!("coblang-gcob-err-{}", std::process::id()));
+    let _ignored = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    assert!(import_cobol_dg_file(&tmp.join("missing.cob"), &tmp, "p", "m.cob").is_err());
+
+    let unclosed_cob = tmp.join("unclosed.cob");
+    std::fs::write(&unclosed_cob, "*> { dg-do run\n")?;
+    assert!(import_cobol_dg_file(&unclosed_cob, &tmp, "p", "u.cob").is_err());
+
+    let missing_out_cob = tmp.join("missing_out.cob");
+    std::fs::write(
+        &missing_out_cob,
+        "*> { dg-do run }\n*> { dg-output-file \"no_such.out\" }\n",
+    )?;
+    assert!(import_cobol_dg_file(&missing_out_cob, &tmp, "p", "o.cob").is_err());
+
+    let cache = tmp.join("cache");
+    let gcob = cache.join("gcobol");
+    let dg = gcob.join("gcc/testsuite/cobol.dg");
+    assert!(import_and_write_all_ported_suites(&cache, &tmp.join("ported")).is_err());
+
+    std::fs::create_dir_all(&dg)?;
+    assert!(import_gcobol_tree(&gcob).is_err());
+    std::fs::create_dir_all(dg.join("group1"))?;
+    assert!(import_gcobol_tree(&gcob).is_err());
+    std::fs::create_dir_all(dg.join("group2"))?;
+    std::fs::write(dg.join("group2/bad.cob"), "*> { dg-do run\n")?;
+    assert!(import_gcobol_tree(&gcob).is_err());
+    std::fs::remove_file(dg.join("group2/bad.cob"))?;
+
+    assert!(import_gcobol_tree(&gcob).is_err());
+    for sub in ["compat/gnu/cpy", "posix/cpy", "posix/udf"] {
+        std::fs::create_dir_all(gcob.join("libgcobol").join(sub))?;
+    }
+    std::fs::create_dir_all(gcob.join("libgcobol/compat/gnu/cpy/nested_dir"))?;
+    assert!(import_gcobol_tree(&gcob).is_err());
+    std::fs::remove_dir(gcob.join("libgcobol/compat/gnu/cpy/nested_dir"))?;
+
+    assert!(import_gcobol_tree(&gcob).is_err());
+    for sub in ["compat/t", "posix/t"] {
+        std::fs::create_dir_all(gcob.join("libgcobol").join(sub))?;
+    }
+    std::fs::create_dir_all(gcob.join("libgcobol/compat/t/dir_as_test.cbl"))?;
+    assert!(import_gcobol_tree(&gcob).is_err());
+    std::fs::remove_dir(gcob.join("libgcobol/compat/t/dir_as_test.cbl"))?;
+
+    assert!(import_and_write_all_ported_suites(&cache, &tmp.join("ported")).is_err());
+    let gnu_tests = cache.join("gnucobol/tests");
+    std::fs::create_dir_all(gnu_tests.join("testsuite.src"))?;
+    std::fs::write(gnu_tests.join("testsuite_manual.at"), "")?;
+    assert!(import_and_write_all_ported_suites(&cache, &tmp.join("ported")).is_err());
+
+    std::fs::create_dir_all(cache.join("nist85"))?;
+    std::fs::write(
+        cache.join("nist85/newcob.val"),
+        "*HEADER,COBOL,DUMMY\n*END-OF-FILE\n",
+    )?;
+    let c85 = gnu_tests.join("cobol85");
+    std::fs::create_dir_all(&c85)?;
+    std::fs::write(c85.join("EXEC85.conf.in"), "")?;
+    for &m in NistModule::ALL {
+        std::fs::write(c85.join(format!("{}.txt", m.code())), "")?;
+    }
+
+    let ported_file = tmp.join("ported_file");
+    std::fs::write(&ported_file, b"not_a_dir")?;
+    assert!(import_and_write_all_ported_suites(&cache, &ported_file).is_err());
+
+    let ported_collide = tmp.join("ported_collide");
+    std::fs::create_dir_all(ported_collide.join("gcobol/top_level.bundle"))?;
+    assert!(import_and_write_all_ported_suites(&cache, &ported_collide).is_err());
+
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

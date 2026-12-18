@@ -1,22 +1,34 @@
 //! Clean-room pure-Rust COBOL runtime state, display formatting, and string helpers.
 
-/// Pure-Rust `ACCEPT` (`CONSOLE`, `DATE`, `DAY`, `TIME`, CLI args, environment) and `DISPLAY UPON ENVIRONMENT-*` engine.
+/// Pure-Rust `ACCEPT` (`CONSOLE`, `DATE`, `DAY`, `TIME`, CLI args,
+///
+/// environment) and `DISPLAY UPON ENVIRONMENT-*` engine.
 pub mod accept_env;
+/// Pure-Rust ANSI Message Control System (MCS) local queue router.
+pub mod comm;
 /// Compact binary serialization for runtime `MoveFieldDesc` and `INITIALIZE` plans.
 pub mod desc_codec;
-/// ISO/IEC 1989:2023 `EC-*` exception hierarchy, `>>TURN` masks, and NIST `DEBUG-ITEM` state.
+/// ISO/IEC 1989:2023 `EC-*` exception hierarchy, `>>TURN` masks,
+///
+/// and NIST `DEBUG-ITEM` state.
 pub mod exceptions;
-/// Pure-Rust runtime execution engine for `MOVE`, `INITIALIZE`, decimal arithmetic, comparisons, and `DISPLAY`.
+/// Pure-Rust runtime execution engine for `MOVE`, `INITIALIZE`, decimal arithmetic, comparisons,
+///
+/// and `DISPLAY`.
 pub mod field_ops;
 /// Binary wire codec and ABI constants for M14/M15 file connectors.
 pub mod fileio_wire;
 /// Pure-Rust heap allocation ledger for `ALLOCATE`, `FREE`, `cob_malloc`, and `cob_free`.
 pub mod heap;
-/// Pure-safe, non-recursive 128-bit integer division and remainder helpers for PE/COFF compiler-rt builtins.
+/// Pure-safe, non-recursive 128-bit integer division and remainder helpers for PE/COFF compiler-rt
+///
+/// builtins.
 pub mod int128_soft;
 /// Safe runtime staging state for multi-clause `STRING`, `UNSTRING`, and `INSPECT` statements.
 pub mod m10_staging;
-/// Character-indexed `INSPECT`, `STRING`, and `UNSTRING` execution over `NATIONAL` (`UTF-16LE`) and `UTF-8` (`PIC U`).
+/// Character-indexed `INSPECT`, `STRING`, and `UNSTRING` execution over `NATIONAL` (`UTF-16LE`) and `UTF-8`
+///
+/// (`PIC U`).
 pub mod m17_unicode_ops;
 
 use std::cell::RefCell;
@@ -41,22 +53,27 @@ use m10_staging::M10StringInspectStaging;
 pub enum OutputDevice {
     /// Standard output (`SYSOUT` / `CONSOLE`).
     Stdout,
-    /// Standard error (`SYSERR` / `SYSPUNCH`).
+    /// Standard error (`SYSERR` / `STDERR`).
     Stderr,
+    /// Printer output (`PRINTER` / `SYSLST`).
+    Printer,
+    /// Card punch output (`SYSPUNCH` / `SYSPCH`).
+    Syspunch,
 }
 
 impl OutputDevice {
-    /// Decodes a C-ABI device selector (`0` -> `Stdout`, non-zero -> `Stderr`).
+    /// Decodes a C-ABI device selector (`0` -> `Stdout`, `2` -> `Printer`, `3` -> `Syspunch`, other -> `Stderr`).
     ///
     /// # Arguments
     ///
     /// * `code` - Raw integer device selector from generated code.
     #[must_use]
     pub const fn from_abi_code(code: i32) -> Self {
-        if code == 0 {
-            Self::Stdout
-        } else {
-            Self::Stderr
+        match code {
+            0 => Self::Stdout,
+            2 => Self::Printer,
+            3 => Self::Syspunch,
+            _ => Self::Stderr,
         }
     }
 
@@ -66,6 +83,8 @@ impl OutputDevice {
         match self {
             Self::Stdout => 0,
             Self::Stderr => 1,
+            Self::Printer => 2,
+            Self::Syspunch => 3,
         }
     }
 }
@@ -267,6 +286,8 @@ pub struct CobolRuntimeContext {
     exceptions: ExceptionRuntimeState,
     /// NIST CCVS-85 `DEBUG-ITEM` special register state.
     debug_item: DebugItemState,
+    /// In-memory ANSI COBOL-68 / 74 / 85 Communications Module (MCS) queue router.
+    mcs: comm::McsRouterState,
 }
 
 impl CobolRuntimeContext {
@@ -286,6 +307,7 @@ impl CobolRuntimeContext {
             heap: HeapTracker::new(),
             exceptions: ExceptionRuntimeState::new(),
             debug_item: DebugItemState::new(),
+            mcs: comm::McsRouterState::new(),
         }
     }
 
@@ -295,7 +317,7 @@ impl CobolRuntimeContext {
     ///
     /// * `args` - Process command-line argument vector.
     pub fn initialize(&mut self, args: Vec<String>) {
-        self.initialize_with_env(args, |key| std::env::var(key).ok());
+        self.initialize_with_env(args, coblang_common::host_env_var);
     }
 
     /// Resets run-unit state using a custom environment lookup function for `COB_SWITCH_0..36` and `COB_SET_DEBUG`.
@@ -342,6 +364,9 @@ impl CobolRuntimeContext {
         with_thread_m10_staging(M10StringInspectStaging::clear);
         self.exceptions.reset();
         self.debug_item.clear();
+        self.mcs.reset();
+        self.mcs
+            .ensure_seeded(env_lookup("COBLANG_MCS_SEED").as_deref());
         field_ops::reset_float_dec_register();
         if let Some(dbg_env) = env_lookup("COB_SET_DEBUG") {
             self.debug_item
@@ -362,6 +387,7 @@ impl CobolRuntimeContext {
         with_thread_m10_staging(M10StringInspectStaging::clear);
         self.exceptions.reset();
         self.debug_item.clear();
+        self.mcs.reset();
         field_ops::reset_float_dec_register();
     }
 
@@ -453,7 +479,13 @@ impl CobolRuntimeContext {
     #[must_use]
     pub fn lookup_env(&self, name: &str) -> Option<String> {
         self.accept_env
-            .lookup_env_with(name, &mut |k| std::env::var(k).ok())
+            .lookup_env_with(name, &mut coblang_common::host_env_var)
+    }
+
+    /// Returns a read-only view of in-process `SET ENVIRONMENT` overrides.
+    #[must_use]
+    pub const fn env_overrides(&self) -> &std::collections::BTreeMap<String, String> {
+        self.accept_env.env_overrides()
     }
 
     /// Executes an `ACCEPT` statement against this run-unit context.
@@ -499,8 +531,13 @@ impl CobolRuntimeContext {
     /// # Arguments
     ///
     /// * `code` - New signed 32-bit return code value.
-    pub fn set_return_code(&mut self, code: i32) {
+    pub const fn set_return_code(&mut self, code: i32) {
         self.return_code = code;
+    }
+
+    /// Returns mutable access to the ANSI Communications Module (MCS) queue router.
+    pub const fn mcs_mut(&mut self) -> &mut comm::McsRouterState {
+        &mut self.mcs
     }
 
     /// Reads the current [`SwitchState`] of `SWITCH-<idx>` (`0..=36`).
@@ -523,7 +560,7 @@ impl CobolRuntimeContext {
     ///
     /// * `idx` - Zero-based switch index (`0..=36`; indices `> 36` are ignored).
     /// * `state` - Desired [`SwitchState`].
-    pub fn set_switch(&mut self, idx: u8, state: SwitchState) {
+    pub const fn set_switch(&mut self, idx: u8, state: SwitchState) {
         if idx <= 36 {
             let mask = 1_u64 << idx;
             match state {
@@ -534,12 +571,12 @@ impl CobolRuntimeContext {
     }
 
     /// Increments active subprogram `CALL` depth before invoking a subprogram.
-    pub fn enter_call(&mut self) {
+    pub const fn enter_call(&mut self) {
         self.call_depth = self.call_depth.saturating_add(1);
     }
 
     /// Decrements active subprogram `CALL` depth upon returning to caller.
-    pub fn leave_call(&mut self) {
+    pub const fn leave_call(&mut self) {
         self.call_depth = self.call_depth.saturating_sub(1);
     }
 
@@ -783,6 +820,10 @@ pub fn write_display_items<W: Write>(
 /// * `items` - Sequence of operands to emit in order.
 /// * `advancing` - Trailing newline policy.
 /// * `writer` - Destination dynamic byte stream.
+///
+/// # Errors
+///
+/// Returns `CoblangError::from` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn write_display_items_dyn(
     items: &[RuntimeDisplayItem<'_>],
     advancing: LineAdvancing,

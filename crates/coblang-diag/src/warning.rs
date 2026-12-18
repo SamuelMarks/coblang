@@ -524,6 +524,10 @@ mod tests {
     use super::*;
 
     /// Exercises `Default`, `-Wfatal-errors=*`, `goto-section` alias coupling, and `unpromote_group` branches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn extended_warning_groups_and_goto_section_branches() {
         for &g in WarningGroup::ALL {

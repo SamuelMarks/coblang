@@ -98,6 +98,10 @@ mod tests {
     use super::HeapTracker;
 
     /// Verifies `lookup_external_entry` returns `(addr, size)` when registered and `None` otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn external_entry_lookup_preserves_size() {
         let mut tracker = HeapTracker::new();

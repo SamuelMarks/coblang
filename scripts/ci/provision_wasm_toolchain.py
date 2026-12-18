@@ -278,6 +278,41 @@ def verify_sha256(path: pathlib.Path, expected_sha256: str | None) -> str:
     return actual
 
 
+from typing import Literal, Protocol
+
+
+class _TarExtractable(Protocol):
+    """Protocol for `TarFile`-like objects supporting `extractall`."""
+
+    def extractall(
+        self, path: pathlib.Path, *, filter: Literal["data"] | None = None
+    ) -> None:
+        """Extracts archive contents into `path`.
+
+        Args:
+            path: Destination directory.
+            filter: Optional Python 3.12+ extraction safety filter (`"data"`).
+        """
+
+
+def _extract_tar_members(
+    tf: _TarExtractable,
+    dest_dir: pathlib.Path,
+    use_data_filter: bool = sys.version_info >= (3, 12),
+) -> None:
+    """Extracts `tf` into `dest_dir`, passing `filter="data"` on Python 3.12+.
+
+    Args:
+        tf: Open `tarfile.TarFile`-compatible archive object.
+        dest_dir: Destination extraction directory.
+        use_data_filter: Whether `extractall` supports `filter="data"`.
+    """
+    if use_data_filter:
+        tf.extractall(dest_dir, filter="data")
+    else:
+        tf.extractall(dest_dir)
+
+
 def extract_archive_safely(archive_path: pathlib.Path, dest_dir: pathlib.Path) -> None:
     """Extracts `.zip`, `.tar.gz`, or `.tar.xz` `archive_path` into `dest_dir` with path-traversal guards.
 
@@ -301,14 +336,11 @@ def extract_archive_safely(archive_path: pathlib.Path, dest_dir: pathlib.Path) -
             zf.extractall(dest_dir)
     elif lower_name.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz")):
         with tarfile.open(archive_path, mode="r:*") as tf:
-            for member in tf.getmembers():
-                out_path = (dest_dir / member.name).resolve()
+            for tar_member in tf.getmembers():
+                out_path = (dest_dir / tar_member.name).resolve()
                 if dest_resolved not in (out_path, *out_path.parents):
-                    raise ValueError(f"unsafe tar member path: {member.name}")
-            if sys.version_info >= (3, 12):
-                tf.extractall(dest_dir, filter="data")
-            else:
-                tf.extractall(dest_dir)
+                    raise ValueError(f"unsafe tar member path: {tar_member.name}")
+            _extract_tar_members(tf, dest_dir)
     else:
         raise ValueError(f"unsupported archive extension: {archive_path.name}")
 
@@ -399,6 +431,9 @@ def install_rustup_wasm_targets(
         targets: Sequence of WebAssembly Rust target triples.
         dry_run: When `True`, logs the `rustup` command without executing it.
         runner: Optional subprocess runner callback for unit tests.
+
+    Raises:
+        RuntimeError: If `rustup target add` exits with a non-zero status code.
     """
     cmd = ["rustup", "target", "add", *targets]
     if dry_run:
@@ -655,20 +690,22 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
             self.assertNotEqual(gh_path_file.read_text(encoding="utf-8").strip(), "")
 
             # Second run must hit cache without calling downloader:
-            def fail_download(_url: str, _dst: pathlib.Path) -> None:
-                """Fails if cache hit did not short-circuit."""
-                raise AssertionError("expected cache hit")
+            import contextlib
+            import io
+            import unittest.mock
 
+            no_dl = unittest.mock.Mock(side_effect=AssertionError("expected cache hit"))
             tc_cached = provision_wasm_toolchain(
                 live_cache,
                 win_host,
                 {},
                 skip_rustup=True,
-                downloader=fail_download,
+                downloader=no_dl,
             )
             self.assertEqual(tc_cached.wasmtime_bin, tc.wasmtime_bin)
+            no_dl.assert_not_called()
 
-            # SHA-256 mismatch & unsafe zip traversal rejection:
+            # SHA-256 mismatch, unsafe zip/tar traversal, unsupported ext, dir hit in locate_file_in_tree:
             with self.assertRaises(ValueError):
                 verify_sha256(cmd_adapter, "0" * 64)
             evil_zip = tmp / "evil.zip"
@@ -676,6 +713,104 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
                 zf.writestr("../escape.txt", b"bad")
             with self.assertRaises(ValueError):
                 extract_archive_safely(evil_zip, tmp / "extract-dst")
+            evil_tar = tmp / "evil.tar.gz"
+            with tarfile.open(evil_tar, "w:gz") as tf:
+                tinfo = tarfile.TarInfo("../escape.txt")
+                tinfo.size = 0
+                tf.addfile(tinfo)
+            with self.assertRaises(ValueError):
+                extract_archive_safely(evil_tar, tmp / "extract-tar-dst")
+            with self.assertRaises(ValueError):
+                extract_archive_safely(tmp / "bad.7z", tmp / "extract-7z-dst")
+
+            fake_tf = unittest.mock.Mock()
+            _extract_tar_members(fake_tf, tmp, use_data_filter=True)
+            _extract_tar_members(fake_tf, tmp, use_data_filter=False)
+            self.assertEqual(fake_tf.extractall.call_count, 2)
+
+            dir_collision = tmp / "dir_collision"
+            (dir_collision / "wasmtime").mkdir(parents=True)
+            self.assertIsNone(locate_file_in_tree(dir_collision, "wasmtime"))
+
+            # `install_rustup_wasm_targets` direct subprocess branch (ok + non-zero exit):
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["rustup"], 0),
+            ):
+                install_rustup_wasm_targets(("wasm32-wasip1",), dry_run=False)
+            with (
+                unittest.mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["rustup"], 1),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                install_rustup_wasm_targets(("wasm32-wasip1",), dry_run=False)
+
+            # Non-Windows host (`chmod` branch), pre-downloaded archive reuse, stale `tool_root` cleanup,
+            # flat `wasi-sysroot` layout (`parent.name != "share"`), and missing-binary `FileNotFoundError`:
+            linux_host = HostPlatformKey("linux", "x86_64")
+            lx_wasi = src_archives / "lx_wasi.tar.gz"
+            with tarfile.open(lx_wasi, "w:gz") as tf:
+                tf.add(libc_tmp, arcname="flat-sysroot/lib/wasm32-wasip1/libc.a")
+            lx_wt = src_archives / "lx_wt.tar.gz"
+            with tarfile.open(lx_wt, "w:gz") as tf:
+                tf.add(opt_tmp, arcname="wasmtime/wasmtime")
+            lx_bin = src_archives / "lx_bin.tar.gz"
+            with tarfile.open(lx_bin, "w:gz") as tf:
+                tf.add(opt_tmp, arcname="binaryen/wasm-opt")
+            lx_tools = src_archives / "lx_tools.tar.gz"
+            with tarfile.open(lx_tools, "w:gz") as tf:
+                tf.add(opt_tmp, arcname="tools/wasm-tools")
+            lx_env = {
+                "COBLANG_WASI_SDK_URL": lx_wasi.as_uri(),
+                "COBLANG_WASI_SDK_SHA256": sha256_of_file(lx_wasi),
+                "COBLANG_WASMTIME_URL": lx_wt.as_uri(),
+                "COBLANG_WASMTIME_SHA256": sha256_of_file(lx_wt),
+                "COBLANG_BINARYEN_URL": lx_bin.as_uri(),
+                "COBLANG_BINARYEN_SHA256": sha256_of_file(lx_bin),
+                "COBLANG_WASM_TOOLS_URL": lx_tools.as_uri(),
+                "COBLANG_WASM_TOOLS_SHA256": sha256_of_file(lx_tools),
+                "COBLANG_WASI_COMMAND_ADAPTER_URL": cmd_adapter.as_uri(),
+                "COBLANG_WASI_REACTOR_ADAPTER_URL": rx_adapter.as_uri(),
+            }
+            lx_cache = tmp / "lx-cache"
+            (lx_cache / "downloads").mkdir(parents=True)
+            (lx_cache / "wasmtime").mkdir(parents=True)
+            lx_assets = resolve_tool_assets(linux_host, lx_env)
+            shutil.copyfile(lx_wasi, lx_cache / "downloads" / lx_assets[0].archive_name)
+            with contextlib.redirect_stdout(io.StringIO()):
+                lx_tc = provision_wasm_toolchain(
+                    lx_cache, linux_host, lx_env, skip_rustup=True
+                )
+            self.assertEqual(lx_tc.wasi_sdk_dir, lx_tc.wasi_sysroot_dir)
+
+            empty_tar = src_archives / "empty_tool.tar.gz"
+            with tarfile.open(empty_tar, "w:gz") as tf:
+                tf.add(libc_tmp, arcname="unrelated.txt")
+            bad_env = dict(lx_env)
+            bad_env["COBLANG_WASMTIME_URL"] = empty_tar.as_uri()
+            bad_env["COBLANG_WASMTIME_SHA256"] = sha256_of_file(empty_tar)
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(FileNotFoundError),
+            ):
+                provision_wasm_toolchain(
+                    tmp / "bad-cache", linux_host, bad_env, skip_rustup=True
+                )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main(
+                        [
+                            "--cache-dir",
+                            str(tmp / "cli-dry"),
+                            "--dry-run",
+                            "--skip-rustup",
+                        ]
+                    ),
+                    0,
+                )
 
             parsed = parse_cli_args(["--dry-run", "--skip-rustup"])
             self.assertTrue(parsed.dry_run)

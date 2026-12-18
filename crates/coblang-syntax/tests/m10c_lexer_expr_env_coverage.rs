@@ -50,7 +50,7 @@ fn parse_src(
     let mut sink = DiagnosticSink::new(policy, 512);
     let unit = preprocess_source_file("cov.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -77,13 +77,18 @@ fn mk_pp(kind: PpTokenKind, text: &str, spacing: SpacingHint) -> PpToken {
 }
 
 /// Exercises remaining `lexer.rs` radix literals and float/word limits.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn lexer_radix_gcos_comma_and_limit_branches() -> Result<()> {
     // 1. Cobol2023 comment-paragraph Ok disposition + @OPTIONS variations + ACUCOBOL B#/O#/X#/H# literals.
-    let iso23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut iso23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+    iso23.enable_gcobol_flavor();
     let mut pol = WarningPolicy::new();
     pol.apply_cli_flag("-Wall")?;
-    let _ = parse_src(
+    let _ignored = parse_src(
         "IDENTIFICATION DIVISION.
 AUTHOR. ALICE.
 PROGRAM-ID. C23.
@@ -96,6 +101,7 @@ PROGRAM-ID. C23.
     let acu = DialectConfig::for_dialect(Dialect::Acu);
     let long_word = "A".repeat(65);
     let long_bin65 = "1".repeat(65);
+    let long_bin40_ok = format!("{}1", "0".repeat(39));
     let long_hex17 = "F".repeat(17);
     let acu_src = format!(
         r"@OPTIONS
@@ -113,6 +119,10 @@ WORKING-STORAGE SECTION.
 01 V4 PIC 999 VALUE H#9f.
 01 V5 PIC 9 VALUE B#.
 01 V6 PIC 9 VALUE B#2.
+01 V6O PIC 9 VALUE O#8.
+01 V6X PIC 9 VALUE X#1G.
+01 V6L PIC 9 VALUE X#100000000.
+01 V6B PIC 9 VALUE B#{long_bin40_ok}.
 01 V7 PIC 9 VALUE X#{long_hex17}.
 01 V8 PIC 9 VALUE B#{long_bin65}.
 01 V9 PIC X(4) VALUE NX'004G'.
@@ -129,11 +139,11 @@ PROCEDURE DIVISION.
     STOP X'1G'.
 "
     );
-    let _ = parse_src(&acu_src, SourceFormat::Free, &acu, pol.clone())?;
+    let _ignored = parse_src(&acu_src, SourceFormat::Free, &acu, pol.clone())?;
 
     // Unconformable ACUCOBOL literal under strict Cobol85 + relaxed 65-char word warning.
     let cob85 = DialectConfig::for_dialect(Dialect::Cobol85);
-    let _ = parse_src(
+    let _ignored = parse_src(
         "IDENTIFICATION DIVISION.
 PROGRAM-ID. A85.
 DATA DIVISION.
@@ -146,12 +156,13 @@ WORKING-STORAGE SECTION.
     )?;
     let mut rel_gnu = DialectConfig::for_dialect(Dialect::Gnu);
     rel_gnu.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-    let _ = parse_src(
+    let _ignored = parse_src(
         &format!(
             "PROGRAM-ID. RW.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
 01 {long_word} PIC X.
+01 G64 PIC 9(12) VALUE X#100000000.
 "
         ),
         SourceFormat::Free,
@@ -161,11 +172,12 @@ WORKING-STORAGE SECTION.
 
     // HP COBOL octal % empty, >22 digits, u64 overflow, and invalid digit + dialect rejected string literal.
     let mut hp_cfg = DialectConfig::for_dialect(Dialect::Cobol85);
-    hp_cfg
-        .feature_rules
-        .insert(String::from("hp-octal-literals"), FeatureDisposition::Ok);
+    hp_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::HpOctalLiterals,
+        FeatureDisposition::Ok,
+    );
     let oct23 = "7".repeat(23);
-    let _ = parse_src(
+    let _ignored = parse_src(
         &format!(
             "IDENTIFICATION DIVISION.\nPROGRAM-ID. HPO.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 A PIC 9 VALUE %.\n01 B PIC 9 VALUE %{oct23}.\n01 C PIC 9 VALUE %1777777777777777777777.\n01 D PIC 9 VALUE %8.\n01 E PIC X VALUE BX'0F'.\n"
         ),
@@ -177,6 +189,10 @@ WORKING-STORAGE SECTION.
 }
 
 /// Exercises `lexer.rs` GCOS EBCDIC symbolic character sequences, decimal-comma fusion, and float mantissa/exponent slices.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn lexer_gcos_comma_and_float_pp_slices() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -187,10 +203,10 @@ fn lexer_gcos_comma_and_float_pp_slices() -> Result<()> {
     );
     let mut gcos = DialectConfig::for_dialect(Dialect::Gnu);
     gcos.feature_rules.insert(
-        String::from("ebcdic-symbolic-characters"),
+        coblang_diag::FeatureRuleKey::EbcdicSymbolicCharacters,
         FeatureDisposition::Ok,
     );
-    let _ = parse_src(
+    let _ignored = parse_src(
         r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. GC1.
 DATA DIVISION.
@@ -272,12 +288,20 @@ WORKING-STORAGE SECTION.
         ],
     ];
     for case in &pp_cases {
-        let _ = lex_tokens(case, eof_sp, &gcos, &mut interner, &mut sink)?;
+        let _ignored = lex_tokens(case, eof_sp, &gcos, &mut interner, &mut sink)?;
     }
     Ok(())
 }
 
 /// Exercises remaining `word_directives.rs`, `stmt_diag.rs`, and `parser/mod.rs` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn word_directives_stmt_diag_and_mod_remaining_branches() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -328,7 +352,7 @@ fn word_directives_stmt_diag_and_mod_remaining_branches() -> Result<()> {
     let mut unit =
         preprocess_source_file("dir.cob", Path::new("."), "", &pp_cfg, &mut sm, &mut sink)?;
     unit.root_lines = root_lines;
-    let _ = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
 
     // Relaxed mode downgrade of pre-emitted 'PROGRAM-ID header missing' from quoted >>SOURCE FORMAT.
     let mut rel_gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -338,12 +362,16 @@ fn word_directives_stmt_diag_and_mod_remaining_branches() -> Result<()> {
         LineIndicator::NormalSpace,
         r#">>SOURCE FORMAT "FREE""#,
     )];
-    let _ = parse_preprocessed_unit(&unit, &rel_gnu, &mut interner, &mut sink_rel)?;
+    let _ignored = parse_preprocessed_unit(&unit, &rel_gnu, &mut interner, &mut sink_rel)?;
     assert!(!sink_rel.has_errors());
     Ok(())
 }
 
 /// Exercises listing directives (`EJECT`, `SKIP2`, `TITLE`, `CBL`) via synthetic token streams.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn listing_directives_and_card_eof_token_streams() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -422,7 +450,7 @@ fn listing_directives_and_card_eof_token_streams() -> Result<()> {
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&listing_toks, eof_sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&listing_toks, eof_sp, &gnu, &mut interner, &mut sink)?;
     let card_eof_toks = vec![
         mk_word(&mut interner, "CBL")?,
         mk_word(&mut interner, "OPT1")?,
@@ -431,7 +459,7 @@ fn listing_directives_and_card_eof_token_streams() -> Result<()> {
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens_with_limits(
+    let _ignored = parse_tokens_with_limits(
         &card_eof_toks,
         eof_sp,
         &gnu,
@@ -443,6 +471,10 @@ fn listing_directives_and_card_eof_token_streams() -> Result<()> {
 }
 
 /// Exercises `parser/mod.rs` missing division headers, nested `FUNCTION-ID`, `OBJECT IMPLEMENTS`, and `stmt_diag.rs` bounds/linkage checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn mod_headers_and_stmt_diag_remaining_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -487,14 +519,14 @@ END OBJECT.
 END CLASS CLS1.
 ",
     ] {
-        let _ = parse_src(src, SourceFormat::Free, &gnu, pol.clone())?;
+        let _ignored = parse_src(src, SourceFormat::Free, &gnu, pol.clone())?;
     }
 
     // stmt_diag.rs remaining branches: shadowed EXTERN in ENTRY, ENTRY without OPTIONS. ENTRY-CONVENTION,
     // EnabledFatal ref_mod without subscript, EXAMINE unclosed paren at EOF, PERFORM S1 THRU S1, PERFORM P1 THRU P2, GO TO P1.
     let mut refmod_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     refmod_cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
-    let _ = parse_src(
+    let _ignored = parse_src(
         r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. SD1.
 DATA DIVISION.
@@ -519,6 +551,10 @@ P2.
 }
 
 /// Exercises remaining `ident_env.rs` and `expr_cond.rs` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn ident_env_and_expr_cond_remaining_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -589,12 +625,12 @@ SELECT F1 ASSIGN TO 'a'.
 SELECT OPTIONAL F1 ASSIGN TO 'a'.
 ",
     ] {
-        let _ = parse_src(env_src, SourceFormat::Free, &gnu, pol.clone())?;
+        let _ignored = parse_src(env_src, SourceFormat::Free, &gnu, pol.clone())?;
     }
 
     for dial in [Dialect::Acu, Dialect::Cobol85] {
         let dcfg = DialectConfig::for_dialect(dial);
-        let _ = parse_src(
+        let _ignored = parse_src(
             "IDENTIFICATION DIVISION.\nPROGRAM-ID. ORD.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nOBJECT-COMPUTER. A.\nSOURCE-COMPUTER. B.\n",
             SourceFormat::Free,
             &dcfg,
@@ -605,6 +641,10 @@ SELECT OPTIONAL F1 ASSIGN TO 'a'.
 }
 
 /// Exercises `expr_cond.rs` subscript wildcards, bit-shifts, bare intrinsics, refmods, and abbreviated conditions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn expr_cond_intrinsics_and_abbreviated_branches() -> Result<()> {
     let mut pol = WarningPolicy::new();
@@ -641,7 +681,7 @@ PROCEDURE DIVISION.
     IF N = = 1 CONTINUE END-IF.
     IF (N = 1 AND 2) CONTINUE END-IF.
 "#;
-    let _ = parse_src(expr_src, SourceFormat::Free, &bare_cfg, pol.clone())?;
+    let _ignored = parse_src(expr_src, SourceFormat::Free, &bare_cfg, pol.clone())?;
 
     let mut single_intr = DialectConfig::for_dialect(Dialect::Gnu);
     single_intr.cli_intrinsics_mode = CliIntrinsicImportMode::Listed;
@@ -702,7 +742,7 @@ WORKING-STORAGE SECTION.
 PROCEDURE DIVISION.
 IF X = 1 OR",
     ] {
-        let _ = parse_src(edge, SourceFormat::Free, &single_intr, pol.clone())?;
+        let _ignored = parse_src(edge, SourceFormat::Free, &single_intr, pol.clone())?;
     }
     Ok(())
 }

@@ -6,15 +6,15 @@ This document defines the reproducible experimental protocol, metrics, ablation 
 
 ## 1. Benchmark Corpus & Clean-Room Provenance
 
-`coblang` is evaluated against **2,527 deterministic conformance and torture tests** stored across **56 human-readable `.bundle` manifests** under `tests/`:
+`coblang` is evaluated against **2,586 deterministic conformance and torture tests** stored across **67 human-readable `.bundle` manifests** under `tests/`:
 
 | Corpus | Upstream Source & Pinned Revision | SPDX License | Bundles | Test Cases | Primary Coverage Focus |
 | :--- | :--- | :--- | ---: | ---: | :--- |
-| **Canary** | In-tree harness self-tests (`tests/canary/`) | `Apache-2.0 WITH LLVM-exception` | 1 | 2 | Harness smoke & conditional capability `SKIP` |
-| **NIST CCVS-85** | US DoD / NIST COBOL-85 Validation Suite (`newcob.val`, SHA-256 `e4513f26...`) | `NIST-PD` (Public Domain) | 12 | 426 | `NC`, `SM`, `IC`, `SQ`, `RL`, `IX`, `ST`, `IF`, `RW`, `SG`, `DB`, `OB` |
+| **Canary & 10-Standard Suites** | In-tree harness & `COBOL-60`..`COBOL-2023` era suites (`tests/canary/`, `tests/standards/`) | `Apache-2.0 WITH LLVM-exception` | 11 | 52 | Harness execution & positive/negative era boundaries across all 10 standards |
+| **NIST CCVS-85** | US DoD / NIST COBOL-85 Validation Suite (`newcob.val`, SHA-256 `e4513f26...`) | `NIST-PD` (Public Domain) | 13 | 435 | `NC`, `SM`, `IC`, `SQ`, `RL`, `IX`, `ST`, `IF`, `RW`, `SG`, `DB`, `OB`, `CM` |
 | **GCC `gcobol`** | `gcc/testsuite/cobol.dg` (`6e0de8bd...`) | `GPL-3.0-or-later WITH GCC-exception-3.1` | 4 | 543 | ISO 2023 conformance, COBOLworx UAT (`group2`), `-O0`..`-Oz` torture, `libgcobol` |
 | **`GnuCOBOL`** | `tests/testsuite.src/*.at` (`02294c68...`) | `GPL-3.0-or-later` | 39 | 1,556 | 17 negative/positive syntax suites, BCD/binary codecs, ISAM/file I/O, `SCREEN`, `REPORT`, `XML`/`JSON`, `CBL_*` ABI |
-| **Total** | — | Clean-Room Out-of-Process Execution | **56** | **2,527** | **41 Orthogonal `FeatureTag` Dimensions** |
+| **Total** | — | Clean-Room Out-of-Process Execution | **67** | **2,586** | **49 Orthogonal `FeatureTag` Dimensions** |
 
 All external suites can be re-fetched and cryptographically SHA-256 / Git-blob-SHA-1 verified from upstream mirrors via `python scripts/fetch_upstream_tests.py` (`./scripts/fetch-upstream-tests.sh` on POSIX) across Windows PowerShell, Linux, and macOS without touching compiler source code (`tests/LICENSE_MANIFEST.md`).
 
@@ -23,7 +23,7 @@ All external suites can be re-fetched and cryptographically SHA-256 / Git-blob-S
 ## 2. Reproducible Experiments Mapped to Research Questions
 
 ### Experiment 1 (RQ1): Multi-Suite & Multi-Dialect Conformance Matrix
-- **Metric**: Exact counts of `PASS`, `XFAIL`, `FAIL`, `XPASS`, and capability-gated `SKIP` per suite (`canary`, `nist85`, `gcobol`, `gnucobol`), per NIST module (`NC`..`OB` across all 12 CCVS-85 modules, including internal `PASS`/`*FAIL*` subtest inspection counters), and across all 41 `FeatureTag` taxonomy slices (achieving **`2,516 PASS / 0 XFAIL / 11 SKIP / 0 FAIL`** on native — `1/1` runnable `canary`, `426/426` `nist85`, `543/543` `gcobol`, `1,546/1,546` runnable `gnucobol` — and **`2,328 PASS / 63 XFAIL / 136 SKIP / 0 FAIL`** on `wasm32-wasip1` under Wasmtime).
+- **Metric**: Exact counts of `PASS`, `XFAIL`, `FAIL`, `XPASS`, and `SKIP` per suite (`canary`, `nist85`, `gcobol`, `gnucobol`), per NIST module (`NC`..`CM` across all 13 CCVS-85 modules, including internal `PASS`/`*FAIL*` subtest inspection counters), and across all 49 `FeatureTag` taxonomy slices (achieving **`2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL`** on native — `52/52` `canary`+`standards`, `435/435` `nist85`, `543/543` `gcobol`, `1,556/1,556` `gnucobol` — and **`2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL`** across all 5 WebAssembly targets under Wasmtime).
   - **Command (Native & WebAssembly `wasm32-wasip1`)**:
   ```bash
   cargo run --release -p coblang-test-runner --bin coblang-test -- summary --bundle-dir tests --output tests/expectations/SCOREBOARD.md --json tests/expectations/SCOREBOARD.json -j 8

@@ -1,42 +1,86 @@
 //! Clean-room C-ABI runtime surface (`libcoblang_rt`) for compiled COBOL executables and modules.
+#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 
+/// Pure-safe target linker and `cfg(coverage)` directive planner for `coblang-rt-abi/build.rs`.
+pub mod build_directives;
 /// Audited `SYSTEM`, `CBL_*`, and `C$*` (`C_*`) built-in runtime subroutines.
 pub mod cob_builtins_abi;
-/// Audited `CobField` move/compare/sign/integer operations and 256-bit `CobDecimal` C-ABI engine.
+/// Audited `CobField` move/compare/sign/integer operations and 256-bit `CobDecimal` C-ABI
+///
+/// engine.
 pub mod cob_field_decimal_abi;
-/// Audited `libgcobol` (`__gg__*`) compatibility shims and portable POSIX C-ABI bindings.
+/// Audited `libgcobol` (`__gg__*`) compatibility shims and portable POSIX C-ABI
+///
+/// bindings.
 pub mod cob_gcobol_posix_abi;
-/// Audited `cob_display`, `cob_accept*`, `cob_set_environment`, `cob_string_*`, `cob_unstring_*`, and `cob_inspect_*` entrypoints.
+/// Audited `cob_display`, `cob_accept*`, `cob_set_environment`, `cob_string_*`, `cob_unstring_*`,
+///
+/// and `cob_inspect_*` entrypoints.
 pub mod cob_io_string_abi;
-/// Audited lifecycle, module-frame, and subprogram `cob_call`/`cob_func`/`cob_cancel`/`cob_resolve` entrypoints.
+/// Audited lifecycle, module-frame, and subprogram `cob_call`/`cob_func`/`cob_cancel`/`cob_resolve`
+///
+/// entrypoints.
 pub mod cob_lifecycle_abi;
-/// Clean-room `#[repr(C)]` runtime descriptor types (`CobFieldAttr`, `CobField`, `CobModule`, `CobDecimal`, `CobFile`).
+/// Clean-room `#[repr(C)]` runtime descriptor types (`CobFieldAttr`, `CobField`, `CobModule`, `CobDecimal`,
+///
+/// `CobFile`).
 pub mod cob_types;
-/// Audited C-ABI entrypoints for Part 5 `MOVE`, `INITIALIZE`, decimal arithmetic, comparisons, and `DISPLAY`.
+/// Audited C-ABI entrypoints for ISO/IEC 1989:2023 Asynchronous Execution and Message Control System (`MCS`).
+pub mod cobol2023_abi;
+/// Audited C-ABI entrypoints for the ANSI Communications Module.
+pub mod comm_abi;
+/// Audited C-ABI entrypoints for Part 5 `MOVE`, `INITIALIZE`, decimal arithmetic, comparisons,
+///
+/// and `DISPLAY`.
 pub mod field_abi;
-/// Audited C-ABI entrypoints for Milestones M14 (`SEQUENTIAL`, `LINE SEQUENTIAL`, `RELATIVE`) and M15 (`INDEXED` ISAM).
+/// Audited C-ABI entrypoints for Milestones M14 (`SEQUENTIAL`, `LINE SEQUENTIAL`,
+///
+/// `RELATIVE`) and M15 (`INDEXED` ISAM).
 pub mod fileio_abi;
-/// Audited C-ABI entrypoints for Milestone M10 (`STRING`, `UNSTRING`, `INSPECT`, `TRANSFORM`, `ACCEPT`, and `DISPLAY UPON ENVIRONMENT-*`).
+/// Audited C-ABI entrypoints for Milestone M10 (`STRING`, `UNSTRING`, `INSPECT`, `TRANSFORM`, `ACCEPT`,
+///
+/// and `DISPLAY UPON ENVIRONMENT-*`).
 pub mod m10_abi;
-/// Audited C-ABI entrypoints for Milestone M11 (`ALLOCATE`, `FREE`, `BASED` checks, `ENTRY` resolution, `cob_malloc`/`cob_free`).
+/// Audited C-ABI entrypoints for Milestone M11 (`ALLOCATE`, `FREE`, `BASED` checks, `ENTRY` resolution,
+///
+/// `cob_malloc`/`cob_free`).
 pub mod m11_abi;
-/// Audited C-ABI entrypoints for Milestone M12 (intrinsics, `ALL` table slices, `MODULE-*` stack, and `FUNCTION-ID` UDFs).
+/// Audited C-ABI entrypoints for Milestone M12 (intrinsics, `ALL` table slices, `MODULE-*` stack,
+///
+/// and `FUNCTION-ID` UDFs).
 pub mod m12_abi;
-/// Audited C-ABI entrypoints for Milestone M13 (`>>TURN`, `RAISE`/`RESUME`, `DECLARATIVES`, and NIST `DB` `DEBUG-ITEM`).
+/// Audited C-ABI entrypoints for Milestone M13 (`>>TURN`, `RAISE`/`RESUME`, `DECLARATIVES`,
+///
+/// and NIST `DB` `DEBUG-ITEM`).
 pub mod m13_abi;
-/// Audited C-ABI entrypoints for Milestone M18 (`REPORT SECTION`, `INITIATE`, `GENERATE`, `TERMINATE`, `SUPPRESS`).
+/// Audited C-ABI entrypoints for Milestone M18 (`REPORT SECTION`, `INITIATE`, `GENERATE`, `TERMINATE`,
+///
+/// `SUPPRESS`).
 pub mod report_abi;
-/// Audited C-ABI entrypoints for Milestone M19 (`SCREEN SECTION`, extended `DISPLAY`/`ACCEPT`, `SET ATTRIBUTE`, `CBL_GC_WINDOW`).
+/// Unified runtime platform abstraction layer (`rt_pal`) bridging native, WASI,
+///
+/// and freestanding WebAssembly I/O and environment.
+pub mod rt_pal;
+/// Audited C-ABI entrypoints for Milestone M19 (`SCREEN SECTION`, extended `DISPLAY`/`ACCEPT`, `SET ATTRIBUTE`,
+///
+/// `CBL_GC_WINDOW`).
 pub mod screen_abi;
 /// Audited C-ABI entrypoints for Milestone M16 (`SORT`, `MERGE`, `RELEASE`, `RETURN`, and `SORT-RETURN`).
 pub mod sort_abi;
-/// WebAssembly and embedded host C-ABI staging hooks for `MemoryVfs`, virtual stdio, clock, and screen snapshots.
+/// Clean-room WASI Preview 1 Platform Abstraction Layer (`wasi_pal`) for freestanding `wasm32`/`wasm64` targets.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub mod wasi_pal;
+/// WebAssembly and embedded host C-ABI staging hooks for `MemoryVfs`, virtual stdio, clock,
+///
+/// and screen snapshots.
 pub mod wasm_host_abi;
-/// Audited C-ABI entrypoints for Milestone M20 (`XML`, `JSON`, special registers, and OO COBOL `INVOKE`).
+/// Audited C-ABI entrypoints for Milestone M20 (`XML`, `JSON`, special registers,
+///
+/// and OO COBOL `INVOKE`).
 pub mod xml_json_oo_abi;
 
 use std::ffi::{CStr, c_char};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
@@ -103,6 +147,15 @@ use coblang_rt_core::{
     FieldDisplayKind, LineAdvancing, OutputDevice, RuntimeDisplayItem, TrimDirection,
     exceptions::ExceptionCode, trim_ascii_spaces, with_global_runtime, write_display_items,
 };
+pub use cobol2023_abi::{
+    AsyncTaskEntryFn, coblang_rt_async_probe_callee, coblang_rt_async_spawn_fn,
+    coblang_rt_async_wait, coblang_rt_mcs_receive, coblang_rt_mcs_send,
+    reset_cobol2023_runtime_state,
+};
+pub use comm_abi::{
+    coblang_rt_comm_count, coblang_rt_comm_purge, coblang_rt_comm_receive, coblang_rt_comm_send,
+    coblang_rt_comm_toggle,
+};
 pub use field_abi::{
     coblang_rt_check_numeric, coblang_rt_check_odo, coblang_rt_check_refmod, coblang_rt_check_sub,
     coblang_rt_class_check, coblang_rt_class_custom, coblang_rt_cmp_alpha, coblang_rt_cmp_alpha_ex,
@@ -114,7 +167,10 @@ pub use field_abi::{
     coblang_rt_move_desc, coblang_rt_set_switch, coblang_rt_sort_table, flush_staged_display_to,
     read_raw_slice, write_raw_slice,
 };
-pub use fileio_abi::{CBL_OC_COMMIT, CBL_OC_ROLLBACK, coblang_rt_register_callfh};
+pub use fileio_abi::{
+    CBL_OC_COMMIT, CBL_OC_ROLLBACK, coblang_rt_register_callfh, coblang_rt_tx_begin_apply_scope,
+    coblang_rt_tx_enroll_file, coblang_rt_tx_enroll_ws,
+};
 pub use m10_abi::{
     coblang_rt_accept, coblang_rt_disp_flush_env, coblang_rt_insp_begin, coblang_rt_insp_clear_win,
     coblang_rt_insp_convert, coblang_rt_insp_exec, coblang_rt_insp_get_delta,
@@ -126,7 +182,8 @@ pub use m10_abi::{
 };
 pub use m11_abi::{
     cob_free, cob_malloc, coblang_rt_alloc, coblang_rt_alloc_fill_pattern, coblang_rt_check_based,
-    coblang_rt_free, coblang_rt_resolve_entry, coblang_rt_resolve_external,
+    coblang_rt_dyntbl_control, coblang_rt_free, coblang_rt_resolve_entry,
+    coblang_rt_resolve_external,
 };
 pub use m12_abi::{
     coblang_rt_m12_apply_refmod, coblang_rt_m12_begin, coblang_rt_m12_enter_module,
@@ -140,10 +197,10 @@ pub use m13_abi::{
     coblang_rt_m13_check_fatal_unhandled, coblang_rt_m13_clear_last_exception,
     coblang_rt_m13_debug_prepare, coblang_rt_m13_debug_set_suppress, coblang_rt_m13_enter_decl,
     coblang_rt_m13_finish_decl, coblang_rt_m13_last_exception_off, coblang_rt_m13_match_ec,
-    coblang_rt_m13_raise, coblang_rt_m13_rec_frame_begin, coblang_rt_m13_rec_frame_restore,
-    coblang_rt_m13_rec_frame_save, coblang_rt_m13_set_resume, coblang_rt_m13_set_stmt_loc,
-    coblang_rt_m13_set_turn, coblang_rt_m13_take_pending_ec, coblang_rt_m13_unhandled_ec,
-    is_win32_mbi_readable,
+    coblang_rt_m13_propagate_raising, coblang_rt_m13_raise, coblang_rt_m13_rec_frame_begin,
+    coblang_rt_m13_rec_frame_restore, coblang_rt_m13_rec_frame_save, coblang_rt_m13_set_resume,
+    coblang_rt_m13_set_stmt_loc, coblang_rt_m13_set_turn, coblang_rt_m13_take_pending_ec,
+    coblang_rt_m13_unhandled_ec, is_win32_mbi_readable,
 };
 pub use report_abi::{
     coblang_rt_report_add_sum_ascii, coblang_rt_report_after_hook,
@@ -211,8 +268,9 @@ pub fn set_run_unit_initialized(initialized: bool) {
 /// # Arguments
 ///
 /// * `code` - Process termination exit status code.
-#[allow(unexpected_cfgs)]
 pub(crate) fn exit_process_flushing_coverage(code: i32) -> ! {
+    #[cfg(target_family = "wasm")]
+    wasm_host_abi::purge_current_pid_wasm_fs_locks_in(std::path::Path::new(".coblang_locks"));
     #[cfg(all(coverage, windows))]
     {
         #[expect(
@@ -229,17 +287,52 @@ pub(crate) fn exit_process_flushing_coverage(code: i32) -> ! {
         )]
         // SAFETY: Provided by `profiler_builtins` whenever `rustc` compiles with `-C instrument-coverage`.
         unsafe {
-            let _ = __llvm_profile_write_file();
+            let _ignored = __llvm_profile_write_file();
         }
     }
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     {
+        wasm_host_abi::drain_completed_wasm_fork_stdio();
+        let _ignored = rt_pal::rt_stdout().flush();
+        let _ignored = rt_pal::rt_stderr().flush();
         with_c_abi_state(|st| st.last_exit_code = code);
-        std::process::abort()
+        wasi_pal::exit_guest(code)
     }
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     {
+        #[cfg(target_family = "wasm")]
+        run_wasm_pre_exit_flush_hook();
         std::process::exit(code)
+    }
+}
+
+/// Optional pre-exit callback invoked on WebAssembly guests right before `proc_exit` / `std::process::exit`.
+#[cfg(target_family = "wasm")]
+static WASM_PRE_EXIT_FLUSH_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Registers or clears a WebAssembly pre-exit coverage flush callback.
+///
+/// # Arguments
+///
+/// * `hook` - Optional callback invoked once immediately before WebAssembly guest termination.
+#[cfg(target_family = "wasm")]
+#[doc(hidden)]
+pub fn register_wasm_pre_exit_flush_hook(hook: Option<fn()>) {
+    *WASM_PRE_EXIT_FLUSH_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+/// Executes any registered WebAssembly pre-exit coverage flush callback once before terminating.
+#[cfg(target_family = "wasm")]
+#[doc(hidden)]
+pub fn run_wasm_pre_exit_flush_hook() {
+    let hook = WASM_PRE_EXIT_FLUSH_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(cb) = hook {
+        cb();
     }
 }
 
@@ -304,6 +397,7 @@ where
 )]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_char) {
+    rt_pal::ensure_wasi_pal_initialized();
     let mut parsed_args = Vec::new();
     if let Ok(count) = usize::try_from(arg_count)
         && count > 0
@@ -321,6 +415,10 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
             }
         }
     }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    if parsed_args.is_empty() && arg_values.is_null() {
+        parsed_args = rt_pal::rt_args();
+    }
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -334,10 +432,11 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
         }
         // SAFETY: Restoring `SIGPIPE` (`13`) to `SIG_DFL` (`0`) is standard POSIX signal setup.
         unsafe {
-            let _ = signal(13, 0);
+            let _ignored = signal(13, 0);
         }
     }
     ensure_all_runtime_builtins_registered();
+    wasm_host_abi::init_wasm_fork_replay_from_env();
     with_c_abi_state(CAbiRuntimeState::reset);
     with_global_runtime(|rt| rt.initialize(parsed_args));
     set_run_unit_initialized(true);
@@ -350,19 +449,26 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn cob_tidy() {
+    #[cfg(target_family = "wasm")]
+    wasm_host_abi::purge_current_pid_wasm_fs_locks_in(std::path::Path::new(".coblang_locks"));
+    field_abi::reset_display_upon_streams();
     m13_abi::flush_prof_on_run_unit_exit();
+    wasm_host_abi::drain_completed_wasm_fork_stdio();
     set_run_unit_initialized(false);
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    let _ignored = rt_pal::rt_stdout().flush();
+    let _ignored = rt_pal::rt_stderr().flush();
     m11_abi::free_all_tracked_heap_blocks();
     m12_abi::reset_m12_state();
     m13_abi::reset_m13_state();
+    reset_cobol2023_runtime_state();
     fileio_abi::close_all_open_connectors();
     report_abi::reset_report_runtime_state();
     screen_abi::reset_screen_runtime_state();
     sort_abi::reset_all_sort_sessions();
     with_c_abi_state(CAbiRuntimeState::reset);
+    cob_lifecycle_abi::reset_all_static_tu_entries();
     clear_dynamic_module_registry();
+    restore_static_tu_entries();
     with_global_runtime(coblang_rt_core::CobolRuntimeContext::tidy);
     with_loaded_modules(Vec::clear);
 }
@@ -379,9 +485,12 @@ pub extern "C" fn cob_tidy() {
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_prepare_stop_run(status: i32) -> i32 {
     m13_abi::flush_prof_on_run_unit_exit();
+    wasm_host_abi::drain_completed_wasm_fork_stdio();
     set_run_unit_initialized(false);
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    field_abi::reset_display_upon_streams();
+    let _ignored = rt_pal::rt_stdout().flush();
+    let _ignored = rt_pal::rt_stderr().flush();
+    reset_cobol2023_runtime_state();
     fileio_abi::close_all_open_connectors();
     report_abi::reset_report_runtime_state();
     screen_abi::reset_screen_runtime_state();
@@ -541,8 +650,12 @@ pub unsafe fn validate_and_write_display<W1: Write, W2: Write>(
 
     let adv = LineAdvancing::from_abi_code(advancing);
     match OutputDevice::from_abi_code(device) {
-        OutputDevice::Stdout => write_display_items(&items, adv, stdout_out),
-        OutputDevice::Stderr => write_display_items(&items, adv, stderr_out),
+        OutputDevice::Stdout | OutputDevice::Printer => {
+            write_display_items(&items, adv, stdout_out)
+        }
+        OutputDevice::Stderr | OutputDevice::Syspunch => {
+            write_display_items(&items, adv, stderr_out)
+        }
     }
 }
 

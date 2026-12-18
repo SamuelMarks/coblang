@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, FileConnectorId, FileStatusKind, Result};
 use coblang_fileio::types::CarriageControlTracker;
 use coblang_fileio::{
-    AccessMode, AdvancingPhase, AdvancingSpec, AssignPrefixPolicy, AssignResolutionConfig,
-    AssignResolutionOrigin, AssignSource, CloseDisposition, ConnectorStateMachine,
-    ControlCharValidationPolicy, DeleteFileMissingPolicy, FileLockRegistry, FileOptionality,
-    FileOrganization, FilePresence, InMemoryFileSystem, IoErrorContext, IoFileFormatOverride,
-    LineSequentialConfig, LineSequentialEnvOptions, LineSequentialFileEngine,
+    AccessMode, AdvancingDeclaration, AdvancingPhase, AdvancingSpec, AssignPrefixPolicy,
+    AssignResolutionConfig, AssignResolutionOrigin, AssignSource, CloseDisposition,
+    ConnectorStateMachine, ControlCharValidationPolicy, DeleteFileMissingPolicy, FileLockRegistry,
+    FileOptionality, FileOrganization, FilePresence, InMemoryFileSystem, IoErrorContext,
+    IoFileFormatOverride, LineSequentialConfig, LineSequentialEnvOptions, LineSequentialFileEngine,
     LineSequentialIoPolicy, LineSplitPolicy, LiteralEnvPolicy, MapEnv, NullEscapePolicy, OpenMode,
     PipeDirection, RandomAccessStream, RecordLayout, ReelMediumKind, RelativeFileConfig,
     RelativeFileEngine, ResolvedAssignTarget, SequentialAdvancingMode, SequentialFileConfig,
@@ -23,17 +23,42 @@ use coblang_fileio::{
     resolve_assign_target, resolve_cob_file_path_with_probe, split_concatenated_paths,
 };
 
+/// Bitmask of simulated I/O faults injected by [`FaultyBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FaultInjectionMask(u8);
+
+impl FaultInjectionMask {
+    /// Fail `flush_bytes` and `remove_path` with `PermissionDenied`.
+    const FLUSH_AND_REMOVE: Self = Self(0x03);
+    /// Fail `seek_pos` on the 2nd+ seek (for `REWRITE` seek error).
+    const REWRITE_SEEK: Self = Self(0x04);
+
+    /// Returns `true` when `flush_bytes` fault injection is active.
+    #[must_use]
+    const fn fail_flush(self) -> bool {
+        (self.0 & 0x01) != 0
+    }
+
+    /// Returns `true` when `remove_path` fault injection is active.
+    #[must_use]
+    const fn fail_remove_perm(self) -> bool {
+        (self.0 & 0x02) != 0
+    }
+
+    /// Returns `true` when `REWRITE` 2nd-seek fault injection is active.
+    #[must_use]
+    const fn fail_rewrite_seek(self) -> bool {
+        (self.0 & 0x04) != 0
+    }
+}
+
 /// Mock [`StorageBackend`] with configurable flush/seek/remove failures for error-branch coverage.
 #[derive(Debug, Clone, Default)]
 struct FaultyBackend {
     /// Underlying in-memory store.
     inner: InMemoryFileSystem,
-    /// Fail `flush_bytes` with `PermissionDenied`.
-    fail_flush: bool,
-    /// Fail `remove_path` with `PermissionDenied`.
-    fail_remove_perm: bool,
-    /// Fail `seek_pos` on the 2nd+ seek (for `REWRITE` seek error).
-    fail_rewrite_seek: bool,
+    /// Injected fault bitmask.
+    faults: FaultInjectionMask,
 }
 
 /// Mock [`RandomAccessStream`] wrapping an inner stream with optional fault injection.
@@ -120,8 +145,8 @@ impl StorageBackend for FaultyBackend {
         let s = self.inner.open_stream(path, request)?;
         Ok(Box::new(FaultyStream {
             inner: s,
-            fail_flush: self.fail_flush,
-            seeks_left: self.fail_rewrite_seek.then_some(1),
+            fail_flush: self.faults.fail_flush(),
+            seeks_left: self.faults.fail_rewrite_seek().then_some(1),
         }))
     }
 
@@ -131,7 +156,7 @@ impl StorageBackend for FaultyBackend {
     ///
     /// * `path` - Target path.
     fn remove_path(&mut self, path: &Path) -> Result<()> {
-        if self.fail_remove_perm {
+        if self.faults.fail_remove_perm() {
             return Err(CoblangError::Io(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "injected remove fault",
@@ -143,6 +168,10 @@ impl StorageBackend for FaultyBackend {
 
 /// Tests `IoFileFormatOverride`, `parse_io_file_override`, `$VAR` expansion, `COB_FILE_PATH`,
 /// `:CI:`/`:CO:`/`:CE:`, pipes, concatenated paths, and `LineSequentialEnvOptions`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn assign_overrides_env_expansion_devices_pipes_and_concat() {
     let mut ov = IoFileFormatOverride::default();
@@ -168,29 +197,29 @@ fn assign_overrides_env_expansion_devices_pipes_and_concat() {
     assert_eq!(ov2.with_rollback, Some(false));
 
     assert_eq!(
-        ov.resolve_advancing_mode(false, false),
+        ov.resolve_advancing_mode(false, AdvancingDeclaration::Unspecified),
         SequentialAdvancingMode::CarriageControlBytes
     );
     assert_eq!(
-        ov2.resolve_advancing_mode(true, true),
+        ov2.resolve_advancing_mode(true, AdvancingDeclaration::DeclaredLineAdvancing),
         SequentialAdvancingMode::IgnoreAdvancing
     );
     let def_ov = IoFileFormatOverride::default();
     assert_eq!(
-        def_ov.resolve_advancing_mode(true, false),
+        def_ov.resolve_advancing_mode(true, AdvancingDeclaration::Unspecified),
         SequentialAdvancingMode::CarriageControlBytes
     );
     assert_eq!(
-        def_ov.resolve_advancing_mode(false, true),
+        def_ov.resolve_advancing_mode(false, AdvancingDeclaration::DeclaredLineAdvancing),
         SequentialAdvancingMode::ZeroFilledAdvancingRecords
     );
     assert_eq!(
-        def_ov.resolve_advancing_mode(false, false),
+        def_ov.resolve_advancing_mode(false, AdvancingDeclaration::Unspecified),
         SequentialAdvancingMode::IgnoreAdvancing
     );
     let mf_sq = parse_io_file_override_str("format=mf,type=sq");
     assert_eq!(
-        mf_sq.resolve_advancing_mode(false, false),
+        mf_sq.resolve_advancing_mode(false, AdvancingDeclaration::Unspecified),
         SequentialAdvancingMode::ZeroFilledAdvancingRecords
     );
 
@@ -201,8 +230,8 @@ fn assign_overrides_env_expansion_devices_pipes_and_concat() {
     assert_eq!(merged.is_mf_format, Some(true));
     let merged_low = parse_io_file_override("LOW-FILE", &env);
     assert_eq!(merged_low.trace_io, Some(true));
-    let _ = parse_io_file_override("", &env);
-    let _ = parse_io_file_override("NONE", &env);
+    let _ignored = parse_io_file_override("", &env);
+    let _ignored = parse_io_file_override("NONE", &env);
 
     assert!(split_concatenated_paths("a+b", &env).is_none());
     env.insert("COB_SEQ_CONCAT_NAME", "1");
@@ -220,6 +249,14 @@ fn assign_overrides_env_expansion_devices_pipes_and_concat() {
 }
 
 /// Tests `resolve_cob_file_path_with_probe` across anchored, absolute, multi-dir, and non-UTF8 paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_file_path_probe_and_literal_only_resolution() -> Result<()> {
     let sep = if cfg!(windows) { ';' } else { ':' };
@@ -264,13 +301,13 @@ fn cob_file_path_probe_and_literal_only_resolution() -> Result<()> {
         prefix_policy: AssignPrefixPolicy::PreserveFull,
         literal_env_policy: LiteralEnvPolicy::LiteralOnly,
     };
-    let _ = resolve_assign_target(
+    let _ignored = resolve_assign_target(
         "F",
         &AssignSource::Literal(String::from("/abs/x")),
         cfg_lit_only,
         &env_fp,
     )?;
-    let _ = resolve_assign_target(
+    let _ignored = resolve_assign_target(
         "F",
         &AssignSource::Literal(String::from("./rel/x")),
         cfg_lit_only,
@@ -307,6 +344,14 @@ fn cob_file_path_probe_and_literal_only_resolution() -> Result<()> {
 }
 
 /// Tests `$VAR` / `${VAR}`, first-segment DD mapping, colon devices, pipes, and `LineSequentialEnvOptions`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn assign_dollar_expansion_devices_pipes_and_ls_env_options() -> Result<()> {
     let mut env_m = MapEnv::new();
@@ -339,13 +384,13 @@ fn assign_dollar_expansion_devices_pipes_and_ls_env_options() -> Result<()> {
             ResolvedAssignTarget::FilesystemPath(PathBuf::from(exp))
         );
     }
-    let _ = resolve_assign_target(
+    let _ignored = resolve_assign_target(
         "F",
         &AssignSource::Literal(String::from("$MISSING")),
         cfg,
         &env_m,
     );
-    let _ = resolve_assign_target(
+    let _ignored = resolve_assign_target(
         "F",
         &AssignSource::ExternalName(String::from("$MISSING")),
         cfg,
@@ -382,6 +427,14 @@ fn assign_dollar_expansion_devices_pipes_and_ls_env_options() -> Result<()> {
 ///
 /// * `cfg` - Test `AssignResolutionConfig` cfg argument.
 /// * `env_m` - Test `&MapEnv` env m argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_standard_devices_pipes_and_ls_env(
     cfg: AssignResolutionConfig,
     env_m: &MapEnv,
@@ -479,6 +532,10 @@ fn assert_standard_devices_pipes_and_ls_env(
 }
 
 /// Tests status helpers and `CarriageControlTracker` across all `AdvancingSpec` transitions.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn carriage_control_tracker_and_status_helpers() {
     let not_dir_err = io::Error::from(io::ErrorKind::NotADirectory);
@@ -507,23 +564,23 @@ fn carriage_control_tracker_and_status_helpers() {
 
     let mut cct = CarriageControlTracker::new();
     // `Lines { After }` from `(false, false)`, `(true, false)`, and `(false, true)`.
-    let _ = cct.frame_record(b"A0", AdvancingSpec::NoneRaw);
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(b"A0", AdvancingSpec::NoneRaw);
+    let _ignored = cct.frame_record(
         b"A1",
         AdvancingSpec::Lines {
             phase: AdvancingPhase::After,
             count: 1,
         },
     );
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(
         b"A2",
         AdvancingSpec::Lines {
             phase: AdvancingPhase::After,
             count: 1,
         },
     );
-    let _ = cct.frame_record(b"A3", AdvancingSpec::DefaultSingleLine);
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(b"A3", AdvancingSpec::DefaultSingleLine);
+    let _ignored = cct.frame_record(
         b"A4",
         AdvancingSpec::Lines {
             phase: AdvancingPhase::After,
@@ -531,41 +588,41 @@ fn carriage_control_tracker_and_status_helpers() {
         },
     );
     // `Page { After }` from `(false, false)`, `(true, false)`, and `(false, true)`.
-    let _ = cct.frame_record(b"P0", AdvancingSpec::NoneRaw);
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(b"P0", AdvancingSpec::NoneRaw);
+    let _ignored = cct.frame_record(
         b"P1",
         AdvancingSpec::Page {
             phase: AdvancingPhase::After,
         },
     );
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(
         b"P2",
         AdvancingSpec::Page {
             phase: AdvancingPhase::After,
         },
     );
-    let _ = cct.frame_record(b"P3", AdvancingSpec::DefaultSingleLine);
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(b"P3", AdvancingSpec::DefaultSingleLine);
+    let _ignored = cct.frame_record(
         b"P4",
         AdvancingSpec::Page {
             phase: AdvancingPhase::After,
         },
     );
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(
         b"B1",
         AdvancingSpec::Lines {
             phase: AdvancingPhase::Before,
             count: 0,
         },
     );
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(
         b"B2",
         AdvancingSpec::Lines {
             phase: AdvancingPhase::Before,
             count: 1,
         },
     );
-    let _ = cct.frame_record(
+    let _ignored = cct.frame_record(
         b"B3",
         AdvancingSpec::Page {
             phase: AdvancingPhase::Before,
@@ -574,6 +631,14 @@ fn carriage_control_tracker_and_status_helpers() {
 }
 
 /// Tests `SequentialFileEngine` advancing modes, `sync_flush`, and `delete_file_with_policy`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sequential_engine_advancing_modes_flush_and_delete() -> Result<()> {
     let fb = FaultyBackend::default();
@@ -584,17 +649,16 @@ fn sequential_engine_advancing_modes_flush_and_delete() -> Result<()> {
     seq_cfg.optionality = FileOptionality::Optional;
     seq_cfg.advancing_mode = SequentialAdvancingMode::IgnoreAdvancing;
 
-    let mut seq =
-        SequentialFileEngine::with_backend(seq_cfg.clone(), Box::new(fb.clone()), locks.clone());
+    let mut seq = SequentialFileEngine::with_backend(seq_cfg.clone(), Box::new(fb), locks.clone());
     assert_eq!(seq.sync_flush(), FileStatusKind::Success00.code());
-    let _ = seq.open(Path::new("/seq_absent.dat"), OpenMode::Input);
+    let _ignored = seq.open(Path::new("/seq_absent.dat"), OpenMode::Input);
     assert_eq!(seq.sync_flush(), FileStatusKind::Success00.code());
-    let _ = seq.close(CloseDisposition::Normal);
+    let _ignored = seq.close(CloseDisposition::Normal);
     assert_eq!(
         seq.open(p_seq, OpenMode::Output),
         FileStatusKind::Success00.code()
     );
-    let _ = seq.write_record(b"ABCD", AdvancingSpec::DefaultSingleLine);
+    let _ignored = seq.write_record(b"ABCD", AdvancingSpec::DefaultSingleLine);
     seq.config_mut().advancing_mode = SequentialAdvancingMode::ZeroFilledAdvancingRecords;
     for sp in [
         AdvancingSpec::NoneRaw,
@@ -611,11 +675,11 @@ fn sequential_engine_advancing_modes_flush_and_delete() -> Result<()> {
             phase: AdvancingPhase::After,
         },
     ] {
-        let _ = seq.write_record(b"ABCD", sp);
+        let _ignored = seq.write_record(b"ABCD", sp);
     }
     seq.config_mut().record_layout =
         RecordLayout::varying(2, 4, VaryingHeaderFormat::FourByteBigEndian)?;
-    let _ = seq.write_record(b"AB", AdvancingSpec::DefaultSingleLine);
+    let _ignored = seq.write_record(b"AB", AdvancingSpec::DefaultSingleLine);
     seq.config_mut().advancing_mode = SequentialAdvancingMode::CarriageControlBytes;
     for sp in [
         AdvancingSpec::NoneRaw,
@@ -645,14 +709,14 @@ fn sequential_engine_advancing_modes_flush_and_delete() -> Result<()> {
             phase: AdvancingPhase::Before,
         },
     ] {
-        let _ = seq.write_record(b"AB", sp);
+        let _ignored = seq.write_record(b"AB", sp);
     }
     assert_eq!(seq.sync_flush(), FileStatusKind::Success00.code());
     assert_eq!(
         seq.delete_file_with_policy(p_seq, DeleteFileMissingPolicy::Status05),
         *b"41"
     );
-    let _ = seq.close(CloseDisposition::Normal);
+    let _ignored = seq.close(CloseDisposition::Normal);
     assert_eq!(
         seq.delete_file_with_policy(p_seq, DeleteFileMissingPolicy::Status05),
         *b"00"
@@ -664,15 +728,12 @@ fn sequential_engine_advancing_modes_flush_and_delete() -> Result<()> {
 
     let fb_err = FaultyBackend {
         inner: InMemoryFileSystem::new(),
-        fail_flush: true,
-        fail_remove_perm: true,
-        fail_rewrite_seek: false,
+        faults: FaultInjectionMask::FLUSH_AND_REMOVE,
     };
-    let mut seq_e =
-        SequentialFileEngine::with_backend(seq_cfg, Box::new(fb_err.clone()), locks.clone());
-    let _ = seq_e.open(p_seq, OpenMode::Output);
+    let mut seq_e = SequentialFileEngine::with_backend(seq_cfg, Box::new(fb_err), locks);
+    let _ignored = seq_e.open(p_seq, OpenMode::Output);
     assert_eq!(seq_e.sync_flush(), FileStatusKind::PermanentError30.code());
-    let _ = seq_e.close(CloseDisposition::Normal);
+    let _ignored = seq_e.close(CloseDisposition::Normal);
     assert_eq!(
         seq_e.delete_file_with_policy(p_seq, DeleteFileMissingPolicy::Status05),
         *b"37"
@@ -681,14 +742,20 @@ fn sequential_engine_advancing_modes_flush_and_delete() -> Result<()> {
 }
 
 /// Tests `RelativeFileEngine` `sync_flush`, `delete_file`, and `delete_file_with_policy`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_engine_flush_and_delete_policies() -> Result<()> {
     let fb = FaultyBackend::default();
     let fb_err = FaultyBackend {
         inner: InMemoryFileSystem::new(),
-        fail_flush: true,
-        fail_remove_perm: true,
-        fail_rewrite_seek: false,
+        faults: FaultInjectionMask::FLUSH_AND_REMOVE,
     };
     let locks = FileLockRegistry::new();
     let layout_fix = RecordLayout::fixed_spaces(4)?;
@@ -700,14 +767,13 @@ fn relative_engine_flush_and_delete_policies() -> Result<()> {
         layout_fix,
     );
     rel_cfg.optionality = FileOptionality::Optional;
-    let mut rel_ok =
-        RelativeFileEngine::with_backend(rel_cfg.clone(), Box::new(fb.clone()), locks.clone());
+    let mut rel_ok = RelativeFileEngine::with_backend(rel_cfg.clone(), Box::new(fb), locks.clone());
     assert_eq!(rel_ok.sync_flush(), FileStatusKind::Success00.code());
-    let _ = rel_ok.open(Path::new("/rel_absent.dat"), OpenMode::Input);
+    let _ignored = rel_ok.open(Path::new("/rel_absent.dat"), OpenMode::Input);
     assert_eq!(rel_ok.sync_flush(), FileStatusKind::Success00.code());
-    let _ = rel_ok.close(CloseDisposition::Normal);
+    let _ignored = rel_ok.close(CloseDisposition::Normal);
 
-    let _ = rel_ok.open(p_rel, OpenMode::Output);
+    let _ignored = rel_ok.open(p_rel, OpenMode::Output);
     assert_eq!(rel_ok.sync_flush(), FileStatusKind::Success00.code());
     assert_eq!(
         rel_ok.delete_file(p_rel),
@@ -717,14 +783,14 @@ fn relative_engine_flush_and_delete_policies() -> Result<()> {
         rel_ok.delete_file_with_policy(p_rel, DeleteFileMissingPolicy::Status05),
         *b"41"
     );
-    let _ = rel_ok.close(CloseDisposition::Normal);
+    let _ignored = rel_ok.close(CloseDisposition::Normal);
     assert_eq!(rel_ok.delete_file(p_rel), FileStatusKind::Success00.code());
     assert_eq!(
         rel_ok.delete_file(p_rel),
         FileStatusKind::FileNotFound35.code()
     );
-    let _ = rel_ok.open(p_rel, OpenMode::Output);
-    let _ = rel_ok.close(CloseDisposition::Normal);
+    let _ignored = rel_ok.open(p_rel, OpenMode::Output);
+    let _ignored = rel_ok.close(CloseDisposition::Normal);
     assert_eq!(
         rel_ok.delete_file_with_policy(p_rel, DeleteFileMissingPolicy::Status05),
         *b"00"
@@ -734,14 +800,13 @@ fn relative_engine_flush_and_delete_policies() -> Result<()> {
         [b'9', 13]
     );
 
-    let mut rel_err =
-        RelativeFileEngine::with_backend(rel_cfg, Box::new(fb_err.clone()), locks.clone());
-    let _ = rel_err.open(p_rel, OpenMode::Output);
+    let mut rel_err = RelativeFileEngine::with_backend(rel_cfg, Box::new(fb_err), locks);
+    let _ignored = rel_err.open(p_rel, OpenMode::Output);
     assert_eq!(
         rel_err.sync_flush(),
         FileStatusKind::PermanentError30.code()
     );
-    let _ = rel_err.close(CloseDisposition::Normal);
+    let _ignored = rel_err.close(CloseDisposition::Normal);
     assert_eq!(
         rel_err.delete_file_with_policy(p_rel, DeleteFileMissingPolicy::Status05),
         *b"37"
@@ -750,6 +815,14 @@ fn relative_engine_flush_and_delete_policies() -> Result<()> {
 }
 
 /// Tests `LineSequentialFileEngine` `I-O` `REWRITE`, tab insertion, control validation, and splits.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn line_sequential_io_rewrite_tabs_and_control_validation() -> Result<()> {
     let mut fb = FaultyBackend::default();
@@ -766,8 +839,7 @@ fn line_sequential_io_rewrite_tabs_and_control_validation() -> Result<()> {
     ls_cfg.control_validation = ControlCharValidationPolicy::ValidateControlBytes09And71;
     ls_cfg.mf_line_advancing = true;
 
-    let mut ls =
-        LineSequentialFileEngine::with_backend(ls_cfg.clone(), Box::new(fb.clone()), locks.clone());
+    let mut ls = LineSequentialFileEngine::with_backend(ls_cfg, Box::new(fb.clone()), locks);
     assert_eq!(ls.sync_flush(), FileStatusKind::Success00.code());
     assert_eq!(
         ls.rewrite_record(b"x"),
@@ -783,7 +855,7 @@ fn line_sequential_io_rewrite_tabs_and_control_validation() -> Result<()> {
         ls.open(p_ls, OpenMode::Io),
         FileStatusKind::SuccessOptionalFile05.code()
     );
-    let _ = ls.close(CloseDisposition::Normal);
+    let _ignored = ls.close(CloseDisposition::Normal);
 
     let p_ls_out = Path::new("/ls_out.txt");
     assert_eq!(
@@ -829,7 +901,7 @@ fn line_sequential_io_rewrite_tabs_and_control_validation() -> Result<()> {
         ls.delete_file_with_policy(p_ls_out, DeleteFileMissingPolicy::Status05),
         *b"41"
     );
-    let _ = ls.close(CloseDisposition::Normal);
+    let _ignored = ls.close(CloseDisposition::Normal);
     assert_ls_io_rewrite_and_split(&mut fb, &mut ls, p_ls)
 }
 
@@ -840,6 +912,14 @@ fn line_sequential_io_rewrite_tabs_and_control_validation() -> Result<()> {
 /// * `fb` - Test `&mut FaultyBackend` fb argument.
 /// * `ls` - Test `&mut LineSequentialFileEngine` ls argument.
 /// * `p_ls` - Test `&Path` p ls argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `open_stream`, `write_bytes` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_ls_io_rewrite_and_split(
     fb: &mut FaultyBackend,
     ls: &mut LineSequentialFileEngine,
@@ -871,19 +951,25 @@ fn assert_ls_io_rewrite_and_split(
         ls.rewrite_record(b"REPLACED  "),
         FileStatusKind::Success00.code()
     );
-    let _ = ls.close(CloseDisposition::Normal);
+    let _ignored = ls.close(CloseDisposition::Normal);
     Ok(())
 }
 
 /// Tests `LineSequentialFileEngine` varying splits, literal-tab scrubbing, and stream fault injection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
     let mut fb = FaultyBackend::default();
     let fb_err = FaultyBackend {
         inner: InMemoryFileSystem::new(),
-        fail_flush: true,
-        fail_remove_perm: true,
-        fail_rewrite_seek: false,
+        faults: FaultInjectionMask::FLUSH_AND_REMOVE,
     };
     let locks = FileLockRegistry::new();
     let p_ls = Path::new("/ls2.txt");
@@ -914,7 +1000,7 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
         FileStatusKind::Success00.code()
     );
     assert_eq!(ls.read_next().status.as_bytes(), b"06");
-    let _ = ls.read_next();
+    let _ignored = ls.read_next();
     assert_eq!(ls.read_next().status.as_bytes(), b"09");
     let tab_expanded = ls.read_next();
     assert_eq!(tab_expanded.status, FileStatusKind::Success00.code());
@@ -923,7 +1009,7 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
         Some(b"H       I".as_slice())
     );
     assert_eq!(ls.rewrite_record(b"TOOLONG").as_bytes(), b"44");
-    let _ = ls.close(CloseDisposition::Normal);
+    let _ignored = ls.close(CloseDisposition::Normal);
 
     ls.config_mut().split_policy = LineSplitPolicy::SplitWithStatus00;
     ls.config_mut().tab_policy = TabHandlingPolicy::PreserveLiteralBytes;
@@ -939,9 +1025,9 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
         FileStatusKind::Success00.code()
     );
     assert_eq!(ls.read_next().status, FileStatusKind::Success00.code());
-    let _ = ls.read_next();
+    let _ignored = ls.read_next();
     assert_eq!(ls.read_next().status.as_bytes(), b"09");
-    let _ = ls.close(CloseDisposition::Normal);
+    let _ignored = ls.close(CloseDisposition::Normal);
     assert_eq!(
         ls.delete_file_with_policy(p_ls, DeleteFileMissingPolicy::Status05),
         *b"00"
@@ -962,6 +1048,14 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
 /// * `ls` - Test `&mut LineSequentialFileEngine` ls argument.
 /// * `p_ls` - Test `&Path` p ls argument.
 /// * `locks` - Test `FileLockRegistry` locks argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `open_stream`, `write_bytes` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_ls_flush_delete_and_seek_faults(
     ls_cfg: LineSequentialConfig,
     fb_err: FaultyBackend,
@@ -972,27 +1066,25 @@ fn assert_ls_flush_delete_and_seek_faults(
     let mut ls_err =
         LineSequentialFileEngine::with_backend(ls_cfg.clone(), Box::new(fb_err), locks.clone());
     ls_err.config_mut().io_policy = LineSequentialIoPolicy::AllowInPlaceRewrite;
-    let _ = ls_err.open(p_ls, OpenMode::Output);
+    let _ignored = ls_err.open(p_ls, OpenMode::Output);
     assert_eq!(ls_err.sync_flush(), FileStatusKind::PermanentError30.code());
-    let _ = ls_err.close(CloseDisposition::Normal);
+    let _ignored = ls_err.close(CloseDisposition::Normal);
     assert_eq!(
         ls_err.delete_file_with_policy(p_ls, DeleteFileMissingPolicy::Status05),
         *b"37"
     );
 
-    let _ = ls.open(Path::new("/missing_opt.txt"), OpenMode::Input);
+    let _ignored = ls.open(Path::new("/missing_opt.txt"), OpenMode::Input);
     assert_eq!(ls.sync_flush(), FileStatusKind::Success00.code());
     assert_eq!(
         ls.rewrite_record(b"x"),
         FileStatusKind::RewriteDeleteWrongOpenMode49.code()
     );
-    let _ = ls.close(CloseDisposition::Normal);
+    let _ignored = ls.close(CloseDisposition::Normal);
 
     let mut fb_seek = FaultyBackend {
         inner: InMemoryFileSystem::new(),
-        fail_flush: false,
-        fail_remove_perm: false,
-        fail_rewrite_seek: true,
+        faults: FaultInjectionMask::REWRITE_SEEK,
     };
     {
         let mut s = fb_seek
@@ -1007,7 +1099,7 @@ fn assert_ls_flush_delete_and_seek_faults(
         ls_sk.open(p_ls, OpenMode::Io),
         FileStatusKind::Success00.code()
     );
-    let _ = ls_sk.read_next();
+    let _ignored = ls_sk.read_next();
     assert_eq!(
         ls_sk.rewrite_record(b"XY"),
         FileStatusKind::PermanentError30.code()
@@ -1017,6 +1109,14 @@ fn assert_ls_flush_delete_and_seek_faults(
 
 /// Verifies Windows `COB_FILE_PATH` drive-letter splitting, `NUL` device paths, NTFS flags, share modes,
 /// and `LINE SEQUENTIAL` `64 KiB` slab CRLF boundary splitting (`\r` at byte `65535`, `\n` at byte `65536`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn windows_file_paths_ntfs_flags_and_64kib_crlf_slab_boundary() -> Result<()> {
     use coblang_common::IoSlabCapacity;
@@ -1118,6 +1218,6 @@ fn windows_file_paths_ntfs_flags_and_64kib_crlf_slab_boundary() -> Result<()> {
     assert!(eng.current_stream_offset() > 0);
     eng.seek_stream_offset(0);
     assert_eq!(eng.current_stream_offset(), 0);
-    let _ = eng.close(CloseDisposition::Normal);
+    let _ignored = eng.close(CloseDisposition::Normal);
     Ok(())
 }

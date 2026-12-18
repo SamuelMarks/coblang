@@ -112,13 +112,13 @@ pub unsafe extern "C" fn cob_move(src: *const CobField, dst: *mut CobField) {
         return;
     };
     if src_attr.field_type == COB_TYPE_ALPHANUMERIC_ALL {
-        let _ = execute_move(
+        let _ignored = execute_move(
             MoveSource::Figurative(HirFigurative::All(src_owned)),
             dst_slice,
             &dst_desc,
         );
     } else {
-        let _ = execute_move(
+        let _ignored = execute_move(
             MoveSource::Field {
                 bytes: &src_owned,
                 desc: &src_desc,
@@ -304,7 +304,7 @@ pub unsafe extern "C" fn cob_set_llint(f: *mut CobField, val: i64) {
     };
     let dec = FixedDecimal::from_i64(val);
     if is_numeric_cob_type(dst_attr.field_type) {
-        let _ = store_decimal_to_field(
+        let _ignored = store_decimal_to_field(
             &dec,
             dst_bytes,
             &dst_desc,
@@ -313,7 +313,7 @@ pub unsafe extern "C" fn cob_set_llint(f: *mut CobField, val: i64) {
         );
     } else {
         let formatted = dec.to_string();
-        let _ = execute_move(
+        let _ignored = execute_move(
             MoveSource::AlphanumericLiteral(formatted.as_bytes()),
             dst_bytes,
             &dst_desc,
@@ -577,7 +577,7 @@ pub unsafe extern "C" fn cob_decimal_get_field(
         if (opt & COB_STORE_KEEP_ON_OVERFLOW) != 0 {
             dst_bytes.copy_from_slice(&backup);
         } else {
-            let _ = store_decimal_to_field(
+            let _ignored = store_decimal_to_field(
                 &val,
                 dst_bytes,
                 &dst_desc,

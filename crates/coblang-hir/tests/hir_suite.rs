@@ -8,6 +8,14 @@ use coblang_hir::{
 };
 
 /// Exercises alphabetic, alphanumeric, alphanumeric-edited, and zoned-decimal [`HirType`] variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hir_type_alpha_and_zoned_categories_and_sizes() -> Result<()> {
     let d5 = DigitCount::try_new(5)?;
@@ -98,6 +106,14 @@ fn hir_type_alpha_and_zoned_categories_and_sizes() -> Result<()> {
 }
 
 /// Exercises packed-decimal, binary-integer, and numeric-edited [`HirType`] variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hir_type_packed_binary_and_edited_categories_and_sizes() -> Result<()> {
     let d5 = DigitCount::try_new(5)?;
@@ -159,6 +175,10 @@ fn hir_type_packed_binary_and_edited_categories_and_sizes() -> Result<()> {
 }
 
 /// Exercises floating-point, Unicode, bit, pointer, index, OO, and group [`HirType`] variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hir_type_non_decimal_categories_and_static_sizes() {
     let cases = [
@@ -258,6 +278,10 @@ fn hir_type_non_decimal_categories_and_static_sizes() {
 }
 
 /// Exercises [`ExceptionCheckMask`] bit constructors, union, and flag queries.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exception_check_mask_operations() {
     let empty = ExceptionCheckMask::NONE;
@@ -275,6 +299,10 @@ fn exception_check_mask_operations() {
 }
 
 /// Verifies [`coblang_hir::HirFileRetrySpec`] ABI bitfield encoding and decoding round-trips.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hir_file_retry_spec_abi_bits_roundtrip() {
     use coblang_hir::HirFileRetrySpec;
@@ -293,4 +321,192 @@ fn hir_file_retry_spec_abi_bits_roundtrip() {
         HirFileRetrySpec::decode_abi_bits(0x3F),
         HirFileRetrySpec::None
     );
+}
+
+/// Exercises [`coblang_hir::HirBitExpr`] span and logical `bit_len` calculations across all variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn hir_bit_expr_span_and_bit_len_coverage() {
+    use coblang_common::{ByteLength, ByteOffset, DataItemId, ExpansionId, FileId, SourceSpan};
+    use coblang_hir::{HirBitBinOp, HirBitExpr, HirM20Expr, HirPlace};
+
+    let sp = SourceSpan::new(
+        FileId::new(1),
+        ByteOffset::new(4),
+        ByteLength::new(8),
+        ExpansionId::ROOT,
+    );
+    let lit = HirBitExpr::Literal {
+        bits: b"101".to_vec(),
+        span: sp,
+    };
+    assert_eq!(lit.span(), sp);
+    assert_eq!(lit.bit_len(), 3);
+
+    let pl_bit = HirBitExpr::Place(Box::new(HirPlace {
+        item: DataItemId::new(0),
+        static_offset: ByteOffset::ZERO,
+        subscripts: Vec::new(),
+        refmod: None,
+        effective_ty: HirType::Bit { bit_len: 72 },
+        check_mask: ExceptionCheckMask::NONE,
+        span: sp,
+    }));
+    assert_eq!(pl_bit.span(), sp);
+    assert_eq!(pl_bit.bit_len(), 72);
+
+    let pl_other = HirBitExpr::Place(Box::new(HirPlace {
+        item: DataItemId::new(1),
+        static_offset: ByteOffset::ZERO,
+        subscripts: Vec::new(),
+        refmod: None,
+        effective_ty: HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        check_mask: ExceptionCheckMask::NONE,
+        span: sp,
+    }));
+    assert_eq!(pl_other.bit_len(), 16);
+
+    let inv = HirBitExpr::Not {
+        operand: Box::new(lit),
+        span: sp,
+    };
+    assert_eq!(inv.span(), sp);
+    assert_eq!(inv.bit_len(), 3);
+
+    let bin = HirBitExpr::Binary {
+        op: HirBitBinOp::Xor,
+        lhs: Box::new(inv),
+        rhs: Box::new(pl_bit),
+        span: sp,
+    };
+    assert_eq!(bin.span(), sp);
+    assert_eq!(bin.bit_len(), 72);
+    assert_eq!(HirM20Expr::Bit(Box::new(bin)).span(), sp);
+}
+
+/// Exercises [`HirType::utf8_max_chars`] and Communications Module (`comm_hir`) ABI codes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn hir_utf8_max_chars_and_comm_hir_abi_codes() {
+    use coblang_hir::{
+        HirCommDirection, HirCommEndpointMode, HirCommInitialMode, HirCommReceiveUnit,
+        HirCommToggleAction,
+    };
+
+    let utf8_chars = HirType::Utf8Chars {
+        max_chars: 10,
+        byte_len: 40,
+    };
+    assert_eq!(utf8_chars.category(), DataCategory::Utf8);
+    assert_eq!(utf8_chars.static_byte_size(), 40);
+    assert_eq!(utf8_chars.utf8_max_chars(), Some(10));
+    assert_eq!(HirType::Utf8 { byte_len: 12 }.utf8_max_chars(), None);
+
+    assert_eq!(HirCommDirection::Input.to_abi_code(), 0);
+    assert_eq!(HirCommDirection::Output.to_abi_code(), 1);
+    assert_eq!(HirCommDirection::Io.to_abi_code(), 2);
+
+    assert_eq!(HirCommInitialMode::default(), HirCommInitialMode::Standard);
+    assert_eq!(HirCommInitialMode::Standard.to_abi_code(), 0);
+    assert_eq!(HirCommInitialMode::Initial.to_abi_code(), 1);
+
+    assert_eq!(HirCommToggleAction::Enable.to_abi_code(), 0);
+    assert_eq!(HirCommToggleAction::Disable.to_abi_code(), 1);
+
+    assert_eq!(HirCommEndpointMode::InputQueue.to_abi_code(), 0);
+    assert_eq!(HirCommEndpointMode::InputTerminal.to_abi_code(), 1);
+    assert_eq!(HirCommEndpointMode::IoTerminal.to_abi_code(), 2);
+    assert_eq!(HirCommEndpointMode::OutputDestination.to_abi_code(), 3);
+
+    assert_eq!(HirCommReceiveUnit::Message.to_abi_code(), 0);
+    assert_eq!(HirCommReceiveUnit::Segment.to_abi_code(), 1);
+}
+
+/// Exercises [`coblang_hir::HirCommStmt::span`] across all five Communications Module variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn hir_comm_stmt_spans_cover_all_variants() {
+    use coblang_common::{ByteLength, ByteOffset, DataItemId, ExpansionId, FileId, SourceSpan};
+    use coblang_hir::{
+        HirCommCd, HirCommDirection, HirCommEndpointMode, HirCommInitialMode, HirCommReceiveUnit,
+        HirCommSendIndicator, HirCommStmt, HirCommToggleAction, HirPlace,
+    };
+
+    let sp = SourceSpan::new(
+        FileId::new(2),
+        ByteOffset::new(16),
+        ByteLength::new(24),
+        ExpansionId::ROOT,
+    );
+    let cd = HirCommCd {
+        cd_item: DataItemId::new(1),
+        direction: HirCommDirection::Io,
+        initial: HirCommInitialMode::Initial,
+        dest_occurs: 1,
+        span: sp,
+    };
+    let place = HirPlace {
+        item: DataItemId::new(1),
+        static_offset: ByteOffset::ZERO,
+        subscripts: Vec::new(),
+        refmod: None,
+        effective_ty: HirType::Alphanumeric {
+            byte_len: 33,
+            justified: JustifiedSpec::Left,
+        },
+        check_mask: ExceptionCheckMask::NONE,
+        span: sp,
+    };
+    let stmts = [
+        HirCommStmt::EnableDisable {
+            action: HirCommToggleAction::Enable,
+            mode: HirCommEndpointMode::InputQueue,
+            cd,
+            cd_place: place.clone(),
+            key: None,
+            span: sp,
+        },
+        HirCommStmt::Send {
+            cd,
+            cd_place: place.clone(),
+            from: None,
+            indicator: HirCommSendIndicator::Emi,
+            advancing_lines: None,
+            span: sp,
+        },
+        HirCommStmt::Receive {
+            cd,
+            cd_place: place.clone(),
+            unit: HirCommReceiveUnit::Message,
+            into: place.clone(),
+            no_data: Vec::new(),
+            with_data: Vec::new(),
+            span: sp,
+        },
+        HirCommStmt::Purge {
+            cd,
+            cd_place: place.clone(),
+            span: sp,
+        },
+        HirCommStmt::AcceptCount {
+            cd,
+            cd_place: place,
+            span: sp,
+        },
+    ];
+    for stmt in &stmts {
+        assert_eq!(stmt.span(), sp);
+    }
 }

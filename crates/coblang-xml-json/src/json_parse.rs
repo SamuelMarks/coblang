@@ -39,9 +39,9 @@ pub enum JsonValue {
     /// Decoded UTF-8 JSON string.
     Str(String),
     /// Ordered JSON array `[...]`.
-    Array(Vec<JsonValue>),
+    Array(Vec<Self>),
     /// Ordered JSON object `{...}` preserving source member order.
-    Object(Vec<(String, JsonValue)>),
+    Object(Vec<(String, Self)>),
 }
 
 /// Controls `WITH DETAIL` anomaly reporting on unmapped JSON properties during `JSON PARSE`.
@@ -279,6 +279,10 @@ enum RootFlag {
 /// * `node` - Target node to validate recursively.
 /// * `options` - Active `JSON PARSE` options.
 /// * `flag` - Whether `node` is the root target or a group child.
+///
+/// # Errors
+///
+/// Returns `CoblangError::XmlJsonProcess` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn validate_target_overrides(
     node: &ParseTargetNode,
     options: &JsonParseOptions,
@@ -292,7 +296,7 @@ fn validate_target_overrides(
         && !matches!(node.kind, ParseTargetKind::Group { .. })
     {
         return Err(CoblangError::XmlJsonProcess {
-            kind: "JSON",
+            kind: coblang_common::MarkupFormatKind::Json,
             offset: 0,
             message: format!(
                 "NAME OF `{}` IS OMITTED inside a group requires a group target",
@@ -705,23 +709,29 @@ fn is_field_suppressed(options: &JsonParseOptions, field_name: &str) -> bool {
 ///
 /// # Arguments
 /// * `raw` - Candidate numeric token from JSON number or numeric string.
+///
+/// # Errors
+///
+/// Returns `CoblangError::XmlJsonProcess` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn normalize_json_number_for_cobol(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let Some((mantissa_raw, exp_raw)) = trimmed.split_once('e').or_else(|| trimmed.split_once('E'))
     else {
-        return normalize_cobol_number("JSON", trimmed);
+        return normalize_cobol_number(coblang_common::MarkupFormatKind::Json, trimmed);
     };
 
-    let exp: i32 = exp_raw.parse().map_err(|_| CoblangError::XmlJsonProcess {
-        kind: "JSON",
-        offset: 0,
-        message: format!("invalid exponent in `{raw}`"),
-    })?;
-    let norm_mantissa = normalize_cobol_number("JSON", mantissa_raw)?;
-    let (neg, unsigned) = match norm_mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, norm_mantissa.as_str()),
-    };
+    let exp: i32 = exp_raw
+        .parse()
+        .map_err(|_err| CoblangError::XmlJsonProcess {
+            kind: coblang_common::MarkupFormatKind::Json,
+            offset: 0,
+            message: format!("invalid exponent in `{raw}`"),
+        })?;
+    let norm_mantissa =
+        normalize_cobol_number(coblang_common::MarkupFormatKind::Json, mantissa_raw)?;
+    let (neg, unsigned) = norm_mantissa
+        .strip_prefix('-')
+        .map_or((false, norm_mantissa.as_str()), |rest| (true, rest));
     let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     let digits = format!("{int_part}{frac_part}");
     let new_point_pos = i32::try_from(int_part.len()).unwrap_or(0) + exp;
@@ -741,7 +751,7 @@ fn normalize_json_number_for_cobol(raw: &str) -> Result<String> {
     };
 
     let signed = if neg { format!("-{shifted}") } else { shifted };
-    normalize_cobol_number("JSON", &signed)
+    normalize_cobol_number(coblang_common::MarkupFormatKind::Json, &signed)
 }
 
 /// Internal RFC 8259 syntax diagnostic carrying exact byte offset and reason for `JSON-CODE`.
@@ -762,7 +772,7 @@ struct JsonSyntaxDiagnostic {
 /// offset if `source` violates RFC 8259 grammar.
 pub fn parse_json_document(source: &str) -> Result<JsonValue> {
     parse_rfc8259_inner(source).map_err(|syn| CoblangError::XmlJsonProcess {
-        kind: "JSON",
+        kind: coblang_common::MarkupFormatKind::Json,
         offset: syn.offset,
         message: syn.message,
     })
@@ -772,6 +782,10 @@ pub fn parse_json_document(source: &str) -> Result<JsonValue> {
 ///
 /// # Arguments
 /// * `source` - Complete UTF-8 JSON document string.
+///
+/// # Errors
+///
+/// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
 fn parse_rfc8259_inner(source: &str) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
     let mut parser = Rfc8259Parser { source, pos: 0 };
     parser.skip_ws();
@@ -819,6 +833,10 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses a single JSON value at `self.pos`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_value(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         let Some(first) = self.rest().as_bytes().first().copied() else {
             return Err(self.err("unexpected end of JSON input"));
@@ -840,6 +858,10 @@ impl<'a> Rfc8259Parser<'a> {
     /// # Arguments
     /// * `kw` - Expected keyword string.
     /// * `out` - [`JsonValue`] produced upon match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_literal(
         &mut self,
         kw: &str,
@@ -854,6 +876,10 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 JSON array `[...]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_array(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         self.pos += 1;
         self.skip_ws();
@@ -878,6 +904,10 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 JSON object `{...}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_object(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         self.pos += 1;
         self.skip_ws();
@@ -913,6 +943,10 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 quoted string, decoding all escape sequences and UTF-16 surrogate pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_string(&mut self) -> core::result::Result<String, JsonSyntaxDiagnostic> {
         self.pos += 1;
         let mut out = String::new();
@@ -938,6 +972,10 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses the character(s) following `U+005C` inside a JSON string literal.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_escape_sequence(&mut self) -> core::result::Result<char, JsonSyntaxDiagnostic> {
         let Some(esc) = self.rest().chars().next() else {
             return Err(self.err("unterminated escape sequence in JSON string"));
@@ -958,6 +996,10 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses a 4-hex-digit unicode escape (and trailing low surrogate when needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_unicode_escape(&mut self) -> core::result::Result<char, JsonSyntaxDiagnostic> {
         let unit = self.read_hex_u16()?;
         if (0xD800..=0xDBFF).contains(&unit) {
@@ -980,18 +1022,26 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Reads 4 hexadecimal digits at `self.pos` into a `u16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn read_hex_u16(&mut self) -> core::result::Result<u16, JsonSyntaxDiagnostic> {
         let hex = self
             .rest()
             .get(..4)
             .ok_or_else(|| self.err("incomplete unicode hex escape in JSON string"))?;
         let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| self.err("invalid hex digit in unicode escape"))?;
+            .map_err(|_err| self.err("invalid hex digit in unicode escape"))?;
         self.pos += 4;
         Ok(val)
     }
 
     /// Parses an RFC 8259 JSON number `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(JsonSyntaxDiagnostic)` when validation, decoding, or execution fails.
     fn parse_number(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         let start = self.pos;
         if self.rest().starts_with('-') {

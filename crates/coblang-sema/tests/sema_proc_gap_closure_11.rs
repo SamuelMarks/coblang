@@ -58,7 +58,7 @@ fn run_sema_with_resolver(
         &mut sink,
     )?;
     let grp = parse_preprocessed_unit(&unit, dcfg, &mut interner, &mut sink)?;
-    let _ = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
     Ok(sink)
 }
 
@@ -282,6 +282,10 @@ END FUNCTION FMIS.
 
 /// Covers `lower_hir` program/function prototypes, `first_proc_stmt_span`, `DEFAULT ROUNDED`,
 /// `ANY LENGTH` `FILLER`, `SYMBOLIC CONSTANT`, `__no_fast_compare`, and dangling `FILLER` linkage.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn lower_hir_prototypes_and_unit_flags() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -314,18 +318,14 @@ END FUNCTION LATE-FN-PROTO.
     )?;
 
     let mut flag_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    flag_cfg.fast_compare_policy = coblang_diag::FastComparePolicy::Disabled;
+    flag_cfg.recursive_check_policy = coblang_diag::RecursiveCheckPolicy::Disabled;
     flag_cfg
-        .feature_rules
-        .insert(String::from("__no_fast_compare"), FeatureDisposition::Ok);
+        .driver_flags
+        .set(coblang_diag::DriverDialectFlag::ExecutableMain, true);
     flag_cfg
-        .feature_rules
-        .insert(String::from("__no-recursive-check"), FeatureDisposition::Ok);
-    flag_cfg
-        .feature_rules
-        .insert(String::from("__executable_main"), FeatureDisposition::Ok);
-    flag_cfg
-        .feature_rules
-        .insert(String::from("__gcobol_flavor"), FeatureDisposition::Ok);
+        .driver_flags
+        .set(coblang_diag::DriverDialectFlag::GcobolFlavor, true);
     flag_cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
 
     let unit_flags_src = "
@@ -354,7 +354,7 @@ PROCEDURE DIVISION USING LNK-ANY.
     GOBACK.
 END PROGRAM UFLAGS.
 ";
-    let _ = run_free("unit_flags.cob", unit_flags_src, &flag_cfg)?;
+    let _ignored = run_free("unit_flags.cob", unit_flags_src, &flag_cfg)?;
     Ok(())
 }
 
@@ -555,8 +555,13 @@ PROCEDURE DIVISION.
 ";
 
 /// Covers `lower_hir` `EC-*` check verb keys, `RETURN-CODE` disabled diagnostics, `MOVE` multi-target
+///
 /// staging, `ACU`/`move-ibm`, `DISPLAY` `EC-BOUND-FATAL` span adjustment, `run_in_dead_branch`,
 /// `arithmetic-osvs`, `ADD/SUBTRACT TABLE`, `CORRESPONDING` latching, and bitwise operators.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn lower_hir_verbs_bitwise_corr_and_subscripts() -> Result<()> {
     let mut ec_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -564,12 +569,14 @@ fn lower_hir_verbs_bitwise_corr_and_subscripts() -> Result<()> {
     ec_cfg
         .disabled_registers
         .insert(String::from("RETURN-CODE"));
-    ec_cfg
-        .feature_rules
-        .insert(String::from("move-ibm"), FeatureDisposition::Ok);
-    ec_cfg
-        .feature_rules
-        .insert(String::from("arithmetic-osvs"), FeatureDisposition::Ok);
+    ec_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::MoveIbm,
+        FeatureDisposition::Ok,
+    );
+    ec_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ArithmeticOsvs,
+        FeatureDisposition::Ok,
+    );
 
     let s1 = run_free("ec_arith.cob", EC_AND_ARITH_SRC, &ec_cfg)?;
     ensure_true(s1.has_errors(), "expected RETURN-CODE disabled diagnostics")?;
@@ -604,10 +611,7 @@ PROCEDURE DIVISION.
 fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
     let mut no_rm_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     no_rm_cfg.constant_folding = ConstantFoldingMode::Enabled;
-    no_rm_cfg.feature_rules.insert(
-        String::from("__no_remove_unreachable"),
-        FeatureDisposition::Ok,
-    );
+    no_rm_cfg.dead_code_policy = coblang_diag::DeadCodePolicy::RetainUnreachable;
     no_rm_cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     no_rm_cfg
         .custom_registers
@@ -617,7 +621,7 @@ fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
     werr_pol.apply_cli_flag("-Werror=ignored-error")?;
 
     let resolver_empty = InMemoryCopybookResolver::new();
-    let _ = run_sema_with_resolver(
+    let _ignored = run_sema_with_resolver(
         "dead_no_rm.cob",
         SourceFormat::Free,
         DEAD_AND_TABLE_ARITH_SRC,
@@ -630,7 +634,7 @@ fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
     std_gnu
         .custom_registers
         .insert(String::from("CURRENT-DATE"));
-    let _ = run_sema_with_resolver(
+    let _ignored = run_sema_with_resolver(
         "dead_werr.cob",
         SourceFormat::Free,
         DEAD_AND_TABLE_ARITH_SRC,
@@ -638,7 +642,7 @@ fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
         werr_pol,
         &resolver_empty,
     )?;
-    let _ = run_sema_with_resolver(
+    let _ignored = run_sema_with_resolver(
         "dead_normal.cob",
         SourceFormat::Free,
         DEAD_AND_TABLE_ARITH_SRC,
@@ -648,9 +652,10 @@ fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
     )?;
 
     let mut notrace_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    notrace_cfg
-        .feature_rules
-        .insert(String::from("set-notrace"), FeatureDisposition::Ok);
+    notrace_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SetNotrace,
+        FeatureDisposition::Ok,
+    );
     let mut copy_res = InMemoryCopybookResolver::new();
     copy_res.insert(
         None,
@@ -658,7 +663,7 @@ fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
         "TURNCPY.cpy",
         ">>TURN REF-MOD-ZERO-LENGTH CHECKING OFF\n01 CPY-DUMMY PIC X.\n",
     );
-    let _ = run_sema_with_resolver(
+    let _ignored = run_sema_with_resolver(
         "empty_se.cob",
         SourceFormat::Free,
         EMPTY_SE_AND_RPT_SRC,
@@ -727,6 +732,10 @@ P-PLAIN.
 
 /// Covers `m09a_verbs` `STOP` obsolete dialect labels/dispositions, unsigned 5-digit `COMP`
 /// `EXHIBIT`, `ENTRY FOR GO TO` / `GO TO ENTRY` flattening, and `VALIDATE` `OCCURS` subtrees.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m09a_verbs_stop_goto_entry_and_validate() -> Result<()> {
     let stop_src = "
@@ -751,18 +760,19 @@ PROCEDURE DIVISION.
         Dialect::Gnu,
     ] {
         let cfg = DialectConfig::for_dialect(dial);
-        let _ = run_free("stop_dial.cob", stop_src, &cfg)?;
+        let _ignored = run_free("stop_dial.cob", stop_src, &cfg)?;
     }
     for disp in [FeatureDisposition::Warning, FeatureDisposition::Ok] {
         let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
         cfg.feature_rules
-            .insert(String::from("stop-identifier"), disp);
-        cfg.feature_rules.insert(String::from("stop-literal"), disp);
-        let _ = run_free("stop_disp.cob", stop_src, &cfg)?;
+            .insert(coblang_diag::FeatureRuleKey::StopIdentifier, disp);
+        cfg.feature_rules
+            .insert(coblang_diag::FeatureRuleKey::StopLiteral, disp);
+        let _ignored = run_free("stop_disp.cob", stop_src, &cfg)?;
     }
 
     let mf_cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
-    let _ = run_free("goto_ent.cob", GOTO_ENTRY_SRC, &mf_cfg)?;
+    let _ignored = run_free("goto_ent.cob", GOTO_ENTRY_SRC, &mf_cfg)?;
 
     let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     let validate_src = "
@@ -783,11 +793,15 @@ PROCEDURE DIVISION.
     VALIDATE VAL-GRP.
     GOBACK.
 ";
-    let _ = run_free("validate_occ.cob", validate_src, &iso_cfg)?;
+    let _ignored = run_free("validate_occ.cob", validate_src, &iso_cfg)?;
     Ok(())
 }
 
 /// Covers `m10_strings` `ACCEPT FROM ENVIRONMENT` / `ARGUMENT-VALUE(idx)` and `INSPECT` diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m10_strings_accept_env_arg_and_inspect() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -833,11 +847,15 @@ PROCEDURE DIVISION.
 
 /// Covers `m11_pointers` `REPOSITORY. PROGRAM` prototype calls/entries, `ALLOCATE` strict vs linkage,
 /// and `CALL X"91"` arity errors/warnings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m11_pointers_repo_proto_allocate_and_x91() -> Result<()> {
     let mut warn_proto_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     warn_proto_cfg.feature_rules.insert(
-        String::from("program-prototypes"),
+        coblang_diag::FeatureRuleKey::ProgramPrototypes,
         FeatureDisposition::Warning,
     );
 
@@ -901,7 +919,7 @@ END PROGRAM PM11.
     ensure_true(s_warn.has_errors(), "expected m11 call/x91 errors")?;
 
     let ok_proto_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_free("m11_ok.cob", repo_src, &ok_proto_cfg)?;
+    let _ignored = run_free("m11_ok.cob", repo_src, &ok_proto_cfg)?;
 
     let strict_iso = DialectConfig::for_dialect(Dialect::Cobol2023);
     let strict_alloc_src = "
@@ -919,29 +937,34 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `m13_exceptions` `DEBUG-ITEM` disabled, `USE FOR DEBUGGING` dialects, `Cobol2023`
+///
 /// `LAST EXCEPTION` observers, `ArithEcDialectMode::GnuOsVs`, `-ftraceall` `DivideRemainder`/`Call`,
 /// `-fdump` scope filters, and `-fmemory-check-pointer`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_exceptions_debug_dialects_osvs_trace_and_fdump() -> Result<()> {
     let mut nodbg_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     nodbg_cfg
         .disabled_registers
         .insert(String::from("DEBUG-ITEM"));
-    let _ = run_free(
+    let _ignored = run_free(
         "no_dbg_reg.cob",
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. PNODBG.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 DEBUG-ITEM CONSTANT IS GLOBAL AS 7.\nPROCEDURE DIVISION.\n    GOBACK.\nIDENTIFICATION DIVISION.\nPROGRAM-ID. PNODBG-CHILD.\nPROCEDURE DIVISION.\n    GOBACK.\nEND PROGRAM PNODBG-CHILD.\nEND PROGRAM PNODBG.\n",
         &nodbg_cfg,
     )?;
-    let _ = run_free(
+    let _ignored = run_free(
         "use_dbg_no_mode.cob",
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. PDBGNO.\nPROCEDURE DIVISION.\nDECLARATIVES.\nD1 SECTION.\n    USE FOR DEBUGGING ON ALL PROCEDURES.\nD1-P.\n    CONTINUE.\nEND DECLARATIVES.\nM1 SECTION.\nP1.\n    GOBACK.\n",
         &nodbg_cfg,
     )?;
 
     let c85_cfg = DialectConfig::for_dialect(Dialect::Cobol85);
-    let _ = run_free(
+    let _ignored = run_free(
         "c85_plain.cob",
-        "IDENTIFICATION DIVISION.\nPROGRAM-ID. PC85.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSOURCE-COMPUTER. X WITH DEBUGGING MODE.\nPROCEDURE DIVISION.\n    GOBACK.\n",
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. PC85.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSOURCE-COMPUTER. X WITH DEBUGGING MODE.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
         &c85_cfg,
     )?;
 
@@ -972,17 +995,17 @@ P1.
         Dialect::XOpen,
     ] {
         let cfg = DialectConfig::for_dialect(dial);
-        let _ = run_free("use_dbg_dial.cob", use_dbg_src, &cfg)?;
+        let _ignored = run_free("use_dbg_dial.cob", use_dbg_src, &cfg)?;
     }
     let mut acu_strict = DialectConfig::for_dialect(Dialect::Acu);
     acu_strict.relaxed_syntax = RelaxedSyntaxMode::Strict;
-    let _ = run_free("use_dbg_acu_strict.cob", use_dbg_src, &acu_strict)?;
+    let _ignored = run_free("use_dbg_acu_strict.cob", use_dbg_src, &acu_strict)?;
 
     for disp in [FeatureDisposition::Archaic, FeatureDisposition::Warning] {
         let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
         cfg.feature_rules
-            .insert(String::from("use-for-debugging"), disp);
-        let _ = run_free("use_dbg_disp.cob", use_dbg_src, &cfg)?;
+            .insert(coblang_diag::FeatureRuleKey::UseForDebugging, disp);
+        let _ignored = run_free("use_dbg_disp.cob", use_dbg_src, &cfg)?;
     }
 
     let decl_out_src = "
@@ -1001,20 +1024,21 @@ P-OUT.
 ";
     let mut decl_ok = DialectConfig::for_dialect(Dialect::Gnu);
     decl_ok.feature_rules.insert(
-        String::from("reference-out-of-declaratives"),
+        coblang_diag::FeatureRuleKey::ReferenceOutOfDeclaratives,
         FeatureDisposition::Ok,
     );
-    let _ = run_free("decl_ok.cob", decl_out_src, &decl_ok)?;
+    let _ignored = run_free("decl_ok.cob", decl_out_src, &decl_ok)?;
 
     let mut decl_wno = DialectConfig::for_dialect(Dialect::Gnu);
     decl_wno.feature_rules.insert(
-        String::from("reference-out-of-declaratives"),
+        coblang_diag::FeatureRuleKey::ReferenceOutOfDeclaratives,
         FeatureDisposition::Warning,
     );
-    decl_wno
-        .feature_rules
-        .insert(String::from("__wno_dialect"), FeatureDisposition::Ok);
-    let _ = run_free("decl_wno.cob", decl_out_src, &decl_wno)?;
+    decl_wno.driver_flags.set(
+        coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+        true,
+    );
+    let _ignored = run_free("decl_wno.cob", decl_out_src, &decl_wno)?;
 
     m13_iso_observers_osvs_trace_and_dump()?;
     Ok(())
@@ -1027,7 +1051,8 @@ P-OUT.
 ///
 /// Returns [`CoblangError`] if preprocessing, parsing, or invariant verification fails.
 fn m13_iso_observers_osvs_trace_and_dump() -> Result<()> {
-    let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    iso_cfg.enable_gcobol_flavor();
     let iso_dbg_not = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. PISODBG.
@@ -1040,7 +1065,7 @@ PROCEDURE DIVISION.
     END-IF.
     GOBACK.
 ";
-    let _ = run_free("iso_dbg_not.cob", iso_dbg_not, &iso_cfg)?;
+    let _ignored = run_free("iso_dbg_not.cob", iso_dbg_not, &iso_cfg)?;
 
     let obs_cases = [
         "COMPUTE WS-A = FUNCTION LENGTH(FUNCTION EXCEPTION-STATUS) + 1.",
@@ -1060,13 +1085,14 @@ PROCEDURE DIVISION.
         let src = format!(
             "IDENTIFICATION DIVISION.\nPROGRAM-ID. POBS{idx}.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-A PIC 9(4) VALUE 1.\n01 WS-X PIC X(32).\nPROCEDURE DIVISION.\n    {stmt_line}\n    GOBACK.\n"
         );
-        let _ = run_free("iso_obs.cob", &src, &iso_cfg)?;
+        let _ignored = run_free("iso_obs.cob", &src, &iso_cfg)?;
     }
 
     let mut osvs_ec = DialectConfig::for_dialect(Dialect::Gnu);
-    osvs_ec
-        .feature_rules
-        .insert(String::from("arithmetic-osvs"), FeatureDisposition::Ok);
+    osvs_ec.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ArithmeticOsvs,
+        FeatureDisposition::Ok,
+    );
     let osvs_src = "
 >>TURN EC-ALL CHECKING ON
 IDENTIFICATION DIVISION.
@@ -1081,20 +1107,17 @@ PROCEDURE DIVISION.
     END-IF.
     GOBACK.
 ";
-    let _ = run_free("osvs_ec.cob", osvs_src, &osvs_ec)?;
+    let _ignored = run_free("osvs_ec.cob", osvs_src, &osvs_ec)?;
 
     let mut trace_dump_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    for key in [
-        "traceall",
-        "fdump",
-        "fdump-ws",
-        "memory-check",
-        "memory-check-pointer",
-    ] {
-        trace_dump_cfg
-            .feature_rules
-            .insert(String::from(key), FeatureDisposition::Ok);
-    }
+    trace_dump_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Traceall,
+        FeatureDisposition::Ok,
+    );
+    trace_dump_cfg
+        .dump_divisions_mask
+        .enable_scope(coblang_diag::DumpDivisionScope::WorkingStorage);
+    trace_dump_cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::PointerOnly;
     let trace_dump_src = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. PTRACEDMP.
@@ -1117,7 +1140,7 @@ P-SUB.
     DIVIDE WS-A BY WS-B GIVING WS-C REMAINDER WS-R.
     CALL 'SUB'.
 ";
-    let _ = run_free("trace_dump.cob", trace_dump_src, &trace_dump_cfg)?;
+    let _ignored = run_free("trace_dump.cob", trace_dump_src, &trace_dump_cfg)?;
     Ok(())
 }
 
@@ -1284,32 +1307,35 @@ PROCEDURE DIVISION.
 
 /// Covers `m14_fileio` `DISK FROM`, `VALUE OF`, `PASSWORD`, `RECORDING MODE`, `RECORD DELIMITER`,
 /// `CODE-SET FOR`, `KEY COLLATING SEQUENCE`, split key diagnostics, and `READ` undeclared file.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m14_fileio_assign_delims_codeset_and_collation() -> Result<()> {
     let mut mf_fmt_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     mf_fmt_cfg.assign_clause = AssignClauseDefault::Dynamic;
     mf_fmt_cfg.default_file_colseq = DefaultColSeqMode::Ebcdic;
-    mf_fmt_cfg
-        .feature_rules
-        .insert(String::from("__file-format-mf"), FeatureDisposition::Ok);
+    mf_fmt_cfg.file_format_profile = coblang_diag::FileFormatProfile::MicroFocus;
+    mf_fmt_cfg.driver_flags.set(
+        coblang_diag::DriverDialectFlag::ExplicitWarnUnsupported,
+        true,
+    );
     mf_fmt_cfg.feature_rules.insert(
-        String::from("__wunsupported_explicit"),
+        coblang_diag::FeatureRuleKey::AssignVariable,
         FeatureDisposition::Ok,
     );
-    mf_fmt_cfg
-        .feature_rules
-        .insert(String::from("assign-variable"), FeatureDisposition::Ok);
     mf_fmt_cfg.feature_rules.insert(
-        String::from("record-delim-with-fixed-recs"),
+        coblang_diag::FeatureRuleKey::RecordDelimWithFixedRecs,
         FeatureDisposition::Warning,
     );
 
-    let _ = run_free("m14_a.cob", FILEIO_ASSIGN_CODESET_SRC, &mf_fmt_cfg)?;
+    let _ignored = run_free("m14_a.cob", FILEIO_ASSIGN_CODESET_SRC, &mf_fmt_cfg)?;
     let mut callfh_cfg = mf_fmt_cfg.clone();
     callfh_cfg
-        .feature_rules
-        .insert(String::from("__has_callfh"), FeatureDisposition::Ok);
-    let _ = run_free("m14_a_fh.cob", FILEIO_ASSIGN_CODESET_SRC, &callfh_cfg)?;
+        .driver_flags
+        .set(coblang_diag::DriverDialectFlag::HasCallfh, true);
+    let _ignored = run_free("m14_a_fh.cob", FILEIO_ASSIGN_CODESET_SRC, &callfh_cfg)?;
 
     m14_fileio_delimiters_collations_and_missing_headers()?;
     Ok(())
@@ -1324,18 +1350,17 @@ fn m14_fileio_assign_delims_codeset_and_collation() -> Result<()> {
 fn m14_fileio_delimiters_collations_and_missing_headers() -> Result<()> {
     let mut gc_cfg = DialectConfig::for_dialect(Dialect::Cobol2014);
     gc_cfg.assign_clause = AssignClauseDefault::Dynamic;
-    gc_cfg
-        .feature_rules
-        .insert(String::from("__file-format-gc"), FeatureDisposition::Ok);
-    gc_cfg
-        .feature_rules
-        .insert(String::from("assign-variable"), FeatureDisposition::Error);
+    gc_cfg.file_format_profile = coblang_diag::FileFormatProfile::GcIsam;
     gc_cfg.feature_rules.insert(
-        String::from("implicit-assign-dynamic-var"),
+        coblang_diag::FeatureRuleKey::AssignVariable,
+        FeatureDisposition::Error,
+    );
+    gc_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar,
         FeatureDisposition::Ok,
     );
 
-    let _ = run_free("m14_b.cob", FILEIO_DELIMS_AND_COLL_SRC, &gc_cfg)?;
+    let _ignored = run_free("m14_b.cob", FILEIO_DELIMS_AND_COLL_SRC, &gc_cfg)?;
 
     let no_data_dyn = "
 IDENTIFICATION DIVISION.
@@ -1351,7 +1376,7 @@ FD .
 PROCEDURE DIVISION.
     GOBACK.
 ";
-    let _ = run_free("m14_missing.cob", no_data_dyn, &gc_cfg)?;
+    let _ignored = run_free("m14_missing.cob", no_data_dyn, &gc_cfg)?;
     Ok(())
 }
 
@@ -1490,12 +1515,17 @@ PROCEDURE DIVISION.
 ";
 
 /// Covers `m8_flow` unreachable verb labels, `PERFORM UNTIL` boolean/const-true `ONCE`, `EVALUATE`
+///
 /// dead branches, `SET ... TO ADDRESS OF FH--FCD/FH--KEYDEF`, `SET` condition errors, and `m9_tables`
 /// `SEARCH ALL` key/non-key diagnostics and 2D unsubscripted `SORT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m8_flow_and_m9_tables_gap_closure() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_free("m8_gap.cob", M8_FLOW_GAP_SRC, &dcfg)?;
+    let _ignored = run_free("m8_gap.cob", M8_FLOW_GAP_SRC, &dcfg)?;
 
     let m8_zero_files = "
 IDENTIFICATION DIVISION.
@@ -1507,7 +1537,7 @@ PROCEDURE DIVISION.
     SET WS-PTR TO ADDRESS OF FH--FCD.
     GOBACK.
 ";
-    let _ = run_free("m8_nof.cob", m8_zero_files, &dcfg)?;
+    let _ignored = run_free("m8_nof.cob", m8_zero_files, &dcfg)?;
 
     let s_m9 = run_free("m9_gap.cob", M9_TABLES_GAP_SRC, &dcfg)?;
     ensure_true(s_m9.has_errors(), "expected SEARCH ALL diagnostics")
@@ -1614,8 +1644,13 @@ fn inject_synthetic_proc_edge_stmts(
 }
 
 /// Covers synthetic AST edge paths unreachable from the surface parser: `ACCEPT OMITTED` with
+///
 /// `EnvironmentVar`/`ArgumentAt`, unresolved `ValueAtom::Identifier` in `SymbolicConstantDecl`,
 /// and empty `Sentence` inside `split_sentences_at_entries`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn synthetic_ast_omitted_accept_symconst_and_empty_sentence() -> Result<()> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1655,6 +1690,6 @@ P-EMPTY.
     if let Some(coblang_syntax::ast::CompilationUnit::Program(prog)) = grp.units.first_mut() {
         inject_synthetic_proc_edge_stmts(prog, &mut interner)?;
     }
-    let _ = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink);
     Ok(())
 }

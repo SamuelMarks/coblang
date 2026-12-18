@@ -421,9 +421,13 @@ fn accumulate_ccvs85_detail_line(
 ) {
     if trimmed.contains("*FAIL*") || trimmed.contains("FAIL*") {
         *fail += 1;
-    } else if trimmed.starts_with("PASS ") || trimmed.ends_with(" PASS") {
+    } else if trimmed.starts_with("PASS ")
+        || trimmed.ends_with(" PASS")
+        || trimmed.contains(" PASS  ")
+    {
         *pass += 1;
-    } else if trimmed.contains("DELETED") && trimmed.contains("TEST") {
+    } else if trimmed.contains("DELETED") && trimmed.contains("TEST") && !trimmed.starts_with("NO ")
+    {
         *deleted += 1;
     } else if trimmed.contains("*INSPECT*") || trimmed.starts_with("INSPECT ") {
         *inspect += 1;

@@ -23,11 +23,11 @@ use coblang_hir::{
 use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
 };
-use coblang_sema::intrinsics::build_unit_repository_scope;
+use coblang_sema::intrinsics::{RepositoryBuildEnv, build_unit_repository_scope};
 use coblang_sema::picture::CurrencySymbolEntry;
 use coblang_sema::special_names_hir::{
-    DeviceIoDirection, build_special_names_tables_with_dialect, validate_accept_display_device,
-    validate_special_names_division,
+    DeviceIoDirection, SpecialNamesCheckEnv, build_special_names_tables_with_dialect,
+    validate_accept_display_device, validate_special_names_division,
 };
 use coblang_sema::symbols::{
     ProgramEntryRole, validate_main_program_using_params, validate_procedure_section_redefinitions,
@@ -54,7 +54,7 @@ use coblang_syntax::ast::{
 use coblang_syntax::{LiteralSign, StringPrefix, parse_preprocessed_unit};
 
 /// Returns a synthetic [`SourceSpan`] on `FileId(0)` for unit tests.
-fn sp() -> SourceSpan {
+const fn sp() -> SourceSpan {
     SourceSpan::new(
         FileId::new(0),
         ByteOffset::new(10),
@@ -104,7 +104,7 @@ fn compile_with_cfg(
 /// * `name` - Optional symbol name.
 /// * `ty` - Item [`HirType`].
 /// * `dimensions` - Table [`HirOccursDim`] list.
-fn mk_item(
+const fn mk_item(
     id_raw: u32,
     name: Option<SymbolId>,
     ty: HirType,
@@ -124,6 +124,7 @@ fn mk_item(
         total_byte_size: sz,
         dimensions,
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp(),
     }
@@ -137,7 +138,7 @@ fn mk_item(
 /// * `subscripts` - Subscript list.
 /// * `refmod` - Optional reference modification slice.
 /// * `modifier` - Reference modifier (`Plain`, `AddressOf`, `LengthOf`).
-fn mk_dref(
+const fn mk_dref(
     base: SymbolId,
     subscripts: Vec<SubscriptItem>,
     refmod: Option<RefModSpec>,
@@ -162,6 +163,10 @@ fn mk_dref(
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning, CLI policy setup, or compilation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn intrinsics_remaining_branches_and_closures() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -169,7 +174,7 @@ fn intrinsics_remaining_branches_and_closures() -> Result<()> {
     let prog_sym = interner.intern("EXT-P")?;
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     dcfg.feature_rules.insert(
-        String::from("program-prototypes"),
+        coblang_diag::FeatureRuleKey::ProgramPrototypes,
         FeatureDisposition::Warning,
     );
     let mut pol = WarningPolicy::new();
@@ -185,34 +190,23 @@ fn intrinsics_remaining_branches_and_closures() -> Result<()> {
         terminator_span: Some(sp()),
         ..RepositoryParagraph::default()
     };
-    let _ = build_unit_repository_scope(
-        &repo_with_term,
-        unit_sym,
-        false,
-        &sn,
-        &udfs,
-        &pkeys,
-        &dcfg,
-        &mut interner,
-        &mut sink,
-    )?;
+    let repo_env = RepositoryBuildEnv {
+        current_unit_name: unit_sym,
+        is_function_unit: false,
+        special_names: &sn,
+        udf_sigs: &udfs,
+        prog_keys: &pkeys,
+        dialect: &dcfg,
+    };
+    let _ignored =
+        build_unit_repository_scope(&repo_with_term, repo_env, &mut interner, &mut sink)?;
 
     let repo_no_term = RepositoryParagraph {
         programs: vec![(prog_sym, None, sp())],
         terminator_span: None,
         ..RepositoryParagraph::default()
     };
-    let _ = build_unit_repository_scope(
-        &repo_no_term,
-        unit_sym,
-        false,
-        &sn,
-        &udfs,
-        &pkeys,
-        &dcfg,
-        &mut interner,
-        &mut sink,
-    )?;
+    let _ignored = build_unit_repository_scope(&repo_no_term, repo_env, &mut interner, &mut sink)?;
     assert!(sink.warning_count() >= 2);
 
     let iso_src = r#"IDENTIFICATION DIVISION.
@@ -264,12 +258,17 @@ PROCEDURE DIVISION.
 }
 
 /// Covers remaining gaps in `special_names_hir.rs`: non-ACU letter switch index, `rsplit_once('-')` switch index,
+///
 /// `NATIONAL COLLATING SEQUENCE`, `AlphabetDecl` mismatched literal domains, duplicate `ON`/`OFF` switch clauses,
 /// and repeated unknown device deduplication.
 ///
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning or warning policy setup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn special_names_hir_remaining_lines_and_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -350,7 +349,13 @@ fn special_names_hir_remaining_lines_and_branches() -> Result<()> {
     let mut pol = WarningPolicy::new();
     pol.apply_cli_flag("-Wall")?;
     let mut sink = DiagnosticSink::new(pol, 100);
-    validate_special_names_division(&env, scope, &symtab, &[], &[], &dcfg, &interner, &mut sink);
+    let sn_env = SpecialNamesCheckEnv {
+        scope,
+        symtab: &symtab,
+        dialect: &dcfg,
+        interner: &interner,
+    };
+    validate_special_names_division(&env, &[], &[], sn_env, &mut sink);
     assert!(sink.warning_count() >= 1);
     assert!(sink.error_count() >= 4);
 
@@ -358,21 +363,15 @@ fn special_names_hir_remaining_lines_and_branches() -> Result<()> {
         validate_accept_display_device(
             dev,
             DeviceIoDirection::AcceptInput,
-            scope,
-            &symtab,
-            &dcfg,
-            &interner,
             sp(),
+            sn_env,
             &mut sink,
         );
         validate_accept_display_device(
             dev,
             DeviceIoDirection::AcceptInput,
-            scope,
-            &symtab,
-            &dcfg,
-            &interner,
             sp(),
+            sn_env,
             &mut sink,
         );
     }
@@ -380,11 +379,16 @@ fn special_names_hir_remaining_lines_and_branches() -> Result<()> {
 }
 
 /// Covers remaining gaps in `picture.rs`: empty `sign_str`, `PictureContext::from_special_names` fallbacks and
+///
 /// 9-currency overflow, multi-currency conflict, `"B@99"` multi-byte fixed currency after insertion, and `ibmcomp`.
 ///
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn picture_currency_and_ibmcomp_branches() -> Result<()> {
     let empty_cur = CurrencySymbolEntry::from_symbol_and_str('@', "");
@@ -441,13 +445,15 @@ fn picture_currency_and_ibmcomp_branches() -> Result<()> {
     assert_eq!(ctx_eight.currency_count, 8);
 
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    dcfg.feature_rules
-        .insert(String::from("ibmcomp"), FeatureDisposition::Ok);
+    dcfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Ibmcomp,
+        FeatureDisposition::Ok,
+    );
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-    let _ = parse_picture_string("$@99", sp(), ctx_eight, &dcfg, &mut sink);
-    let _ = parse_picture_string("B@99", sp(), ctx_eight, &dcfg, &mut sink);
-    let _ = parse_picture_string("@@9", sp(), ctx_eight, &dcfg, &mut sink);
-    let _ = parse_picture_string("$$9", sp(), PictureContext::default(), &dcfg, &mut sink);
+    let _ignored = parse_picture_string("$@99", sp(), ctx_eight, &dcfg, &mut sink);
+    let _ignored = parse_picture_string("B@99", sp(), ctx_eight, &dcfg, &mut sink);
+    let _ignored = parse_picture_string("@@9", sp(), ctx_eight, &dcfg, &mut sink);
+    let _ignored = parse_picture_string("$$9", sp(), PictureContext::default(), &dcfg, &mut sink);
     assert!(sink.error_count() >= 2);
 
     let clauses = ElementaryClauses {
@@ -467,10 +473,14 @@ fn picture_currency_and_ibmcomp_branches() -> Result<()> {
 
 /// Covers remaining `PICTURE L` validation branches in `picture.rs` (`Warning`, `Error`, `Ok`, misplaced `L`,
 /// digit-slot `L9`, non-DISPLAY `LX`, and `'L'` as currency symbol).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn picture_variable_length_l_all_branches() {
     let mut pol = WarningPolicy::new();
-    let _ = pol.apply_cli_flag("-Wall");
+    let _ignored = pol.apply_cli_flag("-Wall");
 
     for disp_opt in [
         None,
@@ -479,7 +489,8 @@ fn picture_variable_length_l_all_branches() {
     ] {
         let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
         if let Some(d) = disp_opt {
-            dcfg.feature_rules.insert(String::from("picture-l"), d);
+            dcfg.feature_rules
+                .insert(coblang_diag::FeatureRuleKey::PictureL, d);
         }
         for (pic, usage_opt) in [
             ("LX(4)", None),
@@ -499,7 +510,7 @@ fn picture_variable_length_l_all_branches() {
                 blank_zero: BlankWhenZeroMode::Normal,
             };
             let mut sink = DiagnosticSink::new(pol.clone(), 50);
-            let _ = compile_elementary_type(&clauses, &dcfg, &mut sink);
+            let _ignored = compile_elementary_type(&clauses, &dcfg, &mut sink);
         }
     }
 
@@ -527,6 +538,10 @@ fn picture_variable_length_l_all_branches() {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning or special-register injection fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbols_scope_eviction_and_ignored_branch_coverage() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -559,16 +574,16 @@ fn symbols_scope_eviction_and_ignored_branch_coverage() -> Result<()> {
             .resolve_symbol(parent, s_missing, &[], sp(), &interner, &mut sink)
             .is_none()
     );
-    let _ = symtab.resolve_symbol(parent, s_other_res, &[], sp(), &interner, &mut sink);
+    let _ignored = symtab.resolve_symbol(parent, s_other_res, &[], sp(), &interner, &mut sink);
 
     let prev = symtab.set_in_ignored_branch(true);
     assert!(!prev);
-    let _ = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
-    let _ = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
-    let _ = symtab.set_in_ignored_branch(false);
+    let _ignored = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
+    let _ignored = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
+    let _ignored = symtab.set_in_ignored_branch(false);
 
-    let _ = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
-    let _ = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
+    let _ignored = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
+    let _ignored = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
     assert!(sink.has_errors());
     Ok(())
 }
@@ -578,6 +593,10 @@ fn symbols_scope_eviction_and_ignored_branch_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbols_program_and_section_redefinition_branches() -> Result<()> {
     let src = r"IDENTIFICATION DIVISION.
@@ -633,7 +652,7 @@ END PROGRAM OUTER-P.
     let d_check = DialectConfig::for_dialect(Dialect::Cobol2023);
     let mut d_ignore = DialectConfig::for_dialect(Dialect::Cobol2023);
     d_ignore.feature_rules.insert(
-        String::from("program-name-redefinition"),
+        coblang_diag::FeatureRuleKey::ProgramNameRedefinition,
         FeatureDisposition::Ignore,
     );
     let pp_cfg = PreprocessConfig {
@@ -932,7 +951,7 @@ fn exercise_main_using_child_combinations(
         },
         Vec::new(),
     );
-    let mut ok_grp = mk_item(0, None, grp_ty.clone(), Vec::new());
+    let mut ok_grp = mk_item(0, None, grp_ty, Vec::new());
     ok_grp.children = vec![DataItemId::new(1), DataItemId::new(2)];
     validate_main_program_using_params(
         ProgramEntryRole::ExecutableMain,
@@ -1064,7 +1083,7 @@ fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
         span: sp(),
     });
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-    let _ = validate_subscripts_and_refmod_with_policy(
+    let _ignored = validate_subscripts_and_refmod_with_policy(
         &mk_dref(s_arr, vec![sub1.clone()], None, DataRefModifier::Plain),
         &tbl2,
         SubscriptArityPolicy::AllowPartialTableSlice,
@@ -1072,7 +1091,7 @@ fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
         &interner,
         &mut sink,
     );
-    let _ = validate_subscripts_and_refmod_with_policy(
+    let _ignored = validate_subscripts_and_refmod_with_policy(
         &mk_dref(
             s_arr,
             vec![sub1.clone(), sub1.clone(), sub1.clone()],
@@ -1101,7 +1120,7 @@ fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
         span: sp(),
     });
     for mode in [RelaxedSyntaxMode::Relaxed, RelaxedSyntaxMode::Strict] {
-        let _ = validate_subscripts_and_refmod_with_policy(
+        let _ignored = validate_subscripts_and_refmod_with_policy(
             &mk_dref(s_arr, Vec::new(), None, DataRefModifier::Plain),
             &tbl1,
             SubscriptArityPolicy::RequireAllSubscripts,
@@ -1109,7 +1128,7 @@ fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
             &interner,
             &mut sink,
         );
-        let _ = validate_subscripts_and_refmod_with_policy(
+        let _ignored = validate_subscripts_and_refmod_with_policy(
             &mk_dref(s_arr, vec![sub0.clone()], None, DataRefModifier::Plain),
             &tbl1,
             SubscriptArityPolicy::RequireAllSubscripts,
@@ -1296,6 +1315,7 @@ fn exercise_move_numeric_size_direct_edges(
 }
 
 /// Compiles COBOL and synthetic `MOVE` / `SET 88` scenarios covering `MOVE 0` typing notes, ACU figurative moves,
+///
 /// `move-noninteger-to-alphanumeric: ok`, `NumericEdited` figurative move, and `SET cond-88 TO TRUE` truncation.
 ///
 /// # Errors
@@ -1316,11 +1336,11 @@ PROCEDURE DIVISION.
     SET X-LONG TO TRUE.
     STOP RUN.
 "#;
-    let _ = compile_with_cfg(acu_src, &DialectConfig::for_dialect(Dialect::Acu))?;
+    let _ignored = compile_with_cfg(acu_src, &DialectConfig::for_dialect(Dialect::Acu))?;
 
     let mut gnu_ok = DialectConfig::for_dialect(Dialect::Gnu);
     gnu_ok.feature_rules.insert(
-        String::from("move-noninteger-to-alphanumeric"),
+        coblang_diag::FeatureRuleKey::MoveNonintegerToAlphanumeric,
         FeatureDisposition::Ok,
     );
     let gnu_src = r#"IDENTIFICATION DIVISION.
@@ -1346,13 +1366,13 @@ PROCEDURE DIVISION.
     MOVE IDX-1 TO WS-PTR.
     STOP RUN.
 "#;
-    let _ = compile_with_cfg(gnu_src, &gnu_ok)?;
-    let _ = compile_with_cfg(gnu_src, &DialectConfig::for_dialect(Dialect::MicroFocus))?;
+    let _ignored = compile_with_cfg(gnu_src, &gnu_ok)?;
+    let _ignored = compile_with_cfg(gnu_src, &DialectConfig::for_dialect(Dialect::MicroFocus))?;
     let mut c23_warn = DialectConfig::for_dialect(Dialect::Cobol2023);
     c23_warn.screen_conflict_policy = ScreenConflictPolicy::RelaxedWarning;
     c23_warn.profile_name = String::from("rm-strict");
-    let _ = compile_with_cfg(gnu_src, &c23_warn)?;
-    let _ = compile_with_cfg(gnu_src, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
+    let _ignored = compile_with_cfg(gnu_src, &c23_warn)?;
+    let _ignored = compile_with_cfg(gnu_src, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
     exercise_uninterned_move_zero_and_blank()
 }
 
@@ -1411,7 +1431,7 @@ fn exercise_uninterned_move_zero_and_blank() -> Result<()> {
             }
         }
     }
-    let _ = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink);
     Ok(())
 }
 
@@ -1575,7 +1595,7 @@ fn run_static_fn_and_rel_conditions(
 ) {
     let [_, _, _, _, _, _, s_k_int, _, s_five] = syms;
     let mut pol = WarningPolicy::new();
-    let _ = pol.apply_cli_flag("-Wall");
+    let _ignored = pol.apply_cli_flag("-Wall");
     let mut sink = DiagnosticSink::new(pol, 300);
 
     let int5 = Expr::Literal {
@@ -1852,6 +1872,7 @@ fn run_static_string_and_negated_rel_cases(
 }
 
 /// Covers `typecheck.rs` numeric relation diagnostics (`StaticDecConst`, `eval_static_dec_const`,
+///
 /// `format_scaled_9_to_dec_const`, `parse_dec_const_str`, unsigned `< 0`, precision/digit overflow,
 /// min/max bounds, `0 > unsigned`, and literal length checks).
 ///
@@ -2282,7 +2303,7 @@ fn exercise_dec_const_and_numeric_bounds(
         },
     );
     let lsc = local_st.create_scope(Some(psc));
-    let _ = (sc, symtab);
+    _ = (sc, symtab);
     let const_exprs = build_dec_const_candidates(&mut local_st, lsc, interner)?;
 
     for lhs_sym in [s_uns, s_sgn, s_pscale, s_big, s_frac10, s_dangling] {
@@ -2443,7 +2464,7 @@ fn exercise_unsigned_zero_and_alpha_lengths(
         interner,
         &mut sink,
     );
-    let _ = CorrespondingMode::Standard;
+    _ = CorrespondingMode::Standard;
     Ok(())
 }
 

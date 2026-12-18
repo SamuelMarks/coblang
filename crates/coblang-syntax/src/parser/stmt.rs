@@ -45,11 +45,12 @@ impl Parser<'_> {
             return Ok(ProcedureDivision::default());
         };
 
-        let mut declaratives = Vec::new();
-        if self.consume_word("DECLARATIVES") {
-            let _ = self.consume_period();
-            declaratives = self.parse_declaratives()?;
-        }
+        let declaratives = if self.consume_word("DECLARATIVES") {
+            let _ignored = self.consume_period();
+            self.parse_declaratives()?
+        } else {
+            Vec::new()
+        };
 
         let mut initial_sentences = Vec::new();
         let mut paragraphs = Vec::new();
@@ -117,7 +118,10 @@ impl Parser<'_> {
                 header.using_params = self.parse_formal_using_list();
             } else if self.consume_word("CHAINING") {
                 while !self.at_end_or_period()
-                    && !matches!(self.current_word(), Some("RETURNING" | "GIVING"))
+                    && !matches!(
+                        self.current_word(),
+                        Some("RETURNING" | "GIVING" | "RAISING")
+                    )
                     && !self.at_with_linkage_start()
                     && let Some((sym, _, _)) = self.eat_word()
                 {
@@ -130,11 +134,82 @@ impl Parser<'_> {
                 } else {
                     header.returning = self.eat_word().map(|t| t.0);
                 }
+            } else if self.at_word("RAISING") {
+                let r_sp = self.current_span();
+                self.advance();
+                header.raising_span = Some(r_sp);
+                header.raising = self.parse_raising_clause_targets(r_sp);
             } else {
                 self.advance();
             }
         }
         header
+    }
+
+    /// Parses `[LAST [EXCEPTION] | [EXCEPTION] OBJECT [FACTORY [OF]] cls | [EXCEPTION] [CONDITION] ec_or_cls] ...` after `RAISING`.
+    ///
+    /// # Arguments
+    ///
+    /// * `r_sp` - Source span of the `RAISING` keyword.
+    fn parse_raising_clause_targets(
+        &mut self,
+        r_sp: SourceSpan,
+    ) -> Vec<crate::ast::proc_div::RaisingTarget> {
+        if self.dialect.is_strict_standard_cobol()
+            && self
+                .dialect
+                .base_dialect
+                .standard_era()
+                .is_some_and(|e| e < coblang_common::StandardEra::Cobol2014)
+        {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                Some(r_sp),
+                String::from("PROCEDURE DIVISION RAISING does not conform to active dialect"),
+            ));
+        }
+        let mut out = Vec::new();
+        while !self.at_end_or_period()
+            && !matches!(
+                self.current_word(),
+                Some("USING" | "RETURNING" | "GIVING" | "CHAINING")
+            )
+            && !self.at_with_linkage_start()
+        {
+            if self.at_word("LAST") {
+                let sp = self.current_span();
+                self.advance();
+                let _ignored = self.consume_word("EXCEPTION");
+                out.push(crate::ast::proc_div::RaisingTarget::Last(sp));
+                continue;
+            }
+            let _had_exc = self.consume_word("EXCEPTION");
+            let had_cond = self.consume_word("CONDITION");
+            let had_obj = self.consume_word("OBJECT");
+            let is_factory = if self.consume_word("FACTORY") {
+                let _ignored = self.consume_word("OF");
+                true
+            } else {
+                false
+            };
+            let Some((sym, sp, _)) = self.eat_word() else {
+                break;
+            };
+            let upper = self.sym_str(sym);
+            if had_obj || is_factory || (!had_cond && !upper.starts_with("EC-")) {
+                out.push(crate::ast::proc_div::RaisingTarget::ExceptionObject {
+                    class_sym: sym,
+                    is_factory,
+                    span: sp,
+                });
+            } else {
+                out.push(crate::ast::proc_div::RaisingTarget::Condition {
+                    ec_sym: sym,
+                    span: sp,
+                });
+            }
+        }
+        out
     }
 
     /// Returns `true` when positioned at `WITH <convention> LINKAGE`.
@@ -151,11 +226,11 @@ impl Parser<'_> {
         while !self.at_end_or_period()
             && !matches!(
                 self.current_word(),
-                Some("RETURNING" | "GIVING" | "CHAINING")
+                Some("RETURNING" | "GIVING" | "CHAINING" | "RAISING")
             )
             && !self.at_with_linkage_start()
         {
-            let _ = self.consume_word("BY");
+            let _ignored = self.consume_word("BY");
             if self.consume_word("VALUE") {
                 mode = PassingMode::ByValue;
                 continue;
@@ -175,8 +250,8 @@ impl Parser<'_> {
             };
             let had_sign_mod = self.consume_any_word(&["UNSIGNED", "SIGNED"]);
             if had_sign_mod || self.consume_word("SIZE") {
-                let _ = self.consume_word("SIZE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("SIZE");
+                let _ignored = self.consume_word("IS");
                 if !self.consume_any_word(&["AUTO", "DEFAULT"])
                     && matches!(self.peek().kind, TokenKind::IntegerLit(_))
                 {
@@ -226,12 +301,12 @@ impl Parser<'_> {
                 self.advance();
                 continue;
             };
-            let _ = self.consume_word("SECTION");
-            let _ = self.parse_section_segment_priority(SectionScope::Declaratives);
-            let _ = self.consume_period();
+            let _ignored = self.consume_word("SECTION");
+            let _ignored = self.parse_section_segment_priority(SectionScope::Declaratives);
+            let _ignored = self.consume_period();
             let use_clause = if self.at_word("USE") {
                 let u = self.parse_use_clause()?;
-                let _ = self.consume_period();
+                let _ignored = self.consume_period();
                 u
             } else {
                 UseClause::AfterException {
@@ -255,7 +330,7 @@ impl Parser<'_> {
             });
         }
         if self.consume_word_pair("END", "DECLARATIVES") {
-            let _ = self.consume_period();
+            let _ignored = self.consume_period();
         }
         Ok(out)
     }
@@ -267,14 +342,17 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_use_clause(&mut self) -> Result<UseClause> {
         let use_start = self.current_span();
-        let _ = self.consume_word("USE");
-        let global = if self.consume_word("GLOBAL") {
+        let _ignored = self.consume_word("USE");
+        let global = if self.at_word("GLOBAL") {
+            let g_sp = self.current_span();
+            self.advance();
+            self.reject_in_pre_cobol85("USE GLOBAL clause", g_sp);
             GlobalVisibility::Global
         } else {
             GlobalVisibility::Local
         };
         if self.consume_word("BEFORE") {
-            let _ = self.consume_word("REPORTING");
+            let _ignored = self.consume_word("REPORTING");
             let (group, g_sp) = self.eat_word().map_or(
                 (coblang_common::SymbolId::new(0), use_start),
                 |(s, sp, _)| (s, sp),
@@ -286,7 +364,7 @@ impl Parser<'_> {
             });
         }
         if self.consume_word_pair("FOR", "DEBUGGING") || self.consume_word("DEBUGGING") {
-            let _ = self.consume_word("ON");
+            let _ignored = self.consume_word("ON");
             let mut targets = Vec::new();
             while !self.at_end_or_period() {
                 self.tick()?;
@@ -305,9 +383,9 @@ impl Parser<'_> {
                         || self.dialect.explicit_reserved_words.contains("REFERENCES")
                         || self.dialect.reserved_words.contains("REFERENCES")
                     {
-                        let _ = self.consume_word("REFERENCES");
+                        let _ignored = self.consume_word("REFERENCES");
                     }
-                    let _ = self.consume_word("OF");
+                    let _ignored = self.consume_word("OF");
                     let dref = self.parse_data_ref()?;
                     targets.push(crate::ast::DebugUseTarget::AllReferencesOf(dref));
                 } else if self.current_word().is_some() {
@@ -319,19 +397,35 @@ impl Parser<'_> {
             }
             return Ok(UseClause::ForDebugging { targets });
         }
-        let _ = self.consume_word("AFTER");
-        let _ = self.consume_word("STANDARD");
-        let _ = self.consume_any_word(&["EXCEPTION", "ERROR"]);
-        let _ = self.consume_word("PROCEDURE");
-        let _ = self.consume_word("ON");
+        let _ignored = self.consume_word("AFTER");
+        let _ignored = self.consume_word("STANDARD");
+        let _ignored = self.consume_any_word(&["EXCEPTION", "ERROR"]);
+        let _ignored = self.consume_word("PROCEDURE");
+        let _ignored = self.consume_word("ON");
         let mut targets = Vec::new();
+        let mut next_is_object = false;
         while !self.at_end_or_period() {
             self.tick()?;
-            if self.consume_any_word(&["CONDITION", "OBJECT"]) {
+            if self.consume_word("CONDITION") {
+                next_is_object = false;
+                continue;
+            }
+            if self.consume_word("OBJECT") {
+                next_is_object = true;
                 continue;
             }
             if let Some((sym, _, _)) = self.eat_word() {
-                targets.push(sym);
+                if next_is_object {
+                    let orig = self
+                        .interner
+                        .resolve_original(sym)
+                        .unwrap_or("OBJECT")
+                        .to_owned();
+                    let tagged = self.interner.intern(&format!("__OO_EXC_OBJ__:{orig}"))?;
+                    targets.push(tagged);
+                } else {
+                    targets.push(sym);
+                }
             } else {
                 self.advance();
             }
@@ -366,9 +460,9 @@ impl Parser<'_> {
         let (name, _) = self
             .eat_any_word_or_string_sym()
             .unwrap_or((coblang_common::SymbolId::new(0), start));
-        let _ = self.consume_word("SECTION");
+        let _ignored = self.consume_word("SECTION");
         let segment_priority = self.parse_section_segment_priority(SectionScope::MainBody);
-        let _ = self.consume_period();
+        let _ignored = self.consume_period();
 
         let mut initial_sentences = Vec::new();
         let mut paragraphs = Vec::new();
@@ -418,6 +512,23 @@ impl Parser<'_> {
                 String::from("unsigned integer value expected"),
             ));
         }
+        self.diagnose_section_segment_priority(val, scope, seg_sp);
+        u8::try_from(val).ok()
+    }
+
+    /// Emits era- and scope-appropriate diagnostics on a parsed section `segment-number`.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Parsed unsigned segment priority number.
+    /// * `scope` - Whether the section resides in `DECLARATIVES` or main `PROCEDURE DIVISION`.
+    /// * `seg_sp` - Token span of the segment number.
+    fn diagnose_section_segment_priority(
+        &mut self,
+        val: u32,
+        scope: SectionScope,
+        seg_sp: SourceSpan,
+    ) {
         if self.dialect.base_dialect.is_pre_cobol85() {
             let invalid_seg = match scope {
                 SectionScope::Declaratives => val >= 50,
@@ -465,6 +576,27 @@ impl Parser<'_> {
                     }
                 }
             }
+        } else if matches!(
+            self.dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::SectionSegments)
+                .copied(),
+            Some(
+                coblang_diag::FeatureDisposition::Unconformable
+                    | coblang_diag::FeatureDisposition::Error
+            )
+        ) && !self.dialect.is_cobc_flavor()
+            && !self.dialect.is_gcobol_flavor()
+            && !self.is_explicitly_relaxed()
+        {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                Some(seg_sp),
+                format!(
+                    "section segment-number does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
         } else {
             self.sink.emit(coblang_diag::Diagnostic::warning(
                 coblang_diag::DiagnosticCode::W0006GeneralWarning,
@@ -473,7 +605,6 @@ impl Parser<'_> {
                 String::from("section segments ignored"),
             ));
         }
-        u8::try_from(val).ok()
     }
 
     /// Parses a named `Paragraph` (`name. sentence...`).
@@ -486,12 +617,12 @@ impl Parser<'_> {
         let (name, _) = self
             .eat_any_word_or_string_sym()
             .unwrap_or((coblang_common::SymbolId::new(0), start));
-        let _ = self.consume_period();
+        let _ignored = self.consume_period();
 
         let mut sentences = Vec::new();
         if self.is_note_verb_enabled() && self.at_word("NOTE") {
             let note_sp = self.current_span();
-            self.check_era_feature("note-statement", "NOTE", note_sp);
+            self.check_era_feature(coblang_diag::FeatureRuleKey::NoteStatement, "NOTE", note_sp);
             while !self.at_sentence_boundary() {
                 self.advance();
             }
@@ -527,8 +658,8 @@ impl Parser<'_> {
                     );
                     self.advance();
                     self.advance();
-                    let _ = self.parse_procedure_header();
-                    let _ = self.consume_period();
+                    let _ignored = self.parse_procedure_header();
+                    let _ignored = self.consume_period();
                     suppress_missing_period = true;
                     break;
                 }
@@ -611,12 +742,12 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_one_stmt(&mut self) -> Result<Option<Stmt>> {
+    pub(crate) fn parse_one_stmt(&mut self) -> Result<Option<Stmt>> {
         self.skip_separators();
         let TokenKind::Word { sym, .. } = self.peek().kind else {
             return Ok(None);
         };
-        if self.is_active_block_terminator(self.kw_str(sym)) {
+        if self.is_active_block_terminator(self.kw_str(sym), sym) {
             return Ok(None);
         }
         self.tick()?;
@@ -640,6 +771,9 @@ impl Parser<'_> {
         if let Some(simple) = self.try_parse_inline_simple_stmt(verb_sym, start) {
             return Ok(simple);
         }
+        if let Some(def) = self.defined_macro_verbs.get(&verb_sym).cloned() {
+            return self.expand_defined_macro_verb_stmt(&def, start);
+        }
         let stmt = match self.kw_str(verb_sym) {
             "ACCEPT" => self.parse_accept_stmt(start)?,
             "ADD" => self.parse_add_stmt(start)?,
@@ -650,11 +784,13 @@ impl Parser<'_> {
             "CLOSE" => self.parse_close_stmt(start),
             "COMPUTE" => self.parse_compute_stmt(start)?,
             "CONTINUE" => self.parse_continue_stmt(start)?,
+            "DEFINE" if self.is_define_verb_enabled() => self.parse_define_macro_verb_stmt(start),
             "DELETE" => self.parse_delete_stmt(start)?,
             "DESTROY" if self.is_acu_handle_word_enabled() => self.parse_destroy_stmt(start),
             "DISABLE" | "ENABLE" => self.parse_comm_enable_disable_stmt(start)?,
             "DISPLAY" => self.parse_display_stmt(start)?,
             "DIVIDE" => self.parse_divide_stmt(start)?,
+            "ENTER" if self.is_enter_verb_enabled() => self.parse_enter_stmt(start)?,
             "ENTRY" => self.parse_entry_stmt(start)?,
             "EVALUATE" => self.parse_evaluate_stmt(start)?,
             "EXAMINE" => self.parse_examine_stmt(start)?,
@@ -680,12 +816,15 @@ impl Parser<'_> {
             "PURGE" => self.parse_comm_purge_stmt(start)?,
             "RAISE" => self.parse_raise_stmt(start)?,
             "READ" => self.parse_read_stmt(start)?,
+            "RECEIVE" if self.starts_iso2023_mcs_receive() => self.parse_mcs_receive_stmt(start)?,
             "RECEIVE" => self.parse_comm_receive_stmt(start)?,
             "RELEASE" => self.parse_release_stmt(start)?,
             "RESUME" => self.parse_resume_stmt(start)?,
             "RETURN" => self.parse_return_stmt(start)?,
             "REWRITE" => self.parse_rewrite_stmt(start)?,
             "SEARCH" => self.parse_search_stmt(start)?,
+            "SEEK" if self.is_seek_verb_enabled() => self.parse_seek_stmt(start)?,
+            "SEND" if self.starts_iso2023_mcs_send() => self.parse_mcs_send_stmt(start)?,
             "SEND" => self.parse_comm_send_stmt(start)?,
             "SET" => self.parse_set_stmt(start)?,
             "SORT" => self.parse_sort_stmt(start)?,
@@ -695,20 +834,16 @@ impl Parser<'_> {
             "SUBTRACT" => self.parse_subtract_stmt(start)?,
             "TERMINATE" => self.parse_terminate_stmt(start),
             "TRANSFORM"
-                if !matches!(
-                    self.dialect.base_dialect,
-                    coblang_common::Dialect::Cobol85
-                        | coblang_common::Dialect::Cobol2002
-                        | coblang_common::Dialect::Cobol2014
-                        | coblang_common::Dialect::Cobol2023
-                        | coblang_common::Dialect::Ibm
-                ) || self.dialect.explicit_reserved_words.contains("TRANSFORM") =>
+                if (!self.dialect.is_strict_standard_cobol()
+                    && self.dialect.base_dialect != coblang_common::Dialect::Ibm)
+                    || self.dialect.explicit_reserved_words.contains("TRANSFORM") =>
             {
                 self.parse_transform_stmt(start)?
             }
             "UNLOCK" => self.parse_unlock_stmt(start)?,
             "UNSTRING" => self.parse_unstring_stmt(start)?,
             "VALIDATE" => self.parse_validate_stmt(start)?,
+            "WAIT" => self.parse_wait_stmt(start)?,
             "WRITE" => self.parse_write_stmt(start)?,
             "XML" => self.parse_xml_stmt(start)?,
             _ => self.recover_invalid_stmt_verb(verb_sym, start),
@@ -729,6 +864,24 @@ impl Parser<'_> {
         start: SourceSpan,
     ) -> Stmt {
         let bad_canon = self.sym_str(verb_sym).to_owned();
+        if bad_canon == "TRANSFORM"
+            && self.dialect.is_strict_standard_cobol()
+            && !matches!(
+                self.dialect.base_dialect,
+                coblang_common::Dialect::Cobol85
+                    | coblang_common::Dialect::Cobol2002
+                    | coblang_common::Dialect::Cobol2014
+            )
+        {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                Some(start),
+                format!(
+                    "TRANSFORM does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
         if (self.word_directives.unreserved_syms.contains(&verb_sym) || bad_canon == "TRANSFORM")
             && let Some(next_tok) = self.peek_non_sep_at(1).cloned()
         {
@@ -807,18 +960,26 @@ impl Parser<'_> {
     ) -> Option<Stmt> {
         match self.kw_str(verb_sym) {
             "COMMIT" => {
-                self.check_era_feature("transaction-statement", "COMMIT", start);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::TransactionStatement,
+                    "COMMIT",
+                    start,
+                );
                 self.advance();
                 Some(Stmt::Commit { span: start })
             }
             "ROLLBACK" => {
-                self.check_era_feature("transaction-statement", "ROLLBACK", start);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::TransactionStatement,
+                    "ROLLBACK",
+                    start,
+                );
                 self.advance();
                 Some(Stmt::Rollback { span: start })
             }
             "NEXT" => {
                 self.advance();
-                let _ = self.consume_word("SENTENCE");
+                let _ignored = self.consume_word("SENTENCE");
                 self.diagnose_next_sentence(start);
                 Some(Stmt::NextSentence {
                     span: start.merge(self.current_span()),
@@ -827,6 +988,19 @@ impl Parser<'_> {
             "READY" | "RESET" => {
                 if !self.peek_word_at(1, "TRACE") {
                     return None;
+                }
+                let verb_kw = self.kw_str(verb_sym).to_owned();
+                if self.dialect.is_strict_standard_cobol()
+                    && !self.dialect.explicit_reserved_words.contains("TRACE")
+                {
+                    self.sink.emit(coblang_diag::Diagnostic::error(
+                        coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                        Some(start),
+                        format!(
+                            "{verb_kw} TRACE does not conform to {}",
+                            self.dialect.base_dialect.display_label()
+                        ),
+                    ));
                 }
                 self.advance();
                 let trace_span = self.current_span();
@@ -838,7 +1012,7 @@ impl Parser<'_> {
             }
             "SUPPRESS" => {
                 self.advance();
-                let _ = self.consume_word("PRINTING");
+                let _ignored = self.consume_word("PRINTING");
                 Some(Stmt::Suppress { span: start })
             }
             "EJECT" | "SKIP1" | "SKIP2" | "SKIP3" => {
@@ -871,7 +1045,7 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_stmt_block(&mut self, stop_words: &[&str]) -> Result<Vec<Stmt>> {
+    pub(crate) fn parse_stmt_block(&mut self, stop_words: &[&str]) -> Result<Vec<Stmt>> {
         let mut stmts = Vec::new();
         while !self.at_period() && !self.at_sentence_boundary() {
             if let Some(cw) = self.current_word()
@@ -918,6 +1092,8 @@ impl Parser<'_> {
             ))
             || self.at_word_pair("INVALID", "KEY")
             || self.at_word_pair("SIZE", "ERROR")
+            || self.at_word_pair("NO", "DATA")
+            || self.at_word_pair("WITH", "DATA")
             || (self.at_word("AT")
                 && matches!(
                     self.peek_word_str_at(1),
@@ -982,7 +1158,7 @@ impl Parser<'_> {
             Vec::new()
         };
         let size_error = self.parse_size_error_handlers("END-ADD")?;
-        let _ = self.consume_scope_terminator("END-ADD");
+        let _ignored = self.consume_scope_terminator("END-ADD");
         if let Some((h_sym, h_sp)) = self
             .first_handle_in_exprs(&operands)
             .or_else(|| self.first_handle_in_rounded_targets(&to_targets))
@@ -1020,7 +1196,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_allocate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("allocate-statement", "ALLOCATE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::AllocateStatement,
+            "ALLOCATE",
+            start,
+        );
         self.advance();
         let target = self.parse_expr()?;
         let unit = if self.consume_word("CHARACTERS") {
@@ -1038,15 +1218,15 @@ impl Parser<'_> {
                     AllocateInitClause::InitializedDefault
                 };
             } else if self.consume_word("LOC") {
-                let _ = self.consume_word("IS");
-                let _ = self.parse_expr()?;
+                let _ignored = self.consume_word("IS");
+                let _ignored = self.parse_expr()?;
             } else if self.consume_word("RETURNING") {
                 returning = Some(self.parse_data_ref()?);
             } else {
                 break;
             }
         }
-        let _ = self.consume_word("END-ALLOCATE");
+        let _ignored = self.consume_word("END-ALLOCATE");
         Ok(Stmt::Allocate {
             target,
             unit,
@@ -1070,9 +1250,9 @@ impl Parser<'_> {
         let mut pairs = Vec::new();
         while !self.at_clause_boundary(&[]) {
             let p1 = self.parse_qualified_name()?;
-            let _ = self.consume_word("TO");
-            let _ = self.consume_word("PROCEED");
-            let _ = self.consume_word("TO");
+            let _ignored = self.consume_word("TO");
+            let _ignored = self.consume_word("PROCEED");
+            let _ignored = self.consume_word("TO");
             let p2 = self.parse_qualified_name()?;
             pairs.push((p1, p2));
         }
@@ -1094,22 +1274,20 @@ impl Parser<'_> {
     fn parse_call_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::ConvSite;
 
-        self.check_era_feature("call-statement", "CALL", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::CallStatement, "CALL", start);
         self.advance();
         if self.at_word_pair("IN", "THREAD")
             || (self.is_acu_thread_enabled() && self.at_word("THREAD"))
         {
             return self.parse_call_thread_stmt(start);
         }
-        let _ = self.consume_word("PROTOTYPE");
+        let _ignored = self.consume_word("PROTOTYPE");
+        let mut async_target = self.try_parse_async_clause(&[])?;
         let leading = self.try_eat_leading_call_convention(ConvSite::CallStmt);
         let callee = self.parse_expr()?;
-        let _ = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
-        let mut args = Vec::new();
-        if self.consume_word("USING") {
-            let mut sticky_mode = PassingMode::ByReference;
-            let mut seen_by_ref = std::collections::BTreeSet::new();
-            while !self.at_call_arg_boundary(&[
+        if async_target.is_none() {
+            async_target = self.try_parse_async_clause(&[
+                "USING",
                 "RETURNING",
                 "GIVING",
                 "ON",
@@ -1117,36 +1295,22 @@ impl Parser<'_> {
                 "OVERFLOW",
                 "NOT",
                 "END-CALL",
-            ]) && !self.at_with_linkage_start()
-            {
-                let arg = self.parse_single_call_arg(sticky_mode)?;
-                if let crate::ast::proc_div::CallArg::Value { mode, expr } = &arg {
-                    sticky_mode = *mode;
-                    if *mode == PassingMode::ByReference
-                        && let Expr::Data(dref) = expr
-                        && dref.modifier == DataRefModifier::Plain
-                        && dref.subscripts.is_empty()
-                        && dref.refmod.is_none()
-                        && dref.name.qualifiers.is_empty()
-                        && !seen_by_ref.insert(dref.name.base)
-                    {
-                        let orig = self
-                            .interner
-                            .resolve_original(dref.name.base)
-                            .unwrap_or("")
-                            .to_owned();
-                        self.sink.emit(coblang_diag::Diagnostic::warning(
-                            coblang_diag::DiagnosticCode::W0006GeneralWarning,
-                            coblang_diag::WarningGroup::Others,
-                            Some(dref.span),
-                            format!("duplicate USING BY REFERENCE item '{orig}'"),
-                        ));
-                    }
-                }
-                args.push(arg);
-            }
+            ])?;
         }
-        let _ = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
+        let _ignored = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
+        let args = self.parse_call_using_args()?;
+        let _ignored = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
+        if async_target.is_none() {
+            async_target = self.try_parse_async_clause(&[
+                "RETURNING",
+                "GIVING",
+                "ON",
+                "EXCEPTION",
+                "OVERFLOW",
+                "NOT",
+                "END-CALL",
+            ])?;
+        }
         let returning = if self.consume_any_word(&["RETURNING", "GIVING"]) {
             if self.consume_any_word(&["OMITTED", "NOTHING"]) {
                 crate::ast::proc_div::CallReturning::Omitted
@@ -1156,20 +1320,87 @@ impl Parser<'_> {
         } else {
             crate::ast::proc_div::CallReturning::Implicit
         };
-        let _ = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
+        if async_target.is_none() {
+            async_target =
+                self.try_parse_async_clause(&["ON", "EXCEPTION", "OVERFLOW", "NOT", "END-CALL"])?;
+        }
+        let _ignored = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
         self.skip_separators();
         let handlers = self.parse_call_handlers()?;
         if !handlers.on_event.is_empty() {
             self.emit_call_static_on_exception_warning(leading, start);
         }
-        let _ = self.consume_scope_terminator("END-CALL");
+        let _ignored = self.consume_scope_terminator("END-CALL");
+        let span = start.merge(self.current_span());
+        if let Some(target) = async_target {
+            return Ok(Self::build_async_call_stmt(crate::ast::AsyncCallStmtAst {
+                callee,
+                args,
+                returning,
+                target,
+                handlers,
+                span,
+            }));
+        }
         Ok(Stmt::Call {
             callee,
             args,
             returning,
             handlers,
-            span: start.merge(self.current_span()),
+            span,
         })
+    }
+
+    /// Parses the optional `USING ...` argument list of a `CALL` statement.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_call_using_args(&mut self) -> Result<Vec<crate::ast::proc_div::CallArg>> {
+        let mut args = Vec::new();
+        if !self.consume_word("USING") {
+            return Ok(args);
+        }
+        let mut sticky_mode = PassingMode::ByReference;
+        let mut seen_by_ref = std::collections::BTreeSet::new();
+        while !self.at_call_arg_boundary(&[
+            "ASYNC",
+            "RETURNING",
+            "GIVING",
+            "ON",
+            "EXCEPTION",
+            "OVERFLOW",
+            "NOT",
+            "END-CALL",
+        ]) && !self.at_with_linkage_start()
+        {
+            let arg = self.parse_single_call_arg(sticky_mode)?;
+            if let crate::ast::proc_div::CallArg::Value { mode, expr } = &arg {
+                sticky_mode = *mode;
+                if *mode == PassingMode::ByReference
+                    && let Expr::Data(dref) = expr
+                    && dref.modifier == DataRefModifier::Plain
+                    && dref.subscripts.is_empty()
+                    && dref.refmod.is_none()
+                    && dref.name.qualifiers.is_empty()
+                    && !seen_by_ref.insert(dref.name.base)
+                {
+                    let orig = self
+                        .interner
+                        .resolve_original(dref.name.base)
+                        .unwrap_or("")
+                        .to_owned();
+                    self.sink.emit(coblang_diag::Diagnostic::warning(
+                        coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                        coblang_diag::WarningGroup::Others,
+                        Some(dref.span),
+                        format!("duplicate USING BY REFERENCE item '{orig}'"),
+                    ));
+                }
+            }
+            args.push(arg);
+        }
+        Ok(args)
     }
 
     /// Emits `STATIC CALL` vs `ON EXCEPTION` conflict warnings on `CALL` statements.
@@ -1262,7 +1493,7 @@ impl Parser<'_> {
             let mut disp = CloseDispositionSpec::Standard;
             loop {
                 if self.consume_any_word(&["REEL", "UNIT"]) {
-                    let _ = self.consume_word("FOR");
+                    let _ignored = self.consume_word("FOR");
                     disp = if self.consume_word("REMOVAL") {
                         CloseDispositionSpec::ReelUnitForRemoval
                     } else {
@@ -1276,7 +1507,7 @@ impl Parser<'_> {
                     if self.consume_word("LOCK") {
                         disp = CloseDispositionSpec::WithLock;
                     } else if self.consume_word_pair("NO", "REWIND") || self.consume_word("NO") {
-                        let _ = self.consume_word("REWIND");
+                        let _ignored = self.consume_word("REWIND");
                         disp = CloseDispositionSpec::WithNoRewind;
                     }
                 } else if self.consume_word_pair("NO", "REWIND") {
@@ -1312,19 +1543,44 @@ impl Parser<'_> {
         while !self.at_end_or_period()
             && self.peek().kind != TokenKind::Eq
             && !self.at_word("EQUAL")
+            && !self.at_compute_codasyl_assign_op()
         {
             targets.push(self.parse_single_rounded_target()?);
         }
         if self.peek().kind == TokenKind::Eq || self.consume_word("EQUAL") {
+            let _ignored = self.consume_word("TO");
             if self.peek().kind == TokenKind::Eq {
                 self.advance();
             }
+        } else if self.at_compute_codasyl_assign_op() {
+            let op_sp = self.current_span();
+            let op_kw = self.current_word().unwrap_or("EQUALS");
+            if self.dialect.is_strict_standard_cobol()
+                && !matches!(
+                    self.dialect.base_dialect,
+                    coblang_common::Dialect::Cobol60
+                        | coblang_common::Dialect::Cobol61
+                        | coblang_common::Dialect::Cobol61Extended
+                        | coblang_common::Dialect::Cobol65
+                        | coblang_common::Dialect::Cobol68
+                )
+            {
+                self.sink.emit(coblang_diag::Diagnostic::error(
+                    coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                    Some(op_sp),
+                    format!(
+                        "`COMPUTE ... {op_kw}` does not conform to {}",
+                        self.dialect.base_dialect.display_label()
+                    ),
+                ));
+            }
+            self.advance();
         } else {
             self.emit_syntax_error(self.current_span(), "expected `=` in COMPUTE statement");
         }
         let expr = self.parse_expr()?;
         let size_error = self.parse_size_error_handlers("END-COMPUTE")?;
-        let _ = self.consume_scope_terminator("END-COMPUTE");
+        let _ignored = self.consume_scope_terminator("END-COMPUTE");
         if let Some((h_sym, h_sp)) = self
             .first_handle_in_rounded_targets(&targets)
             .or_else(|| self.first_handle_in_expr(&expr))
@@ -1357,9 +1613,13 @@ impl Parser<'_> {
         let after_sp = self.current_span();
         let after_seconds = if self.consume_word("AFTER") {
             let e = self.parse_expr()?;
-            let _ = self.consume_any_word(&["SECONDS", "SECOND"]);
+            let _ignored = self.consume_any_word(&["SECONDS", "SECOND"]);
             let non_conform = self.dialect.base_dialect == coblang_common::Dialect::Cobol2014
-                || self.dialect.feature_rules.get("continue-after").copied()
+                || self
+                    .dialect
+                    .feature_rules
+                    .get(&coblang_diag::FeatureRuleKey::ContinueAfter)
+                    .copied()
                     == Some(coblang_diag::FeatureDisposition::Unconformable);
             if non_conform && !self.is_explicitly_relaxed() {
                 let lbl = self.dialect.base_dialect.display_label();
@@ -1413,7 +1673,7 @@ impl Parser<'_> {
         while !self.at_clause_boundary(&["END-MODIFY", "END-INQUIRE"]) {
             self.advance();
         }
-        let _ = self.consume_any_word(&["END-MODIFY", "END-INQUIRE"]);
+        let _ignored = self.consume_any_word(&["END-MODIFY", "END-INQUIRE"]);
         Stmt::Continue {
             after_seconds: None,
             span: start.merge(self.current_span()),
@@ -1430,6 +1690,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_delete_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.reject_in_pre_cobol74("DELETE statement", start);
         self.advance();
         let kind = if self.consume_word("FILE") {
             DeleteKind::PhysicalFile
@@ -1445,10 +1706,10 @@ impl Parser<'_> {
             }
         } else if let Some((f, _, _)) = self.eat_word() {
             files.push(f);
-            let _ = self.consume_word("RECORD");
+            let _ignored = self.consume_word("RECORD");
             while !self.at_clause_boundary(&["INVALID", "ON", "EXCEPTION", "NOT", "END-DELETE"]) {
                 if self.consume_word("RETRY") {
-                    let _ = self.parse_retry_phrase(&[
+                    let _ignored = self.parse_retry_phrase(&[
                         "WITH",
                         "NO",
                         "LOCK",
@@ -1466,7 +1727,7 @@ impl Parser<'_> {
             }
         }
         let handlers = self.parse_invalid_key_or_exception_handlers("END-DELETE")?;
-        let _ = self.consume_scope_terminator("END-DELETE");
+        let _ignored = self.consume_scope_terminator("END-DELETE");
         Ok(Stmt::Delete {
             files,
             kind,
@@ -1504,7 +1765,7 @@ impl Parser<'_> {
         let orientation = if self.consume_word("BY") {
             DivideOrientation::By
         } else {
-            let _ = self.consume_word("INTO");
+            let _ignored = self.consume_word("INTO");
             DivideOrientation::Into
         };
         let mut rhs = None;
@@ -1526,7 +1787,7 @@ impl Parser<'_> {
             None
         };
         let size_error = self.parse_size_error_handlers("END-DIVIDE")?;
-        let _ = self.consume_scope_terminator("END-DIVIDE");
+        let _ignored = self.consume_scope_terminator("END-DIVIDE");
         Ok(Stmt::Divide {
             orientation,
             lhs,
@@ -1548,10 +1809,14 @@ impl Parser<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get("goto-entry")
-            .or_else(|| self.dialect.feature_rules.get("entry-for-goto"))
+            .get(&coblang_diag::FeatureRuleKey::GotoEntry)
+            .or_else(|| {
+                self.dialect
+                    .feature_rules
+                    .get(&coblang_diag::FeatureRuleKey::EntryForGoto)
+            })
             .copied()
-            .unwrap_or(match self.dialect.base_dialect {
+            .unwrap_or_else(|| match self.dialect.base_dialect {
                 coblang_common::Dialect::Gnu | coblang_common::Dialect::Default => {
                     coblang_diag::FeatureDisposition::Warning
                 }
@@ -1565,7 +1830,11 @@ impl Parser<'_> {
             coblang_diag::FeatureDisposition::Warning
             | coblang_diag::FeatureDisposition::Archaic
             | coblang_diag::FeatureDisposition::Obsolete => {
-                if !self.dialect.feature_rules.contains_key("__wno_dialect") {
+                if !self
+                    .dialect
+                    .driver_flags
+                    .contains(coblang_diag::DriverDialectFlag::SuppressDialectWarnings)
+                {
                     self.sink.emit(coblang_diag::Diagnostic::warning(
                         coblang_diag::DiagnosticCode::W0006GeneralWarning,
                         coblang_diag::WarningGroup::Others,
@@ -1602,7 +1871,7 @@ impl Parser<'_> {
         if self.at_word("FOR") && self.peek_word_at(1, "GO") {
             self.advance();
             self.advance();
-            let _ = self.consume_word("TO");
+            let _ignored = self.consume_word("TO");
             let (entry_name, _) = if let Some(p) = self.eat_any_word_or_string_sym() {
                 p
             } else {
@@ -1614,25 +1883,26 @@ impl Parser<'_> {
                 span: start.merge(self.current_span()),
             });
         }
+        self.check_era_feature(coblang_diag::FeatureRuleKey::EntryStatement, "ENTRY", start);
         let leading = self.try_eat_leading_call_convention(ConvSite::EntryStmt);
         let (entry_name, _) = if let Some(p) = self.eat_any_word_or_string_sym() {
             p
         } else {
             (self.interner.intern("__MISSING_ENTRY")?, start)
         };
-        let _ = self.try_eat_with_linkage_clause(ConvSite::EntryStmt, leading);
+        let _ignored = self.try_eat_with_linkage_clause(ConvSite::EntryStmt, leading);
         let using_params = if self.consume_word("USING") {
             self.parse_formal_using_list()
         } else {
             Vec::new()
         };
-        let _ = self.try_eat_with_linkage_clause(ConvSite::EntryStmt, leading);
+        let _ignored = self.try_eat_with_linkage_clause(ConvSite::EntryStmt, leading);
         if self.consume_any_word(&["RETURNING", "GIVING"])
             && !self.consume_any_word(&["OMITTED", "NOTHING"])
         {
-            let _ = self.eat_word();
+            let _ignored = self.eat_word();
         }
-        let _ = self.try_eat_with_linkage_clause(ConvSite::EntryStmt, leading);
+        let _ignored = self.try_eat_with_linkage_clause(ConvSite::EntryStmt, leading);
         Ok(Stmt::Entry {
             entry_name,
             using_params,
@@ -1650,7 +1920,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_evaluate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("evaluate-statement", "EVALUATE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::EvaluateStatement,
+            "EVALUATE",
+            start,
+        );
         self.advance();
         let mut subjects = vec![self.parse_evaluate_subject()?];
         while self.consume_word("ALSO") {
@@ -1697,7 +1971,7 @@ impl Parser<'_> {
                             self.emit_syntax_error(or_span, "invalid conditional expression");
                             had_multi_or_err = true;
                         }
-                        let _ = self.parse_evaluate_object(subjects.first())?;
+                        let _ignored = self.parse_evaluate_object(subjects.first())?;
                     }
                 }
                 if !had_multi_or_err && tuple.len() != subjects.len() {
@@ -1742,7 +2016,7 @@ impl Parser<'_> {
             branches.push(EvaluateWhenBranch { alternatives, body });
         }
 
-        let _ = self.consume_scope_terminator("END-EVALUATE");
+        let _ignored = self.consume_scope_terminator("END-EVALUATE");
         Ok(Stmt::Evaluate {
             subjects,
             branches,
@@ -1975,6 +2249,18 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_exhibit_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        if self.dialect.is_strict_standard_cobol()
+            && !self.dialect.explicit_reserved_words.contains("EXHIBIT")
+        {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                Some(start),
+                format!(
+                    "EXHIBIT does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
         self.advance();
         let mut named = ExhibitNamedMode::ValuesOnly;
         let mut changed = ExhibitChangedMode::Always;
@@ -2021,26 +2307,31 @@ impl Parser<'_> {
                 Some(self.parse_expr()?)
             } else {
                 if self.consume_word("RAISING") {
-                    let _ = self.consume_word("EXCEPTION");
-                    let _ = self.consume_word("LAST");
-                    let _ = self.eat_word();
+                    let _ignored = self.consume_word("EXCEPTION");
+                    let _ignored = self.consume_word("LAST");
+                    let _ignored = self.eat_word();
                 }
                 None
             };
             ExitKind::Program(ret)
         } else if self.consume_word("PARAGRAPH") {
+            self.reject_in_pre_cobol2002("EXIT PARAGRAPH", start);
             ExitKind::Paragraph
         } else if self.consume_word("SECTION") {
+            self.reject_in_pre_cobol2002("EXIT SECTION", start);
             ExitKind::Section
         } else if self.consume_word("PERFORM") {
+            self.reject_in_pre_cobol2002("EXIT PERFORM", start);
             if self.consume_word("CYCLE") {
                 ExitKind::PerformCycle
             } else {
                 ExitKind::PerformBreak
             }
         } else if self.consume_word("FUNCTION") {
+            self.reject_in_pre_cobol2002("EXIT FUNCTION", start);
             ExitKind::Function
         } else if self.consume_word("METHOD") {
+            self.reject_in_pre_cobol2002("EXIT METHOD", start);
             ExitKind::Method
         } else {
             if let TokenKind::Word { area, .. } = self.peek().kind
@@ -2075,7 +2366,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_free_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("allocate-statement", "FREE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::AllocateStatement,
+            "FREE",
+            start,
+        );
         self.advance();
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[]) {
@@ -2097,7 +2392,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_generate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("report-writer", "GENERATE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ReportWriter,
+            "GENERATE",
+            start,
+        );
         self.advance();
         let target = if let Some((s, _, _)) = self.eat_word() {
             s
@@ -2121,7 +2420,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_goto_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
-        let _ = self.consume_word("TO");
+        let _ignored = self.consume_word("TO");
         if self.consume_word("ENTRY") {
             let mut targets = Vec::new();
             while !self.at_eof()
@@ -2134,7 +2433,7 @@ impl Parser<'_> {
                 targets.push(pair);
             }
             let depending_on = if self.consume_word("DEPENDING") {
-                let _ = self.consume_word("ON");
+                let _ignored = self.consume_word("ON");
                 Some(self.parse_expr()?)
             } else {
                 None
@@ -2152,11 +2451,18 @@ impl Parser<'_> {
             targets.push(self.parse_qualified_name()?);
         }
         let depending_on = if self.consume_word("DEPENDING") {
-            let _ = self.consume_word("ON");
+            let _ignored = self.consume_word("ON");
             Some(self.parse_expr()?)
         } else {
             None
         };
+        if targets.is_empty() && depending_on.is_none() {
+            self.check_era_feature(
+                coblang_diag::FeatureRuleKey::GotoStatementWithoutName,
+                "GO TO without procedure-name",
+                start,
+            );
+        }
         Ok(Stmt::GoTo {
             targets,
             depending_on,
@@ -2174,12 +2480,13 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_goback_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.reject_in_pre_cobol2002("GOBACK statement", start);
         self.advance();
         let has_status = if self.consume_any_word(&["RETURNING", "GIVING"]) {
             true
         } else if self.consume_word("WITH") {
-            let _ = self.consume_any_word(&["NORMAL", "ERROR"]);
-            let _ = self.consume_word("STATUS");
+            let _ignored = self.consume_any_word(&["NORMAL", "ERROR"]);
+            let _ignored = self.consume_word("STATUS");
             true
         } else {
             false
@@ -2209,7 +2516,7 @@ impl Parser<'_> {
         let errs_before = self.sink.error_count();
         let condition = self.parse_condition()?;
         let had_cond_err = self.sink.error_count() > errs_before;
-        let _ = self.consume_word("THEN");
+        let _ignored = self.consume_word("THEN");
         let pre85 = self.dialect.base_dialect.is_pre_cobol85();
         let stops: &[&str] = if pre85 {
             &["ELSE", "OTHERWISE", "END-IF"]
@@ -2229,7 +2536,7 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
-        let _ = self.consume_scope_terminator("END-IF");
+        let _ignored = self.consume_scope_terminator("END-IF");
         Ok(Stmt::If {
             condition,
             then_body,
@@ -2248,7 +2555,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_initialize_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("initialize-statement", "INITIALIZE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::InitializeStatement,
+            "INITIALIZE",
+            start,
+        );
         self.advance();
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[
@@ -2270,7 +2581,7 @@ impl Parser<'_> {
         let mut replacing = Vec::new();
 
         while !self.at_clause_boundary(&[]) {
-            let _ = self.consume_any_word(&["WITH", "THEN"]);
+            let _ignored = self.consume_any_word(&["WITH", "THEN"]);
             if self.consume_word("FILLER") {
                 filler = InitializeFillerMode::IncludeFiller;
             } else if self.consume_word("DEFAULT") {
@@ -2283,9 +2594,9 @@ impl Parser<'_> {
                 }
             } else if let Some(cat_sym) = self.starts_init_category_to_value() {
                 self.advance();
-                let _ = self.consume_word("DATA");
-                let _ = self.consume_word("TO");
-                let _ = self.consume_word("VALUE");
+                let _ignored = self.consume_word("DATA");
+                let _ignored = self.consume_word("TO");
+                let _ignored = self.consume_word("VALUE");
                 value_mode = InitializeValueMode::CategoryDefinedValue(cat_sym);
             } else if self.consume_any_word(&["ALL", "VALUE", "TO"]) {
                 if self.consume_word("DEFAULT") {
@@ -2297,22 +2608,28 @@ impl Parser<'_> {
                         value_mode = InitializeValueMode::DefinedValueThenDefault;
                     }
                 } else {
-                    let _ = self.consume_word("TO");
-                    let _ = self.consume_word("VALUE");
+                    let _ignored = self.consume_word("TO");
+                    let _ignored = self.consume_word("VALUE");
                     value_mode = InitializeValueMode::DefinedValue;
                 }
             } else if self.consume_word("REPLACING") {
                 while !self.at_clause_boundary(&["WITH", "THEN", "DEFAULT"])
                     && let Some((cat_sym, _, _)) = self.eat_word()
                 {
-                    let _ = self.consume_word("DATA");
-                    let _ = self.consume_word("BY");
+                    let _ignored = self.consume_word("DATA");
+                    let _ignored = self.consume_word("BY");
                     let rep = self.parse_expr()?;
                     replacing.push((cat_sym, rep));
                 }
             } else {
                 break;
             }
+        }
+
+        if filler == InitializeFillerMode::IncludeFiller
+            || value_mode != InitializeValueMode::CategoryDefault
+        {
+            self.reject_in_pre_cobol2002("INITIALIZE WITH FILLER / TO VALUE / DEFAULT", start);
         }
 
         Ok(Stmt::Initialize {
@@ -2363,7 +2680,11 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening span of the `INITIATE` verb.
     fn parse_initiate_stmt(&mut self, start: SourceSpan) -> Stmt {
-        self.check_era_feature("report-writer", "INITIATE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ReportWriter,
+            "INITIATE",
+            start,
+        );
         self.advance();
         let mut reports = Vec::new();
         while !self.at_clause_boundary(&[])
@@ -2389,7 +2710,11 @@ impl Parser<'_> {
     fn parse_inspect_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::InspectScanDir;
 
-        self.check_era_feature("inspect-statement", "INSPECT", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::InspectStatement,
+            "INSPECT",
+            start,
+        );
         self.advance();
         let mut scan_dir = if self.consume_word("BACKWARD") {
             InspectScanDir::Backward
@@ -2409,7 +2734,7 @@ impl Parser<'_> {
                 while let Some(raw_qual) = self.try_eat_inspect_qualifier() {
                     let qual = orient_inspect_qualifier(raw_qual, scan_dir);
                     if qual == InspectQualifier::Characters {
-                        let _ = self.consume_word("BY");
+                        let _ignored = self.consume_word("BY");
                         let by = self.parse_expr()?;
                         let bounds = self.parse_inspect_bounds()?;
                         operations.push(InspectOperation::Replacing {
@@ -2421,7 +2746,7 @@ impl Parser<'_> {
                     } else {
                         loop {
                             let pattern = Some(self.parse_expr()?);
-                            let _ = self.consume_word("BY");
+                            let _ignored = self.consume_word("BY");
                             let by = self.parse_expr()?;
                             let bounds = self.parse_inspect_bounds()?;
                             operations.push(InspectOperation::Replacing {
@@ -2445,9 +2770,12 @@ impl Parser<'_> {
                         }
                     }
                 }
-            } else if self.consume_word("CONVERTING") {
+            } else if self.at_word("CONVERTING") {
+                let conv_sp = self.current_span();
+                self.advance();
+                self.reject_in_pre_cobol85("INSPECT CONVERTING", conv_sp);
                 let from = self.parse_expr()?;
-                let _ = self.consume_word("TO");
+                let _ignored = self.consume_word("TO");
                 let to = self.parse_expr()?;
                 let bounds = self.parse_inspect_bounds()?;
                 operations.push(InspectOperation::Converting { from, to, bounds });
@@ -2651,13 +2979,13 @@ impl Parser<'_> {
                 }
                 BoundSide::Before
             } else {
-                let _ = self.consume_word("AFTER");
+                let _ignored = self.consume_word("AFTER");
                 if seen.mark_after() {
                     self.emit_syntax_error(kw_sp, "syntax error, unexpected AFTER");
                 }
                 BoundSide::After
             };
-            let _ = self.consume_word("INITIAL");
+            let _ignored = self.consume_word("INITIAL");
             let pattern = self.parse_expr()?;
             bounds.push(InspectBound { side, pattern });
         }
@@ -2674,6 +3002,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_invoke_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature(coblang_diag::FeatureRuleKey::OoCobol, "INVOKE", start);
         self.advance();
         let receiver = self.parse_expr()?;
         let method = self.parse_expr()?;
@@ -2693,7 +3022,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let _ = self.consume_word("END-INVOKE");
+        let _ignored = self.consume_word("END-INVOKE");
         Ok(Stmt::Invoke {
             receiver,
             method,
@@ -2713,11 +3042,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_json_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("json-statement", "JSON", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::JsonStatement, "JSON", start);
         self.advance();
         if self.consume_word("GENERATE") {
             let destination = self.parse_data_ref()?;
-            let _ = self.consume_word("FROM");
+            let _ignored = self.consume_word("FROM");
             let source = self.parse_markup_source_ref()?;
             let mut count_in = None;
             let mut name_mappings = Vec::new();
@@ -2735,10 +3064,10 @@ impl Parser<'_> {
             ];
             while !self.at_markup_boundary(&["ON", "EXCEPTION", "NOT", "END-JSON"]) {
                 if self.consume_word("COUNT") {
-                    let _ = self.consume_word("IN");
+                    let _ignored = self.consume_word("IN");
                     count_in = Some(self.parse_data_ref()?);
                 } else if self.consume_word("NAME") {
-                    let _ = self.consume_word("OF");
+                    let _ignored = self.consume_word("OF");
                     self.parse_markup_name_clauses(stop, &mut name_mappings)?;
                 } else if self.consume_word("SUPPRESS") {
                     self.parse_markup_suppress_clauses(stop, &mut suppress_clauses)?;
@@ -2749,7 +3078,7 @@ impl Parser<'_> {
                 }
             }
             let handlers = self.parse_event_handlers("EXCEPTION", "END-JSON")?;
-            let _ = self.consume_word("END-JSON");
+            let _ignored = self.consume_word("END-JSON");
             Ok(Stmt::JsonGenerate {
                 destination,
                 source,
@@ -2761,9 +3090,9 @@ impl Parser<'_> {
                 span: start.merge(self.current_span()),
             })
         } else {
-            let _ = self.consume_word("PARSE");
+            let _ignored = self.consume_word("PARSE");
             let source = self.parse_expr()?;
-            let _ = self.consume_word("INTO");
+            let _ignored = self.consume_word("INTO");
             let destination = self.parse_data_ref()?;
             let mut detail = JsonDetailPresence::Standard;
             let mut name_mappings = Vec::new();
@@ -2788,7 +3117,7 @@ impl Parser<'_> {
                 } else if self.consume_word("DETAIL") {
                     detail = JsonDetailPresence::WithDetail;
                 } else if self.consume_word("NAME") {
-                    let _ = self.consume_word("OF");
+                    let _ignored = self.consume_word("OF");
                     self.parse_markup_name_clauses(stop, &mut name_mappings)?;
                 } else if self.consume_word("SUPPRESS") {
                     self.parse_markup_suppress_clauses(stop, &mut suppress_clauses)?;
@@ -2799,7 +3128,7 @@ impl Parser<'_> {
                 }
             }
             let handlers = self.parse_event_handlers("EXCEPTION", "END-JSON")?;
-            let _ = self.consume_word("END-JSON");
+            let _ignored = self.consume_word("END-JSON");
             Ok(Stmt::JsonParse {
                 source,
                 destination,
@@ -2819,7 +3148,7 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening span of the `NOTE` verb.
     fn parse_note_stmt(&mut self, start: SourceSpan) -> Stmt {
-        self.check_era_feature("note-statement", "NOTE", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::NoteStatement, "NOTE", start);
         self.advance();
         while !self.at_period() && !self.at_sentence_boundary() {
             self.advance();
@@ -2840,7 +3169,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_merge_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("merge-statement", "MERGE", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::MergeStatement, "MERGE", start);
         self.advance();
         let sd_file = if let Some((s, _, _)) = self.eat_word() {
             s
@@ -2855,8 +3184,8 @@ impl Parser<'_> {
 
         while !self.at_clause_boundary(&[]) {
             if self.consume_word("COLLATING") || self.at_word("SEQUENCE") {
-                let _ = self.consume_word("SEQUENCE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("SEQUENCE");
+                let _ignored = self.consume_word("IS");
                 collating_sequence = self.eat_word().map(|t| t.0);
             } else if self.consume_word("USING") {
                 while !self.at_clause_boundary(&["GIVING", "OUTPUT"])
@@ -2871,8 +3200,8 @@ impl Parser<'_> {
                     giving_files.push(f);
                 }
             } else if self.consume_word("OUTPUT") {
-                let _ = self.consume_word("PROCEDURE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("PROCEDURE");
+                let _ignored = self.consume_word("IS");
                 output_proc = Some(self.parse_proc_range()?);
             } else {
                 break;
@@ -2944,7 +3273,36 @@ impl Parser<'_> {
                 self.advance();
                 continue;
             }
-            targets.push(self.parse_data_ref()?);
+            let dref = self.parse_data_ref()?;
+            if targets.is_empty() && self.peek().kind == TokenKind::DoubleColon {
+                self.advance();
+                if let Some((prop_sym, prop_sp)) = self.eat_any_word_or_string_sym() {
+                    let prop_orig = self
+                        .interner
+                        .resolve_original(prop_sym)
+                        .unwrap_or("PROP")
+                        .to_owned();
+                    let tag = format!("__PROP_SET__:{prop_orig}");
+                    let m_expr = Expr::Literal {
+                        atom: crate::ast::data_div::ValueAtom::String {
+                            bytes: tag.into_bytes(),
+                            prefix: crate::token::StringPrefix::Plain,
+                        },
+                        span: prop_sp,
+                    };
+                    return Ok(Stmt::Invoke {
+                        receiver: Expr::Data(dref),
+                        method: m_expr,
+                        args: vec![crate::ast::CallArg::Value {
+                            mode: PassingMode::ByContent,
+                            expr: source,
+                        }],
+                        returning: None,
+                        span: start.merge(prop_sp),
+                    });
+                }
+            }
+            targets.push(dref);
         }
         Ok(Stmt::Move {
             mode,
@@ -2982,7 +3340,7 @@ impl Parser<'_> {
             Vec::new()
         };
         let size_error = self.parse_size_error_handlers("END-MULTIPLY")?;
-        let _ = self.consume_scope_terminator("END-MULTIPLY");
+        let _ignored = self.consume_scope_terminator("END-MULTIPLY");
         Ok(Stmt::Multiply {
             lhs,
             rhs,
@@ -3036,7 +3394,28 @@ impl Parser<'_> {
                     sticky_retry = FileRetryPhrase::None;
                 }
                 mode = OpenMode::Io;
-            } else if self.consume_word("EXTEND") {
+            } else if self.at_word("EXTEND") {
+                let ext_sp = self.current_span();
+                self.advance();
+                if self.dialect.is_strict_standard_cobol()
+                    && matches!(
+                        self.dialect.base_dialect,
+                        coblang_common::Dialect::Cobol60
+                            | coblang_common::Dialect::Cobol61
+                            | coblang_common::Dialect::Cobol61Extended
+                            | coblang_common::Dialect::Cobol65
+                            | coblang_common::Dialect::Cobol68
+                    )
+                {
+                    self.sink.emit(coblang_diag::Diagnostic::error(
+                        coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                        Some(ext_sp),
+                        format!(
+                            "OPEN EXTEND does not conform to {}",
+                            self.dialect.base_dialect.display_label()
+                        ),
+                    ));
+                }
                 if !entries.is_empty() {
                     sticky_opt = OpenOptionSpec::Standard;
                     sticky_retry = FileRetryPhrase::None;
@@ -3067,16 +3446,16 @@ impl Parser<'_> {
 
     /// Parses `[WITH] {NO OTHER | READ ONLY | ALL OTHER}` immediately following `SHARING`.
     fn parse_sharing_phrase_option(&mut self) -> OpenOptionSpec {
-        let _ = self.consume_word("WITH");
+        let _ignored = self.consume_word("WITH");
         if self.consume_word("NO") {
-            let _ = self.consume_word("OTHER");
+            let _ignored = self.consume_word("OTHER");
             OpenOptionSpec::SharingNoOther
         } else if self.consume_word("READ") {
-            let _ = self.consume_word("ONLY");
+            let _ignored = self.consume_word("ONLY");
             OpenOptionSpec::SharingReadOnly
         } else {
-            let _ = self.consume_word("ALL");
-            let _ = self.consume_word("OTHER");
+            let _ignored = self.consume_word("ALL");
+            let _ignored = self.consume_word("OTHER");
             OpenOptionSpec::SharingAllOther
         }
     }
@@ -3096,13 +3475,14 @@ impl Parser<'_> {
             } else if self.consume_word("EXCLUSIVE") {
                 opt = OpenOptionSpec::SharingNoOther;
             } else if self.consume_word("SHARING") {
+                self.reject_in_pre_cobol2002("OPEN SHARING phrase", opt_sp);
                 opt = self.parse_sharing_phrase_option();
             } else if self.consume_word("RETRY") {
                 retry = self
                     .parse_retry_phrase(&["INPUT", "OUTPUT", "I-O", "EXTEND", "WITH", "SHARING"])?;
             } else if self.consume_word("ALLOWING") {
                 if self.consume_word("NO") {
-                    let _ = self.consume_any_word(&["OTHER", "OTHERS"]);
+                    let _ignored = self.consume_any_word(&["OTHER", "OTHERS"]);
                     opt = OpenOptionSpec::SharingNoOther;
                 } else if self.consume_word("READERS") {
                     opt = OpenOptionSpec::SharingReadOnly;
@@ -3154,7 +3534,7 @@ impl Parser<'_> {
                     if self.consume_word("REWIND") {
                         opt = OpenOptionSpec::WithNoRewind;
                     } else {
-                        let _ = self.consume_word("OTHER");
+                        let _ignored = self.consume_word("OTHER");
                     }
                 }
             } else if self.consume_word_pair("NO", "REWIND") {
@@ -3179,7 +3559,7 @@ impl Parser<'_> {
         if self.consume_word("FOREVER") {
             return Ok(FileRetryPhrase::Forever);
         }
-        let _ = self.consume_word("FOR");
+        let _ignored = self.consume_word("FOR");
         if self.at_clause_boundary(stop_words) {
             return Ok(FileRetryPhrase::Forever);
         }
@@ -3187,7 +3567,7 @@ impl Parser<'_> {
         if self.consume_any_word(&["SECOND", "SECONDS"]) {
             Ok(FileRetryPhrase::Seconds(count))
         } else {
-            let _ = self.consume_word("TIMES");
+            let _ignored = self.consume_word("TIMES");
             Ok(FileRetryPhrase::Times(count))
         }
     }
@@ -3206,7 +3586,11 @@ impl Parser<'_> {
         if self.at_word("THREAD") {
             return self.parse_perform_thread_stmt(start);
         }
+        if self.at_word("ASYNC") {
+            return self.parse_leading_async_perform(start);
+        }
         if self.starts_inline_perform() {
+            self.reject_in_pre_cobol85("inline PERFORM", start);
             let control = self.parse_perform_control()?;
             self.inline_perform_depth = self.inline_perform_depth.saturating_add(1);
             let body_res = self.parse_stmt_block(&["END-PERFORM"]);
@@ -3229,9 +3613,12 @@ impl Parser<'_> {
             })
         } else {
             let (proc_start, thru) = self.parse_proc_range()?;
+            if let Some(target) = self.try_parse_async_clause(&["END-PERFORM"])? {
+                return Ok(self.finish_out_of_line_async_perform(start, proc_start, thru, target));
+            }
             let control = self.parse_perform_control()?;
             if self.inline_perform_depth == 0 {
-                let _ = self.consume_scope_terminator("END-PERFORM");
+                let _ignored = self.consume_scope_terminator("END-PERFORM");
             }
             Ok(Stmt::PerformOutofLine {
                 start: proc_start,
@@ -3338,12 +3725,14 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_perform_control(&mut self) -> Result<PerformControl> {
         let mut test_pos = PerformTestPosition::Before;
-        let _ = self.consume_word("WITH");
+        let test_sp = self.current_span();
+        let _ignored = self.consume_word("WITH");
         if self.consume_word("TEST") {
+            self.reject_in_pre_cobol85("PERFORM WITH TEST BEFORE/AFTER", test_sp);
             if self.consume_word("AFTER") {
                 test_pos = PerformTestPosition::After;
             } else {
-                let _ = self.consume_word("BEFORE");
+                let _ignored = self.consume_word("BEFORE");
             }
         }
         if self.consume_word("FOREVER") {
@@ -3372,8 +3761,16 @@ impl Parser<'_> {
         }
         if self.consume_word("VARYING") {
             let mut clauses = vec![self.parse_varying_clause()?];
-            while self.consume_word("AFTER") {
+            while self.at_word("AFTER") {
+                let aft_sp = self.current_span();
+                self.advance();
                 clauses.push(self.parse_varying_clause()?);
+                if clauses.len() == 4 {
+                    self.reject_in_pre_cobol85(
+                        "more than two AFTER clauses in PERFORM VARYING",
+                        aft_sp,
+                    );
+                }
             }
             return Ok(PerformControl::Varying { test_pos, clauses });
         }
@@ -3411,7 +3808,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_varying_clause(&mut self) -> Result<PerformVaryingClause> {
         let counter = self.parse_data_ref()?;
-        let _ = self.consume_word("FROM");
+        let _ignored = self.consume_word("FROM");
         let from = self.parse_expr()?;
         let by = if self.consume_word("BY") {
             self.parse_expr()?
@@ -3431,7 +3828,7 @@ impl Parser<'_> {
                 span: sp,
             }
         };
-        let _ = self.consume_word("UNTIL");
+        let _ignored = self.consume_word("UNTIL");
         let until = self.parse_condition()?;
         Ok(PerformVaryingClause {
             counter,
@@ -3466,9 +3863,9 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_raise_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("ec-exception", "RAISE", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::EcException, "RAISE", start);
         self.advance();
-        let _ = self.consume_word("EXCEPTION");
+        let _ignored = self.consume_word("EXCEPTION");
         let target = if self.at_clause_boundary(&[]) {
             None
         } else {
@@ -3497,13 +3894,14 @@ impl Parser<'_> {
             self.interner.intern("__MISSING_READ_FILE")?
         };
         let mut direction = if self.consume_word("PREVIOUS") {
+            self.reject_in_pre_cobol2002("READ PREVIOUS", start);
             ReadDirection::Previous
         } else if self.consume_word("NEXT") {
             ReadDirection::ExplicitNext
         } else {
             ReadDirection::NextOrDefault
         };
-        let _ = self.consume_word("RECORD");
+        let _ignored = self.consume_word("RECORD");
         let mut into = None;
         let mut key = None;
         let mut lock_mode = ReadLockSpec::Default;
@@ -3513,30 +3911,30 @@ impl Parser<'_> {
             if self.consume_word("INTO") {
                 into = Some(self.parse_data_ref()?);
             } else if self.consume_word("KEY") {
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("IS");
                 key = Some(self.parse_data_ref()?);
                 direction = ReadDirection::Random;
             } else if self.consume_word("IGNORING") || self.consume_word("IGNORE") {
-                let _ = self.consume_word("LOCK");
+                let _ignored = self.consume_word("LOCK");
                 lock_mode = ReadLockSpec::IgnoreLock;
             } else if self.consume_word("WITH") {
                 if self.consume_word("NO") {
-                    let _ = self.consume_word("LOCK");
+                    let _ignored = self.consume_word("LOCK");
                     lock_mode = ReadLockSpec::WithNoLock;
                 } else if self.consume_word("KEPT") {
-                    let _ = self.consume_word("LOCK");
+                    let _ignored = self.consume_word("LOCK");
                     lock_mode = ReadLockSpec::WithKeptLock;
                 } else if self.consume_word("LOCK") {
                     lock_mode = ReadLockSpec::WithLock;
                 } else {
-                    let _ = self.consume_word("WAIT");
+                    let _ignored = self.consume_word("WAIT");
                 }
             } else if self.consume_word_pair("NO", "LOCK") {
                 lock_mode = ReadLockSpec::WithNoLock;
             } else if self.consume_word("LOCK") {
                 lock_mode = ReadLockSpec::WithLock;
             } else if self.consume_word("ADVANCING") {
-                let _ = self.consume_word("ON");
+                let _ignored = self.consume_word("ON");
                 if self.consume_word("LOCK") {
                     lock_mode = ReadLockSpec::AdvancingOnLock;
                 }
@@ -3551,7 +3949,7 @@ impl Parser<'_> {
             }
         }
         let handlers = self.parse_read_or_return_handlers("END-READ")?;
-        let _ = self.consume_scope_terminator("END-READ");
+        let _ignored = self.consume_scope_terminator("END-READ");
         Ok(Stmt::Read {
             file,
             direction,
@@ -3598,11 +3996,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_resume_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("ec-exception", "RESUME", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::EcException, "RESUME", start);
         self.advance();
-        let _ = self.consume_word("AT");
+        let _ignored = self.consume_word("AT");
         let target = if self.consume_word("NEXT") {
-            let _ = self.consume_word("STATEMENT");
+            let _ignored = self.consume_word("STATEMENT");
             None
         } else if !self.at_clause_boundary(&[]) {
             Some(self.parse_qualified_name()?)
@@ -3631,7 +4029,7 @@ impl Parser<'_> {
         } else {
             self.interner.intern("__MISSING_RETURN_SD")?
         };
-        let _ = self.consume_word("RECORD");
+        let _ignored = self.consume_word("RECORD");
         let into = if self.consume_word("INTO") {
             Some(self.parse_data_ref()?)
         } else {
@@ -3640,7 +4038,7 @@ impl Parser<'_> {
         self.skip_separators();
         let header_end_span = self.current_span();
         let handlers = self.parse_read_or_return_handlers("END-RETURN")?;
-        let _ = self.consume_scope_terminator("END-RETURN");
+        let _ignored = self.consume_scope_terminator("END-RETURN");
         Ok(Stmt::Return {
             sd_file,
             into,
@@ -3660,8 +4058,10 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rewrite_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.reject_in_pre_cobol74("REWRITE statement", start);
         self.advance();
         let target_mode = if self.consume_word("FILE") {
+            self.reject_in_pre_cobol2002("REWRITE FILE", start);
             WriteTargetMode::FileName
         } else {
             WriteTargetMode::RecordName
@@ -3689,11 +4089,11 @@ impl Parser<'_> {
                 ])?;
             } else if self.consume_word("WITH") {
                 if self.consume_word("NO") {
-                    let _ = self.consume_word("LOCK");
+                    let _ignored = self.consume_word("LOCK");
                     lock_mode = RewriteLockSpec::WithNoLock;
                 } else {
-                    let _ = self.consume_word("KEPT");
-                    let _ = self.consume_word("LOCK");
+                    let _ignored = self.consume_word("KEPT");
+                    let _ignored = self.consume_word("LOCK");
                     lock_mode = RewriteLockSpec::WithKeptLock;
                 }
             } else if self.consume_word_pair("NO", "LOCK") {
@@ -3705,7 +4105,7 @@ impl Parser<'_> {
             }
         }
         let handlers = self.parse_invalid_key_or_exception_handlers("END-REWRITE")?;
-        let _ = self.consume_scope_terminator("END-REWRITE");
+        let _ignored = self.consume_scope_terminator("END-REWRITE");
         Ok(Stmt::Rewrite {
             record,
             target_mode,
@@ -3727,7 +4127,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_search_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("search-statement", "SEARCH", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::SearchStatement,
+            "SEARCH",
+            start,
+        );
         self.advance();
         let mode = if self.consume_word("ALL") {
             SearchMode::BinaryAll
@@ -3762,9 +4166,9 @@ impl Parser<'_> {
             let at_sp = self.current_span();
             self.emit_syntax_error(at_sp, "syntax error, unexpected AT END");
             if !self.consume_word_pair("AT", "END") {
-                let _ = self.consume_word("END");
+                let _ignored = self.consume_word("END");
             }
-            let _ = self.parse_stmt_block(&["WHEN", "END-SEARCH"])?;
+            let _ignored = self.parse_stmt_block(&["WHEN", "END-SEARCH"])?;
             end_sp = self.current_span();
             if self.at_word("END-SEARCH") {
                 self.emit_syntax_error(end_sp, "syntax error, unexpected END-SEARCH");
@@ -3799,20 +4203,21 @@ impl Parser<'_> {
 
         while !self.at_clause_boundary(&[]) {
             if self.consume_word_pair("LAST", "EXCEPTION") {
-                let _ = self.consume_word("TO");
-                let _ = self.consume_word("OFF");
+                let _ignored = self.consume_word("TO");
+                let _ignored = self.consume_word("OFF");
                 actions.push(SetAction::LastExceptionOff);
                 continue;
             }
             if self.consume_word("ENVIRONMENT") {
                 let name = self.parse_expr()?;
-                let _ = self.consume_word("WITH");
-                let _ = self.consume_word("TO");
+                let _ignored = self.consume_word("WITH");
+                let _ignored = self.consume_word("TO");
                 let value = self.parse_expr()?;
                 actions.push(SetAction::Environment { name, value });
                 continue;
             }
             if self.consume_word("LOCALE") {
+                self.reject_in_pre_cobol2002("SET LOCALE", start);
                 actions.push(self.parse_set_locale_action()?);
                 continue;
             }
@@ -3830,7 +4235,8 @@ impl Parser<'_> {
             {
                 actions.push(act);
             } else if self.consume_word("FROM") {
-                let _ = self.consume_word("LOCALE");
+                self.reject_in_pre_cobol2002("SET FROM LOCALE", start);
+                let _ignored = self.consume_word("LOCALE");
                 let category = if self.at_clause_boundary(&[]) {
                     None
                 } else {
@@ -3838,7 +4244,7 @@ impl Parser<'_> {
                 };
                 actions.push(SetAction::FromLocale { targets, category });
             } else if self.consume_word("UP") {
-                let _ = self.consume_word("BY");
+                let _ignored = self.consume_word("BY");
                 let amount = self.parse_expr()?;
                 actions.push(SetAction::StepIndex {
                     targets,
@@ -3846,7 +4252,7 @@ impl Parser<'_> {
                     amount,
                 });
             } else if self.consume_word("DOWN") {
-                let _ = self.consume_word("BY");
+                let _ignored = self.consume_word("BY");
                 let amount = self.parse_expr()?;
                 actions.push(SetAction::StepIndex {
                     targets,
@@ -3887,6 +4293,9 @@ impl Parser<'_> {
                 state: TruthValue::True,
             });
         } else if self.consume_word("FALSE") {
+            let cur_sp = self.current_span();
+            let f_sp = targets.first().map_or(cur_sp, |t| t.span);
+            self.reject_in_pre_cobol2002("SET TO FALSE", f_sp);
             actions.push(SetAction::ConditionState {
                 targets,
                 state: TruthValue::False,
@@ -3908,9 +4317,18 @@ impl Parser<'_> {
         } else if self.consume_word("ENTRY") {
             let entry = self.parse_expr()?;
             actions.push(SetAction::ToEntry { targets, entry });
+        } else if self.at_word("FUNCTION")
+            && self
+                .tokens
+                .get(self.pos + 2)
+                .is_none_or(|t| t.kind != TokenKind::LParen)
+        {
+            self.advance();
+            let entry = self.parse_expr()?;
+            actions.push(SetAction::ToEntry { targets, entry });
         } else if self.peek_address_of_program_or_entry() {
-            let _ = self.consume_word("ADDRESS");
-            let _ = self.consume_word("OF");
+            let _ignored = self.consume_word("ADDRESS");
+            let _ignored = self.consume_word("OF");
             self.advance();
             let entry = self.parse_expr()?;
             actions.push(SetAction::ToEntry { targets, entry });
@@ -3932,7 +4350,7 @@ impl Parser<'_> {
         } else {
             self.eat_word().map(|t| t.0)
         };
-        let _ = self.consume_word("TO");
+        let _ignored = self.consume_word("TO");
         let source = if self.consume_word("DEFAULT") {
             LocaleSourceAst::DefaultSpec(LocaleDefaultKind::Default)
         } else if self.consume_word("USER-DEFAULT") {
@@ -3954,7 +4372,7 @@ impl Parser<'_> {
         let next_idx = usize::from(self.peek_word_at(1, "OF"));
         matches!(
             self.peek_word_str_at(1 + next_idx),
-            Some("PROGRAM" | "ENTRY")
+            Some("PROGRAM" | "ENTRY" | "FUNCTION")
         )
     }
 
@@ -3968,7 +4386,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_sort_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("sort-statement", "SORT", start);
+        self.check_era_feature(coblang_diag::FeatureRuleKey::SortStatement, "SORT", start);
         self.advance();
         let first_ref = self.parse_data_ref()?;
         let keys = self.parse_sort_merge_keys()?;
@@ -3980,14 +4398,14 @@ impl Parser<'_> {
         let mut output_proc = None;
 
         while !self.at_clause_boundary(&[]) {
-            let _ = self.consume_word("WITH");
+            let _ignored = self.consume_word("WITH");
             if self.consume_word("DUPLICATES") {
-                let _ = self.consume_word("IN");
-                let _ = self.consume_word("ORDER");
+                let _ignored = self.consume_word("IN");
+                let _ignored = self.consume_word("ORDER");
                 duplicates_in_order = TruthValue::True;
             } else if self.consume_word("COLLATING") || self.at_word("SEQUENCE") {
-                let _ = self.consume_word("SEQUENCE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("SEQUENCE");
+                let _ignored = self.consume_word("IS");
                 collating_sequence = self.eat_word().map(|t| t.0);
             } else if self.consume_word("USING") {
                 while !self.at_clause_boundary(&["GIVING", "OUTPUT"])
@@ -3996,8 +4414,8 @@ impl Parser<'_> {
                     using_files.push(f);
                 }
             } else if self.consume_word("INPUT") {
-                let _ = self.consume_word("PROCEDURE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("PROCEDURE");
+                let _ignored = self.consume_word("IS");
                 input_proc = Some(self.parse_proc_range()?);
             } else if self.consume_word("GIVING") {
                 while !self.at_clause_boundary(&["OUTPUT"])
@@ -4006,8 +4424,8 @@ impl Parser<'_> {
                     giving_files.push(f);
                 }
             } else if self.consume_word("OUTPUT") {
-                let _ = self.consume_word("PROCEDURE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("PROCEDURE");
+                let _ignored = self.consume_word("IS");
                 output_proc = Some(self.parse_proc_range()?);
             } else {
                 break;
@@ -4031,6 +4449,7 @@ impl Parser<'_> {
                 span: start.merge(self.current_span()),
             })
         } else {
+            self.reject_in_pre_cobol2002("table SORT", start);
             Ok(Stmt::SortTable {
                 table: first_ref,
                 keys,
@@ -4049,7 +4468,7 @@ impl Parser<'_> {
     fn parse_sort_merge_keys(&mut self) -> Result<Vec<(KeyOrder, Vec<DataRef>)>> {
         let mut keys = Vec::new();
         loop {
-            let _ = self.consume_word("ON");
+            let _ignored = self.consume_word("ON");
             let order = if self.consume_word("ASCENDING") {
                 KeyOrder::Ascending
             } else if self.consume_word("DESCENDING") {
@@ -4057,8 +4476,8 @@ impl Parser<'_> {
             } else {
                 break;
             };
-            let _ = self.consume_word("KEY");
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("KEY");
+            let _ignored = self.consume_word("IS");
             let mut key_refs = Vec::new();
             while !self.at_clause_boundary(&[
                 "ON",
@@ -4090,6 +4509,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_start_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.reject_in_pre_cobol74("START statement", start);
         self.advance();
         let file = if let Some((s, _, _)) = self.eat_word() {
             s
@@ -4104,7 +4524,7 @@ impl Parser<'_> {
         } else if self.consume_word("LAST") {
             position = StartPositionSpec::Last;
         } else if self.consume_word("KEY") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if self.consume_word("FIRST") {
                 position = StartPositionSpec::First;
             } else if self.consume_word("LAST") {
@@ -4127,13 +4547,13 @@ impl Parser<'_> {
                 key_rel = Some((op, k));
             }
         }
-        let _ = self.consume_word("WITH");
+        let _ignored = self.consume_word("WITH");
         if self.consume_any_word(&["SIZE", "LENGTH"]) {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             key_length = Some(self.parse_expr()?);
         }
         let handlers = self.parse_invalid_key_or_exception_handlers("END-START")?;
-        let _ = self.consume_scope_terminator("END-START");
+        let _ignored = self.consume_scope_terminator("END-START");
         Ok(Stmt::Start {
             file,
             key_rel,
@@ -4169,9 +4589,9 @@ impl Parser<'_> {
             {
                 let is_err = self.consume_word("ERROR");
                 if !is_err {
-                    let _ = self.consume_word("NORMAL");
+                    let _ignored = self.consume_word("NORMAL");
                 }
-                let _ = self.consume_word("STATUS");
+                let _ignored = self.consume_word("STATUS");
                 if self.at_clause_boundary(&[]) {
                     let code_sym = self.interner.intern(if is_err { "1" } else { "0" })?;
                     Some(Expr::Literal {
@@ -4203,6 +4623,9 @@ impl Parser<'_> {
             } else {
                 None
             };
+            if status.is_some() {
+                self.reject_in_pre_cobol2002("STOP RUN RETURNING / WITH STATUS", start);
+            }
             StopKind::Run(status)
         } else {
             let expr = self.parse_expr()?;
@@ -4298,7 +4721,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_string_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("string-statement", "STRING", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::StringStatement,
+            "STRING",
+            start,
+        );
         self.advance();
         let errs_before = self.sink.error_count();
         let mut groups = Vec::new();
@@ -4315,7 +4742,7 @@ impl Parser<'_> {
             let delim_sp = self.current_span();
             let had_delimited = self.consume_word("DELIMITED");
             let delimiter = if had_delimited {
-                let _ = self.consume_word("BY");
+                let _ignored = self.consume_word("BY");
                 if self.consume_word("SIZE") {
                     None
                 } else {
@@ -4341,14 +4768,14 @@ impl Parser<'_> {
             crate::parser::stmt_diag::PriorErrorState::Clean
         };
         let into = self.parse_string_into_clause(start, prior_err)?;
-        let _ = self.consume_word("WITH");
+        let _ignored = self.consume_word("WITH");
         let pointer = if self.consume_word("POINTER") {
             Some(self.parse_data_ref()?)
         } else {
             None
         };
         let handlers = self.parse_event_handlers("OVERFLOW", "END-STRING")?;
-        let _ = self.consume_scope_terminator("END-STRING");
+        let _ignored = self.consume_scope_terminator("END-STRING");
         for grp in &groups {
             if let Some((h_sym, h_sp)) = self.first_handle_in_exprs(&grp.sources) {
                 self.emit_handle_not_allowed(h_sym, h_sp);
@@ -4446,7 +4873,7 @@ impl Parser<'_> {
         while !self.at_end_or_period() && !self.at_word("FROM") {
             subtrahends.push(self.parse_expr()?);
         }
-        let _ = self.consume_word("FROM");
+        let _ignored = self.consume_word("FROM");
         let mut from_giving_minuend = None;
         let mut from_targets = Vec::new();
         if self.lookahead_has_giving_before_end() {
@@ -4460,7 +4887,7 @@ impl Parser<'_> {
             Vec::new()
         };
         let size_error = self.parse_size_error_handlers("END-SUBTRACT")?;
-        let _ = self.consume_scope_terminator("END-SUBTRACT");
+        let _ignored = self.consume_scope_terminator("END-SUBTRACT");
         Ok(Stmt::Subtract {
             mode,
             subtrahends,
@@ -4478,7 +4905,11 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening span of the `TERMINATE` verb.
     fn parse_terminate_stmt(&mut self, start: SourceSpan) -> Stmt {
-        self.check_era_feature("report-writer", "TERMINATE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ReportWriter,
+            "TERMINATE",
+            start,
+        );
         self.advance();
         let mut reports = Vec::new();
         while !self.at_clause_boundary(&[])
@@ -4512,7 +4943,7 @@ impl Parser<'_> {
                         && !self.peek_word_at(1, "OF")
             ) {
             let err_sp = self.current_span();
-            let _ = self.parse_expr()?;
+            let _ignored = self.parse_expr()?;
             Some((
                 err_sp,
                 "syntax error, unexpected intrinsic function name, expecting class-name or SELF or SUPER or Identifier",
@@ -4535,21 +4966,21 @@ impl Parser<'_> {
         };
         if let Some((err_sp, msg)) = bad_target {
             self.emit_syntax_error(err_sp, msg);
-            let _ = self.consume_word("CHARACTERS");
-            let _ = self.consume_word("FROM");
-            let _ = self.parse_expr()?;
-            let _ = self.consume_word("TO");
-            let _ = self.parse_expr()?;
+            let _ignored = self.consume_word("CHARACTERS");
+            let _ignored = self.consume_word("FROM");
+            let _ignored = self.parse_expr()?;
+            let _ignored = self.consume_word("TO");
+            let _ignored = self.parse_expr()?;
             return Ok(Stmt::Continue {
                 after_seconds: None,
                 span: start.merge(self.current_span()),
             });
         }
         let target = self.parse_data_ref()?;
-        let _ = self.consume_word("CHARACTERS");
-        let _ = self.consume_word("FROM");
+        let _ignored = self.consume_word("CHARACTERS");
+        let _ignored = self.consume_word("FROM");
         let from = self.parse_expr()?;
-        let _ = self.consume_word("TO");
+        let _ignored = self.consume_word("TO");
         let to = self.parse_expr()?;
         Ok(Stmt::Transform {
             target,
@@ -4569,13 +5000,14 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unlock_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.reject_in_pre_cobol2002("UNLOCK statement", start);
         self.advance();
         let file = if let Some((s, _, _)) = self.eat_word() {
             s
         } else {
             self.interner.intern("__MISSING_UNLOCK")?
         };
-        let _ = self.consume_any_word(&["RECORD", "RECORDS"]);
+        let _ignored = self.consume_any_word(&["RECORD", "RECORDS"]);
         Ok(Stmt::Unlock {
             file,
             span: start.merge(self.current_span()),
@@ -4592,43 +5024,20 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unstring_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("unstring-statement", "UNSTRING", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::UnstringStatement,
+            "UNSTRING",
+            start,
+        );
         self.advance();
         if self.at_word("DELIMITED") || self.at_word("INTO") {
-            let kw = self.current_word().unwrap_or("DELIMITED");
-            let kw_owned = String::from(kw);
-            self.emit_syntax_error(
-                self.current_span(),
-                &format!("syntax error, unexpected {kw_owned}"),
-            );
-            self.skip_malformed_unstring_tail();
-            let _ = self.consume_scope_terminator("END-UNSTRING");
-            let miss = self.interner.intern("__MISSING_UNSTRING_SRC")?;
-            return Ok(Stmt::Unstring {
-                source: DataRef {
-                    modifier: DataRefModifier::Plain,
-                    name: QualifiedName {
-                        base: miss,
-                        qualifiers: Vec::new(),
-                        span: start,
-                    },
-                    subscripts: Vec::new(),
-                    refmod: None,
-                    span: start,
-                },
-                delimiters: Vec::new(),
-                targets: Vec::new(),
-                pointer: None,
-                tallying: None,
-                handlers: EventHandlers::default(),
-                span: start.merge(self.current_span()),
-            });
+            return self.recover_missing_unstring_source(start);
         }
         let src_expr = self.parse_expr()?;
         let (source, pre_move_expr) = self.materialize_unstring_source(src_expr)?;
         let mut delimiters = Vec::new();
         if self.consume_word("DELIMITED") {
-            let _ = self.consume_word("BY");
+            let _ignored = self.consume_word("BY");
             loop {
                 let all_occurrences = if self.consume_word("ALL") {
                     DuplicateMatchMode::AllRepeated
@@ -4649,18 +5058,18 @@ impl Parser<'_> {
         let mut pointer = None;
         let mut tallying = None;
         loop {
-            let _ = self.consume_word("WITH");
+            let _ignored = self.consume_word("WITH");
             if self.consume_word("POINTER") {
                 pointer = Some(self.parse_data_ref()?);
             } else if self.consume_word("TALLYING") {
-                let _ = self.consume_word("IN");
+                let _ignored = self.consume_word("IN");
                 tallying = Some(self.parse_data_ref()?);
             } else {
                 break;
             }
         }
         let handlers = self.parse_event_handlers("OVERFLOW", "END-UNSTRING")?;
-        let _ = self.consume_scope_terminator("END-UNSTRING");
+        let _ignored = self.consume_scope_terminator("END-UNSTRING");
         let end_span = start.merge(self.current_span());
         let unstr = Stmt::Unstring {
             source: source.clone(),
@@ -4692,6 +5101,46 @@ impl Parser<'_> {
         }
     }
 
+    /// Emits an error and returns a placeholder `Stmt::Unstring` when the source operand is omitted.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of the `UNSTRING` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning errors.
+    fn recover_missing_unstring_source(&mut self, start: SourceSpan) -> Result<Stmt> {
+        let kw = self.current_word().unwrap_or("DELIMITED");
+        let kw_owned = String::from(kw);
+        self.emit_syntax_error(
+            self.current_span(),
+            &format!("syntax error, unexpected {kw_owned}"),
+        );
+        self.skip_malformed_unstring_tail();
+        let _ignored = self.consume_scope_terminator("END-UNSTRING");
+        let miss = self.interner.intern("__MISSING_UNSTRING_SRC")?;
+        Ok(Stmt::Unstring {
+            source: DataRef {
+                modifier: DataRefModifier::Plain,
+                name: QualifiedName {
+                    base: miss,
+                    qualifiers: Vec::new(),
+                    span: start,
+                },
+                subscripts: Vec::new(),
+                refmod: None,
+                span: start,
+            },
+            delimiters: Vec::new(),
+            targets: Vec::new(),
+            pointer: None,
+            tallying: None,
+            handlers: EventHandlers::default(),
+            span: start.merge(self.current_span()),
+        })
+    }
+
     /// Parses the mandatory `INTO target [DELIMITER IN d] [COUNT IN c] ...` list of `UNSTRING`.
     ///
     /// # Errors
@@ -4718,13 +5167,13 @@ impl Parser<'_> {
             while !self.at_clause_boundary(&stop) {
                 let into = self.parse_data_ref()?;
                 let delimiter_in = if self.consume_word("DELIMITER") {
-                    let _ = self.consume_word("IN");
+                    let _ignored = self.consume_word("IN");
                     Some(self.parse_data_ref()?)
                 } else {
                     None
                 };
                 let count_in = if self.consume_word("COUNT") {
-                    let _ = self.consume_word("IN");
+                    let _ignored = self.consume_word("IN");
                     Some(self.parse_data_ref()?)
                 } else {
                     None
@@ -4871,7 +5320,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_validate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("validate-statement", "VALIDATE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ValidateStatement,
+            "VALIDATE",
+            start,
+        );
         self.advance();
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[]) {
@@ -4895,6 +5348,7 @@ impl Parser<'_> {
     fn parse_write_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let target_mode = if self.consume_word("FILE") {
+            self.reject_in_pre_cobol2002("WRITE FILE", start);
             WriteTargetMode::FileName
         } else {
             WriteTargetMode::RecordName
@@ -4912,15 +5366,15 @@ impl Parser<'_> {
                 let side = if self.consume_word("BEFORE") {
                     BoundSide::Before
                 } else {
-                    let _ = self.consume_word("AFTER");
+                    let _ignored = self.consume_word("AFTER");
                     BoundSide::After
                 };
-                let _ = self.consume_word("ADVANCING");
+                let _ignored = self.consume_word("ADVANCING");
                 let amt = self.parse_expr()?;
-                let _ = self.consume_any_word(&["LINE", "LINES"]);
+                let _ignored = self.consume_any_word(&["LINE", "LINES"]);
                 advancing = Some((side, amt));
             } else if self.consume_word("RETRY") {
-                let _ = self.parse_retry_phrase(&[
+                let _ignored = self.parse_retry_phrase(&[
                     "BEFORE",
                     "AFTER",
                     "WITH",
@@ -4940,7 +5394,7 @@ impl Parser<'_> {
             }
         }
         let (handler_kind, handlers) = self.parse_write_handlers()?;
-        let _ = self.consume_scope_terminator("END-WRITE");
+        let _ignored = self.consume_scope_terminator("END-WRITE");
         Ok(Stmt::Write {
             record,
             target_mode,
@@ -4962,6 +5416,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.reject_in_pre_cobol2002("XML statement", start);
         self.advance();
         if self.consume_word("GENERATE") {
             self.parse_xml_generate_stmt(start)
@@ -4981,7 +5436,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_generate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         let destination = self.parse_data_ref()?;
-        let _ = self.consume_word("FROM");
+        let _ignored = self.consume_word("FROM");
         let source = self.parse_markup_source_ref()?;
         let mut count_in = None;
         let mut encoding = None;
@@ -5012,26 +5467,26 @@ impl Parser<'_> {
             if self.consume_word("WITH") {
                 // Optional noise word preceding ENCODING / XML-DECLARATION / ATTRIBUTES.
             } else if self.consume_word("COUNT") {
-                let _ = self.consume_word("IN");
+                let _ignored = self.consume_word("IN");
                 count_in = Some(self.parse_data_ref()?);
             } else if self.consume_word("ENCODING") {
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("IS");
                 encoding = Some(Box::new(self.parse_expr()?));
             } else if self.consume_word("XML-DECLARATION") {
                 xml_declaration = XmlDeclPresence::Include;
             } else if self.consume_word("ATTRIBUTES") {
                 attributes = XmlAttrPresence::WithAttributes;
             } else if self.consume_word("NAMESPACE") {
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("IS");
                 namespace = Some(Box::new(self.parse_expr()?));
             } else if self.consume_word("NAMESPACE-PREFIX") {
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("IS");
                 namespace_prefix = Some(Box::new(self.parse_expr()?));
             } else if self.consume_word("NAME") {
-                let _ = self.consume_word("OF");
+                let _ignored = self.consume_word("OF");
                 self.parse_markup_name_clauses(stop, &mut name_mappings)?;
             } else if self.consume_word("TYPE") {
-                let _ = self.consume_word("OF");
+                let _ignored = self.consume_word("OF");
                 self.parse_xml_type_clauses(stop, &mut type_mappings)?;
             } else if self.consume_word("SUPPRESS") {
                 self.parse_markup_suppress_clauses(stop, &mut suppress_clauses)?;
@@ -5040,7 +5495,7 @@ impl Parser<'_> {
             }
         }
         let handlers = self.parse_event_handlers("EXCEPTION", "END-XML")?;
-        let _ = self.consume_word("END-XML");
+        let _ignored = self.consume_word("END-XML");
         let end_span = self.current_span();
         Ok(Stmt::XmlGenerate {
             destination,
@@ -5070,7 +5525,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_parse_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        let _ = self.consume_word("PARSE");
+        let _ignored = self.consume_word("PARSE");
         let source = self.parse_expr()?;
         let mut encoding = None;
         let mut returning_national = XmlNationalReturn::Alphanumeric;
@@ -5078,21 +5533,21 @@ impl Parser<'_> {
         let mut validating_kind = XmlValidatingTargetKind::BufferOrMnemonic;
         while !self.at_clause_boundary(&["ON", "EXCEPTION", "NOT", "END-XML"]) {
             if self.consume_word("PROCESSING") {
-                let _ = self.consume_word("PROCEDURE");
+                let _ignored = self.consume_word("PROCEDURE");
                 break;
             } else if self.consume_word("PROCEDURE") {
                 break;
             } else if self.consume_word("WITH") {
                 // Optional noise word preceding ENCODING / VALIDATING.
             } else if self.consume_word("ENCODING") {
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("IS");
                 encoding = Some(self.parse_expr()?);
             } else if self.consume_word("RETURNING") {
                 if self.consume_word("NATIONAL") {
                     returning_national = XmlNationalReturn::National;
                 }
             } else if self.consume_word("VALIDATING") {
-                let _ = self.consume_word("WITH");
+                let _ignored = self.consume_word("WITH");
                 validating_kind = if self.consume_word("FILE") {
                     XmlValidatingTargetKind::ExplicitFile
                 } else {
@@ -5103,10 +5558,10 @@ impl Parser<'_> {
                 self.advance();
             }
         }
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         let processing_proc = self.parse_proc_range()?;
         let handlers = self.parse_event_handlers("EXCEPTION", "END-XML")?;
-        let _ = self.consume_word("END-XML");
+        let _ignored = self.consume_word("END-XML");
         Ok(Stmt::XmlParse {
             source,
             encoding,
@@ -5128,7 +5583,7 @@ impl Parser<'_> {
         if self.at_word("FUNCTION") {
             let err_sp = self.current_span();
             self.emit_syntax_error(err_sp, "unexpected intrinsic function name");
-            let _ = self.parse_expr()?;
+            let _ignored = self.parse_expr()?;
             let sym = self.interner.intern("__INVALID_MARKUP_SRC")?;
             return Ok(DataRef {
                 modifier: DataRefModifier::Plain,
@@ -5187,7 +5642,7 @@ impl Parser<'_> {
     ) -> Result<()> {
         while !self.at_markup_boundary(stop_words) {
             let target = self.parse_data_ref()?;
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let (override_name, end_sp) = if self.consume_word("OMITTED") {
                 (MarkupNameTarget::Omitted, self.current_span())
             } else if let Some((sym, sp)) = self.eat_any_word_or_string_sym() {
@@ -5222,14 +5677,14 @@ impl Parser<'_> {
     ) -> Result<()> {
         while !self.at_markup_boundary(stop_words) {
             let target = self.parse_data_ref()?;
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let end_sp = self.current_span();
             let node_type = if self.consume_word("ATTRIBUTE") {
                 XmlNodeTypeClause::Attribute
             } else if self.consume_word("CONTENT") {
                 XmlNodeTypeClause::Content
             } else {
-                let _ = self.consume_word("ELEMENT");
+                let _ignored = self.consume_word("ELEMENT");
                 XmlNodeTypeClause::Element
             };
             let span = target.span.merge(end_sp);
@@ -5358,9 +5813,9 @@ impl Parser<'_> {
     ) -> Result<()> {
         while !self.at_markup_boundary(stop_words) {
             let target = self.parse_data_ref()?;
-            let _ = self.consume_any_word(&["TO", "FROM"]);
-            let _ = self.consume_word("JSON");
-            let _ = self.consume_word("BOOLEAN");
+            let _ignored = self.consume_any_word(&["TO", "FROM"]);
+            let _ignored = self.consume_word("JSON");
+            let _ignored = self.consume_word("BOOLEAN");
             let (cond_sym, false_sym) = if self.consume_any_word(&["USING", "WHEN"]) {
                 let c = self.eat_any_word_or_string_sym().map(|p| p.0);
                 let f = if self.consume_word("AND") {
@@ -5379,7 +5834,7 @@ impl Parser<'_> {
                 false_sym,
                 span,
             });
-            let _ = self.consume_word("ALSO");
+            let _ignored = self.consume_word("ALSO");
         }
         Ok(())
     }
@@ -5435,7 +5890,8 @@ impl Parser<'_> {
         };
         let rounding = if self.consume_word("ROUNDED") {
             let mode = if self.consume_word("MODE") {
-                let _ = self.consume_word("IS");
+                self.reject_in_pre_cobol2002("ROUNDED MODE", target.span);
+                let _ignored = self.consume_word("IS");
                 self.eat_word().map(|t| t.0)
             } else {
                 None
@@ -5556,18 +6012,20 @@ impl Parser<'_> {
         let mut order = NotHandlerOrder::NoneYet;
         loop {
             if self.at_word("NOT") && self.at_event_offset(1, event_kws) {
+                let not_sp = self.current_span();
                 self.advance();
-                let _ = self.consume_any_word(&["ON", "AT"]);
-                let _ = self.consume_any_word(event_kws);
-                let _ = self.consume_any_word(&["ERROR", "KEY"]);
+                self.reject_in_pre_cobol85("NOT conditional exception handler", not_sp);
+                let _ignored = self.consume_any_word(&["ON", "AT"]);
+                let _ignored = self.consume_any_word(event_kws);
+                let _ignored = self.consume_any_word(&["ERROR", "KEY"]);
                 if order == NotHandlerOrder::NoneYet {
                     order = NotHandlerOrder::NotSeenFirst;
                 }
                 h.not_on_event = self.parse_stmt_block(&stop_for_not)?;
             } else if self.at_event_offset(0, event_kws) {
-                let _ = self.consume_any_word(&["ON", "AT"]);
-                let _ = self.consume_any_word(event_kws);
-                let _ = self.consume_any_word(&["ERROR", "KEY"]);
+                let _ignored = self.consume_any_word(&["ON", "AT"]);
+                let _ignored = self.consume_any_word(event_kws);
+                let _ignored = self.consume_any_word(&["ERROR", "KEY"]);
                 h.on_event = self.parse_stmt_block(&[end_kw, "NOT"])?;
                 if order == NotHandlerOrder::NotSeenFirst
                     && self.dialect.base_dialect == coblang_common::Dialect::Cobol85
@@ -5634,16 +6092,31 @@ impl Parser<'_> {
     /// * `sym` - Underlying [`coblang_common::SymbolId`] of the candidate token.
     #[must_use]
     fn is_active_verb_starter(&self, w: &str, sym: coblang_common::SymbolId) -> bool {
+        if self.defined_macro_verbs.contains_key(&sym) {
+            return true;
+        }
+        if self.word_directives.unreserved_syms.contains(&sym) {
+            return false;
+        }
+        if self.declared_data_names.contains(&sym) && !self.dialect.is_reserved_word(w) {
+            return false;
+        }
+        if matches!(w, "DEFINE" | "ENTER" | "SEEK") && self.dialect.is_reserved_word(w) {
+            return true;
+        }
+        if self.dialect.is_strict_standard_cobol() && !self.dialect.is_reserved_word(w) {
+            return false;
+        }
         if w == "SEND" {
-            if matches!(
-                self.dialect.base_dialect,
-                coblang_common::Dialect::Cobol2014 | coblang_common::Dialect::Cobol2023
-            ) {
+            if self.dialect.base_dialect == coblang_common::Dialect::Cobol2014 {
                 return false;
             }
             if self.declared_data_names.contains(&sym) {
                 return false;
             }
+        }
+        if w == "WAIT" && self.declared_data_names.contains(&sym) {
+            return false;
         }
         is_verb_starter(Some(w))
     }
@@ -5653,8 +6126,15 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `w` - Uppercase keyword string.
+    /// * `sym` - Underlying [`coblang_common::SymbolId`] of the candidate token.
     #[must_use]
-    fn is_active_block_terminator(&self, w: &str) -> bool {
+    fn is_active_block_terminator(&self, w: &str, sym: coblang_common::SymbolId) -> bool {
+        if self.word_directives.unreserved_syms.contains(&sym) {
+            return false;
+        }
+        if self.declared_data_names.contains(&sym) && !self.dialect.is_reserved_word(w) {
+            return false;
+        }
         is_block_terminator_word(w)
             || (self.dialect.base_dialect.is_pre_cobol85() && w == "OTHERWISE")
     }
@@ -5677,7 +6157,7 @@ impl Parser<'_> {
             || self.current_word_and_sym().is_some_and(|(w, sym)| {
                 stop_words.contains(&w)
                     || self.is_active_verb_starter(w, sym)
-                    || self.is_active_block_terminator(w)
+                    || self.is_active_block_terminator(w, sym)
             })
     }
 
@@ -5695,7 +6175,7 @@ impl Parser<'_> {
                 stop_words.contains(&w)
                     || (is_verb_starter_excluding_call_arg(Some(w))
                         && self.is_active_verb_starter(w, sym))
-                    || self.is_active_block_terminator(w)
+                    || self.is_active_block_terminator(w, sym)
             })
     }
 
@@ -5826,8 +6306,8 @@ impl Parser<'_> {
             }
             TokenKind::Word { sym, area, .. } => {
                 let w = self.sym_str(sym);
-                if is_verb_starter(Some(w))
-                    || self.is_active_block_terminator(w)
+                if self.is_active_verb_starter(w, sym)
+                    || self.is_active_block_terminator(w, sym)
                     || matches!(w, "END" | "SECTION")
                 {
                     return false;
@@ -5854,136 +6334,6 @@ impl Parser<'_> {
     #[must_use]
     pub(crate) fn starts_after_proc_division(&self) -> bool {
         self.starts_nested_program() || self.at_end_unit_header()
-    }
-
-    /// Parses COBOL-85 Communication Module `ENABLE` / `DISABLE` statements.
-    ///
-    /// # Arguments
-    ///
-    /// * `start` - Opening span of `ENABLE` or `DISABLE`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_comm_enable_disable_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.advance();
-        let _ = self.consume_any_word(&["INPUT", "I-O", "OUTPUT"]);
-        let _ = self.consume_word("TERMINAL");
-        let _ = self.parse_data_ref()?;
-        let _ = self.consume_word("WITH");
-        if self.consume_word("KEY") {
-            let _ = self.parse_expr()?;
-        }
-        Ok(Stmt::Continue {
-            after_seconds: None,
-            span: start.merge(self.current_span()),
-        })
-    }
-
-    /// Parses COBOL-85 Communication Module `PURGE cd-name` statements.
-    ///
-    /// # Arguments
-    ///
-    /// * `start` - Opening span of `PURGE`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_comm_purge_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.advance();
-        let _ = self.parse_data_ref()?;
-        Ok(Stmt::Continue {
-            after_seconds: None,
-            span: start.merge(self.current_span()),
-        })
-    }
-
-    /// Parses COBOL-85 Communication Module `RECEIVE cd-name {MESSAGE | SEGMENT} INTO id [NO DATA ...] [WITH DATA ...] [END-RECEIVE]`.
-    ///
-    /// # Arguments
-    ///
-    /// * `start` - Opening span of `RECEIVE`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_comm_receive_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.advance();
-        let _ = self.parse_data_ref()?;
-        let _ = self.consume_any_word(&["MESSAGE", "SEGMENT"]);
-        let _ = self.consume_word("INTO");
-        let _ = self.parse_data_ref()?;
-        let mut branch_stmts = Vec::new();
-        while (self.at_word("NO") && self.peek_word_str_at(1) == Some("DATA"))
-            || (self.at_word("WITH") && self.peek_word_str_at(1) == Some("DATA"))
-        {
-            self.advance();
-            self.advance();
-            while !self.at_comm_receive_branch_end() {
-                let Some(inner) = self.parse_one_stmt()? else {
-                    break;
-                };
-                branch_stmts.push(inner);
-            }
-        }
-        let _ = self.consume_word("END-RECEIVE");
-        let span = start.merge(self.current_span());
-        if let Some(first) = branch_stmts.into_iter().next() {
-            Ok(first)
-        } else {
-            Ok(Stmt::Continue {
-                after_seconds: None,
-                span,
-            })
-        }
-    }
-
-    /// Returns `true` when positioned at a `RECEIVE ... NO DATA / WITH DATA` branch delimiter.
-    #[must_use]
-    fn at_comm_receive_branch_end(&self) -> bool {
-        self.at_end_or_period()
-            || self.at_word("END-RECEIVE")
-            || (self.at_word("NO") && self.peek_word_str_at(1) == Some("DATA"))
-            || (self.at_word("WITH") && self.peek_word_str_at(1) == Some("DATA"))
-            || matches!(self.current_word(), Some("ELSE" | "WHEN"))
-    }
-
-    /// Parses COBOL-85 Communication Module `SEND cd-name [FROM expr] [WITH ...] [{BEFORE | AFTER} ...] [END-SEND]`.
-    ///
-    /// # Arguments
-    ///
-    /// * `start` - Opening span of `SEND`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_comm_send_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.advance();
-        let _ = self.parse_data_ref()?;
-        while !self.at_end_or_period() {
-            if self.consume_word("FROM") {
-                let _ = self.parse_expr()?;
-            } else if self.consume_word("WITH") {
-                if !self.consume_any_word(&["ESI", "EMI", "EGI"]) {
-                    let _ = self.parse_expr()?;
-                }
-            } else if self.consume_any_word(&["BEFORE", "AFTER"]) {
-                let _ = self.consume_word("ADVANCING");
-                if !self.consume_word("PAGE") {
-                    let _ = self.parse_expr()?;
-                    let _ = self.consume_any_word(&["LINE", "LINES"]);
-                }
-            } else if self.consume_word("REPLACING") {
-                let _ = self.consume_word("LINE");
-            } else {
-                break;
-            }
-        }
-        let _ = self.consume_word("END-SEND");
-        Ok(Stmt::Continue {
-            after_seconds: None,
-            span: start.merge(self.current_span()),
-        })
     }
 
     /// Skips tokens inside a malformed `UNSTRING` statement until `END-UNSTRING`, `.`, or the next verb.
@@ -6069,6 +6419,7 @@ pub(crate) fn is_verb_starter(w: Option<&str>) -> bool {
                 | "UNLOCK"
                 | "UNSTRING"
                 | "VALIDATE"
+                | "WAIT"
                 | "WRITE"
                 | "XML"
         )
@@ -6118,6 +6469,7 @@ pub(crate) fn is_block_terminator_word(w: &str) -> bool {
             | "END-SEARCH"
             | "END-SEND"
             | "END-START"
+            | "END-WAIT"
             | "END-STRING"
             | "END-SUBTRACT"
             | "END-UNSTRING"
@@ -6240,8 +6592,8 @@ impl Parser<'_> {
                 if self.at_word("HANDLE") {
                     let h_sp = self.current_span();
                     self.advance();
-                    let _ = self.consume_any_word(&["IN", "OF"]);
-                    let _ = self.eat_word();
+                    let _ignored = self.consume_any_word(&["IN", "OF"]);
+                    let _ignored = self.eat_word();
                     self.emit_syntax_error(h_sp, "'handle' is not defined");
                     self.emit_syntax_error(start, "invalid expression: unfinished expression");
                     return Ok(Stmt::Continue {
@@ -6267,14 +6619,14 @@ impl Parser<'_> {
             String::from("THREAD is not implemented"),
         ));
         if self.consume_word("HANDLE") {
-            let _ = self.consume_any_word(&["IN", "OF"]);
+            let _ignored = self.consume_any_word(&["IN", "OF"]);
             if let Some((h_sym, h_sp, _)) = self.eat_word() {
                 self.check_thread_handle_target(h_sym, h_sp);
             }
         }
         let control = self.parse_perform_control()?;
         if self.consume_word("HANDLE") {
-            let _ = self.consume_any_word(&["IN", "OF"]);
+            let _ignored = self.consume_any_word(&["IN", "OF"]);
             if let Some((h_sym, h_sp, _)) = self.eat_word() {
                 self.check_thread_handle_target(h_sym, h_sp);
             }
@@ -6290,7 +6642,7 @@ impl Parser<'_> {
         let body_res = self.parse_stmt_block(&["END-PERFORM"]);
         self.inline_perform_depth = self.inline_perform_depth.saturating_sub(1);
         let body = body_res?;
-        let _ = self.consume_scope_terminator("END-PERFORM");
+        let _ignored = self.consume_scope_terminator("END-PERFORM");
         Ok(Stmt::PerformInline {
             control,
             body,
@@ -6349,7 +6701,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_call_thread_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         if !self.is_acu_thread_enabled() {
-            let _ = self.consume_word("IN");
+            let _ignored = self.consume_word("IN");
             let th_sp = self.current_span();
             self.emit_syntax_error(
                 th_sp,
@@ -6367,8 +6719,8 @@ impl Parser<'_> {
                 span: start.merge(self.current_span()),
             });
         }
-        let _ = self.consume_word("IN");
-        let _ = self.consume_word("THREAD");
+        let _ignored = self.consume_word("IN");
+        let _ignored = self.consume_word("THREAD");
         self.sink.emit(coblang_diag::Diagnostic::warning(
             coblang_diag::DiagnosticCode::W0006GeneralWarning,
             coblang_diag::WarningGroup::Unfinished,
@@ -6377,7 +6729,7 @@ impl Parser<'_> {
         ));
         let callee = self.parse_expr()?;
         if self.consume_word("HANDLE") {
-            let _ = self.consume_any_word(&["IN", "OF"]);
+            let _ignored = self.consume_any_word(&["IN", "OF"]);
             if let Some((h_sym, h_sp, _)) = self.eat_word() {
                 self.check_thread_handle_target(h_sym, h_sp);
             }
@@ -6418,7 +6770,7 @@ impl Parser<'_> {
             crate::ast::proc_div::CallReturning::Implicit
         };
         let handlers = self.parse_call_handlers()?;
-        let _ = self.consume_scope_terminator("END-CALL");
+        let _ignored = self.consume_scope_terminator("END-CALL");
         Ok(Stmt::Call {
             callee,
             args,
@@ -6502,5 +6854,439 @@ impl Parser<'_> {
             self.handle_sym_in_dref(&rt.target)
                 .map(|s| (s, rt.target.span))
         })
+    }
+
+    /// Returns `true` when positioned at CODASYL `EQUALS` or `FROM` assignment operators inside `COMPUTE`.
+    #[must_use]
+    fn at_compute_codasyl_assign_op(&self) -> bool {
+        self.at_word("FROM")
+            || (self.at_word("EQUALS")
+                && self
+                    .current_word_and_sym()
+                    .is_some_and(|(_, sym)| !self.declared_data_names.contains(&sym)))
+    }
+
+    /// Returns `true` when the CODASYL `COBOL-60` `DEFINE` macro-verb keyword is active at statement start.
+    #[must_use]
+    fn is_define_verb_enabled(&self) -> bool {
+        self.dialect.base_dialect == coblang_common::Dialect::Cobol60
+            || (self.dialect.is_strict_standard_cobol() && !self.at_declared_data_word())
+    }
+
+    /// Returns `true` when the CODASYL `ENTER language-name [routine-name]` verb is active.
+    #[must_use]
+    fn is_enter_verb_enabled(&self) -> bool {
+        self.dialect.is_reserved_word("ENTER")
+            || (self.dialect.is_strict_standard_cobol() && !self.at_declared_data_word())
+    }
+
+    /// Returns `true` when the CODASYL `SEEK file-name [RECORD]` mass-storage verb is active (`COBOL-60`..=`COBOL-68`).
+    #[must_use]
+    fn is_seek_verb_enabled(&self) -> bool {
+        self.dialect.is_reserved_word("SEEK")
+    }
+
+    /// Returns `true` when the current token is a word matching a declared Data Division symbol.
+    #[must_use]
+    fn at_declared_data_word(&self) -> bool {
+        self.current_word_and_sym()
+            .is_some_and(|(_, sym)| self.declared_data_names.contains(&sym))
+    }
+
+    /// Parses `ENTER language-name [routine-name]` (`COBOL-60`..=`COBOL-74`; obsolete in `COBOL-85`, deleted in `COBOL-2002+`).
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `ENTER`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors.
+    fn parse_enter_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.advance();
+        if self.dialect.is_strict_standard_cobol()
+            && !self.dialect.base_dialect.is_cobol85_or_earlier()
+        {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                Some(start),
+                format!(
+                    "ENTER statement does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+        } else if self.dialect.base_dialect == coblang_common::Dialect::Cobol85 {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0002Obsolete,
+                coblang_diag::WarningGroup::Obsolete,
+                Some(start),
+                String::from("ENTER statement is obsolete in COBOL-85"),
+            ));
+        }
+        let language = if let Some((lang_sym, _)) = self.eat_any_word_or_string_sym() {
+            lang_sym
+        } else {
+            self.emit_syntax_error(self.current_span(), "expected language-name after `ENTER`");
+            self.interner.intern("__MISSING_LANG")?
+        };
+        let routine = if self.at_clause_boundary(&[]) {
+            None
+        } else {
+            self.eat_any_word_or_string_sym().map(|(s, _)| s)
+        };
+        Ok(Stmt::Enter {
+            language,
+            routine,
+            span: start.merge(self.current_span()),
+        })
+    }
+
+    /// Parses `SEEK file-name [RECORD]` (`COBOL-61`..=`COBOL-68`).
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `SEEK`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors.
+    fn parse_seek_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.advance();
+        let file = if let Some((f_sym, _, _)) = self.eat_word() {
+            f_sym
+        } else {
+            self.emit_syntax_error(self.current_span(), "expected file-name after `SEEK`");
+            self.interner.intern("__MISSING_SEEK")?
+        };
+        let _ignored = self.consume_word("RECORD");
+        Ok(Stmt::Seek {
+            file,
+            span: start.merge(self.current_span()),
+        })
+    }
+
+    /// Parses a CODASYL `COBOL-60` `DEFINE verb-name ...` macro-verb declaration and registers it in `self.defined_macro_verbs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `DEFINE`.
+    fn parse_define_macro_verb_stmt(&mut self, start: SourceSpan) -> Stmt {
+        self.advance();
+        if self.dialect.base_dialect != coblang_common::Dialect::Cobol60 {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                Some(start),
+                format!(
+                    "DEFINE statement does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+            while !self.at_end_or_period() {
+                self.advance();
+            }
+            return Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            };
+        }
+        let Some((verb_sym, _, _)) = self.eat_word() else {
+            self.emit_syntax_error(
+                self.current_span(),
+                "expected macro verb name after `DEFINE`",
+            );
+            return Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            };
+        };
+        let _ignored = self.consume_word("WITH");
+        let is_format_form = self.consume_word("FORMAT");
+        if is_format_form {
+            let _ignored = self.consume_word("IS");
+        }
+        let mut format = Vec::new();
+        let had_lparen = !is_format_form && self.peek().kind == TokenKind::LParen;
+        if had_lparen {
+            self.enter_paren();
+        }
+        while !self.at_end_or_period()
+            && self.peek().kind != TokenKind::Eq
+            && !matches!(self.current_word(), Some("AS" | "IS" | "PROCEDURE"))
+        {
+            if had_lparen && self.peek().kind == TokenKind::RParen {
+                break;
+            }
+            if matches!(
+                self.peek().kind,
+                TokenKind::Comma | TokenKind::Semicolon | TokenKind::Star
+            ) {
+                self.advance();
+                continue;
+            }
+            if let Some((item_sym, _, _)) = self.eat_word() {
+                let canon = self.kw_str(item_sym);
+                if is_format_form
+                    && matches!(
+                        canon,
+                        "TO" | "FROM" | "BY" | "INTO" | "GIVING" | "WITH" | "ON"
+                    )
+                {
+                    format.push(crate::parser::MacroFormatItem::NoiseWord(item_sym));
+                } else {
+                    format.push(crate::parser::MacroFormatItem::Param(item_sym));
+                }
+            } else {
+                break;
+            }
+        }
+        if had_lparen {
+            let _ignored = self.exit_paren();
+        }
+        let body = if self.consume_word("PROCEDURE") {
+            let _ignored = self.consume_word("IS");
+            let proc_sym = self.eat_word().map_or(verb_sym, |(s, _, _)| s);
+            crate::parser::MacroVerbBody::ProcedureTarget(proc_sym)
+        } else {
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+            } else {
+                let _ignored = self.consume_any_word(&["AS", "IS"]);
+            }
+            let mut body_tokens = Vec::new();
+            while !self.at_end_or_period() {
+                body_tokens.push(self.peek().clone());
+                self.advance();
+            }
+            body_tokens.push(crate::token::Token::new(
+                TokenKind::Eof,
+                self.current_span(),
+            ));
+            crate::parser::MacroVerbBody::InlineTokens(body_tokens)
+        };
+        self.defined_macro_verbs
+            .insert(verb_sym, crate::parser::DefinedMacroVerb { format, body });
+        Stmt::Continue {
+            after_seconds: None,
+            span: start.merge(self.current_span()),
+        }
+    }
+
+    /// Expands an invocation of a `COBOL-60` `DEFINE` macro-verb into standard [`Stmt`] AST nodes.
+    ///
+    /// # Arguments
+    ///
+    /// * `def` - Registered [`crate::parser::DefinedMacroVerb`] specification.
+    /// * `start` - Invocation start span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn expand_defined_macro_verb_stmt(
+        &mut self,
+        def: &crate::parser::DefinedMacroVerb,
+        start: SourceSpan,
+    ) -> Result<Stmt> {
+        self.enter_depth()?;
+        let res = self.expand_defined_macro_verb_inner(def, start);
+        self.exit_depth();
+        res
+    }
+
+    /// Inner implementation of [`Self::expand_defined_macro_verb_stmt`] executed inside a depth guard.
+    ///
+    /// # Arguments
+    ///
+    /// * `def` - Registered [`crate::parser::DefinedMacroVerb`] specification.
+    /// * `start` - Invocation start span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn expand_defined_macro_verb_inner(
+        &mut self,
+        def: &crate::parser::DefinedMacroVerb,
+        start: SourceSpan,
+    ) -> Result<Stmt> {
+        self.advance();
+        let call_parens = self.peek().kind == TokenKind::LParen;
+        if call_parens {
+            self.enter_paren();
+        }
+        let mut bindings: std::collections::BTreeMap<
+            coblang_common::SymbolId,
+            Vec<crate::token::Token>,
+        > = std::collections::BTreeMap::new();
+        for item in &def.format {
+            match *item {
+                crate::parser::MacroFormatItem::NoiseWord(nw) => {
+                    if let TokenKind::Word { sym, .. } = self.peek().kind
+                        && sym == nw
+                    {
+                        self.advance();
+                    }
+                }
+                crate::parser::MacroFormatItem::Param(psym) => {
+                    self.skip_separators();
+                    let arg_toks = self.capture_macro_actual_arg_tokens();
+                    bindings.insert(psym, arg_toks);
+                    self.skip_separators();
+                }
+            }
+        }
+        if call_parens {
+            let _ignored = self.exit_paren();
+        }
+        let full_span = start.merge(self.current_span());
+        match &def.body {
+            crate::parser::MacroVerbBody::ProcedureTarget(proc_sym) => Ok(Stmt::PerformOutofLine {
+                start: QualifiedName {
+                    base: *proc_sym,
+                    qualifiers: Vec::new(),
+                    span: full_span,
+                },
+                thru: None,
+                control: PerformControl::Once,
+                span: full_span,
+            }),
+            crate::parser::MacroVerbBody::InlineTokens(tpl_tokens) => {
+                self.parse_substituted_macro_tokens(tpl_tokens, &bindings, full_span)
+            }
+        }
+    }
+
+    /// Substitutes bound actual argument tokens into `tpl_tokens` and parses the resulting statements.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpl_tokens` - Macro body token template ending in `TokenKind::Eof`.
+    /// * `bindings` - Formal parameter [`coblang_common::SymbolId`] -> actual argument tokens map.
+    /// * `full_span` - Enclosing macro invocation span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_substituted_macro_tokens(
+        &mut self,
+        tpl_tokens: &[crate::token::Token],
+        bindings: &std::collections::BTreeMap<coblang_common::SymbolId, Vec<crate::token::Token>>,
+        full_span: SourceSpan,
+    ) -> Result<Stmt> {
+        let mut expanded = Vec::with_capacity(tpl_tokens.len() + 4);
+        for tok in tpl_tokens {
+            if let TokenKind::Word { sym, .. } = tok.kind
+                && let Some(rep) = bindings.get(&sym)
+            {
+                for mut rtok in rep.iter().cloned() {
+                    rtok.span = full_span;
+                    expanded.push(rtok);
+                }
+            } else {
+                let mut ctok = tok.clone();
+                ctok.span = full_span;
+                expanded.push(ctok);
+            }
+        }
+        let mut sub = Parser {
+            tokens: &expanded,
+            pos: 0,
+            eof_span: full_span,
+            dialect: self.dialect,
+            interner: self.interner,
+            sink: self.sink,
+            steps: self.steps,
+            max_steps: self.max_steps,
+            depth: self.depth,
+            max_depth: self.max_depth,
+            paren_depth: 0,
+            in_fn_arg_list: 0,
+            in_subscript_parens: 0,
+            inline_perform_depth: self.inline_perform_depth,
+            declared_typedef_names: self.declared_typedef_names.clone(),
+            declared_classes: self.declared_classes.clone(),
+            bare_functions: self.bare_functions.clone(),
+            repo_user_functions: self.repo_user_functions.clone(),
+            open_program_names: self.open_program_names.clone(),
+            bare_all_intrinsics: self.bare_all_intrinsics,
+            declared_data_names: self.declared_data_names.clone(),
+            condition_names: self.condition_names.clone(),
+            non_cond_data_names: self.non_cond_data_names.clone(),
+            call_conventions: self.call_conventions.clone(),
+            options_entry_conv: self.options_entry_conv,
+            level_78_ints: self.level_78_ints.clone(),
+            data_item_sizes: self.data_item_sizes.clone(),
+            synth_ws_entries: Vec::new(),
+            root_line_map: self.root_line_map,
+            handle_items: self.handle_items.clone(),
+            defined_macro_verbs: self.defined_macro_verbs.clone(),
+            word_directives: self.word_directives.clone(),
+        };
+        let mut stmts = Vec::new();
+        while !sub.at_eof() {
+            if sub.consume_period() {
+                continue;
+            }
+            let before = sub.pos;
+            if let Some(s) = sub.parse_one_stmt()? {
+                stmts.push(s);
+            }
+            if sub.pos == before {
+                sub.advance();
+            }
+        }
+        self.steps = sub.steps;
+        self.synth_ws_entries.extend(sub.synth_ws_entries);
+        if stmts.len() > 1 {
+            Ok(Stmt::PerformInline {
+                control: PerformControl::Once,
+                body: stmts,
+                span: full_span,
+            })
+        } else if let Some(only) = stmts.pop() {
+            Ok(only)
+        } else {
+            Ok(Stmt::Continue {
+                after_seconds: None,
+                span: full_span,
+            })
+        }
+    }
+
+    /// Captures the token slice forming one actual argument (`literal` or `ident [(sub...)] [{OF|IN} qual...]`) in a macro-verb call.
+    fn capture_macro_actual_arg_tokens(&mut self) -> Vec<crate::token::Token> {
+        let mut out = Vec::new();
+        if self.at_end_or_period() || self.peek().kind == TokenKind::RParen {
+            return out;
+        }
+        if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            out.push(self.peek().clone());
+            self.advance();
+        }
+        out.push(self.peek().clone());
+        self.advance();
+        while matches!(self.current_word(), Some("IN" | "OF")) {
+            out.push(self.peek().clone());
+            self.advance();
+            if !self.at_end_or_period() {
+                out.push(self.peek().clone());
+                self.advance();
+            }
+        }
+        if self.peek().kind == TokenKind::LParen {
+            let mut depth = 0_u32;
+            while !self.at_eof() {
+                let k = self.peek().kind.clone();
+                out.push(self.peek().clone());
+                self.advance();
+                if k == TokenKind::LParen {
+                    depth = depth.saturating_add(1);
+                } else if k == TokenKind::RParen {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 }

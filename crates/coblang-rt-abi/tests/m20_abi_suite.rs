@@ -136,6 +136,10 @@ fn sample_group_schema() -> Vec<u8> {
 }
 
 /// Verifies M20 special register pointers/lengths, `XML GENERATE`, and `JSON GENERATE`/`PARSE` C-ABI roundtrip.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -232,6 +236,10 @@ fn m20_registers_xml_and_json_roundtrip_abi() {
 }
 
 /// Verifies streaming `XML PARSE` session lifecycle and `NUMVAL-C` decimal push C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -250,7 +258,7 @@ fn m20_xml_stream_parse_and_numval_abi() {
     let mut events = 0;
     while coblang_rt_m20_xml_parse_next(sid) != 0 {
         events += 1;
-        let _ = coblang_rt_m20_xml_parse_after(sid);
+        let _ignored = coblang_rt_m20_xml_parse_after(sid);
     }
     assert_eq!(coblang_rt_m20_xml_parse_end(sid), 0);
     assert!(events >= 4);
@@ -262,6 +270,10 @@ fn m20_xml_stream_parse_and_numval_abi() {
 }
 
 /// Extern "C" mock OO method incrementing 4-byte instance counter and writing it to returning slot.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Mock OO method callback invoked by `coblang_rt_m20_oo_invoke`."
@@ -279,6 +291,10 @@ extern "C" fn mock_oo_inc_method() -> i32 {
 }
 
 /// Verifies OO COBOL class registration, factory `new`, and instance method dispatch via C-ABI.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -290,7 +306,7 @@ fn m20_oo_vtable_alloc_and_dispatch() {
     let init = 5_i64.to_ne_bytes();
     let meth = b"addTen";
     let new_m = b"new";
-    // SAFETY: Valid byte slices and `extern "C"` function pointer cast via `.cast::<u8>()`.
+    // SAFETY: Valid byte slices and `extern "C" fn() -> i32` function pointer.
     unsafe {
         coblang_rt_m20_oo_reg_class(cls.as_ptr(), 10, ptr::null(), 0, init.as_ptr(), 8);
         coblang_rt_m20_oo_reg_method(
@@ -299,7 +315,7 @@ fn m20_oo_vtable_alloc_and_dispatch() {
             1,
             meth.as_ptr(),
             6,
-            (mock_oo_inc_method as *const ()).cast::<u8>(),
+            Some(mock_oo_inc_method),
         );
     }
 

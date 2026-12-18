@@ -18,6 +18,7 @@ use coblang_pp::{
 };
 
 /// Mock external precompiler returning deterministic COBOL tokens including quotes, parens, and periods.
+#[derive(Debug)]
 struct MockExternalPrecompiler;
 
 impl SqlPreprocessorPort for MockExternalPrecompiler {
@@ -36,11 +37,11 @@ impl SqlPreprocessorPort for MockExternalPrecompiler {
     fn preprocess_external(
         &self,
         program: &str,
-        kind: &'static str,
+        kind: coblang_common::ExecStatementKind,
         body: &str,
         location: &str,
     ) -> Result<String> {
-        let _ = (kind, body, location);
+        _ = (kind, body, location);
         Ok(format!(
             "MOVE 'O''K' TO WS-BUF(1) CALL \"{program}\" USING \"A\"\"B\"."
         ))
@@ -73,6 +74,14 @@ fn pp_free_tokens(src: &str, sm: &mut SourceMap) -> Result<Vec<PpToken>> {
 }
 
 /// Verifies `ExecSqlBackend` and `ExecCicsBackend` CLI parsers and disabled/external ports.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exec_backend_cli_parsing_and_external_ports() -> Result<()> {
     assert_eq!(
@@ -160,6 +169,14 @@ fn exec_backend_cli_parsing_and_external_ports() -> Result<()> {
 }
 
 /// Verifies `OCSQL` / `GIXSQL` SQL verbs, `SQLCA`, `DECLARE SECTION`, `WHENEVER`, `:host[:ind]`, and `DFHEI1`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exec_sql_and_cics_clean_room_lowering_and_provenance() -> Result<()> {
     let src = r#"
@@ -214,6 +231,14 @@ fn exec_sql_and_cics_clean_room_lowering_and_provenance() -> Result<()> {
 }
 
 /// Verifies all error diagnostics in `exec_block.rs` (empty, unterminated, unmapped `FileId`, bad `WHENEVER`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exec_sql_and_cics_error_branches() -> Result<()> {
     let cfg = ExecPreprocessConfig {
@@ -263,6 +288,10 @@ fn exec_sql_and_cics_error_branches() -> Result<()> {
 }
 
 /// Verifies cross-architecture CDF target symbols (`BIG-ENDIAN`, `S390X`, `%EBCDIC-MODE`, `>>DEFINE OFF`) and era gates.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_target_architectures_ebcdic_define_off_and_pp_era_gates() {
     for (triple, expected_sym, is_big) in [
@@ -317,6 +346,14 @@ fn cdf_target_architectures_ebcdic_define_off_and_pp_era_gates() {
 }
 
 /// Verifies `>>DEFINE OFF` and `COPY` / `REPLACE` / `>>SOURCE FORMAT IS FREE` era diagnostics (`Phase G1`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_define_off_and_preprocessor_era_conformance() -> Result<()> {
     let mut resolver = InMemoryCopybookResolver::new();
@@ -332,6 +369,26 @@ fn cdf_define_off_and_preprocessor_era_conformance() -> Result<()> {
         "       COPY B1.\n",
         "       REPLACE ==X== BY ==Y==.\n",
     );
+    let d61e = DialectConfig::for_dialect(Dialect::Cobol61Extended);
+    let p61e = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &d61e,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm61e = SourceMap::new();
+    let mut sink61e = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "p61e.cob",
+        Path::new("."),
+        copy_and_replace_src,
+        &p61e,
+        &mut sm61e,
+        &mut sink61e,
+    )?;
+    assert_eq!(sink61e.error_count(), 5);
+
     let mut sm65 = SourceMap::new();
     let mut sink65 = DiagnosticSink::new(WarningPolicy::new(), 50);
     let d65 = DialectConfig::for_dialect(Dialect::Cobol65);
@@ -351,7 +408,7 @@ fn cdf_define_off_and_preprocessor_era_conformance() -> Result<()> {
         &mut sink65,
     )?;
     assert!(u65.cdf_env.get("F1").is_none());
-    assert_eq!(sink65.error_count(), 3);
+    assert_eq!(sink65.error_count(), 4);
 
     let mut sm23 = SourceMap::new();
     let mut sink23 = DiagnosticSink::new(WarningPolicy::new(), 50);
@@ -363,7 +420,7 @@ fn cdf_define_off_and_preprocessor_era_conformance() -> Result<()> {
         initial_defines: &[],
         copybook_resolver: &resolver,
     };
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "p23.cob",
         Path::new("."),
         copy_and_replace_src,
@@ -376,6 +433,7 @@ fn cdf_define_off_and_preprocessor_era_conformance() -> Result<()> {
 }
 
 /// Mock external precompiler returning an unterminated quoted fragment to exercise synthetic lexer EOF.
+#[derive(Debug)]
 struct MockUnterminatedQuotePrecompiler;
 
 impl SqlPreprocessorPort for MockUnterminatedQuotePrecompiler {
@@ -394,17 +452,25 @@ impl SqlPreprocessorPort for MockUnterminatedQuotePrecompiler {
     fn preprocess_external(
         &self,
         program: &str,
-        kind: &'static str,
+        kind: coblang_common::ExecStatementKind,
         body: &str,
         location: &str,
     ) -> Result<String> {
-        let _ = (program, kind, body, location);
+        _ = (program, kind, body, location);
         Ok(String::from("DISPLAY \"UNTERMINATED"))
     }
 }
 
 /// Covers trailing/non-word `EXEC` tokens, `BEGIN DECLARE` non-section SQL, host-binding colon edge cases,
 /// unclosed CICS parentheses, and unterminated external synthetic quotes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exec_block_boundary_tokens_and_unterminated_quote_branches() -> Result<()> {
     use coblang_pp::extract_sql_query_and_host_bindings;
@@ -477,5 +543,492 @@ fn exec_block_boundary_tokens_and_unterminated_quote_branches() -> Result<()> {
             .iter()
             .any(|t| t.kind == PpTokenKind::StringLiteral)
     );
+    Ok(())
+}
+
+/// Verifies `COBOL-60`..=`COBOL-65` `INCLUDE` expansion, `EXEC SQL INCLUDE` shielding, and `NOTE` quotes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if preprocessing exceeds configured budgets.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn cobol60_include_comment_gates_and_note_quote_suppression() -> Result<()> {
+    let mut resolver = InMemoryCopybookResolver::new();
+    resolver.insert(None, "INC1", "INC1.cpy", "       01 A SIZE IS 2 DIGITS.\n");
+    resolver.insert(
+        Some("SUB"),
+        "INC2",
+        "SUB/INC2.cpy",
+        "       01 B SIZE IS 3 DIGITS.\n",
+    );
+    resolver.insert(None, "CYC", "CYC.cpy", "       INCLUDE CYC.\n");
+
+    let d60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    let p60 = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &d60,
+        debug_policy: DebugLinePolicy::CompileDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut s_ok = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let u_inc = preprocess_source_file(
+        "inc_ok.cob",
+        Path::new("."),
+        concat!(
+            "       IDENTIFICATION DIVISION.\n",
+            "       PROGRAM-ID. INCOK.\n",
+            "       DATA DIVISION.\n",
+            "       WORKING-STORAGE SECTION.\n",
+            "       77 NOTEBOOK SIZE IS 2 DIGITS.\n",
+            "       INCLUDE INC1.\n",
+            "       INCLUDE INC2 IN SUB SUPPRESS PRINTING REPLACING ==B== BY ==B2==.\n",
+            "       PROCEDURE DIVISION.\n",
+            "       S-NOTE SECTION.\n",
+            "           EXEC SQL INCLUDE SQLCA END-EXEC.\n",
+            "           EXECUTE SQL INCLUDE SQLCA END-EXEC.\n",
+            "       P-NOTE.\n",
+            "           NOTE LINE ONE\n",
+            "           LINE TWO DON'T PARSE \"UNCLOSED. SECOND SENTENCE.\n",
+            "       P-RUN.\n",
+            "           MOVE 1 TO NOTEBOOK\n",
+            "           NOTE\n",
+            "           INLINE DON'T \"UNCLOSED.\n",
+            "           STOP RUN.\n",
+        ),
+        &p60,
+        &mut sm,
+        &mut s_ok,
+    )?;
+    assert!(
+        !s_ok.has_errors(),
+        "unexpected INCLUDE/NOTE errors: {:?}",
+        s_ok.diagnostics()
+    );
+    assert!(u_inc.tokens.iter().any(|t| t.text == "B2"));
+
+    verify_cobol60_include_errors_and_format_gates(&d60, &resolver)
+}
+
+/// Exercises `INCLUDE` error diagnostics, `FreeFlow` `NOTE` paragraph exits, and col-7/`*>`/`>>` era gates.
+///
+/// # Arguments
+///
+/// * `d60` - `COBOL-60` [`DialectConfig`].
+/// * `resolver` - In-memory copybook resolver.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if preprocessing fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn verify_cobol60_include_errors_and_format_gates(
+    d60: &DialectConfig,
+    resolver: &InMemoryCopybookResolver,
+) -> Result<()> {
+    let p60_free = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: d60,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut s_free_note = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "free_note.cob",
+        Path::new("."),
+        concat!(
+            "IDENTIFICATION DIVISION.\n",
+            "PROGRAM-ID. FN.\n",
+            "PROCEDURE DIVISION.\n",
+            "DECLARATIVES.\n",
+            "D1 SECTION.\n",
+            "    USE AFTER ERROR PROCEDURE ON INPUT.\n",
+            "DP1.\n",
+            "    NOTE IN DECL DON'T\n",
+            "\n",
+            "END DECLARATIVES.\n",
+            "S1 SECTION.\n",
+            ".\n",
+            "P!.\n",
+            "P1.\n",
+            "    NOTE PARA1 DON'T \"UNCLOSED\n",
+            "    STILL IN NOTE. EXTRA\n",
+            "P2 .\n",
+            "    NOTE PARA2 DON'T\n",
+            "S2 SECTION.\n",
+            "P3.\n",
+            "    NOTE PARA3 DON'T\n",
+            "END PROGRAM FN.\n",
+        ),
+        &p60_free,
+        &mut sm,
+        &mut s_free_note,
+    )?;
+    assert!(!s_free_note.has_errors());
+
+    let mut s_inc_err = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "inc_err.cob",
+        Path::new("."),
+        "INCLUDE.\nINCLUDE INC1 IN.\nINCLUDE INC1 BOGUS.\nINCLUDE CYC.\nINCLUDE UNTERM",
+        &p60_free,
+        &mut sm,
+        &mut s_inc_err,
+    )?;
+    assert!(s_inc_err.error_count() >= 5);
+
+    let p60_fixed = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: d60,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: resolver,
+    };
+    let mut s_gates = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "gates60.cob",
+        Path::new("."),
+        concat!(
+            "      * col-7 comment\n",
+            "      / col-7 page eject\n",
+            "      D     DISPLAY 'DBG'.\n",
+            "       *> full-line floating\n",
+            "       IDENTIFICATION DIVISION. *> inline floating\n",
+            "       >>PAGE\n",
+            "       >>IF 0 = 1\n",
+            "       >>DEFINE SKIPPED AS 1\n",
+            "       >>END-IF\n",
+            "       *<<\n",
+            "       inside block\n",
+            "       *>>\n",
+            "       PROGRAM-ID. G60. DISPLAY \"*>not-comment\".\n",
+        ),
+        &p60_fixed,
+        &mut sm,
+        &mut s_gates,
+    )?;
+    assert!(s_gates.error_count() >= 7);
+    verify_cobc_flavor_cobol85_comment_relaxation(resolver)
+}
+
+/// Verifies `DriverDialectFlag::CobcFlavor` preserves floating `*>` comments under `-std=cobol85` in `cobc` flavor.
+///
+/// # Arguments
+///
+/// * `resolver` - In-memory copybook resolver.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if preprocessing fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn verify_cobc_flavor_cobol85_comment_relaxation(
+    resolver: &InMemoryCopybookResolver,
+) -> Result<()> {
+    let mut sm = SourceMap::new();
+    let mut d85_cobc = DialectConfig::for_dialect(Dialect::Cobol85);
+    d85_cobc
+        .driver_flags
+        .set(coblang_diag::DriverDialectFlag::CobcFlavor, true);
+    assert!(d85_cobc.is_cobc_flavor());
+    let p85_cobc = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &d85_cobc,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: resolver,
+    };
+    let mut s_cobc = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "cobc85.cob",
+        Path::new("."),
+        "       IDENTIFICATION DIVISION. *> allowed in cobc flavor\n       PROGRAM-ID. C85.\n",
+        &p85_cobc,
+        &mut sm,
+        &mut s_cobc,
+    )?;
+    assert!(!s_cobc.has_errors());
+    Ok(())
+}
+
+/// Verifies ISO/IEC 1989:2002 `>>LEAP-SECOND [ON | OFF]` and `>>PROPAGATE [ON | OFF]` directives,
+/// `>>PUSH`/`>>POP` state restoration, and syntax diagnostics on invalid arguments.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if preprocessing fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn cdf_leap_second_and_propagate_directives_conformance() -> Result<()> {
+    use coblang_pp::{LeapSecondMode, PropagateMode};
+
+    let resolver = InMemoryCopybookResolver::new();
+    let d02 = DialectConfig::for_dialect(Dialect::Cobol2002);
+    let p02 = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &d02,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let u_on = preprocess_source_file(
+        "lp_on.cob",
+        Path::new("."),
+        ">>LEAP-SECOND ON\n>>PROPAGATE\nIDENTIFICATION DIVISION.\nPROGRAM-ID. P.\n",
+        &p02,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(!sink.has_errors());
+    assert_eq!(u_on.cdf_env.leap_second_mode(), LeapSecondMode::On);
+    assert_eq!(u_on.cdf_env.propagate_mode(), PropagateMode::On);
+
+    let mut sink_push = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let u_push = preprocess_source_file(
+        "lp_push.cob",
+        Path::new("."),
+        concat!(
+            ">>LEAP-SECOND ON\n",
+            ">>PROPAGATE ON\n",
+            ">>PUSH\n",
+            ">>LEAP-SECOND OFF\n",
+            ">>PROPAGATE OFF\n",
+            ">>POP\n",
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. P.\n",
+        ),
+        &p02,
+        &mut sm,
+        &mut sink_push,
+    )?;
+    assert!(!sink_push.has_errors());
+    assert_eq!(u_push.cdf_env.leap_second_mode(), LeapSecondMode::On);
+    assert_eq!(u_push.cdf_env.propagate_mode(), PropagateMode::On);
+
+    let mut sink_off = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let u_off = preprocess_source_file(
+        "lp_off.cob",
+        Path::new("."),
+        ">>LEAP-SECOND\n>>LEAP-SECOND OFF\n>>PROPAGATE OFF\n>>LEAP-SECOND MAYBE\n>>PROPAGATE MAYBE\n",
+        &p02,
+        &mut sm,
+        &mut sink_off,
+    )?;
+    assert_eq!(sink_off.error_count(), 2);
+    assert_eq!(u_off.cdf_env.leap_second_mode(), LeapSecondMode::Off);
+    assert_eq!(u_off.cdf_env.propagate_mode(), PropagateMode::Off);
+    Ok(())
+}
+
+/// Covers `exec_block` expansion-budget and external CICS error propagation, plus remaining
+/// `format.rs` and `pseudo_text.rs` `NOTE` commentary, `VARIABLE` short-line, `D`-line, and `ReplacementRule` edges.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if expected-ok preprocessing steps fail.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn exec_budget_cics_external_err_and_note_format_pseudo_text_edges() -> Result<()> {
+    let mut sm_prep = SourceMap::new();
+    let sql_toks = pp_free_tokens("EXEC SQL SELECT 1 END-EXEC", &mut sm_prep)?;
+    let cics_toks = pp_free_tokens("EXEC CICS RETURN END-EXEC", &mut sm_prep)?;
+
+    let sql_back = ExecSqlBackend::Ocsql;
+    let cics_back = ExecCicsBackend::Dfhei1;
+    let builtin_cfg = ExecPreprocessConfig {
+        sql_backend: &sql_back,
+        cics_backend: &cics_back,
+        external_port: &NoExternalSqlPreprocessor,
+    };
+    let mut sm_zero_sql = SourceMap::with_limits(16, 65_536, 0);
+    assert!(lower_exec_blocks_in_tokens(&sql_toks, &builtin_cfg, &mut sm_zero_sql).is_err());
+    let mut sm_zero_cics = SourceMap::with_limits(16, 65_536, 0);
+    assert!(lower_exec_blocks_in_tokens(&cics_toks, &builtin_cfg, &mut sm_zero_cics).is_err());
+
+    let ext_cics = ExecCicsBackend::ExternalProgram(String::from("missing-cics-translator"));
+    let ext_cics_cfg = ExecPreprocessConfig {
+        sql_backend: &sql_back,
+        cics_backend: &ext_cics,
+        external_port: &NoExternalSqlPreprocessor,
+    };
+    assert!(lower_exec_blocks_in_tokens(&cics_toks, &ext_cics_cfg, &mut sm_prep).is_err());
+
+    let resolver = InMemoryCopybookResolver::new();
+    let d60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    let p60_free = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &d60,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "note_edges.cob",
+        Path::new("."),
+        concat!(
+            ". DIVISION.\n",
+            "PROCEDURE DIVISION.\n",
+            "P1.\n",
+            "    NOTE .5 v1.2.\n",
+            "P2.\n",
+            "    NOTE START PARA.\n",
+            "    .\n",
+            "    P$BAD.\n",
+            "    P$BAD .\n",
+            "P_U1.\n",
+            "    NOTE UNDER1.\n",
+            "P_U2 .\n",
+            "    NOTE UNDER2.\n",
+            "P-H1.\n",
+            "    NOTE HYPH1.\n",
+            "P-H2 .\n",
+            "    NOTE HYPH2.\n",
+            "S2 SECTION.\n",
+            "    DISPLAY 'OK'..\n",
+        ),
+        &p60_free,
+        &mut sm,
+        &mut sink,
+    )?;
+
+    let mut d_gnu60 = DialectConfig::for_dialect(Dialect::Gnu);
+    let _ignored = d_gnu60.reserved_words.insert(String::from("NOTE"));
+    let p_gnu60 = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &d_gnu60,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sink_fmt = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ignored = preprocess_source_file(
+        "fmt_edges.cob",
+        Path::new("."),
+        concat!(
+            ">>SOURCE FORMAT IS FIXED\n",
+            "           PROCEDURE DIVISION.\n",
+            "           NOTE.\n",
+            "           NOTEBOOK 'unclosed\n",
+            "           STOP RUN.\n",
+            "           NOTE START\n",
+            "           MID LINE\n",
+            "           'unclosed\n",
+            "           END.\n",
+            "      >>SOURCE FORMAT IS VARIABLE\n",
+            "123\n",
+        ),
+        &p_gnu60,
+        &mut sm,
+        &mut sink_fmt,
+    )?;
+
+    verify_debugging_line_dispositions_and_empty_affix_rules(&resolver)
+}
+
+/// Exercises `DebuggingLine` `Unconformable`/`Ok`/gcobol dispositions and partial/EOF `ReplacementRule`s.
+///
+/// # Arguments
+///
+/// * `resolver` - In-memory copybook resolver.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if preprocessing fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn verify_debugging_line_dispositions_and_empty_affix_rules(
+    resolver: &InMemoryCopybookResolver,
+) -> Result<()> {
+    use coblang_diag::{FeatureDisposition, FeatureRuleKey};
+    use coblang_pp::{ReplacementPatternKind, ReplacementRule, apply_replacement_rules};
+
+    let mut sm = SourceMap::new();
+    for (disp, gcobol) in [
+        (FeatureDisposition::Obsolete, false),
+        (FeatureDisposition::Error, false),
+        (FeatureDisposition::Error, true),
+        (FeatureDisposition::Ok, false),
+    ] {
+        let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let _ignored = dcfg
+            .feature_rules
+            .insert(FeatureRuleKey::DebuggingLine, disp);
+        if gcobol {
+            dcfg.driver_flags
+                .set(coblang_diag::DriverDialectFlag::GcobolFlavor, true);
+        }
+        let pcfg = PreprocessConfig {
+            initial_format: SourceFormat::Fixed,
+            dialect_config: &dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: resolver,
+        };
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+        let _ignored = preprocess_source_file(
+            "dbg_disp.cob",
+            Path::new("."),
+            "      D    DISPLAY 'DBG'.\n",
+            &pcfg,
+            &mut sm,
+            &mut sink,
+        )?;
+    }
+
+    let sp = SourceSpan::new(
+        FileId::new(0),
+        ByteOffset::ZERO,
+        ByteLength::ZERO,
+        ExpansionId::ROOT,
+    );
+    let single_tok = [PpToken {
+        text: String::from("ALPHA"),
+        kind: PpTokenKind::Word,
+        zone: MarginZone::AreaB,
+        spacing: SpacingHint::Space,
+        span: sp,
+    }];
+    let rules = [
+        ReplacementRule {
+            kind: ReplacementPatternKind::FullSequence,
+            pattern: vec![String::from("ALPHA"), String::from("BETA")],
+            replacement: Vec::new(),
+        },
+        ReplacementRule {
+            kind: ReplacementPatternKind::LeadingWordPrefix,
+            pattern: Vec::new(),
+            replacement: Vec::new(),
+        },
+        ReplacementRule {
+            kind: ReplacementPatternKind::TrailingWordSuffix,
+            pattern: Vec::new(),
+            replacement: Vec::new(),
+        },
+    ];
+    let out = apply_replacement_rules(&single_tok, &rules);
+    assert_eq!(out.len(), 1);
     Ok(())
 }

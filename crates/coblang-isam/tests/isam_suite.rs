@@ -47,6 +47,7 @@ fn patch_and_restamp(raw: &mut [u8; PAGE_SIZE], offset: usize, src: &[u8]) {
 }
 
 /// Step-counting fault-injecting [`PageIo`] wrapper around [`MemoryPageIo`].
+#[derive(Debug)]
 struct FaultPageIo {
     /// Underlying in-memory block device.
     inner: MemoryPageIo,
@@ -116,7 +117,7 @@ impl PageIo for FaultPageIo {
 }
 
 /// Step-counting fault-injecting [`PageIoFactory`] wrapping a [`MemoryDisk`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct FaultIoFactory {
     /// Backing virtual disk.
     disk: MemoryDisk,
@@ -192,6 +193,10 @@ impl PageIoFactory for FaultIoFactory {
 }
 
 /// Builds a standard 24-byte-record test schema (`PK 0..4`, `Unique ALT1 4..8`, `FIFO ALT2 8..12`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `varying`, `single` or a downstream fallible operation fails.
 fn sample_multi_key_schema() -> Result<IsamSchema> {
     let bounds = RecordBounds::varying(16, 4096)?;
     let pk = KeySpec::single(0, 4, DuplicateKeyPolicy::Unique)?;
@@ -201,6 +206,14 @@ fn sample_multi_key_schema() -> Result<IsamSchema> {
 }
 
 /// Verifies IEEE CRC32 vectors and validation bounds on `PageId`, `SlotIndex`, `KeySegmentSpec`, `KeySpec`, and `KeyIndexId`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn crc32_and_strong_domain_types_validate_all_bounds() -> Result<()> {
     assert_eq!(crc32_bytes(b"123456789"), 0xCBF4_3926);
@@ -290,6 +303,14 @@ fn crc32_and_strong_domain_types_validate_all_bounds() -> Result<()> {
 }
 
 /// Verifies `RecordBounds` and `IsamSchema` construction invariants and `OPEN` attribute compatibility checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn schema_validation_and_compatibility_matrix() -> Result<()> {
     assert!(RecordBounds::fixed(0).is_err());
@@ -382,6 +403,14 @@ fn schema_validation_and_compatibility_matrix() -> Result<()> {
 }
 
 /// Verifies 4096-byte page framing, CRC32 corruption detection, header decoding errors, and free/overflow page codecs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn page_framing_header_corruption_and_freelist_overflow_chains() -> Result<()> {
     for (kind, tag) in [
@@ -517,6 +546,14 @@ fn page_framing_header_corruption_and_freelist_overflow_chains() -> Result<()> {
 }
 
 /// Verifies `MemoryDisk`, `MemoryPageIo`, and `Pager` freelist reuse, overflow chains, cycle guards, and truncation checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn memory_io_and_pager_overflow_freelist_error_paths() -> Result<()> {
     let default_disk = MemoryDisk::default();
@@ -605,10 +642,18 @@ fn memory_io_and_pager_overflow_freelist_error_paths() -> Result<()> {
 }
 
 /// Verifies real OS filesystem persistence, seek/alignment checks, and descriptor error handling in `DiskPageIo`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
     let base = std::env::temp_dir().join(format!("coblang_isam_test_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let _ignored = fs::remove_dir_all(&base);
     fs::create_dir_all(&base)?;
 
     let file_path = base.join("accounts.isam");
@@ -632,7 +677,7 @@ fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
     let schema = sample_multi_key_schema()?;
     let mut isam = IsamFile::new_disk(
         &file_path,
-        schema.clone(),
+        schema,
         IsamAccessMode::Dynamic,
         FileOptionality::Required,
     );
@@ -723,6 +768,14 @@ fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
 }
 
 /// Verifies pipe-backed `File` fails `seek(SeekFrom::End(0))` inside `DiskPageIo::page_count`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `spawn` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_pipe_backed_page_count_fails() -> Result<()> {
     #[cfg(unix)]
     {
@@ -733,7 +786,7 @@ fn assert_pipe_backed_page_count_fails() -> Result<()> {
             let mut pipe_io = DiskPageIo::from_file(String::from("pipe"), pipe_file);
             assert!(pipe_io.page_count().is_err());
         }
-        let _ = child.wait();
+        let _ignored = child.wait();
     }
     #[cfg(windows)]
     {
@@ -747,12 +800,20 @@ fn assert_pipe_backed_page_count_fails() -> Result<()> {
             let mut pipe_io = DiskPageIo::from_file(String::from("pipe"), pipe_file);
             assert!(pipe_io.page_count().is_err());
         }
-        let _ = child.wait();
+        let _ignored = child.wait();
     }
     Ok(())
 }
 
 /// Verifies multi-level B+Tree splits, `O(1)` bidirectional leaf scans, and multi-page overflow record `REWRITE`/`DELETE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn deep_btree_splits_bidirectional_scans_and_overflow_records() -> Result<()> {
     let bounds = RecordBounds::varying(800, 12_000)?;
@@ -851,6 +912,14 @@ fn deep_btree_splits_bidirectional_scans_and_overflow_records() -> Result<()> {
 }
 
 /// Verifies leaf/internal node merges, right-sibling borrows, root collapse to empty, and freelist page reuse.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn deep_btree_leaf_and_internal_borrows_merges_and_root_collapse() -> Result<()> {
     let bounds = RecordBounds::fixed(800)?;
@@ -922,6 +991,10 @@ fn deep_btree_leaf_and_internal_borrows_merges_and_root_collapse() -> Result<()>
 }
 
 /// Builds the custom-collation composite-key schema (`Z` < `B` < `A`, 5B split PK, Unique ALT0, FIFO ALT1).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `single` or a downstream fallible operation fails.
 fn composite_collated_schema() -> Result<IsamSchema> {
     let mut weights = *CollatingSequence::native().weights();
     if let Some(slot) = weights.get_mut(usize::from(b'Z')) {
@@ -944,6 +1017,14 @@ fn composite_collated_schema() -> Result<IsamSchema> {
 }
 
 /// Verifies split composite keys (`RECORD KEY IS seg1 seg2`), custom collation, and generic `START` (`=`, `>`, `>=`, `<`, `<=`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn composite_keys_collation_and_generic_start_relations() -> Result<()> {
     let schema = composite_collated_schema()?;
@@ -1038,6 +1119,14 @@ fn composite_keys_collation_and_generic_start_relations() -> Result<()> {
 }
 
 /// Verifies FIFO duplicate alternate key `"02"` status and forward File Position Indicator resilience across `REWRITE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fifo_duplicates_and_forward_fpi_resilience() -> Result<()> {
     let schema = composite_collated_schema()?;
@@ -1100,6 +1189,14 @@ fn fifo_duplicates_and_forward_fpi_resilience() -> Result<()> {
 }
 
 /// Verifies backward `READ PREVIOUS` over FIFO duplicates, epoch-mismatch re-seeks, and atomic `REWRITE` `"22"` checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn backward_fifo_start_reseek_and_rewrite_atomicity() -> Result<()> {
     let schema = composite_collated_schema()?;
@@ -1113,11 +1210,11 @@ fn backward_fifo_start_reseek_and_rewrite_atomicity() -> Result<()> {
         FileOptionality::Required,
     );
     assert_eq!(file.open(IsamOpenMode::Output)?, FileStatusKind::Success00);
-    let _ = file.write(b"10Z01U001D200REC_Z10")?;
-    let _ = file.write(b"10B01U002D100REC_B10")?;
-    let _ = file.write(b"20B01U003D100REC_B20")?;
-    let _ = file.write(b"10A01U004D200REC_A10")?;
-    let _ = file.close(CloseDisposition::Normal);
+    let _ignored = file.write(b"10Z01U001D200REC_Z10")?;
+    let _ignored = file.write(b"10B01U002D100REC_B10")?;
+    let _ignored = file.write(b"20B01U003D100REC_B20")?;
+    let _ignored = file.write(b"10A01U004D200REC_A10")?;
+    let _ignored = file.close(CloseDisposition::Normal);
 
     assert_eq!(file.open(IsamOpenMode::Io)?, FileStatusKind::Success00);
     assert_eq!(
@@ -1186,6 +1283,14 @@ fn backward_fifo_start_reseek_and_rewrite_atomicity() -> Result<()> {
 }
 
 /// Verifies ISO COBOL `FILE STATUS` codes (`"35"`, `"42"`, `"47"`, `"48"`, `"49"`) on closed/missing connectors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobol_closed_connector_file_status_rejections() -> Result<()> {
     let schema = sample_multi_key_schema()?;
@@ -1258,6 +1363,14 @@ fn cobol_closed_connector_file_status_rejections() -> Result<()> {
 }
 
 /// Verifies `SELECT OPTIONAL` (`"05"`), `AlreadyOpen41`, `RewriteLengthMismatch44`, and `CLOSE WITH LOCK` (`"38"`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobol_optional_file_and_with_lock_status_matrix() -> Result<()> {
     let schema = sample_multi_key_schema()?;
@@ -1304,7 +1417,7 @@ fn cobol_optional_file_and_with_lock_status_matrix() -> Result<()> {
         opt_dyn.read_by_key(KeyIndexId::PRIMARY, b"0001")?.0,
         FileStatusKind::RecordNotFound23
     );
-    let _ = opt_dyn.close(CloseDisposition::Normal);
+    let _ignored = opt_dyn.close(CloseDisposition::Normal);
 
     assert_eq!(
         opt_dyn.open(IsamOpenMode::Io)?,
@@ -1348,6 +1461,14 @@ fn cobol_optional_file_and_with_lock_status_matrix() -> Result<()> {
 }
 
 /// Verifies `OPEN EXTEND` ascending primary-key enforcement (`"21"`) and schema attribute conflicts (`"39"`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobol_sequential_extend_and_attribute_conflict_matrix() -> Result<()> {
     let schema = sample_multi_key_schema()?;
@@ -1383,7 +1504,7 @@ fn cobol_sequential_extend_and_attribute_conflict_matrix() -> Result<()> {
         seq_file.write(b"0020U020D020PAYLOAD")?,
         FileStatusKind::Success00
     );
-    let _ = seq_file.close(CloseDisposition::Normal);
+    let _ignored = seq_file.close(CloseDisposition::Normal);
 
     assert_eq!(
         seq_file.open(IsamOpenMode::Extend)?,
@@ -1397,7 +1518,7 @@ fn cobol_sequential_extend_and_attribute_conflict_matrix() -> Result<()> {
         seq_file.write(b"0030U030D030PAYLOAD")?,
         FileStatusKind::Success00
     );
-    let _ = seq_file.close(CloseDisposition::Normal);
+    let _ignored = seq_file.close(CloseDisposition::Normal);
 
     let wrong_schema = IsamSchema::try_new(
         RecordBounds::fixed(16)?,
@@ -1423,6 +1544,14 @@ fn cobol_sequential_extend_and_attribute_conflict_matrix() -> Result<()> {
 }
 
 /// Verifies `SEQUENTIAL` `I-O` (`"43"`, `"21"`, `"48"`) and `RANDOM` access mode statement restrictions (`"47"`, `"49"`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobol_sequential_io_and_random_access_matrix() -> Result<()> {
     let schema = sample_multi_key_schema()?;
@@ -1433,11 +1562,11 @@ fn cobol_sequential_io_and_random_access_matrix() -> Result<()> {
         IsamAccessMode::Sequential,
         FileOptionality::Required,
     );
-    let _ = seq_file.open(IsamOpenMode::Output)?;
-    let _ = seq_file.write(b"0010U010D010PAYLOAD")?;
-    let _ = seq_file.write(b"0020U020D020PAYLOAD")?;
-    let _ = seq_file.write(b"0030U030D030PAYLOAD")?;
-    let _ = seq_file.close(CloseDisposition::Normal);
+    let _ignored = seq_file.open(IsamOpenMode::Output)?;
+    let _ignored = seq_file.write(b"0010U010D010PAYLOAD")?;
+    let _ignored = seq_file.write(b"0020U020D020PAYLOAD")?;
+    let _ignored = seq_file.write(b"0030U030D030PAYLOAD")?;
+    let _ignored = seq_file.close(CloseDisposition::Normal);
 
     assert_eq!(seq_file.open(IsamOpenMode::Io)?, FileStatusKind::Success00);
     assert_eq!(
@@ -1465,7 +1594,7 @@ fn cobol_sequential_io_and_random_access_matrix() -> Result<()> {
     );
     assert_eq!(seq_file.read_next()?.0, FileStatusKind::Success00);
     assert_eq!(seq_file.delete_sequential()?, FileStatusKind::Success00);
-    let _ = seq_file.close(CloseDisposition::Normal);
+    let _ignored = seq_file.close(CloseDisposition::Normal);
 
     let mut rnd_file = IsamFile::new_memory(
         seq_disk,
@@ -1473,7 +1602,7 @@ fn cobol_sequential_io_and_random_access_matrix() -> Result<()> {
         IsamAccessMode::Random,
         FileOptionality::Required,
     );
-    let _ = rnd_file.open(IsamOpenMode::Input)?;
+    let _ignored = rnd_file.open(IsamOpenMode::Input)?;
     assert_eq!(
         rnd_file.start(KeyIndexId::PRIMARY, StartRelation::Equal, b"0010")?,
         FileStatusKind::ReadWrongOpenMode47
@@ -1502,11 +1631,19 @@ fn cobol_sequential_io_and_random_access_matrix() -> Result<()> {
             .as_deref(),
         Some(b"0020U020D020UPDATED".as_slice())
     );
-    let _ = rnd_file.close(CloseDisposition::Normal);
+    let _ignored = rnd_file.close(CloseDisposition::Normal);
     Ok(())
 }
 
 /// Verifies `BTreeLeafNode::decode_body` corruption checks on key lengths, value tags, null overflow pages, and ordering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn btree_leaf_decode_corruption_checks() -> Result<()> {
     assert_eq!(cmp_key_seq(b"A", 1, b"A", 2), core::cmp::Ordering::Less);
@@ -1588,6 +1725,14 @@ fn btree_leaf_decode_corruption_checks() -> Result<()> {
 }
 
 /// Verifies `BTreeInternalNode::decode_body` corruption checks on zero counts, null children, key bounds, and ordering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn btree_internal_decode_corruption_checks() -> Result<()> {
     let pid = PageId::new(1);
@@ -1642,6 +1787,14 @@ fn btree_internal_decode_corruption_checks() -> Result<()> {
 }
 
 /// Verifies cross-leaf `prev_leaf` / `next_leaf` range hops and dangling alternate-to-primary pointer detection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn btree_boundary_hops_and_dangling_alt_pointer() -> Result<()> {
     let bounds = RecordBounds::fixed(600)?;
@@ -1655,7 +1808,7 @@ fn btree_boundary_hops_and_dangling_alt_pointer() -> Result<()> {
         IsamAccessMode::Dynamic,
         FileOptionality::Required,
     );
-    let _ = file.open(IsamOpenMode::Output)?;
+    let _ignored = file.open(IsamOpenMode::Output)?;
     assert_eq!(
         file.read_by_key(KeyIndexId::PRIMARY, &[b'A'; 300])?.0,
         FileStatusKind::ReadWrongOpenMode47
@@ -1665,21 +1818,21 @@ fn btree_boundary_hops_and_dangling_alt_pointer() -> Result<()> {
         rec.extend_from_slice(&[b'a' + i; 300]);
         assert_eq!(file.write(&rec)?, FileStatusKind::Success00);
     }
-    let _ = file.close(CloseDisposition::Normal);
+    let _ignored = file.close(CloseDisposition::Normal);
 
-    let _ = file.open(IsamOpenMode::Io)?;
+    let _ignored = file.open(IsamOpenMode::Io)?;
     for i in 1..=14_u8 {
         let exact = [b'A' + i * 2; 300];
-        let _ = file.start(KeyIndexId::PRIMARY, StartRelation::Less, &exact)?;
+        let _ignored = file.start(KeyIndexId::PRIMARY, StartRelation::Less, &exact)?;
     }
     for b in b'B'..=b'Z' {
         let probe = [b; 1];
-        let _ = file.start(KeyIndexId::PRIMARY, StartRelation::GreaterOrEqual, &probe)?;
-        let _ = file.start(KeyIndexId::PRIMARY, StartRelation::Greater, &probe)?;
-        let _ = file.start(KeyIndexId::PRIMARY, StartRelation::Less, &probe)?;
-        let _ = file.start(KeyIndexId::PRIMARY, StartRelation::LessOrEqual, &probe)?;
+        let _ignored = file.start(KeyIndexId::PRIMARY, StartRelation::GreaterOrEqual, &probe)?;
+        let _ignored = file.start(KeyIndexId::PRIMARY, StartRelation::Greater, &probe)?;
+        let _ignored = file.start(KeyIndexId::PRIMARY, StartRelation::Less, &probe)?;
+        let _ignored = file.start(KeyIndexId::PRIMARY, StartRelation::LessOrEqual, &probe)?;
     }
-    let _ = file.close(CloseDisposition::Normal);
+    let _ignored = file.close(CloseDisposition::Normal);
 
     disk.mutate_raw_page(PageId::HEADER, &mut |raw| {
         patch_and_restamp(raw, FRAME_HEADER_BYTES + 32, &0_u64.to_le_bytes());
@@ -1690,17 +1843,25 @@ fn btree_boundary_hops_and_dangling_alt_pointer() -> Result<()> {
         IsamAccessMode::Dynamic,
         FileOptionality::Required,
     );
-    let _ = dangling.open(IsamOpenMode::Input)?;
+    let _ignored = dangling.open(IsamOpenMode::Input)?;
     assert!(
         dangling
             .read_by_key(KeyIndexId::alternate(0)?, &[b'a' + 1; 300])
             .is_err()
     );
-    let _ = dangling.close(CloseDisposition::Normal);
+    let _ignored = dangling.close(CloseDisposition::Normal);
     Ok(())
 }
 
 /// Verifies wrong-kind root node rejection, internal routing cycle detection, and malformed primary payload decoding.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn btree_corrupted_root_cycle_and_primary_payload_errors() -> Result<()> {
     let bounds = RecordBounds::fixed(600)?;
@@ -1714,25 +1875,25 @@ fn btree_corrupted_root_cycle_and_primary_payload_errors() -> Result<()> {
         IsamAccessMode::Sequential,
         FileOptionality::Required,
     );
-    let _ = f2.open(IsamOpenMode::Output)?;
+    let _ignored = f2.open(IsamOpenMode::Output)?;
     let mut rec = vec![b'M'; 300];
     rec.extend_from_slice(&[b'm'; 300]);
-    let _ = f2.write(&rec)?;
-    let _ = f2.close(CloseDisposition::Normal);
+    let _ignored = f2.write(&rec)?;
+    let _ignored = f2.close(CloseDisposition::Normal);
 
-    let _ = f2.open(IsamOpenMode::Input)?;
+    let _ignored = f2.open(IsamOpenMode::Input)?;
     assert_eq!(
         f2.delete_sequential()?,
         FileStatusKind::RewriteDeleteWrongOpenMode49
     );
-    let _ = f2.close(CloseDisposition::Normal);
+    let _ignored = f2.close(CloseDisposition::Normal);
 
     disk2.mutate_raw_page(PageId::new(2), &mut |raw| {
         *raw = encode_free_page(PageId::new(2), None);
     })?;
-    let _ = f2.open(IsamOpenMode::Input)?;
+    let _ignored = f2.open(IsamOpenMode::Input)?;
     assert!(f2.read_next().is_err());
-    let _ = f2.close(CloseDisposition::Normal);
+    let _ignored = f2.close(CloseDisposition::Normal);
 
     let self_int = BTreeInternalNode {
         children: vec![PageId::new(2), PageId::new(2)],
@@ -1744,9 +1905,9 @@ fn btree_corrupted_root_cycle_and_primary_payload_errors() -> Result<()> {
     disk2.mutate_raw_page(PageId::new(2), &mut |raw| {
         *raw = self_int.encode_page(PageId::new(2));
     })?;
-    let _ = f2.open(IsamOpenMode::Input)?;
+    let _ignored = f2.open(IsamOpenMode::Input)?;
     assert!(f2.read_next().is_err());
-    let _ = f2.close(CloseDisposition::Normal);
+    let _ignored = f2.close(CloseDisposition::Normal);
 
     for bad_val in [Vec::new(), vec![99_u8], vec![1_u8, 1, 2, 3]] {
         let bad_leaf = BTreeLeafNode {
@@ -1761,14 +1922,22 @@ fn btree_corrupted_root_cycle_and_primary_payload_errors() -> Result<()> {
         disk2.mutate_raw_page(PageId::new(2), &mut |raw| {
             *raw = bad_leaf.encode_page(PageId::new(2));
         })?;
-        let _ = f2.open(IsamOpenMode::Input)?;
+        let _ignored = f2.open(IsamOpenMode::Input)?;
         assert!(f2.read_next().is_err());
-        let _ = f2.close(CloseDisposition::Normal);
+        let _ignored = f2.close(CloseDisposition::Normal);
     }
     Ok(())
 }
 
 /// Verifies left-sibling leaf/internal node borrows and graceful `DELETE` across desynchronized alternate trees.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn left_sibling_leaf_and_internal_borrows_and_desynced_alt_delete() -> Result<()> {
     // 1. Wide 1013-byte entries (500B key + 500B inline record -> 1014B/entry):
@@ -1886,6 +2055,14 @@ fn left_sibling_leaf_and_internal_borrows_and_desynced_alt_delete() -> Result<()
 }
 
 /// Verifies corrupted empty neighbor leaf detection across `seek_lower_bound`, `seek_upper_bound`, `step_leaf_next`, and `step_leaf_prev`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn corrupted_empty_neighbor_leaves_detected_on_all_four_steps() -> Result<()> {
     let bounds = RecordBounds::fixed(600)?;
@@ -1946,14 +2123,14 @@ fn corrupted_empty_neighbor_leaves_detected_on_all_four_steps() -> Result<()> {
         f3.start(KeyIndexId::PRIMARY, StartRelation::Equal, &[b'K'; 300])?,
         FileStatusKind::Success00
     );
-    let _ = f3.read_next()?;
+    let _ignored = f3.read_next()?;
     assert!(f3.read_next().is_err());
 
     assert_eq!(
         f3.start(KeyIndexId::PRIMARY, StartRelation::Equal, &[b'K'; 300])?,
         FileStatusKind::Success00
     );
-    let _ = f3.read_previous()?;
+    let _ignored = f3.read_previous()?;
     assert!(f3.read_previous().is_err());
     assert_eq!(
         f3.close(CloseDisposition::Normal),
@@ -1963,6 +2140,14 @@ fn corrupted_empty_neighbor_leaves_detected_on_all_four_steps() -> Result<()> {
 }
 
 /// Injects deterministic I/O failures at every step `0..N` across `OPEN`, `WRITE`, `START`, `READ`, `REWRITE`, and `DELETE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
     let bounds = RecordBounds::varying(800, 5_000)?;
@@ -1981,7 +2166,7 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
             FileOptionality::Optional,
         );
         f.set_clean_page_cache_capacity(coblang_isam::CleanPageCacheCapacity::DISABLED);
-        let _ = f.open(IsamOpenMode::Io)?;
+        let _ignored = f.open(IsamOpenMode::Io)?;
         for i in 0..14_u8 {
             let mut rec = vec![b'A' + i; 380];
             rec.extend_from_slice(&[b'a' + i; 200]);
@@ -1991,24 +2176,24 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
             } else {
                 rec.resize(800, b'y');
             }
-            let _ = f.write(&rec)?;
+            let _ignored = f.write(&rec)?;
         }
         let k3 = [b'A' + 3; 380];
-        let _ = f.start(KeyIndexId::PRIMARY, StartRelation::GreaterOrEqual, &k3)?;
-        let _ = f.read_next()?;
-        let _ = f.read_previous()?;
-        let _ = f.read_by_key(KeyIndexId::alternate(1)?, &[b'0'; 200])?;
+        let _ignored = f.start(KeyIndexId::PRIMARY, StartRelation::GreaterOrEqual, &k3)?;
+        let _ignored = f.read_next()?;
+        let _ignored = f.read_previous()?;
+        let _ignored = f.read_by_key(KeyIndexId::alternate(1)?, &[b'0'; 200])?;
 
         let mut rew = vec![b'A' + 5; 380];
         rew.extend_from_slice(&[b'z'; 200]);
         rew.extend_from_slice(&[b'9'; 200]);
         rew.resize(4_600, b'W');
-        let _ = f.rewrite(&rew)?;
+        let _ignored = f.rewrite(&rew)?;
 
         for i in 0..14_u8 {
-            let _ = f.delete_by_primary_key(&[b'A' + i; 380])?;
+            let _ignored = f.delete_by_primary_key(&[b'A' + i; 380])?;
         }
-        let _ = f.close(CloseDisposition::Normal);
+        let _ignored = f.close(CloseDisposition::Normal);
 
         let mut seq_ext = IsamFile::new_with_factory(
             Box::new(factory),
@@ -2017,12 +2202,12 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
             FileOptionality::Required,
         );
         seq_ext.set_clean_page_cache_capacity(coblang_isam::CleanPageCacheCapacity::DISABLED);
-        let _ = seq_ext.open(IsamOpenMode::Input)?;
-        let _ = seq_ext.close(CloseDisposition::Normal);
-        let _ = seq_ext.open(IsamOpenMode::Extend)?;
-        let _ = seq_ext.close(CloseDisposition::Normal);
-        let _ = seq_ext.open(IsamOpenMode::Output)?;
-        let _ = seq_ext.close(CloseDisposition::Normal);
+        let _ignored = seq_ext.open(IsamOpenMode::Input)?;
+        let _ignored = seq_ext.close(CloseDisposition::Normal);
+        let _ignored = seq_ext.open(IsamOpenMode::Extend)?;
+        let _ignored = seq_ext.close(CloseDisposition::Normal);
+        let _ignored = seq_ext.open(IsamOpenMode::Output)?;
+        let _ignored = seq_ext.close(CloseDisposition::Normal);
         Ok(())
     };
 
@@ -2039,6 +2224,14 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
 
 /// Covers `CleanPageCacheCapacity`, `CleanPageLruCache` LRU hits/promotions/evictions/invalidation,
 /// and `Pager` `commit_tx` update and free-page eviction paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_clean_page_lru_buffer_pool_hits_evictions_and_commit_tx() -> Result<()> {
     use coblang_isam::{CleanPageCacheCapacity, CleanPageLruCache, build_framed_page};
@@ -2097,25 +2290,33 @@ fn phase5_clean_page_lru_buffer_pool_hits_evictions_and_commit_tx() -> Result<()
         IsamAccessMode::Dynamic,
         FileOptionality::Optional,
     );
-    let _ = f.open(IsamOpenMode::Io)?;
+    let _ignored = f.open(IsamOpenMode::Io)?;
     f.set_clean_page_cache_capacity(CleanPageCacheCapacity::new(4));
-    let _ = f.write(b"0001PAYLOAD_AAAA")?;
-    let _ = f.read_by_key(KeyIndexId::PRIMARY, b"0001")?;
-    let _ = f.read_by_key(KeyIndexId::PRIMARY, b"0001")?;
-    let _ = f.close(CloseDisposition::Normal);
+    let _ignored = f.write(b"0001PAYLOAD_AAAA")?;
+    let _ignored = f.read_by_key(KeyIndexId::PRIMARY, b"0001")?;
+    let _ignored = f.read_by_key(KeyIndexId::PRIMARY, b"0001")?;
+    let _ignored = f.close(CloseDisposition::Normal);
 
     let mut pager = Pager::open_existing(Box::new(MemoryPageIo::from_disk(disk)))?;
     assert_eq!(
         pager.clean_page_cache().capacity(),
         CleanPageCacheCapacity::DEFAULT
     );
-    let _ = pager.read_any_verified_page(p1)?;
+    let _ignored = pager.read_any_verified_page(p1)?;
     assert_eq!(pager.clean_page_cache().len(), 1);
-    let _ = pager.read_any_verified_page(p1)?;
+    let _ignored = pager.read_any_verified_page(p1)?;
     Ok(())
 }
 
 /// Covers `PageIo::page_count` error propagation on a `CleanPageLruCache` hit.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_clean_page_lru_hit_propagates_page_count_fault() -> Result<()> {
     let mut hit_faulted = false;

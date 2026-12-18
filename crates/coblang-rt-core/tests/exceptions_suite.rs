@@ -29,6 +29,14 @@ use coblang_rt_core::m10_staging::{
 };
 
 /// Verifies all `146` ISO/IEC 1989:2023 `EC-*` catalog entries and default severities.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn iso2023_catalog_entries_and_severities() -> Result<()> {
     assert_eq!(ExceptionCode::catalog().len(), EXCEPTION_CATALOG_LEN);
@@ -87,6 +95,10 @@ fn iso2023_catalog_entries_and_severities() -> Result<()> {
 }
 
 /// Verifies `SizeErrorStatus` and 2-character `FILE STATUS` mappers onto `ExceptionCode`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn size_error_and_io_status_domain_mappers() {
     assert_eq!(
@@ -144,6 +156,14 @@ fn size_error_and_io_status_domain_mappers() {
 }
 
 /// Verifies `>>TURN WITH LOCATION`, `>>PUSH`/`>>POP TURN`, `raise_io`, `RESUME`, and `EXCEPTION-*` formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn turn_location_stack_io_status_and_resume_flow() -> Result<()> {
     assert_eq!(
@@ -217,6 +237,10 @@ fn turn_location_stack_io_status_and_resume_flow() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if valid declarative entry or `RESUME` target assignment fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_io_and_resume_helpers(ex: &mut ExceptionRuntimeState) -> Result<()> {
     ex.raise_io(
         *b"35",
@@ -281,6 +305,10 @@ fn verify_io_and_resume_helpers(ex: &mut ExceptionRuntimeState) -> Result<()> {
 }
 
 /// Verifies `DEBUG-ITEM` 56-byte header formatting, `COB_SET_DEBUG` switches, and `CobolRuntimeContext` accessors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn debug_item_runtime_switch_and_context_sync() {
     assert_eq!(parse_cob_set_debug("1"), DebugRuntimeSwitch::ForceEnabled);
@@ -340,6 +368,14 @@ fn debug_item_runtime_switch_and_context_sync() {
 }
 
 /// Exercises partial `UNSTRING` overflow branch and fallible `?` error regions in `m10_staging`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_staging_remaining_branch_and_error_paths() -> Result<()> {
     let mut st = M10StringInspectStaging::new();
@@ -411,6 +447,14 @@ fn m10_staging_remaining_branch_and_error_paths() -> Result<()> {
 }
 
 /// Exercises remaining fallible `?` error regions in `field_ops`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_remaining_error_paths() -> Result<()> {
     let bad_spec = [0xFF_u8];
@@ -456,7 +500,7 @@ fn field_ops_remaining_error_paths() -> Result<()> {
         kind: RuntimeMoveSourceKind::Field,
         spec_bytes: &bin4_spec,
     };
-    let _ = runtime_compare_alphanumeric_ex(&lhs_short_bin, &rhs_raw, RelCmpOp::Eq, None);
+    let _ignored = runtime_compare_alphanumeric_ex(&lhs_short_bin, &rhs_raw, RelCmpOp::Eq, None);
 
     let mut rt = CobolRuntimeContext::new();
     rt.decimal_stack_mut().begin();

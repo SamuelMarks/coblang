@@ -3,13 +3,19 @@
 
 /// Safe [`TerminalBackend`] trait, [`VirtualGridBackend`], and [`AnsiVt100Backend`] TTY/PTY driver.
 pub mod backend;
-/// `SCREEN SECTION` `DISPLAY` and interactive `ACCEPT` engine updating `CRT STATUS` and `CURSOR`.
+/// `SCREEN SECTION` `DISPLAY` and interactive `ACCEPT` engine updating `CRT STATUS` and
+///
+/// `CURSOR`.
 pub mod engine;
 /// Hierarchical `SCREEN SECTION` coordinate/inheritance resolver and [`ScreenLayout`] model.
 pub mod layout;
-/// Compiled System V (`0x011A`) & ncurses (`0x021E`) binary `terminfo` parser and SGR-1006 / X10 mouse event decoder (`Phase G5`).
+/// Compiled System V (`0x011A`) & ncurses (`0x021E`) binary `terminfo` parser and SGR-1006 / X10 mouse event decoder
+///
+/// (`Phase G5`).
 pub mod terminfo;
-/// Validated screen coordinate, color, `CRT STATUS`, `CURSOR`, keystroke, and attribute domain types.
+/// Validated screen coordinate, color, `CRT STATUS`, `CURSOR`, keystroke,
+///
+/// and attribute domain types.
 pub mod types;
 
 pub use backend::{

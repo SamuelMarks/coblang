@@ -68,10 +68,18 @@ fn gap11_manifest() -> TestManifest {
 
 /// Closes remaining `?` error branches (`write_executable_script` for `cobc`/`cobcrun` and
 /// `run_command_with_timeout` spawn failure) and `CoblangCompiled` shim fallback in `shell_driver.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn close_shell_driver_shim_io_and_spawn_error_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-sd-gap11-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let cache_dir = tmp.join("cache/tests/testsuite.src");
     std::fs::create_dir_all(&cache_dir)?;
     std::fs::write(
@@ -145,7 +153,7 @@ fn close_shell_driver_shim_io_and_spawn_error_branches() -> Result<()> {
     let partial_bin = tmp.join("partial_bin");
     std::fs::create_dir_all(&partial_bin)?;
     std::fs::write(partial_bin.join("cobc-shim"), b"")?;
-    let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
         compiler_bin: partial_bin.join("coblang"),
         cobcrun_bin: partial_bin.join("cobcrun-shim"),
         compile_timeout_ms: 1_000,

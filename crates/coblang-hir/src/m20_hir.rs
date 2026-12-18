@@ -252,6 +252,82 @@ pub enum HirM20Stmt {
     },
     /// `SET obj-ref TO {SELF | NULL | other-ref | inline-invoke}`.
     OoSetRef(Box<(HirPlace, HirExpr, SourceSpan)>),
+    /// Initializes an ISO-2014 `OCCURS DYNAMIC` heap-backed table descriptor at unit entry.
+    DynTableInit(Box<HirDynamicTableSpec>),
+    /// Resizes an ISO-2014 `OCCURS DYNAMIC` table (`SET cap-name TO n` or `SET tbl UP/DOWN BY n`).
+    DynTableResize(Box<HirDynTableResizeStmt>),
+    /// Declares the unit's ISO-2014 `PROCEDURE DIVISION ... RAISING ...` propagation contract.
+    UnitRaisingContract(Box<HirRaisingSpec>),
+    /// Enrolls `I-O-CONTROL. APPLY COMMIT ON ...` files and Working-Storage items at unit entry (`ISO/IEC 1989:2023`).
+    TxEnrollScope(Box<HirTxEnrollScopeStmt>),
+    /// Executes ISO/IEC 1989:2023 `COMMIT` or `ROLLBACK` with `FILE STATUS` and `EC-I-O-*` propagation.
+    TxControl(HirTxControlStmt),
+    /// Executes ISO/IEC 1989:2023 MCS `SEND TO ... FROM ...`.
+    McsSend(Box<HirMcsSendStmt>),
+    /// Executes ISO/IEC 1989:2023 MCS `RECEIVE [FROM ...] INTO ...`.
+    McsReceive(Box<HirMcsReceiveStmt>),
+    /// Spawns an ISO/IEC 1989:2023 asynchronous subprogram invocation (`CALL ... ASYNC ...`).
+    AsyncCall(Box<HirAsyncCallStmt>),
+    /// Spawns an ISO/IEC 1989:2023 asynchronous procedure or inline block (`PERFORM ... ASYNC ...`).
+    AsyncPerform(Box<HirAsyncPerformStmt>),
+    /// Awaits one or more ISO/IEC 1989:2023 `USAGE ASYNC-HANDLE` items (`WAIT FOR ...`).
+    AsyncWait(Box<HirAsyncWaitStmt>),
+}
+
+/// Heap-backed descriptor metadata for an ISO/IEC 1989:2014 `OCCURS DYNAMIC` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirDynamicTableSpec {
+    /// Table [`DataItemId`] owning the `OCCURS DYNAMIC` dimension.
+    pub table_item: DataItemId,
+    /// Zero-based `OCCURS` dimension index on `table_item` that is `DYNAMIC`.
+    pub dim_index: usize,
+    /// Synthesized or explicit 8-byte binary integer `CAPACITY` [`DataItemId`].
+    pub capacity_item: DataItemId,
+    /// Single-element byte length (`>= 1`).
+    pub elem_byte_len: u32,
+    /// Minimum capacity floor (`FROM` clause, defaulting to `0`).
+    pub min_from: u32,
+    /// Optional maximum capacity ceiling (`TO` clause, `0` when unbounded).
+    pub max_to: u32,
+    /// Pre-encoded 1-element prototype bytes used to fill newly grown occurrences when `INITIALIZED` is active (empty when uninitialized space-fill applies).
+    pub init_prototype_bytes: Vec<u8>,
+    /// Declaration source span.
+    pub span: SourceSpan,
+}
+
+/// Resize operation kind for [`HirDynTableResizeStmt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirDynTableResizeMode {
+    /// `SET cap-name TO expr` (sets capacity directly to `expr`).
+    Absolute,
+    /// `SET tbl UP BY expr` (increments active capacity by `expr`).
+    StepUp,
+    /// `SET tbl DOWN BY expr` (decrements active capacity by `expr`).
+    StepDown,
+}
+
+/// Explicit capacity resize statement (`SET cap-name TO n` or `SET tbl UP/DOWN BY n`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirDynTableResizeStmt {
+    /// Target `OCCURS DYNAMIC` table [`DataItemId`].
+    pub table_item: DataItemId,
+    /// Absolute vs relative resize mode.
+    pub mode: HirDynTableResizeMode,
+    /// Target capacity or step delta expression.
+    pub operand: HirExpr,
+    /// Statement source span.
+    pub span: SourceSpan,
+}
+
+/// ISO/IEC 1989:2014 `PROCEDURE DIVISION ... RAISING ...` propagation specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirRaisingSpec {
+    /// Permitted `ExceptionCode::to_abi_id()` codes (`0` = `EC-ALL` or `RAISING LAST`).
+    pub ec_codes: Vec<u16>,
+    /// Permitted uppercase external OO exception class/interface names.
+    pub oo_classes: Vec<String>,
+    /// Header source span.
+    pub span: SourceSpan,
 }
 
 impl HirM20Stmt {
@@ -266,8 +342,159 @@ impl HirM20Stmt {
             Self::OoInvoke(s) => s.span,
             Self::OoBindSelfStorage { span, .. } => *span,
             Self::OoSetRef(b) => b.2,
+            Self::DynTableInit(s) => s.span,
+            Self::DynTableResize(s) => s.span,
+            Self::UnitRaisingContract(s) => s.span,
+            Self::TxEnrollScope(s) => s.span,
+            Self::TxControl(s) => s.span,
+            Self::McsSend(s) => s.span,
+            Self::McsReceive(s) => s.span,
+            Self::AsyncCall(s) => s.span,
+            Self::AsyncPerform(s) => s.span,
+            Self::AsyncWait(s) => s.span,
         }
     }
+}
+
+/// Unit-entry enrollment of `I-O-CONTROL. APPLY COMMIT ON ...` files and Working-Storage items (`ISO/IEC 1989:2023`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirTxEnrollScopeStmt {
+    /// Logical uppercase `FD` connector names paired with their optional 2-byte `FILE STATUS` place.
+    pub file_entries: Vec<(String, Option<HirPlace>)>,
+    /// Enrolled level-`01`/`77` Working-Storage places snapshotted on `COMMIT` and restored on `ROLLBACK`.
+    pub ws_items: Vec<HirPlace>,
+    /// Clause source span.
+    pub span: SourceSpan,
+}
+
+/// Transaction control verb kind (`COMMIT` vs `ROLLBACK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirTxControlKind {
+    /// `COMMIT` transaction checkpoint.
+    Commit,
+    /// `ROLLBACK` uncommitted file and Working-Storage changes.
+    Rollback,
+}
+
+/// ISO/IEC 1989:2023 `COMMIT` or `ROLLBACK` statement node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HirTxControlStmt {
+    /// `Commit` vs `Rollback`.
+    pub kind: HirTxControlKind,
+    /// Statement source span.
+    pub span: SourceSpan,
+}
+
+/// Conversation lifecycle disposition on ISO/IEC 1989:2023 MCS `SEND` / `RECEIVE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirMcsConvAction {
+    /// Stateless message exchange or continue without lifecycle flag.
+    None,
+    /// `KEEPING [CONVERSATION]` (opens or retains active conversation).
+    Keeping,
+    /// `ENDING [CONVERSATION]` (closes conversation after operation).
+    Ending,
+}
+
+/// Blocking policy on ISO/IEC 1989:2023 MCS `SEND` / `RECEIVE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirMcsWaitMode {
+    /// `WITH NO WAIT` (non-blocking poll).
+    NoWait,
+    /// `WITH WAIT` without timeout (blocks while conversation active, or polls once in single-threaded runs).
+    WaitDefault,
+    /// `WITH WAIT expr` timeout in seconds.
+    WaitSeconds(HirExpr),
+}
+
+/// ISO/IEC 1989:2023 Message Control System `SEND` statement in HIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirMcsSendStmt {
+    /// Optional destination endpoint/tag expression (`TO dest`).
+    pub destination: Option<HirExpr>,
+    /// Outgoing message payload expression (`FROM src`).
+    pub source: HirExpr,
+    /// Optional conversation handle storage place (`CONVERSATION [IN] h`).
+    pub conversation: Option<HirPlace>,
+    /// `KEEPING` / `ENDING` conversation flag.
+    pub conv_action: HirMcsConvAction,
+    /// `WITH [NO] WAIT` mode.
+    pub wait_mode: HirMcsWaitMode,
+    /// `ON EXCEPTION` handler statements.
+    pub on_exception: Vec<HirStmt>,
+    /// `NOT ON EXCEPTION` handler statements.
+    pub not_on_exception: Vec<HirStmt>,
+    /// Statement source span.
+    pub span: SourceSpan,
+}
+
+/// ISO/IEC 1989:2023 Message Control System `RECEIVE` statement in HIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirMcsReceiveStmt {
+    /// Optional source endpoint/tag expression (`FROM src`).
+    pub source: Option<HirExpr>,
+    /// Receiving message buffer place (`INTO dst`).
+    pub destination: HirPlace,
+    /// Optional conversation handle storage place (`CONVERSATION [IN] h`).
+    pub conversation: Option<HirPlace>,
+    /// `KEEPING` / `ENDING` conversation flag.
+    pub conv_action: HirMcsConvAction,
+    /// `WITH [NO] WAIT` mode.
+    pub wait_mode: HirMcsWaitMode,
+    /// `ON EXCEPTION` handler statements.
+    pub on_exception: Vec<HirStmt>,
+    /// `NOT ON EXCEPTION` handler statements.
+    pub not_on_exception: Vec<HirStmt>,
+    /// Statement source span.
+    pub span: SourceSpan,
+}
+
+/// Handle binding or fire-and-forget `DETACH` disposition on `CALL ... ASYNC` / `PERFORM ... ASYNC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirAsyncBinding {
+    /// Stores the spawned task handle into an `ASYNC-HANDLE` storage place (`ASYNC [IN] h`).
+    Handle(HirPlace),
+    /// Fire-and-forget task joined automatically at run-unit termination (`ASYNC DETACH` or bare `ASYNC`).
+    Detached,
+}
+
+/// ISO/IEC 1989:2023 `CALL ... ASYNC` statement in HIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirAsyncCallStmt {
+    /// Underlying call specification (`callee`, `args`, `returning`, `on_exception`, `not_on_exception`).
+    pub call: Box<crate::HirCallSpec>,
+    /// Receiving `ASYNC-HANDLE` place or `Detached`.
+    pub binding: HirAsyncBinding,
+    /// Statement source span.
+    pub span: SourceSpan,
+}
+
+/// ISO/IEC 1989:2023 `PERFORM ... ASYNC` statement in HIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirAsyncPerformStmt {
+    /// Lowered statements executed inside the spawned asynchronous task.
+    pub body: Vec<HirStmt>,
+    /// Receiving `ASYNC-HANDLE` place or `Detached`.
+    pub binding: HirAsyncBinding,
+    /// Statement source span.
+    pub span: SourceSpan,
+}
+
+/// ISO/IEC 1989:2023 `WAIT FOR handle-1 ...` synchronization statement in HIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirAsyncWaitStmt {
+    /// One or more `USAGE ASYNC-HANDLE` places awaited.
+    pub handles: Vec<HirPlace>,
+    /// Optional `COUNT [IN] cnt` receiving numeric place.
+    pub count_into: Option<HirPlace>,
+    /// Optional `COMPLETED [INTO flag]` receiving place.
+    pub completed_into: Option<HirPlace>,
+    /// `ON EXCEPTION` handler statements.
+    pub on_exception: Vec<HirStmt>,
+    /// `NOT ON EXCEPTION` handler statements.
+    pub not_on_exception: Vec<HirStmt>,
+    /// Statement source span.
+    pub span: SourceSpan,
 }
 
 /// Payload of [`HirM20Expr::OoInlineInvoke`].
@@ -285,6 +512,76 @@ pub struct HirOoInlineInvokeExpr {
     pub span: SourceSpan,
 }
 
+/// Binary boolean operator on [`HirBitExpr::Binary`] (`ISO/IEC 1989:2002` §8.7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirBitBinOp {
+    /// Boolean conjunction (`B-AND`).
+    And,
+    /// Boolean inclusive disjunction (`B-OR`).
+    Or,
+    /// Boolean exclusive disjunction (`B-XOR`).
+    Xor,
+}
+
+/// Arbitrary-length `PIC 1(n)` (`USAGE BIT`) boolean bit-string expression (`DataCategory::BooleanBit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirBitExpr {
+    /// Constant bit-string of `'0'`/`'1'` ASCII bit characters (`bits.len() == bit_len`).
+    Literal {
+        /// Left-to-right `'0'`/`'1'` bit bytes.
+        bits: Vec<u8>,
+        /// Expression source span.
+        span: SourceSpan,
+    },
+    /// Bit-string read from a storage [`HirPlace`].
+    Place(Box<HirPlace>),
+    /// Unary bitwise complement (`B-NOT`) preserving operand bit-length.
+    Not {
+        /// Inner bit-string operand.
+        operand: Box<Self>,
+        /// Expression source span.
+        span: SourceSpan,
+    },
+    /// Binary bitwise operation (`B-AND`, `B-OR`, `B-XOR`) left-aligned and right-padded with `'0'` bits.
+    Binary {
+        /// Boolean operator.
+        op: HirBitBinOp,
+        /// Left bit-string operand.
+        lhs: Box<Self>,
+        /// Right bit-string operand.
+        rhs: Box<Self>,
+        /// Expression source span.
+        span: SourceSpan,
+    },
+}
+
+impl HirBitExpr {
+    /// Returns the [`SourceSpan`] of this bit-string expression.
+    #[must_use]
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::Literal { span, .. } | Self::Not { span, .. } | Self::Binary { span, .. } => {
+                *span
+            }
+            Self::Place(pl) => pl.span,
+        }
+    }
+
+    /// Computes the ISO-2002 logical bit-length (`>= 1`) of this bit-string expression.
+    #[must_use]
+    pub fn bit_len(&self) -> u32 {
+        match self {
+            Self::Literal { bits, .. } => u32::try_from(bits.len()).unwrap_or(1).max(1),
+            Self::Place(pl) => match pl.effective_ty {
+                HirType::Bit { bit_len } => bit_len.max(1),
+                _ => pl.effective_ty.static_byte_size().saturating_mul(8).max(1),
+            },
+            Self::Not { operand, .. } => operand.bit_len(),
+            Self::Binary { lhs, rhs, .. } => lhs.bit_len().max(rhs.bit_len()),
+        }
+    }
+}
+
 /// Milestone M20 expression variants carried inside [`HirExpr::M20`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HirM20Expr {
@@ -295,6 +592,8 @@ pub enum HirM20Expr {
     },
     /// Inline method invocation `receiver :: "method" (args...)`.
     OoInlineInvoke(Box<HirOoInlineInvokeExpr>),
+    /// Arbitrary-length ISO-2002 `PIC 1(n)` (`USAGE BIT`) boolean bit-string expression.
+    Bit(Box<HirBitExpr>),
 }
 
 impl HirM20Expr {
@@ -304,6 +603,7 @@ impl HirM20Expr {
         match self {
             Self::OoSelf { span } => *span,
             Self::OoInlineInvoke(e) => e.span,
+            Self::Bit(b) => b.span(),
         }
     }
 }

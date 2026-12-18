@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::marker::PhantomData;
-use std::mem::forget;
+use std::mem::ManuallyDrop;
 
 use crate::context::Context;
 use crate::ir::block::BlockRef;
@@ -88,7 +88,7 @@ impl<'c> Module<'c> {
         if raw.ptr.is_null() {
             Err(operation)
         } else {
-            forget(operation);
+            let _consumed = ManuallyDrop::new(operation);
             Ok(Self {
                 raw,
                 _context: PhantomData,

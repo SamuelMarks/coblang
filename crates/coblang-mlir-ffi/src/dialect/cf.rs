@@ -100,7 +100,7 @@ pub fn switch<'c>(
 ) -> Result<Operation<'c>> {
     if case_values.len() != destinations.len() {
         return Err(CoblangError::MlirIrBuild {
-            construct: "cf.switch",
+            construct: coblang_common::MlirBuildConstruct::CfSwitch,
             message: format!(
                 "case_values count ({}) does not match destinations count ({})",
                 case_values.len(),
@@ -148,7 +148,7 @@ pub fn switch<'c>(
             .collect();
         let len_u64 = u64::try_from(case_values.len()).unwrap_or(0);
         let tensor_ty = RankedTensorType::new(&[len_u64], flag_type, None);
-        let case_vals_attr = DenseElementsAttribute::new(tensor_ty.into(), &elem_attrs)?;
+        let case_vals_attr = DenseElementsAttribute::from_ranked_tensor(tensor_ty, &elem_attrs);
         attrs.push((
             Identifier::new(context, "case_values"),
             case_vals_attr.into(),

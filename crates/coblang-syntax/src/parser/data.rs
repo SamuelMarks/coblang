@@ -4,12 +4,14 @@ use coblang_common::{LevelNumber, Result, SourceSpan, SymbolId};
 use coblang_diag::{Diagnostic, DiagnosticCode};
 
 use crate::ast::{
-    BlankWhenZeroMode, DataClauseCounts, DataDivision, DataEntry, DataEntryName, ExternalLinkage,
-    FdOrSd, FdSdEntry, FdSyntaxMeta, FigurativeValue, GlobalVisibility, JustificationMode,
-    KeyOrder, LengthVariability, LinageSpec, OccursClause, OccursKeySpec, OccursSyntaxMeta,
-    OccursUpperBound, RdEntry, RecordSizeClause, RenamesRange, ResidencyKind, ScreenEntry,
-    SignClause, SignPlacement, SignSeparation, StorageLinkageFlags, SyncAlignment, TypeRole,
-    UsageKind, ValueAtom, ValueClause, ValueKeywordForm, ValueRange,
+    BlankWhenZeroMode, Cobol60ClassKind, Cobol60EditKind, Cobol60ElementarySpec,
+    Cobol60PointClause, Cobol60PointDirection, Cobol60PointUnit, Cobol60SignPresence,
+    Cobol60SizeClause, Cobol60SizeUnit, DataClauseCounts, DataDivision, DataEntry, DataEntryName,
+    ExternalLinkage, FdOrSd, FdSdEntry, FdSyntaxMeta, FigurativeValue, GlobalVisibility,
+    JustificationMode, KeyOrder, LengthVariability, LinageSpec, OccursClause, OccursKeySpec,
+    OccursSyntaxMeta, OccursUpperBound, RdEntry, RecordSizeClause, RenamesRange, ResidencyKind,
+    ScreenEntry, SignClause, SignPlacement, SignSeparation, StorageLinkageFlags, SyncAlignment,
+    TypeRole, UsageKind, ValueAtom, ValueClause, ValueKeywordForm, ValueRange,
 };
 use crate::parser::Parser;
 use crate::token::TokenKind;
@@ -50,14 +52,23 @@ impl Parser<'_> {
                     self.parse_storage_entries(&mut data.working_storage)?;
                 }
             } else if self.at_word_pair("CONSTANT", "SECTION") {
+                self.parse_constant_section(&mut data.working_storage)?;
+            } else if self.at_word_pair("LOCAL-STORAGE", "SECTION") {
                 let sec_sp = self.current_span();
                 self.advance();
                 self.advance();
-                self.check_era_feature("constant-section", "CONSTANT SECTION", sec_sp);
-                if self.consume_data_section_period() {
-                    self.parse_storage_entries(&mut data.working_storage)?;
+                if self.dialect.is_strict_standard_cobol()
+                    && self.dialect.base_dialect.is_cobol85_or_earlier()
+                {
+                    self.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0009DialectUnconformable,
+                        Some(sec_sp),
+                        format!(
+                            "LOCAL-STORAGE SECTION does not conform to {}",
+                            self.dialect.base_dialect.display_label()
+                        ),
+                    ));
                 }
-            } else if self.consume_word_pair("LOCAL-STORAGE", "SECTION") {
                 if self.consume_data_section_period() {
                     self.parse_storage_entries(&mut data.local_storage)?;
                 }
@@ -69,7 +80,11 @@ impl Parser<'_> {
                 let sec_sp = self.current_span();
                 self.advance();
                 self.advance();
-                self.check_era_feature("report-writer", "REPORT SECTION", sec_sp);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::ReportWriter,
+                    "REPORT SECTION",
+                    sec_sp,
+                );
                 if self.consume_data_section_period() {
                     self.parse_report_section(&mut data.report_section)?;
                 }
@@ -77,9 +92,17 @@ impl Parser<'_> {
                 if self.consume_data_section_period() {
                     self.parse_screen_section(&mut data.screen_section)?;
                 }
-            } else if self.consume_word_pair("COMMUNICATION", "SECTION") {
+            } else if self.at_word_pair("COMMUNICATION", "SECTION") {
+                let sec_sp = self.current_span();
+                self.advance();
+                self.advance();
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::CommunicationSection,
+                    "COMMUNICATION SECTION",
+                    sec_sp,
+                );
                 if self.consume_data_section_period() {
-                    self.parse_communication_section(&mut data.working_storage)?;
+                    self.parse_communication_section(&mut data.communication_section)?;
                 }
             } else if matches!(self.current_word(), Some("FD" | "SD")) {
                 self.emit_missing_header(self.current_span(), "FILE SECTION");
@@ -100,6 +123,36 @@ impl Parser<'_> {
 
         data.span = Some(start.merge(self.current_span()));
         Ok(data)
+    }
+
+    /// Parses `CONSTANT SECTION.` entries and marks each entry with [`ResidencyKind::ConstantSection`].
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Output storage entry vector.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_constant_section(&mut self, out: &mut Vec<DataEntry>) -> Result<()> {
+        let sec_sp = self.current_span();
+        self.advance();
+        self.advance();
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ConstantSection,
+            "CONSTANT SECTION",
+            sec_sp,
+        );
+        if self.consume_data_section_period() {
+            let start_len = out.len();
+            self.parse_storage_entries(out)?;
+            for entry in out.get_mut(start_len..).unwrap_or(&mut []) {
+                if entry.flags.residency == ResidencyKind::AutomaticOrStatic {
+                    entry.flags.residency = ResidencyKind::ConstantSection;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` when positioned at a `DATA DIVISION` section, `FD`/`SD`, or level-number without `DATA DIVISION.`.
@@ -135,7 +188,7 @@ impl Parser<'_> {
             while !self.at_end_or_period() && !self.starts_after_data_division() {
                 self.advance();
             }
-            let _ = self.consume_period();
+            let _ignored = self.consume_period();
             return false;
         }
         self.emit_optional_period_warning(self.current_span());
@@ -183,10 +236,6 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses all ISO and vendor FD/SD clauses (EXTERNAL, GLOBAL, LABEL, VALUE OF, DATA, BLOCK, RECORD, LINAGE, REPORT, CODE-SET) in a single loop."
-    )]
     fn parse_single_fd_sd_entry(&mut self, kind: FdOrSd) -> Result<FdSdEntry> {
         let start = self.current_span();
         let file_name = if let Some(cur_w) = self.current_word()
@@ -206,120 +255,11 @@ impl Parser<'_> {
             self.interner.intern("__MISSING_FD")?
         };
 
-        let mut external = ExternalLinkage::Internal;
-        let mut global = GlobalVisibility::Local;
-        let mut record_size = None;
-        let mut linage = None;
-        let mut reports = Vec::new();
-        let mut report_spans = Vec::new();
-        let mut label_records_span = None;
-        let mut data_records_span = None;
-        let mut record_clause_span = None;
-        let mut code_set = None;
-        let mut syntax_meta = FdSyntaxMeta::default();
-        let mut emitted_eof_err = false;
-
+        let mut acc = FdEntryClauseAccum::new();
         while !self.at_end_or_period() && !self.starts_after_data_division() {
-            let _ = self.consume_word("IS");
-            let cl_sp = self.current_span();
-            if self.consume_word("EXTERNAL") {
-                let alias = if self.consume_word("AS") {
-                    self.eat_any_word_or_string_sym().map(|p| p.0)
-                } else {
-                    None
-                };
-                external = ExternalLinkage::External(alias);
-            } else if self.consume_word("GLOBAL") {
-                global = GlobalVisibility::Global;
-            } else if self.consume_word("LABEL") {
-                label_records_span = Some(cl_sp);
-                let _ = self.consume_any_word(&["RECORD", "RECORDS"]);
-                let _ = self.consume_any_word(&["IS", "ARE"]);
-                while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
-                    self.advance();
-                }
-            } else if self.consume_word("VALUE") {
-                let _ = self.consume_word("OF");
-                while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
-                    let Some((_, _, _)) = self.eat_word() else {
-                        break;
-                    };
-                    let _ = self.consume_word("IS");
-                    if matches!(self.peek().kind, TokenKind::StringLit { .. }) {
-                        self.advance();
-                        syntax_meta.value_of_clauses.push((None, cl_sp));
-                    } else if let Some((val_sym, _, _)) = self.eat_word() {
-                        let is_fig = match_figurative_word(self.sym_str(val_sym)).is_some();
-                        syntax_meta
-                            .value_of_clauses
-                            .push(((!is_fig).then_some(val_sym), cl_sp));
-                    } else {
-                        syntax_meta.value_of_clauses.push((None, cl_sp));
-                        break;
-                    }
-                }
-            } else if self.consume_word("DATA") {
-                data_records_span = Some(cl_sp);
-                let _ = self.consume_any_word(&["RECORD", "RECORDS"]);
-                let _ = self.consume_any_word(&["IS", "ARE"]);
-                while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
-                    self.advance();
-                }
-            } else if self.consume_word("BLOCK") {
-                let _ = self.consume_word("CONTAINS");
-                while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
-                    self.advance();
-                }
-            } else if self.consume_word("RECORDING") {
-                let _ = self.consume_word("MODE");
-                let _ = self.consume_word("IS");
-                if let Some((rm_sym, _, _)) = self.eat_word() {
-                    syntax_meta.recording_mode = Some((rm_sym, cl_sp));
-                }
-            } else if self.consume_word("RECORD") {
-                if self.consume_word("DELIMITER") {
-                    let _ = self.consume_word("IS");
-                    let _ = self.eat_word();
-                } else {
-                    if record_size.is_some() {
-                        if self.is_explicitly_relaxed() {
-                            self.sink.emit(Diagnostic::warning(
-                                DiagnosticCode::W0006GeneralWarning,
-                                coblang_diag::WarningGroup::Others,
-                                Some(cl_sp),
-                                String::from("duplicate RECORD clause"),
-                            ));
-                        } else {
-                            self.emit_syntax_error(cl_sp, "duplicate RECORD clause");
-                        }
-                    }
-                    record_clause_span = Some(cl_sp);
-                    record_size =
-                        Some(self.parse_record_size_clause_with_meta(&mut syntax_meta, cl_sp));
-                }
-            } else if self.consume_word("LINAGE") {
-                linage = Some(self.parse_linage_clause());
-            } else if self.consume_any_word(&["REPORT", "REPORTS"]) {
-                self.parse_fd_report_list(&mut reports, &mut report_spans, &mut emitted_eof_err);
-            } else if self.consume_word("CODE-SET") {
-                syntax_meta.code_set_span = Some(cl_sp);
-                let _ = self.consume_word("IS");
-                code_set = self.eat_word().map(|t| t.0);
-                if self.consume_word("FOR") {
-                    while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
-                        let item_sp = self.current_span();
-                        let path = self.parse_simple_qualified_syms();
-                        if path.is_empty() {
-                            break;
-                        }
-                        syntax_meta.code_set_for_items.push((path, item_sp));
-                    }
-                }
-            } else {
-                self.advance();
-            }
+            self.step_fd_sd_clause(&mut acc);
         }
-        if !self.consume_period() && self.at_eof() && !emitted_eof_err {
+        if !self.consume_period() && self.at_eof() && !acc.emitted_eof_err {
             self.emit_syntax_error(self.current_span(), "expected `.` at end of `FD` entry");
         }
         let after_fd_span = self.current_span();
@@ -328,21 +268,143 @@ impl Parser<'_> {
         Ok(FdSdEntry {
             kind,
             file_name,
-            external,
-            global,
-            record_size,
-            linage,
-            reports,
-            report_spans,
-            label_records_span,
-            data_records_span,
-            record_clause_span,
+            external: acc.external,
+            global: acc.global,
+            record_size: acc.record_size,
+            linage: acc.linage,
+            reports: acc.reports,
+            report_spans: acc.report_spans,
+            label_records_span: acc.label_records_span,
+            data_records_span: acc.data_records_span,
+            record_clause_span: acc.record_clause_span,
             after_fd_span,
-            code_set,
-            syntax_meta,
+            code_set: acc.code_set,
+            syntax_meta: acc.syntax_meta,
             records,
             span: start,
         })
+    }
+
+    /// Parses a single `FD`/`SD` header sub-clause into `acc`.
+    ///
+    /// # Arguments
+    ///
+    /// * `acc` - Mutable [`FdEntryClauseAccum`] receiving parsed `FD`/`SD` clauses.
+    fn step_fd_sd_clause(&mut self, acc: &mut FdEntryClauseAccum) {
+        let _ignored = self.consume_word("IS");
+        let cl_sp = self.current_span();
+        if self.consume_word("EXTERNAL") {
+            self.reject_in_pre_cobol85("EXTERNAL clause", cl_sp);
+            let alias = if self.consume_word("AS") {
+                self.eat_any_word_or_string_sym().map(|p| p.0)
+            } else {
+                None
+            };
+            acc.external = ExternalLinkage::External(alias);
+        } else if self.consume_word("GLOBAL") {
+            self.reject_in_pre_cobol85("GLOBAL clause", cl_sp);
+            acc.global = GlobalVisibility::Global;
+        } else if self.consume_word("LABEL") {
+            acc.label_records_span = Some(cl_sp);
+            let _ignored = self.consume_any_word(&["RECORD", "RECORDS"]);
+            let _ignored = self.consume_any_word(&["IS", "ARE"]);
+            while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
+                self.advance();
+            }
+        } else if self.consume_word("VALUE") {
+            self.parse_fd_value_of_clause(cl_sp, &mut acc.syntax_meta);
+        } else if self.consume_word("DATA") {
+            acc.data_records_span = Some(cl_sp);
+            let _ignored = self.consume_any_word(&["RECORD", "RECORDS"]);
+            let _ignored = self.consume_any_word(&["IS", "ARE"]);
+            while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
+                self.advance();
+            }
+        } else if self.consume_word("BLOCK") {
+            let _ignored = self.consume_word("CONTAINS");
+            while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
+                self.advance();
+            }
+        } else if self.consume_word("RECORDING") {
+            let _ignored = self.consume_word("MODE");
+            let _ignored = self.consume_word("IS");
+            if let Some((rm_sym, _, _)) = self.eat_word() {
+                acc.syntax_meta.recording_mode = Some((rm_sym, cl_sp));
+            }
+        } else if self.consume_word("RECORD") {
+            if self.consume_word("DELIMITER") {
+                let _ignored = self.consume_word("IS");
+                let _ignored = self.eat_word();
+            } else {
+                if acc.record_size.is_some() {
+                    if self.is_explicitly_relaxed() {
+                        self.sink.emit(Diagnostic::warning(
+                            DiagnosticCode::W0006GeneralWarning,
+                            coblang_diag::WarningGroup::Others,
+                            Some(cl_sp),
+                            String::from("duplicate RECORD clause"),
+                        ));
+                    } else {
+                        self.emit_syntax_error(cl_sp, "duplicate RECORD clause");
+                    }
+                }
+                acc.record_clause_span = Some(cl_sp);
+                acc.record_size =
+                    Some(self.parse_record_size_clause_with_meta(&mut acc.syntax_meta, cl_sp));
+            }
+        } else if self.consume_word("LINAGE") {
+            acc.linage = Some(self.parse_linage_clause());
+        } else if self.consume_any_word(&["REPORT", "REPORTS"]) {
+            self.parse_fd_report_list(
+                &mut acc.reports,
+                &mut acc.report_spans,
+                &mut acc.emitted_eof_err,
+            );
+        } else if self.consume_word("CODE-SET") {
+            acc.syntax_meta.code_set_span = Some(cl_sp);
+            let _ignored = self.consume_word("IS");
+            acc.code_set = self.eat_word().map(|t| t.0);
+            if self.consume_word("FOR") {
+                while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
+                    let item_sp = self.current_span();
+                    let path = self.parse_simple_qualified_syms();
+                    if path.is_empty() {
+                        break;
+                    }
+                    acc.syntax_meta.code_set_for_items.push((path, item_sp));
+                }
+            }
+        } else {
+            self.advance();
+        }
+    }
+
+    /// Parses `VALUE OF <label-name> [IS] <literal-or-data-name> ...` on an `FD`/`SD` entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `cl_sp` - Span of the `VALUE` keyword.
+    /// * `syntax_meta` - Mutable [`FdSyntaxMeta`] receiving `(target_sym, span)` pairs.
+    fn parse_fd_value_of_clause(&mut self, cl_sp: SourceSpan, syntax_meta: &mut FdSyntaxMeta) {
+        let _ignored = self.consume_word("OF");
+        while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
+            let Some((_, _, _)) = self.eat_word() else {
+                break;
+            };
+            let _ignored = self.consume_word("IS");
+            if matches!(self.peek().kind, TokenKind::StringLit { .. }) {
+                self.advance();
+                syntax_meta.value_of_clauses.push((None, cl_sp));
+            } else if let Some((val_sym, _, _)) = self.eat_word() {
+                let is_fig = match_figurative_word(self.sym_str(val_sym)).is_some();
+                syntax_meta
+                    .value_of_clauses
+                    .push(((!is_fig).then_some(val_sym), cl_sp));
+            } else {
+                syntax_meta.value_of_clauses.push((None, cl_sp));
+                break;
+            }
+        }
     }
 
     /// Parses `REPORT IS / REPORTS ARE r1 r2 ...` on an `FD` entry.
@@ -358,8 +420,8 @@ impl Parser<'_> {
         report_spans: &mut Vec<(SymbolId, SourceSpan)>,
         emitted_eof_err: &mut bool,
     ) {
-        let _ = self.consume_word("IS");
-        let _ = self.consume_word("ARE");
+        let _ignored = self.consume_word("IS");
+        let _ignored = self.consume_word("ARE");
         let mut saw_rep = false;
         while let Some((r, r_span, _)) = self.eat_word() {
             saw_rep = true;
@@ -386,10 +448,10 @@ impl Parser<'_> {
         syntax_meta: &mut FdSyntaxMeta,
         _clause_span: SourceSpan,
     ) -> RecordSizeClause {
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         if self.consume_word("VARYING") {
-            let _ = self.consume_word("IN");
-            let _ = self.consume_word("SIZE");
+            let _ignored = self.consume_word("IN");
+            let _ignored = self.consume_word("SIZE");
             let mut min_bytes = None;
             let mut max_bytes = None;
             let mut depending_on = None;
@@ -401,10 +463,10 @@ impl Parser<'_> {
             if self.consume_word("TO") {
                 max_bytes = self.eat_u32_lit();
             }
-            let _ = self.consume_word("CHARACTERS");
-            let _ = self.consume_word("BYTES");
+            let _ignored = self.consume_word("CHARACTERS");
+            let _ignored = self.consume_word("BYTES");
             if self.consume_word("DEPENDING") {
-                let _ = self.consume_word("ON");
+                let _ignored = self.consume_word("ON");
                 syntax_meta.depending_on_span = Some(self.current_span());
                 depending_on = Some(self.parse_simple_qualified_syms());
             }
@@ -414,17 +476,17 @@ impl Parser<'_> {
                 depending_on,
             }
         } else {
-            let _ = self.consume_word("CONTAINS");
+            let _ignored = self.consume_word("CONTAINS");
             let min_bytes = self.eat_u32_lit().unwrap_or(0);
             let max_bytes = if self.consume_word("TO") {
                 self.eat_u32_lit()
             } else {
                 None
             };
-            let _ = self.consume_word("CHARACTERS");
-            let _ = self.consume_word("BYTES");
+            let _ignored = self.consume_word("CHARACTERS");
+            let _ignored = self.consume_word("BYTES");
             if self.consume_word("DEPENDING") {
-                let _ = self.consume_word("ON");
+                let _ignored = self.consume_word("ON");
                 let dep_sp = self.current_span();
                 syntax_meta.depending_on_span = Some(dep_sp);
                 syntax_meta.contains_depending_span = Some(dep_sp);
@@ -446,19 +508,19 @@ impl Parser<'_> {
     /// Parses `LINAGE IS n LINES [WITH FOOTING AT f] [LINES AT TOP t] [LINES AT BOTTOM b]`.
     fn parse_linage_clause(&mut self) -> LinageSpec {
         let span = self.current_span();
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         let body_lines = self.parse_int_or_path();
-        let _ = self.consume_word("LINES");
+        let _ignored = self.consume_word("LINES");
         let mut footing_at = None;
         let mut lines_at_top = None;
         let mut lines_at_bottom = None;
         while !self.at_end_or_period() && !is_fd_clause_keyword(self.current_word()) {
-            let _ = self.consume_word("WITH");
+            let _ignored = self.consume_word("WITH");
             if self.consume_word("FOOTING") {
-                let _ = self.consume_word("AT");
+                let _ignored = self.consume_word("AT");
                 footing_at = Some(self.parse_int_or_path());
             } else if self.consume_any_word(&["LINES", "AT"]) {
-                let _ = self.consume_word("AT");
+                let _ignored = self.consume_word("AT");
                 if self.consume_word("TOP") {
                     lines_at_top = Some(self.parse_int_or_path());
                 } else if self.consume_word("BOTTOM") {
@@ -521,57 +583,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Parses legacy ANSI-85 `COMMUNICATION SECTION.` (`CD cd-name ...` + optional `01`..`88` records).
-    ///
-    /// # Arguments
-    ///
-    /// * `out` - Storage entry accumulator registering synthesized `CD` descriptors and record items.
-    ///
-    /// # Errors
-    ///
-    /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_communication_section(&mut self, out: &mut Vec<DataEntry>) -> Result<()> {
-        let pic_sym = self.interner.intern("X(87)")?;
-        while !self.at_eof()
-            && !self.starts_after_data_division()
-            && !self.starts_other_data_section()
-        {
-            if self.consume_word("CD") {
-                let start_span = self.current_span();
-                if let Some((cd_sym, cd_span, _)) = self.eat_word() {
-                    let _ = self.declared_data_names.insert(cd_sym);
-                    out.push(DataEntry {
-                        level: LevelNumber::Hierarchy(1),
-                        name: DataEntryName::Named(cd_sym),
-                        redefines: None,
-                        renames: None,
-                        picture: Some((pic_sym, cd_span)),
-                        usage: None,
-                        sign: None,
-                        occurs: None,
-                        sync: SyncAlignment::Unsynchronized,
-                        justified: JustificationMode::StandardLeft,
-                        blank_when_zero: BlankWhenZeroMode::Normal,
-                        value: None,
-                        flags: StorageLinkageFlags::default(),
-                        clause_counts: DataClauseCounts {
-                            pic_count: 1,
-                            ..DataClauseCounts::default()
-                        },
-                        span: start_span.merge(cd_span),
-                    });
-                }
-                self.consume_to_period();
-            } else if let Some((level, start_span)) = self.eat_level_number() {
-                let entry = self.parse_single_data_entry(level, start_span)?;
-                out.push(entry);
-            } else {
-                self.consume_to_period();
-            }
-        }
-        Ok(())
-    }
-
     /// Diagnoses a `DataEntry` name that collides with an active reserved word, returning `true` when rejected.
     ///
     /// # Arguments
@@ -607,7 +618,9 @@ impl Parser<'_> {
                 format!("'{orig}' is a reserved word, but isn't supported"),
             ));
             true
-        } else if self.dialect.explicit_reserved_words.contains(&up) {
+        } else if self.dialect.explicit_reserved_words.contains(&up)
+            || (self.dialect.is_strict_standard_cobol() && self.dialect.is_reserved_word(&up))
+        {
             self.emit_syntax_error(span, &format!("syntax error, unexpected {up}"));
             true
         } else {
@@ -625,38 +638,12 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
-    fn parse_single_data_entry(
+    pub(crate) fn parse_single_data_entry(
         &mut self,
         level: LevelNumber,
         start_span: SourceSpan,
     ) -> Result<DataEntry> {
-        let is_unnamed_88_val = level == LevelNumber::Condition88
-            && matches!(self.current_word(), Some("VALID" | "INVALID"))
-            && matches!(
-                self.peek_word_str_at(1),
-                Some("VALUE" | "VALUES" | "IS" | "ARE")
-            );
-        let cur_unreserved = match self.peek().kind {
-            TokenKind::Word { sym, .. } => self.word_directives.unreserved_syms.contains(&sym),
-            _ => false,
-        };
-        let name = if (!cur_unreserved && self.consume_word("FILLER")) || is_unnamed_88_val {
-            DataEntryName::Filler
-        } else if !self.at_period()
-            && (cur_unreserved || !is_data_clause_starter(self.current_word()))
-        {
-            let name_sp = self.current_span();
-            if let Some((sym, _, _)) = self.eat_word() {
-                if !self.check_reserved_data_entry_name(sym, name_sp) {
-                    let _ = self.declared_data_names.insert(sym);
-                }
-                DataEntryName::Named(sym)
-            } else {
-                DataEntryName::Filler
-            }
-        } else {
-            DataEntryName::Filler
-        };
+        let name = self.parse_data_entry_header_name(level);
 
         let mut entry = DataEntry {
             level,
@@ -682,15 +669,22 @@ impl Parser<'_> {
             clause_counts: DataClauseCounts::default(),
             span: start_span,
         };
-        if level == LevelNumber::Constant78
-            && self.dialect.base_dialect == coblang_common::Dialect::Ibm
-            && !self.is_explicitly_relaxed()
-        {
-            self.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0009DialectUnconformable,
-                Some(start_span),
-                String::from("78 VALUE does not conform to IBM COBOL"),
-            ));
+        if level == LevelNumber::Constant78 {
+            if self.dialect.base_dialect == coblang_common::Dialect::Ibm
+                && !self.is_explicitly_relaxed()
+            {
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0009DialectUnconformable,
+                    Some(start_span),
+                    String::from("78 VALUE does not conform to IBM COBOL"),
+                ));
+            } else {
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::Constant78,
+                    "78 VALUE",
+                    start_span,
+                );
+            }
         }
 
         let mut ext_form = ExternalFormPresence::Absent;
@@ -733,6 +727,57 @@ impl Parser<'_> {
         entry.span = start_span.merge(end_span);
         self.register_parsed_data_entry_metadata(&entry);
         Ok(entry)
+    }
+
+    /// Parses the leading data-name or implicit/explicit `FILLER` immediately following `level`.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - Validated [`LevelNumber`] of the entry.
+    fn parse_data_entry_header_name(&mut self, level: LevelNumber) -> DataEntryName {
+        let is_unnamed_88_val = level == LevelNumber::Condition88
+            && matches!(self.current_word(), Some("VALID" | "INVALID"))
+            && matches!(
+                self.peek_word_str_at(1),
+                Some("VALUE" | "VALUES" | "IS" | "ARE")
+            );
+        let cur_unreserved = match self.peek().kind {
+            TokenKind::Word { sym, .. } => {
+                self.word_directives.unreserved_syms.contains(&sym)
+                    || (self.dialect.is_strict_standard_cobol()
+                        && !self.dialect.is_reserved_word(self.sym_str(sym))
+                        && !self.dialect.is_context_sensitive_word(self.sym_str(sym))
+                        && !self
+                            .peek_non_sep_at(1)
+                            .is_some_and(|t| t.kind == TokenKind::Period))
+            }
+            _ => false,
+        };
+        let is_c60_starter = self.is_cobol60_elementary_clauses_enabled()
+            && (matches!(
+                self.current_word(),
+                Some("SIZE" | "POINT" | "SIGNED" | "DOLLAR")
+            ) || self.at_word_pair("ZERO", "SUPPRESS")
+                || self.at_word_pair("CHECK", "PROTECT")
+                || self.at_word_pair("FLOAT", "DOLLAR"));
+        if (!cur_unreserved && self.consume_word("FILLER")) || is_unnamed_88_val {
+            DataEntryName::Filler
+        } else if !self.at_period()
+            && !is_c60_starter
+            && (cur_unreserved || !is_data_clause_starter(self.current_word()))
+        {
+            let name_sp = self.current_span();
+            if let Some((sym, _, _)) = self.eat_word() {
+                if !self.check_reserved_data_entry_name(sym, name_sp) {
+                    let _ignored = self.declared_data_names.insert(sym);
+                }
+                DataEntryName::Named(sym)
+            } else {
+                DataEntryName::Filler
+            }
+        } else {
+            DataEntryName::Filler
+        }
     }
 
     /// Records constant values, elementary byte sizes, and condition-name sets for `entry`.
@@ -781,7 +826,7 @@ impl Parser<'_> {
         entry: &mut DataEntry,
         ext_form: &mut ExternalFormPresence,
     ) -> Result<()> {
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         if self.at_word("ARE") && (self.peek_word_at(1, "VALID") || self.peek_word_at(1, "INVALID"))
         {
             self.advance();
@@ -805,7 +850,11 @@ impl Parser<'_> {
         } else if self.at_word("RENAMES") {
             let r_kw_span = self.current_span();
             self.advance();
-            self.check_era_feature("renames-clause", "RENAMES clause", r_kw_span);
+            self.check_era_feature(
+                coblang_diag::FeatureRuleKey::RenamesClause,
+                "RENAMES clause",
+                r_kw_span,
+            );
             let r_span = self.current_span();
             let from = self.parse_simple_qualified_syms();
             let thru = if self.consume_any_word(&["THRU", "THROUGH"]) {
@@ -818,16 +867,13 @@ impl Parser<'_> {
                 thru,
                 span: r_span,
             });
-        } else if self.consume_any_word(&["PIC", "PICTURE"]) {
-            let _ = self.consume_word("IS");
-            entry.clause_counts.pic_count = entry.clause_counts.pic_count.saturating_add(1);
-            if let TokenKind::PictureString(sym) = self.peek().kind {
-                let pic_span = self.current_span();
-                self.advance();
-                entry.picture = Some((sym, pic_span));
-            }
+        } else if matches!(self.current_word(), Some("PIC" | "PICTURE")) {
+            self.parse_data_picture_clause(entry);
+        } else if self.is_cobol60_elementary_clauses_enabled()
+            && self.try_parse_cobol60_elementary_clause(entry)
+        {
         } else if self.consume_word("USAGE") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if let Some(u) = self.try_parse_usage_or_typedef(entry)? {
                 entry.clause_counts.usage_count = entry.clause_counts.usage_count.saturating_add(1);
                 entry.usage = Some(u);
@@ -838,9 +884,13 @@ impl Parser<'_> {
                 && matches!(self.current_word(), Some("FLOAT" | "DOUBLE")))
         {
             entry.clause_counts.usage_count = entry.clause_counts.usage_count.saturating_add(1);
-            entry.usage = self.parse_usage_kind_for_entry(entry.name);
+            entry.usage = self.parse_usage_kind_for_entry_with_mods(
+                entry.name,
+                &mut entry.flags.obj_ref_modifiers,
+                &mut entry.flags.fn_ptr_prototype,
+            );
         } else if self.consume_word("SIGN") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             entry.sign = Some(self.parse_sign_clause());
         } else if matches!(self.current_word(), Some("LEADING" | "TRAILING")) {
             entry.sign = Some(self.parse_sign_clause());
@@ -858,15 +908,15 @@ impl Parser<'_> {
                 SyncAlignment::SyncDefault
             };
         } else if self.consume_any_word(&["JUSTIFIED", "JUST"]) {
-            let _ = self.consume_word("RIGHT");
+            let _ignored = self.consume_word("RIGHT");
             entry.justified = JustificationMode::JustifiedRight;
         } else if self.at_word("BLANK") {
             let bz_sp = self.current_span();
             self.advance();
-            let _ = self.consume_word("WHEN");
-            let _ = self.consume_word("ZERO");
-            let _ = self.consume_word("ZEROS");
-            let _ = self.consume_word("ZEROES");
+            let _ignored = self.consume_word("WHEN");
+            let _ignored = self.consume_word("ZERO");
+            let _ignored = self.consume_word("ZEROS");
+            let _ignored = self.consume_word("ZEROES");
             entry.blank_when_zero = BlankWhenZeroMode::BlankWhenZero;
             entry.clause_counts.blank_zero_span = Some(bz_sp);
         } else if matches!(self.current_word(), Some("VALUE" | "VALUES")) {
@@ -890,7 +940,7 @@ impl Parser<'_> {
         let kw_span = self.current_span();
         let is_plural = self.consume_word("VALUES");
         if !is_plural {
-            let _ = self.consume_word("VALUE");
+            let _ignored = self.consume_word("VALUE");
         }
         entry.clause_counts.value_count = entry.clause_counts.value_count.saturating_add(1);
         let mut form = if is_plural {
@@ -967,7 +1017,10 @@ impl Parser<'_> {
         entry.flags.residency = ResidencyKind::CompileTimeConstant;
         let mf_unconformable = self.dialect.base_dialect == coblang_common::Dialect::MicroFocus
             && !self.is_explicitly_relaxed()
-            && self.dialect.feature_rules.get("constant-01")
+            && self
+                .dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::Constant01)
                 != Some(&coblang_diag::FeatureDisposition::Ok);
         if mf_unconformable {
             self.sink.emit(Diagnostic::error(
@@ -1006,8 +1059,11 @@ impl Parser<'_> {
             entry.picture = Some((self.interner.intern("9")?, const_sp));
             return Ok(());
         }
-        let _ = self.consume_word("IS");
-        if self.consume_word("GLOBAL") {
+        let _ignored = self.consume_word("IS");
+        if self.at_word("GLOBAL") {
+            let g_sp = self.current_span();
+            self.advance();
+            self.reject_in_pre_cobol85("GLOBAL clause", g_sp);
             entry.flags.global = GlobalVisibility::Global;
         }
         let has_from = self.consume_word("FROM");
@@ -1025,7 +1081,7 @@ impl Parser<'_> {
         {
             let sp = self.current_span();
             if has_from && let Some((from_sym, from_sp, _)) = self.eat_word() {
-                let from_kw = self.interner.intern("FROM")?;
+                let from_kw = self.interner.lookup("FROM").unwrap_or(SymbolId::new(0));
                 entry.value = Some(ValueClause {
                     values: vec![
                         ValueRange {
@@ -1069,14 +1125,20 @@ impl Parser<'_> {
             self.advance();
             self.parse_01_constant_flag_clause(entry, const_sp)?;
         } else if self.consume_cgi_or_alignment_clause(ext_form) {
-        } else if self.consume_word("EXTERNAL") {
+        } else if self.at_word("EXTERNAL") {
+            let ext_sp = self.current_span();
+            self.advance();
+            self.reject_in_pre_cobol85("EXTERNAL clause", ext_sp);
             let alias = if self.consume_word("AS") {
                 self.eat_any_word_or_string_sym().map(|p| p.0)
             } else {
                 None
             };
             entry.flags.external = ExternalLinkage::External(alias);
-        } else if self.consume_word("GLOBAL") {
+        } else if self.at_word("GLOBAL") {
+            let glb_sp = self.current_span();
+            self.advance();
+            self.reject_in_pre_cobol85("GLOBAL clause", glb_sp);
             entry.flags.global = GlobalVisibility::Global;
         } else if self.consume_word("BASED") {
             entry.flags.residency = ResidencyKind::Based;
@@ -1092,15 +1154,11 @@ impl Parser<'_> {
         } else if self.consume_word_pair("ANY", "NUMERIC") {
             entry.flags.length_mode = LengthVariability::AnyNumeric;
         } else if self.consume_word("DYNAMIC") {
-            let _ = self.consume_word("LENGTH");
+            let _ignored = self.consume_word("LENGTH");
             entry.flags.length_mode = LengthVariability::DynamicLength;
-        } else if self.at_word("DEPENDING") {
-            let dep_sp = self.current_span();
-            self.advance();
-            let _ = self.consume_word("ON");
-            let path = self.parse_simple_qualified_syms();
-            entry.flags.pic_depending_on = Some((path, dep_sp));
-        } else if self.try_parse_typedef_or_like_clause(entry) {
+        } else if self.try_parse_utf8_depending_or_property_clause(entry)?
+            || self.try_parse_typedef_or_like_clause(entry)
+        {
         } else if let Some(sn_role) = self.try_parse_special_names_data_role() {
             entry.flags.special_names_role = Some(sn_role);
         } else if self.try_parse_data_validation_clause(entry)? {
@@ -1121,6 +1179,7 @@ impl Parser<'_> {
                 && entry.value.is_none()
                 && entry.occurs.is_none()
                 && entry.redefines.is_none()
+                && entry.flags.cobol60.is_none()
                 && let TokenKind::IntegerLit(sym) = self.peek().kind
                 && self
                     .sym_str(sym)
@@ -1138,6 +1197,57 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Parses `BYTE-LENGTH [IS] n`, `DEPENDING [ON] name`, or `PROPERTY [WITH NO GET|SET]` data clauses.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] being populated.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn try_parse_utf8_depending_or_property_clause(
+        &mut self,
+        entry: &mut DataEntry,
+    ) -> Result<bool> {
+        if self.at_word("BYTE-LENGTH") && !self.peek_word_at(1, "OF") {
+            let bl_sp = self.current_span();
+            self.advance();
+            self.check_cobol2023_feature("BYTE-LENGTH data clause", bl_sp);
+            let _ignored = self.consume_word("IS");
+            if let Some(atom) = self.parse_value_atom()?
+                && let Some(n) = self
+                    .eval_const_int_atom(&atom)
+                    .and_then(|v| u32::try_from(v).ok())
+            {
+                entry.flags.utf8_byte_length = Some((n.max(1), bl_sp));
+            }
+            let _ignored = self.consume_any_word(&["BYTE", "BYTES"]);
+            return Ok(true);
+        }
+        if self.at_word("DEPENDING") {
+            let dep_sp = self.current_span();
+            self.advance();
+            let _ignored = self.consume_word("ON");
+            let path = self.parse_simple_qualified_syms();
+            entry.flags.pic_depending_on = Some((path, dep_sp));
+            return Ok(true);
+        }
+        if self.consume_word("PROPERTY") {
+            let mut access = crate::ast::data_div::DataPropertyAccess::GetAndSet;
+            if self.consume_word("WITH") && self.consume_word("NO") {
+                if self.consume_word("GET") {
+                    access = crate::ast::data_div::DataPropertyAccess::SetOnly;
+                } else if self.consume_word("SET") {
+                    access = crate::ast::data_div::DataPropertyAccess::GetOnly;
+                }
+            }
+            entry.flags.property = Some(access);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Parses `TYPEDEF`, `TYPE [TO]`, `SAME AS`, `LIKE`, or bare `<typedef>` usage clauses.
     ///
     /// # Arguments
@@ -1145,19 +1255,28 @@ impl Parser<'_> {
     /// * `entry` - Mutable [`DataEntry`] being populated.
     fn try_parse_typedef_or_like_clause(&mut self, entry: &mut DataEntry) -> bool {
         if self.consume_word("TYPEDEF") {
-            let _ = self.consume_word("STRONG");
+            let _ignored = self.consume_word("IS");
+            let strength = if self.consume_word("STRONG") {
+                crate::ast::data_div::TypedefStrength::Strong
+            } else {
+                crate::ast::data_div::TypedefStrength::Weak
+            };
             if let DataEntryName::Named(nm) = entry.name {
-                let _ = self.declared_typedef_names.insert(nm);
+                let _ignored = self.declared_typedef_names.insert(nm);
             }
             entry.flags.type_role = match entry.flags.type_role {
-                TypeRole::TypeInstance { type_sym, syntax } => {
-                    TypeRole::Typedef(Some((type_sym, syntax)))
-                }
-                _ => TypeRole::Typedef(None),
+                TypeRole::TypeInstance { type_sym, syntax } => TypeRole::Typedef {
+                    base: Some((type_sym, syntax)),
+                    strength,
+                },
+                _ => TypeRole::Typedef {
+                    base: None,
+                    strength,
+                },
             };
             true
         } else if self.consume_word("TYPE") {
-            let _ = self.consume_word("TO");
+            let _ignored = self.consume_word("TO");
             if let Some((ty_sym, _, _)) = self.eat_word() {
                 Self::record_typedef_ref_on_entry(
                     entry,
@@ -1202,7 +1321,10 @@ impl Parser<'_> {
         syntax: crate::ast::data_div::TypeInstanceSyntax,
     ) {
         entry.flags.type_role = match entry.flags.type_role {
-            TypeRole::Typedef(_) => TypeRole::Typedef(Some((ty_sym, syntax))),
+            TypeRole::Typedef { strength, .. } => TypeRole::Typedef {
+                base: Some((ty_sym, syntax)),
+                strength,
+            },
             _ => TypeRole::TypeInstance {
                 type_sym: ty_sym,
                 syntax,
@@ -1232,7 +1354,7 @@ impl Parser<'_> {
             }
             self.advance();
         }
-        let _ = self.exit_paren();
+        let _ignored = self.exit_paren();
         delta
     }
 
@@ -1265,7 +1387,17 @@ impl Parser<'_> {
                 && matches!(self.current_word(), Some("FLOAT" | "DOUBLE")))
             || (self.is_acu_handle_word_enabled() && self.at_word("HANDLE"));
         if is_std_usage {
-            return Ok(self.parse_usage_kind_for_entry(entry.name));
+            let mut obj_mods = crate::ast::data_div::ObjectRefModifiers::default();
+            let mut fn_proto = None;
+            let u =
+                self.parse_usage_kind_for_entry_with_mods(entry.name, &mut obj_mods, &mut fn_proto);
+            if matches!(u, Some(UsageKind::ObjectReference(_))) {
+                entry.flags.obj_ref_modifiers = obj_mods;
+            }
+            if u == Some(UsageKind::FunctionPointer) {
+                entry.flags.fn_ptr_prototype = fn_proto;
+            }
+            return Ok(u);
         }
         if !self.is_acu_handle_word_enabled() && self.at_word("HANDLE") {
             let h_sp = self.current_span();
@@ -1363,10 +1495,6 @@ impl Parser<'_> {
     }
 
     /// Parses one of the 28 COBOL [`UsageKind`] storage representations.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Exhaustively maps all 28 COBOL USAGE keywords and signedness modifiers."
-    )]
     pub(crate) fn parse_usage_kind(&mut self) -> Option<UsageKind> {
         let (sym, sp, _) = self.eat_word()?;
         let kw = self.kw_str(sym).to_owned();
@@ -1374,18 +1502,22 @@ impl Parser<'_> {
             "DISPLAY" => UsageKind::Display,
             "DISPLAY-1" => UsageKind::Display1,
             "NATIONAL" => {
-                self.check_era_feature("national-usage", "USAGE NATIONAL", sp);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::NationalUsage,
+                    "USAGE NATIONAL",
+                    sp,
+                );
                 UsageKind::National
             }
             "UTF-8" => {
-                self.check_era_feature("utf8-usage", "USAGE UTF-8", sp);
+                self.check_era_feature(coblang_diag::FeatureRuleKey::Utf8Usage, "USAGE UTF-8", sp);
                 UsageKind::Utf8
             }
             "BINARY" | "COMP" | "COMPUTATIONAL" | "COMP-4" | "COMPUTATIONAL-4" => UsageKind::Binary,
             "COMP-5" | "COMPUTATIONAL-5" => UsageKind::Comp5,
             "PACKED-DECIMAL" | "COMP-3" | "COMPUTATIONAL-3" => {
                 let saved = self.pos;
-                let _ = self.consume_word("WITH");
+                let _ignored = self.consume_word("WITH");
                 if self.consume_word_pair("NO", "SIGN") {
                     UsageKind::Comp6
                 } else {
@@ -1405,7 +1537,9 @@ impl Parser<'_> {
                     .find(|(off, _)| *off <= sp.start.as_u32())
                     .map_or_else(
                         || {
-                            self.dialect.feature_rules.get("binary-comp-1")
+                            self.dialect
+                                .feature_rules
+                                .get(&coblang_diag::FeatureRuleKey::BinaryComp1)
                                 == Some(&coblang_diag::FeatureDisposition::Ok)
                         },
                         |(_, b)| *b,
@@ -1421,18 +1555,39 @@ impl Parser<'_> {
             | "COMPUTATIONAL-10" => UsageKind::FloatLong,
             "FLOAT-EXTENDED" | "COMP-15" | "COMPUTATIONAL-15" => UsageKind::FloatExtended,
             "FLOAT-DECIMAL-16" => {
-                self.check_era_feature("float-decimal-usage", "FLOAT-DECIMAL-16", sp);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::FloatDecimalUsage,
+                    "FLOAT-DECIMAL-16",
+                    sp,
+                );
                 UsageKind::FloatDecimal16
             }
             "FLOAT-DECIMAL-34" => {
-                self.check_era_feature("float-decimal-usage", "FLOAT-DECIMAL-34", sp);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::FloatDecimalUsage,
+                    "FLOAT-DECIMAL-34",
+                    sp,
+                );
                 UsageKind::FloatDecimal34
             }
+            other => return self.parse_binary_c_or_pointer_usage(other, sp),
+        };
+        Some(u)
+    }
+
+    /// Parses C-sized `BINARY-*` / `SIGNED-*` / `UNSIGNED-*`, `BIT`, `INDEX`, pointer, or `OBJECT REFERENCE` usages.
+    ///
+    /// # Arguments
+    ///
+    /// * `kw` - Uppercase usage keyword consumed by [`Self::parse_usage_kind`].
+    /// * `sp` - Source span of `kw`.
+    fn parse_binary_c_or_pointer_usage(&mut self, kw: &str, sp: SourceSpan) -> Option<UsageKind> {
+        let u = match kw {
             "BINARY-CHAR" => {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryCharUnsigned
                 } else {
-                    let _ = self.consume_word("SIGNED");
+                    let _ignored = self.consume_word("SIGNED");
                     UsageKind::BinaryCharSigned
                 }
             }
@@ -1440,7 +1595,7 @@ impl Parser<'_> {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryShortUnsigned
                 } else {
-                    let _ = self.consume_word("SIGNED");
+                    let _ignored = self.consume_word("SIGNED");
                     UsageKind::BinaryShortSigned
                 }
             }
@@ -1451,7 +1606,7 @@ impl Parser<'_> {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryLongUnsigned
                 } else {
-                    let _ = self.consume_word("SIGNED");
+                    let _ignored = self.consume_word("SIGNED");
                     UsageKind::BinaryLongSigned
                 }
             }
@@ -1467,7 +1622,7 @@ impl Parser<'_> {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryDoubleUnsigned
                 } else {
-                    let _ = self.consume_word("SIGNED");
+                    let _ignored = self.consume_word("SIGNED");
                     UsageKind::BinaryDoubleSigned
                 }
             }
@@ -1475,15 +1630,47 @@ impl Parser<'_> {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryCLongUnsigned
                 } else {
-                    let _ = self.consume_word("SIGNED");
+                    let _ignored = self.consume_word("SIGNED");
                     UsageKind::BinaryCLongSigned
                 }
             }
             "BIT" => UsageKind::Bit,
             "INDEX" => UsageKind::Index,
-            other => return self.parse_pointer_or_object_usage(other),
+            other => {
+                let mut discarded_obj = crate::ast::data_div::ObjectRefModifiers::default();
+                let mut discarded_fp = None;
+                return self.parse_pointer_or_object_usage(
+                    other,
+                    &mut discarded_obj,
+                    &mut discarded_fp,
+                );
+            }
         };
         Some(u)
+    }
+
+    /// Parses a standard `USAGE` keyword while capturing `OBJECT REFERENCE` modifiers or `FUNCTION-POINTER` prototypes.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry_name` - Owning [`DataEntryName`].
+    /// * `obj_mods` - Output [`crate::ast::data_div::ObjectRefModifiers`] receiver.
+    /// * `fn_proto` - Output `FUNCTION-POINTER` prototype [`SymbolId`] receiver.
+    fn parse_usage_kind_for_entry_with_mods(
+        &mut self,
+        entry_name: DataEntryName,
+        obj_mods: &mut crate::ast::data_div::ObjectRefModifiers,
+        fn_proto: &mut Option<SymbolId>,
+    ) -> Option<UsageKind> {
+        if self.at_word("OBJECT") {
+            self.advance();
+            return self.parse_pointer_or_object_usage("OBJECT", obj_mods, fn_proto);
+        }
+        if self.at_word("FUNCTION-POINTER") {
+            self.advance();
+            return self.parse_pointer_or_object_usage("FUNCTION-POINTER", obj_mods, fn_proto);
+        }
+        self.parse_usage_kind_for_entry(entry_name)
     }
 
     /// Parses `POINTER`, `PROGRAM-POINTER`, `PROCEDURE-POINTER`, `FUNCTION-POINTER`, or `OBJECT REFERENCE` usages.
@@ -1491,11 +1678,18 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `kw` - Canonical uppercase usage keyword string.
-    fn parse_pointer_or_object_usage(&mut self, kw: &str) -> Option<UsageKind> {
+    /// * `obj_mods` - Output [`crate::ast::data_div::ObjectRefModifiers`] when `kw == "OBJECT"`.
+    /// * `fn_proto` - Output prototype [`SymbolId`] when `kw == "FUNCTION-POINTER"`.
+    fn parse_pointer_or_object_usage(
+        &mut self,
+        kw: &str,
+        obj_mods: &mut crate::ast::data_div::ObjectRefModifiers,
+        fn_proto: &mut Option<SymbolId>,
+    ) -> Option<UsageKind> {
         let u = match kw {
             "POINTER" => {
                 if self.consume_word("TO") {
-                    let _ = self.eat_word();
+                    let _ignored = self.eat_word();
                 } else if matches!(
                     self.peek().kind,
                     TokenKind::Word { sym, .. } if self.declared_typedef_names.contains(&sym)
@@ -1508,23 +1702,53 @@ impl Parser<'_> {
                 if self.consume_word("TO")
                     || (!self.at_end_or_period() && !is_data_clause_starter(self.current_word()))
                 {
-                    let _ = self.consume_word("PROGRAM");
-                    let _ = self.eat_word();
+                    let _ignored = self.consume_word("PROGRAM");
+                    let _ignored = self.eat_word();
                 }
                 UsageKind::ProgramPointer
             }
             "FUNCTION-POINTER" => {
-                if self.consume_word("TO") || self.at_word("FUNCTION") {
-                    let _ = self.consume_word("FUNCTION");
-                    let _ = self.eat_word();
+                let fp_sp = self.current_span();
+                if self.dialect.is_strict_standard_cobol()
+                    && self
+                        .dialect
+                        .base_dialect
+                        .standard_era()
+                        .is_some_and(|e| e < coblang_common::StandardEra::Cobol2014)
+                {
+                    self.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0009DialectUnconformable,
+                        Some(fp_sp),
+                        String::from("USAGE FUNCTION-POINTER does not conform to active dialect"),
+                    ));
+                }
+                if self.consume_word("TO")
+                    || self.at_word("FUNCTION")
+                    || (!self.at_end_or_period() && !is_data_clause_starter(self.current_word()))
+                {
+                    let _ignored = self.consume_word("FUNCTION");
+                    *fn_proto = self.eat_word().map(|t| t.0);
                 }
                 UsageKind::FunctionPointer
             }
+            "ASYNC-HANDLE" => {
+                let ah_sp = self.current_span();
+                self.check_cobol2023_feature("USAGE ASYNC-HANDLE", ah_sp);
+                UsageKind::AsyncHandle
+            }
             "OBJECT" => {
-                let _ = self.consume_word("REFERENCE");
-                let _ = self.consume_word("FACTORY");
-                let _ = self.consume_word("OF");
-                let _ = self.consume_word("ONLY");
+                let _ignored = self.consume_word("REFERENCE");
+                if self.consume_word("FACTORY") {
+                    let _ignored = self.consume_word("OF");
+                    obj_mods.compartment =
+                        crate::ast::data_div::ObjectRefTargetCompartment::FactoryOf;
+                }
+                if self.at_word("ONLY") {
+                    let only_sp = self.current_span();
+                    self.advance();
+                    obj_mods.polymorphism = crate::ast::data_div::ObjectRefPolymorphism::ExactOnly;
+                    obj_mods.explicit_only_span = Some(only_sp);
+                }
                 let cls = if self.at_word("ACTIVE-CLASS")
                     || (!self.at_end_or_period() && !is_data_clause_starter(self.current_word()))
                 {
@@ -1570,11 +1794,11 @@ impl Parser<'_> {
         let placement = if self.consume_word("LEADING") {
             SignPlacement::Leading
         } else {
-            let _ = self.consume_word("TRAILING");
+            let _ignored = self.consume_word("TRAILING");
             SignPlacement::Trailing
         };
         let separation = if self.consume_word("SEPARATE") {
-            let _ = self.consume_word("CHARACTER");
+            let _ignored = self.consume_word("CHARACTER");
             SignSeparation::SeparateCharacter
         } else {
             SignSeparation::Embedded
@@ -1588,7 +1812,14 @@ impl Parser<'_> {
     /// Parses `OCCURS [min TO] {max | UNBOUNDED} [TIMES] [DEPENDING ON ...] [KEY ...] [INDEXED BY ...]`.
     pub(crate) fn parse_occurs_clause(&mut self) -> OccursClause {
         let span = self.current_span();
-        self.parse_occurs_clause_with_span(span)
+        self.parse_occurs_clause_with_mode(span, true)
+    }
+
+    /// Parses the base `OCCURS [min TO] max [TIMES] [DEPENDING ON ...]` clause for a `REPORT SECTION`
+    /// entry without consuming trailing `STEP` or report `VARYING` extensions.
+    pub(crate) fn parse_report_occurs_base(&mut self) -> OccursClause {
+        let span = self.current_span();
+        self.parse_occurs_clause_with_mode(span, false)
     }
 
     /// Parses `OCCURS ...` anchored at `span` (the `OCCURS` keyword span).
@@ -1597,33 +1828,49 @@ impl Parser<'_> {
     ///
     /// * `span` - Source span of the `OCCURS` keyword.
     fn parse_occurs_clause_with_span(&mut self, span: SourceSpan) -> OccursClause {
+        self.parse_occurs_clause_with_mode(span, true)
+    }
+
+    /// Parses `OCCURS ...` anchored at `span`, optionally consuming ISO `VARYING` subclauses.
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Source span of the `OCCURS` keyword.
+    /// * `allow_iso_varying` - `true` in `DATA DIVISION` tables, `false` in `REPORT SECTION` entries.
+    fn parse_occurs_clause_with_mode(
+        &mut self,
+        span: SourceSpan,
+        allow_iso_varying: bool,
+    ) -> OccursClause {
         let mut meta = OccursSyntaxMeta::default();
-        let first = if self.consume_word("DYNAMIC") {
-            None
-        } else {
-            self.eat_occurs_bound()
-        };
-        let (min, max) = match first {
-            None => {
-                let _ = self.consume_word("CAPACITY");
-                let _ = self.eat_word();
-                (0, OccursUpperBound::Unbounded)
-            }
-            Some(lo) => {
-                if self.consume_word("TO") {
-                    meta.has_to_clause = true;
-                    if self.consume_word("UNBOUNDED") {
-                        (lo, OccursUpperBound::Unbounded)
-                    } else {
-                        let hi = self.eat_occurs_bound().unwrap_or(lo);
-                        (lo, OccursUpperBound::Bounded(hi))
-                    }
+        let (min, max) = if self.at_word("DYNAMIC") {
+            let dyn_sp = self.current_span();
+            self.advance();
+            let spec = self.parse_dynamic_occurs_spec(dyn_sp);
+            let lo = spec.from.unwrap_or(0);
+            let hi = spec
+                .to
+                .map_or(OccursUpperBound::Unbounded, OccursUpperBound::Bounded);
+            meta.dynamic_spec = Some(spec);
+            (lo, hi)
+        } else if let Some(lo) = self.eat_occurs_bound() {
+            if self.consume_word("TO") {
+                meta.has_to_clause = true;
+                if self.consume_word("UNBOUNDED") {
+                    (lo, OccursUpperBound::Unbounded)
                 } else {
-                    (lo, OccursUpperBound::Bounded(lo))
+                    let hi = self.eat_occurs_bound().unwrap_or(lo);
+                    (lo, OccursUpperBound::Bounded(hi))
                 }
+            } else {
+                (lo, OccursUpperBound::Bounded(lo))
             }
+        } else {
+            let _ignored = self.consume_word("CAPACITY");
+            let _ignored = self.eat_word();
+            (0, OccursUpperBound::Unbounded)
         };
-        let _ = self.consume_word("TIMES");
+        let _ignored = self.consume_word("TIMES");
 
         let mut depending_on = None;
         let mut keys = Vec::new();
@@ -1631,51 +1878,29 @@ impl Parser<'_> {
 
         while !self.at_end_or_period() {
             if self.consume_word("DEPENDING") {
-                let _ = self.consume_word("ON");
+                let _ignored = self.consume_word("ON");
                 meta.depending_on_span = Some(self.current_span());
                 depending_on = Some(self.parse_simple_qualified_syms());
             } else if matches!(self.current_word(), Some("ASCENDING" | "DESCENDING")) {
-                let key_kw_sp = self.current_span();
-                if !indexed_by.is_empty() && meta.indexed_before_key_span.is_none() {
-                    meta.indexed_before_key_span = Some(key_kw_sp);
-                }
-                let order = if self.consume_word("ASCENDING") {
-                    KeyOrder::Ascending
-                } else {
-                    let _ = self.consume_word("DESCENDING");
-                    KeyOrder::Descending
-                };
-                let _ = self.consume_word("KEY");
-                let _ = self.consume_word("IS");
-                let mut key_paths = Vec::new();
-                let mut path_spans = Vec::new();
-                while !self.at_end_or_period()
-                    && !is_data_clause_starter(self.current_word())
-                    && !matches!(
-                        self.current_word(),
-                        Some("ASCENDING" | "DESCENDING" | "INDEXED" | "DEPENDING")
-                    )
-                {
-                    let p_sp = self.current_span();
-                    let p = self.parse_simple_qualified_syms();
-                    if p.is_empty() {
-                        break;
-                    }
-                    key_paths.push(p);
-                    path_spans.push(p_sp);
-                }
-                meta.key_spans.push(path_spans);
-                keys.push(OccursKeySpec {
-                    order,
-                    keys: key_paths,
-                });
+                self.parse_occurs_key_clause(&indexed_by, &mut meta, &mut keys);
             } else if self.at_word("INDEXED") {
                 let idx_sp = self.current_span();
                 self.advance();
-                self.check_era_feature("indexed-by-clause", "INDEXED BY clause", idx_sp);
+                self.check_era_feature(
+                    coblang_diag::FeatureRuleKey::IndexedByClause,
+                    "INDEXED BY clause",
+                    idx_sp,
+                );
                 self.parse_occurs_indexed_by_list(&mut indexed_by);
-            } else if self.consume_word("VARYING") {
-                self.parse_occurs_varying_list(&mut indexed_by);
+            } else if allow_iso_varying && self.consume_word("VARYING") {
+                self.parse_occurs_varying_list(span, &mut meta.varying_specs);
+            } else if let Some(ref mut ds) = meta
+                .dynamic_spec
+                .as_mut()
+                .filter(|_| self.at_word("INITIALIZED"))
+            {
+                self.advance();
+                ds.initialized = true;
             } else {
                 break;
             }
@@ -1692,12 +1917,123 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses one `ASCENDING | DESCENDING [KEY [IS]] key-name ...` subclause inside `OCCURS`.
+    ///
+    /// # Arguments
+    ///
+    /// * `indexed_by` - Already-parsed `INDEXED BY` symbols (used to detect `INDEXED` before `KEY`).
+    /// * `meta` - Mutable [`OccursSyntaxMeta`] recording key spans.
+    /// * `keys` - Output [`OccursKeySpec`] list.
+    fn parse_occurs_key_clause(
+        &mut self,
+        indexed_by: &[SymbolId],
+        meta: &mut OccursSyntaxMeta,
+        keys: &mut Vec<OccursKeySpec>,
+    ) {
+        let key_kw_sp = self.current_span();
+        if !indexed_by.is_empty() && meta.indexed_before_key_span.is_none() {
+            meta.indexed_before_key_span = Some(key_kw_sp);
+        }
+        let order = if self.consume_word("ASCENDING") {
+            KeyOrder::Ascending
+        } else {
+            let _ignored = self.consume_word("DESCENDING");
+            KeyOrder::Descending
+        };
+        let _ignored = self.consume_word("KEY");
+        let _ignored = self.consume_word("IS");
+        let mut key_paths = Vec::new();
+        let mut path_spans = Vec::new();
+        while !self.at_end_or_period()
+            && !is_data_clause_starter(self.current_word())
+            && !matches!(
+                self.current_word(),
+                Some("ASCENDING" | "DESCENDING" | "INDEXED" | "DEPENDING")
+            )
+        {
+            let p_sp = self.current_span();
+            let p = self.parse_simple_qualified_syms();
+            if p.is_empty() {
+                break;
+            }
+            key_paths.push(p);
+            path_spans.push(p_sp);
+        }
+        meta.key_spans.push(path_spans);
+        keys.push(OccursKeySpec {
+            order,
+            keys: key_paths,
+        });
+    }
+
+    /// Parses `[CAPACITY [IN] cap-name] [FROM min] [TO max] [INITIALIZED]` after `OCCURS DYNAMIC` (`ISO/IEC 1989:2014`).
+    ///
+    /// # Arguments
+    ///
+    /// * `dyn_sp` - Source span of the `DYNAMIC` keyword.
+    fn parse_dynamic_occurs_spec(
+        &mut self,
+        dyn_sp: SourceSpan,
+    ) -> crate::ast::data_div::DynamicOccursSpec {
+        if self.dialect.is_strict_standard_cobol()
+            && self
+                .dialect
+                .base_dialect
+                .standard_era()
+                .is_some_and(|e| e < coblang_common::StandardEra::Cobol2014)
+        {
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(dyn_sp),
+                String::from("OCCURS DYNAMIC does not conform to active dialect"),
+            ));
+        }
+        let mut capacity_sym = None;
+        let mut from = None;
+        let mut to = None;
+        let mut initialized = false;
+        while !self.at_end_or_period() {
+            if self.consume_word("CAPACITY") {
+                let _ignored = self.consume_word("IN");
+                if let Some((csym, _, _)) = self.eat_word() {
+                    self.declared_data_names.insert(csym);
+                    capacity_sym = Some(csym);
+                }
+            } else if self.consume_word("FROM") {
+                from = self.eat_occurs_bound();
+            } else if self.consume_word("TO") {
+                to = self.eat_occurs_bound();
+            } else if self.consume_word("INITIALIZED") {
+                initialized = true;
+            } else {
+                break;
+            }
+        }
+        crate::ast::data_div::DynamicOccursSpec {
+            capacity_sym,
+            from,
+            to,
+            initialized,
+            span: dyn_sp,
+        }
+    }
+
     /// Parses `VARYING name-1 [FROM init] [BY step] ...` inside an ISO `OCCURS` clause.
     ///
     /// # Arguments
     ///
-    /// * `indexed_by` - Mutable list of declared index [`SymbolId`]s.
-    fn parse_occurs_varying_list(&mut self, indexed_by: &mut Vec<SymbolId>) {
+    /// * `span` - Enclosing `OCCURS` span used for era gating.
+    /// * `varying_specs` - Mutable list of declared [`crate::ast::data_div::OccursVaryingSpec`]s.
+    fn parse_occurs_varying_list(
+        &mut self,
+        span: SourceSpan,
+        varying_specs: &mut Vec<crate::ast::data_div::OccursVaryingSpec>,
+    ) {
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ValidateStatement,
+            "VARYING clause",
+            span,
+        );
         while !self.at_end_or_period()
             && !is_data_clause_starter(self.current_word())
             && !matches!(
@@ -1709,13 +2045,21 @@ impl Parser<'_> {
                 break;
             };
             self.declared_data_names.insert(idx_sym);
-            indexed_by.push(idx_sym);
-            if self.consume_word("FROM") {
-                let _ = self.parse_value_atom();
-            }
-            if self.consume_word("BY") {
-                let _ = self.parse_value_atom();
-            }
+            let from = if self.consume_word("FROM") {
+                self.parse_value_atom().ok().flatten()
+            } else {
+                None
+            };
+            let by = if self.consume_word("BY") {
+                self.parse_value_atom().ok().flatten()
+            } else {
+                None
+            };
+            varying_specs.push(crate::ast::data_div::OccursVaryingSpec {
+                index_sym: idx_sym,
+                from,
+                by,
+            });
         }
     }
 
@@ -1725,7 +2069,7 @@ impl Parser<'_> {
     ///
     /// * `indexed_by` - Mutable list of declared index [`SymbolId`]s.
     fn parse_occurs_indexed_by_list(&mut self, indexed_by: &mut Vec<SymbolId>) {
-        let _ = self.consume_word("BY");
+        let _ignored = self.consume_word("BY");
         while !self.at_end_or_period()
             && !is_data_clause_starter(self.current_word())
             && !matches!(
@@ -1737,7 +2081,7 @@ impl Parser<'_> {
                 let mut bad_qual = false;
                 while self.consume_any_word(&["OF", "IN"]) {
                     bad_qual = true;
-                    let _ = self.eat_word();
+                    let _ignored = self.eat_word();
                 }
                 if bad_qual {
                     self.sink.emit(Diagnostic::error(
@@ -1769,9 +2113,9 @@ impl Parser<'_> {
         span: SourceSpan,
         _unused_fold: bool,
     ) -> Result<ValueClause> {
-        let _ = self.consume_word("IS");
-        let _ = self.consume_word("ARE");
-        let _ = self.consume_word("FROM");
+        let _ignored = self.consume_word("IS");
+        let _ignored = self.consume_word("ARE");
+        let _ignored = self.consume_word("FROM");
 
         let mut values = Vec::new();
         let mut false_value = None;
@@ -1784,10 +2128,10 @@ impl Parser<'_> {
             if self.consume_word("WHEN")
                 || (!values.is_empty() && (self.at_word("SET") || self.at_word("FALSE")))
             {
-                let _ = self.consume_word("SET");
-                let _ = self.consume_word("TO");
-                let _ = self.consume_word("FALSE");
-                let _ = self.consume_word("IS");
+                let _ignored = self.consume_word("SET");
+                let _ignored = self.consume_word("TO");
+                let _ignored = self.consume_word("FALSE");
+                let _ignored = self.consume_word("IS");
                 false_value = self.parse_value_atom()?;
                 break;
             }
@@ -1824,19 +2168,13 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates symbol interning capacity errors when interning constant expression tokens.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Tokenizes NEXT, START OF, LENGTH OF, adjacent signed decimals/integers, `&`, and parenthesized arithmetic."
-    )]
     fn parse_const_expr_value_clause(&mut self, span: SourceSpan) -> Result<ValueClause> {
-        let _ = self.consume_word("IS");
-        let _ = self.consume_word("ARE");
-        let _ = self.consume_word("FROM");
+        let _ignored = self.consume_word("IS");
+        let _ignored = self.consume_word("ARE");
+        let _ignored = self.consume_word("FROM");
 
         let mut values: Vec<ValueRange> = Vec::new();
-        let mut paren_depth: i32 = 0;
-        let mut expect_operand = true;
-        let mut had_err = false;
+        let mut state = ConstExprScanState::new();
 
         while !self.at_end_or_period()
             && !self.starts_after_data_division()
@@ -1844,115 +2182,30 @@ impl Parser<'_> {
         {
             let tok = self.peek().clone();
             let t_sp = tok.span;
+            if let Some(op_txt) = self.try_consume_const_expr_op(&tok.kind, t_sp, &mut state) {
+                let s = self.interner.intern(op_txt)?;
+                push_const_value_atom(&mut values, ValueAtom::Identifier(s), t_sp);
+                continue;
+            }
+            if self.try_consume_infallible_const_literal(
+                &tok.kind,
+                t_sp,
+                state.expect_operand,
+                &mut values,
+            ) {
+                state.expect_operand = false;
+                continue;
+            }
             match tok.kind {
-                TokenKind::LParen => {
-                    paren_depth += 1;
-                    expect_operand = true;
-                    self.advance();
-                    let s = self.interner.intern("(")?;
-                    values.push(ValueRange {
-                        low: ValueAtom::Identifier(s),
-                        high: None,
-                        span: t_sp,
-                    });
-                }
-                TokenKind::RParen => {
-                    if paren_depth == 0 {
-                        self.emit_syntax_error(t_sp, "missing left parenthesis");
-                        had_err = true;
-                    } else {
-                        paren_depth -= 1;
-                    }
-                    expect_operand = false;
-                    self.advance();
-                    let s = self.interner.intern(")")?;
-                    values.push(ValueRange {
-                        low: ValueAtom::Identifier(s),
-                        high: None,
-                        span: t_sp,
-                    });
-                }
-                TokenKind::Plus | TokenKind::Minus => {
-                    let op_txt = if tok.kind == TokenKind::Minus {
-                        "-"
-                    } else {
-                        "+"
-                    };
-                    expect_operand = true;
-                    self.advance();
-                    let s = self.interner.intern(op_txt)?;
-                    values.push(ValueRange {
-                        low: ValueAtom::Identifier(s),
-                        high: None,
-                        span: t_sp,
-                    });
-                }
-                TokenKind::Star | TokenKind::Slash | TokenKind::Ampersand => {
-                    let op_txt = match tok.kind {
-                        TokenKind::Star => "*",
-                        TokenKind::Slash => "/",
-                        _ => "&",
-                    };
-                    if expect_operand && !had_err {
-                        self.emit_syntax_error(t_sp, &format!("'{op_txt}' operator misplaced"));
-                        had_err = true;
-                    }
-                    expect_operand = true;
-                    self.advance();
-                    let s = self.interner.intern(op_txt)?;
-                    values.push(ValueRange {
-                        low: ValueAtom::Identifier(s),
-                        high: None,
-                        span: t_sp,
-                    });
-                }
-                TokenKind::StringLit { mut bytes, prefix } => {
-                    self.advance();
-                    while matches!(self.peek().kind, TokenKind::Minus | TokenKind::Ampersand) {
-                        if let Some(TokenKind::StringLit { bytes: more, .. }) =
-                            self.peek_non_sep_at(1).map(|t| &t.kind)
-                        {
-                            let extra = more.clone();
-                            self.advance();
-                            self.skip_separators();
-                            self.advance();
-                            bytes.extend_from_slice(&extra);
-                        } else {
-                            break;
-                        }
-                    }
-                    expect_operand = false;
-                    values.push(ValueRange {
-                        low: ValueAtom::String { bytes, prefix },
-                        high: None,
-                        span: t_sp,
-                    });
-                }
                 TokenKind::IntegerLit(sym) => {
                     let raw = self.sym_str(sym).to_owned();
                     self.advance();
-                    if !expect_operand && (raw.starts_with('+') || raw.starts_with('-')) {
-                        let op_txt = if raw.starts_with('-') { "-" } else { "+" };
-                        let op_sym = self.interner.intern(op_txt)?;
-                        let mag_sym = self.interner.intern(raw.get(1..).unwrap_or("0"))?;
-                        values.push(ValueRange {
-                            low: ValueAtom::Identifier(op_sym),
-                            high: None,
-                            span: t_sp,
-                        });
-                        values.push(ValueRange {
-                            low: ValueAtom::Integer(mag_sym),
-                            high: None,
-                            span: t_sp,
-                        });
-                    } else {
-                        values.push(ValueRange {
-                            low: ValueAtom::Integer(sym),
-                            high: None,
-                            span: t_sp,
-                        });
-                    }
-                    expect_operand = false;
+                    let op_txt = if raw.starts_with('-') { "-" } else { "+" };
+                    let op_sym = self.interner.intern(op_txt)?;
+                    let mag_sym = self.interner.intern(raw.get(1..).unwrap_or("0"))?;
+                    push_const_value_atom(&mut values, ValueAtom::Identifier(op_sym), t_sp);
+                    push_const_value_atom(&mut values, ValueAtom::Integer(mag_sym), t_sp);
+                    state.expect_operand = false;
                 }
                 TokenKind::DecimalLit {
                     digits,
@@ -1960,173 +2213,256 @@ impl Parser<'_> {
                     sign,
                 } => {
                     self.advance();
-                    if !expect_operand && sign != crate::token::LiteralSign::Unsigned {
-                        let op_txt = if sign == crate::token::LiteralSign::Negative {
-                            "-"
-                        } else {
-                            "+"
-                        };
-                        let op_sym = self.interner.intern(op_txt)?;
-                        values.push(ValueRange {
-                            low: ValueAtom::Identifier(op_sym),
-                            high: None,
-                            span: t_sp,
-                        });
-                        values.push(ValueRange {
-                            low: ValueAtom::Decimal {
-                                digits,
-                                scale,
-                                sign: crate::token::LiteralSign::Unsigned,
-                            },
-                            high: None,
-                            span: t_sp,
-                        });
+                    let op_txt = if sign == crate::token::LiteralSign::Negative {
+                        "-"
                     } else {
-                        values.push(ValueRange {
-                            low: ValueAtom::Decimal {
-                                digits,
-                                scale,
-                                sign,
-                            },
-                            high: None,
-                            span: t_sp,
-                        });
-                    }
-                    expect_operand = false;
-                }
-                TokenKind::FloatLit(sym) => {
-                    self.advance();
-                    expect_operand = false;
-                    values.push(ValueRange {
-                        low: ValueAtom::Float(sym),
-                        high: None,
-                        span: t_sp,
-                    });
+                        "+"
+                    };
+                    let op_sym = self.interner.intern(op_txt)?;
+                    push_const_value_atom(&mut values, ValueAtom::Identifier(op_sym), t_sp);
+                    push_unsigned_const_decimal(&mut values, digits, scale, t_sp);
+                    state.expect_operand = false;
                 }
                 TokenKind::Word { sym, .. } => {
                     let kw = self.kw_str(sym).to_owned();
-                    if kw == "ALL" {
-                        let atom = self.parse_all_figurative_atom();
-                        expect_operand = false;
-                        values.push(ValueRange {
-                            low: atom,
-                            high: None,
-                            span: t_sp,
-                        });
-                    } else if kw == "NEXT" {
-                        self.advance();
-                        let next_sym = self.interner.intern("NEXT")?;
-                        expect_operand = false;
-                        values.push(ValueRange {
-                            low: ValueAtom::Identifier(next_sym),
-                            high: None,
-                            span: t_sp,
-                        });
-                    } else if kw == "START" && self.peek_word_at(1, "OF") {
-                        self.advance();
-                        let _ = self.consume_word("OF");
-                        let st_sym = self.interner.intern("START")?;
-                        values.push(ValueRange {
-                            low: ValueAtom::Identifier(st_sym),
-                            high: None,
-                            span: t_sp,
-                        });
-                        if let Some((tsym, tsp, _)) = self.eat_word() {
-                            values.push(ValueRange {
-                                low: ValueAtom::Identifier(tsym),
-                                high: None,
-                                span: tsp,
-                            });
-                        }
-                        expect_operand = false;
-                    } else if matches!(kw.as_str(), "LENGTH" | "BYTE-LENGTH" | "SIZE")
-                        && (self.peek_word_at(1, "OF")
-                            || matches!(
-                                self.peek_non_sep_at(1).map(|t| &t.kind),
-                                Some(TokenKind::StringLit { .. } | TokenKind::Word { .. })
-                            ))
-                    {
+                    if !self.try_consume_simple_const_word_atom(sym, &kw, t_sp, &mut values) {
                         let is_byte_len = kw == "BYTE-LENGTH";
                         self.advance();
-                        let _ = self.consume_word("OF");
+                        let _ignored = self.consume_word("OF");
                         if let TokenKind::StringLit { bytes, prefix } = &self.peek().kind {
-                            let byte_count = bytes.len();
-                            let unit_len = if !is_byte_len
-                                && matches!(
-                                    prefix,
-                                    crate::token::StringPrefix::NationalN
-                                        | crate::token::StringPrefix::NationalHexNX
-                                ) {
-                                byte_count / 2
-                            } else {
-                                byte_count
-                            };
+                            let unit_len =
+                                compute_const_string_unit_len(bytes, *prefix, is_byte_len);
                             self.advance();
                             let sz_sym = self.interner.intern(&unit_len.to_string())?;
-                            values.push(ValueRange {
-                                low: ValueAtom::Integer(sz_sym),
-                                high: None,
-                                span: t_sp,
-                            });
+                            push_const_value_atom(&mut values, ValueAtom::Integer(sz_sym), t_sp);
                         } else {
                             let target = self.parse_qualified_name()?;
                             let len_kw = self.interner.intern("LENGTH")?;
-                            values.push(ValueRange {
-                                low: ValueAtom::Identifier(len_kw),
-                                high: None,
-                                span: t_sp,
-                            });
-                            values.push(ValueRange {
-                                low: ValueAtom::Identifier(target.base),
-                                high: None,
-                                span: target.span,
-                            });
+                            push_const_value_atom(&mut values, ValueAtom::Identifier(len_kw), t_sp);
+                            push_const_value_atom(
+                                &mut values,
+                                ValueAtom::Identifier(target.base),
+                                target.span,
+                            );
                         }
-                        expect_operand = false;
-                    } else if let Some(fig) = match_figurative_word(&kw) {
-                        self.advance();
-                        expect_operand = false;
-                        values.push(ValueRange {
-                            low: ValueAtom::Figurative(fig),
-                            high: None,
-                            span: t_sp,
-                        });
-                    } else {
-                        self.advance();
-                        expect_operand = false;
-                        values.push(ValueRange {
-                            low: ValueAtom::Identifier(sym),
-                            high: None,
-                            span: t_sp,
-                        });
                     }
+                    state.expect_operand = false;
                 }
                 _ => break,
             }
         }
 
-        if paren_depth > 0 && !had_err {
-            self.emit_syntax_error(span, "missing right parenthesis");
-            had_err = true;
-        }
-        if had_err {
+        if state.finish_and_has_error(self, span) {
             let zero_sym = self.interner.intern("0")?;
-            return Ok(ValueClause {
-                values: vec![ValueRange {
-                    low: ValueAtom::Integer(zero_sym),
-                    high: None,
-                    span,
-                }],
-                false_value: None,
-                span,
-            });
+            let mut err_vals = Vec::with_capacity(1);
+            push_const_value_atom(&mut err_vals, ValueAtom::Integer(zero_sym), span);
+            return Ok(build_const_value_clause(err_vals, span));
         }
 
-        Ok(ValueClause {
-            values,
-            false_value: None,
-            span,
-        })
+        Ok(build_const_value_clause(values, span))
+    }
+
+    /// Consumes a parenthesis or arithmetic/concatenation operator token inside a constant expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Peeked [`TokenKind`].
+    /// * `t_sp` - Span of the peeked token.
+    /// * `state` - Mutable [`ConstExprScanState`].
+    fn try_consume_const_expr_op(
+        &mut self,
+        kind: &TokenKind,
+        t_sp: SourceSpan,
+        state: &mut ConstExprScanState,
+    ) -> Option<&'static str> {
+        let op_txt = match kind {
+            TokenKind::LParen => {
+                state.paren_depth += 1;
+                state.expect_operand = true;
+                "("
+            }
+            TokenKind::RParen => {
+                if state.paren_depth == 0 {
+                    self.emit_syntax_error(t_sp, "missing left parenthesis");
+                    state.had_err = true;
+                } else {
+                    state.paren_depth -= 1;
+                }
+                state.expect_operand = false;
+                ")"
+            }
+            TokenKind::Plus => {
+                state.expect_operand = true;
+                "+"
+            }
+            TokenKind::Minus => {
+                state.expect_operand = true;
+                "-"
+            }
+            TokenKind::Star | TokenKind::Slash | TokenKind::Ampersand => {
+                let txt = match kind {
+                    TokenKind::Star => "*",
+                    TokenKind::Slash => "/",
+                    _ => "&",
+                };
+                if state.expect_operand && !state.had_err {
+                    self.emit_syntax_error(t_sp, &format!("'{txt}' operator misplaced"));
+                    state.had_err = true;
+                }
+                state.expect_operand = true;
+                txt
+            }
+            _ => return None,
+        };
+        self.advance();
+        Some(op_txt)
+    }
+
+    /// Consumes a string, float, or non-split integer/decimal literal inside a constant expression.
+    ///
+    /// Returns `false` when `kind` is not a literal or is an adjacent signed integer/decimal that must be split into `(op, magnitude)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Peeked [`TokenKind`].
+    /// * `t_sp` - Span of the peeked token.
+    /// * `expect_operand` - Whether the expression cursor currently expects an operand (no sign split needed).
+    /// * `values` - Output [`ValueRange`] accumulator.
+    fn try_consume_infallible_const_literal(
+        &mut self,
+        kind: &TokenKind,
+        t_sp: SourceSpan,
+        expect_operand: bool,
+        values: &mut Vec<ValueRange>,
+    ) -> bool {
+        match kind {
+            TokenKind::StringLit { bytes, prefix } => {
+                let merged = self.consume_concatenated_const_string_lit(bytes.clone());
+                push_const_value_atom(
+                    values,
+                    ValueAtom::String {
+                        bytes: merged,
+                        prefix: *prefix,
+                    },
+                    t_sp,
+                );
+                true
+            }
+            TokenKind::FloatLit(sym) => {
+                let s = *sym;
+                self.advance();
+                push_const_value_atom(values, ValueAtom::Float(s), t_sp);
+                true
+            }
+            TokenKind::IntegerLit(sym) => {
+                let s = *sym;
+                let has_sign = {
+                    let raw = self.sym_str(s);
+                    raw.starts_with('+') || raw.starts_with('-')
+                };
+                if !expect_operand && has_sign {
+                    return false;
+                }
+                self.advance();
+                push_const_value_atom(values, ValueAtom::Integer(s), t_sp);
+                true
+            }
+            TokenKind::DecimalLit {
+                digits,
+                scale,
+                sign,
+            } => {
+                if !expect_operand && *sign != crate::token::LiteralSign::Unsigned {
+                    return false;
+                }
+                let atom = ValueAtom::Decimal {
+                    digits: *digits,
+                    scale: *scale,
+                    sign: *sign,
+                };
+                self.advance();
+                push_const_value_atom(values, atom, t_sp);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Consumes a string literal and any `-` / `&`-concatenated trailing string literals in a constant expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Initial string literal byte payload.
+    fn consume_concatenated_const_string_lit(&mut self, mut bytes: Vec<u8>) -> Vec<u8> {
+        self.advance();
+        while matches!(self.peek().kind, TokenKind::Minus | TokenKind::Ampersand) {
+            if let Some(TokenKind::StringLit { bytes: more, .. }) =
+                self.peek_non_sep_at(1).map(|t| &t.kind)
+            {
+                let extra = more.clone();
+                self.advance();
+                self.skip_separators();
+                self.advance();
+                bytes.extend_from_slice(&extra);
+            } else {
+                break;
+            }
+        }
+        bytes
+    }
+
+    /// Consumes non-`LENGTH OF` word atoms (`ALL`, `NEXT`, `START OF`, figuratives, or identifiers) in a constant expression.
+    ///
+    /// Returns `false` when the cursor sits on a `LENGTH` / `BYTE-LENGTH` / `SIZE` expression requiring caller handling.
+    ///
+    /// # Arguments
+    ///
+    /// * `sym` - Word [`SymbolId`].
+    /// * `kw` - Uppercase keyword string of `sym`.
+    /// * `t_sp` - Span of the word token.
+    /// * `values` - Output [`ValueRange`] accumulator.
+    fn try_consume_simple_const_word_atom(
+        &mut self,
+        sym: SymbolId,
+        kw: &str,
+        t_sp: SourceSpan,
+        values: &mut Vec<ValueRange>,
+    ) -> bool {
+        if kw == "ALL" {
+            let atom = self.parse_all_figurative_atom();
+            push_const_value_atom(values, atom, t_sp);
+            return true;
+        }
+        if kw == "NEXT" {
+            self.advance();
+            let next_sym = self.interner.lookup("NEXT").unwrap_or(sym);
+            push_const_value_atom(values, ValueAtom::Identifier(next_sym), t_sp);
+            return true;
+        }
+        if kw == "START" && self.peek_word_at(1, "OF") {
+            self.advance();
+            let _ignored = self.consume_word("OF");
+            let st_sym = self.interner.lookup("START").unwrap_or(sym);
+            push_const_value_atom(values, ValueAtom::Identifier(st_sym), t_sp);
+            if let Some((tsym, tsp, _)) = self.eat_word() {
+                push_const_value_atom(values, ValueAtom::Identifier(tsym), tsp);
+            }
+            return true;
+        }
+        if matches!(kw, "LENGTH" | "BYTE-LENGTH" | "SIZE")
+            && (self.peek_word_at(1, "OF")
+                || matches!(
+                    self.peek_non_sep_at(1).map(|t| &t.kind),
+                    Some(TokenKind::StringLit { .. } | TokenKind::Word { .. })
+                ))
+        {
+            return false;
+        }
+        self.advance();
+        let atom =
+            match_figurative_word(kw).map_or(ValueAtom::Identifier(sym), ValueAtom::Figurative);
+        push_const_value_atom(values, atom, t_sp);
+        true
     }
 
     /// Evaluates a tokenized [`ValueRange`] slice to a signed 64-bit integer when all operands are known in the parser.
@@ -2438,7 +2774,7 @@ impl Parser<'_> {
         {
             let is_byte_len = w == "BYTE-LENGTH";
             self.advance();
-            let _ = self.consume_word("OF");
+            let _ignored = self.consume_word("OF");
             let sz = if let TokenKind::StringLit { bytes, prefix } = &self.peek().kind {
                 let byte_count = bytes.len();
                 let unit_len = if !is_byte_len
@@ -2475,8 +2811,17 @@ impl Parser<'_> {
     /// * `entry` - Parsed [`DataEntry`].
     #[must_use]
     fn estimate_elementary_byte_size(&self, entry: &DataEntry) -> Option<u32> {
+        if let Some((bl, _)) = entry.flags.utf8_byte_length {
+            return Some(bl.max(1));
+        }
         if let Some((pic_sym, _)) = entry.picture {
-            let chars = pic_display_char_count(self.sym_str(pic_sym)).max(1);
+            let pic_raw = self.sym_str(pic_sym);
+            let chars = pic_display_char_count(pic_raw).max(1);
+            if pic_raw.bytes().any(|b| b.eq_ignore_ascii_case(&b'U'))
+                || entry.usage == Some(UsageKind::Utf8)
+            {
+                return Some(chars.saturating_mul(4));
+            }
             let mult = match entry.usage {
                 Some(UsageKind::National) => 2,
                 Some(UsageKind::PackedDecimal) => return Some(chars.div_ceil(2)),
@@ -2497,6 +2842,11 @@ impl Parser<'_> {
             };
             return Some(chars.saturating_mul(mult));
         }
+        if let Some(c60) = entry.flags.cobol60.as_deref()
+            && let Some(sz) = c60.size
+        {
+            return Some(sz.count.max(1));
+        }
         match entry.usage.as_ref()? {
             UsageKind::BinaryCharSigned | UsageKind::BinaryCharUnsigned => Some(1),
             UsageKind::BinaryShortSigned | UsageKind::BinaryShortUnsigned => Some(2),
@@ -2515,6 +2865,7 @@ impl Parser<'_> {
             | UsageKind::Pointer
             | UsageKind::ProgramPointer
             | UsageKind::FunctionPointer
+            | UsageKind::AsyncHandle
             | UsageKind::ObjectReference(_) => Some(8),
             _ => None,
         }
@@ -2560,7 +2911,7 @@ impl Parser<'_> {
     /// Consumes a level-number `IntegerLit` (`01`..`49`, `66`, `77`, `78`, `88`), diagnosing invalid numbers.
     pub(crate) fn eat_level_number(&mut self) -> Option<(LevelNumber, SourceSpan)> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?;
+        let tok = self.peek();
         let TokenKind::IntegerLit(sym) = tok.kind else {
             return None;
         };
@@ -2668,6 +3019,174 @@ impl Parser<'_> {
             || (self.at_word("OBJECT") && !self.peek_word_at(1, "REFERENCE"))
             || self.starts_nested_program()
             || self.at_end_unit_header()
+    }
+
+    /// Parses `PIC` / `PICTURE [IS] <picture-string>`, rejecting `PICTURE` under strict `COBOL-60`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] receiving the parsed `PICTURE` string and span.
+    fn parse_data_picture_clause(&mut self, entry: &mut DataEntry) {
+        let pic_kw_sp = self.current_span();
+        self.advance();
+        if self.dialect.base_dialect == coblang_common::Dialect::Cobol60
+            && self.dialect.is_strict_standard_cobol()
+        {
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(pic_kw_sp),
+                String::from("PICTURE clause does not conform to COBOL-60"),
+            ));
+        }
+        let _ignored = self.consume_word("IS");
+        entry.clause_counts.pic_count = entry.clause_counts.pic_count.saturating_add(1);
+        if let TokenKind::PictureString(sym) = self.peek().kind {
+            let pic_span = self.current_span();
+            self.advance();
+            entry.picture = Some((sym, pic_span));
+        }
+    }
+
+    /// Returns `true` when pre-`PICTURE` `COBOL-60`/`61`/`65` elementary Data Division clauses are active.
+    #[must_use]
+    const fn is_cobol60_elementary_clauses_enabled(&self) -> bool {
+        matches!(
+            self.dialect.base_dialect,
+            coblang_common::Dialect::Cobol60
+                | coblang_common::Dialect::Cobol61
+                | coblang_common::Dialect::Cobol61Extended
+                | coblang_common::Dialect::Cobol65
+        )
+    }
+
+    /// Parses one pre-`PICTURE` `COBOL-60`/`61` elementary clause (`SIZE`, `CLASS`, `POINT LOCATION`, `SIGNED`, or editing).
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] receiving the parsed [`Cobol60ElementarySpec`] field.
+    fn try_parse_cobol60_elementary_clause(&mut self, entry: &mut DataEntry) -> bool {
+        let start = self.current_span();
+        if self.consume_word("SIZE") {
+            let _ignored = self.consume_word("IS");
+            let count = self.eat_u32_lit().unwrap_or(0);
+            let unit = if self.consume_any_word(&["CHARACTERS", "CHARACTER"]) {
+                Cobol60SizeUnit::Characters
+            } else if self.consume_any_word(&["DIGITS", "DIGIT"]) {
+                Cobol60SizeUnit::Digits
+            } else {
+                Cobol60SizeUnit::Unspecified
+            };
+            Self::ensure_cobol60_spec(entry).size = Some(Cobol60SizeClause {
+                count,
+                unit,
+                span: start.merge(self.current_span()),
+            });
+            true
+        } else if self.consume_word("CLASS") {
+            let _ignored = self.consume_word("IS");
+            let cls = if self.consume_any_word(&["ALPHANUMERIC", "AN"]) {
+                Some(Cobol60ClassKind::Alphanumeric)
+            } else if self.consume_any_word(&["NUMERIC", "N"]) {
+                Some(Cobol60ClassKind::Numeric)
+            } else if self.consume_any_word(&["ALPHABETIC", "A"]) {
+                Some(Cobol60ClassKind::Alphabetic)
+            } else {
+                self.emit_syntax_error(
+                    self.current_span(),
+                    "expected `ALPHANUMERIC`, `NUMERIC`, or `ALPHABETIC` in `CLASS` clause",
+                );
+                None
+            };
+            if let Some(kind) = cls {
+                Self::ensure_cobol60_spec(entry).class =
+                    Some((kind, start.merge(self.current_span())));
+            }
+            true
+        } else if self.consume_word("POINT") {
+            let _ignored = self.consume_word("LOCATION");
+            let _ignored = self.consume_word("IS");
+            let direction = if self.consume_word("RIGHT") {
+                Cobol60PointDirection::Right
+            } else {
+                let _ignored = self.consume_word("LEFT");
+                Cobol60PointDirection::Left
+            };
+            let count = self.eat_u32_lit().unwrap_or(0);
+            let unit = if self.consume_any_word(&["BITS", "BIT"]) {
+                Cobol60PointUnit::Bits
+            } else {
+                let _ignored = self.consume_any_word(&["PLACES", "PLACE"]);
+                Cobol60PointUnit::Places
+            };
+            Self::ensure_cobol60_spec(entry).point = Some(Cobol60PointClause {
+                direction,
+                count,
+                unit,
+                span: start.merge(self.current_span()),
+            });
+            true
+        } else {
+            self.try_parse_cobol60_sign_or_edit_clause(entry, start)
+        }
+    }
+
+    /// Parses `SIGNED`, `ZERO SUPPRESS`, `CHECK PROTECT`, `FLOAT DOLLAR [SIGN]`, or `DOLLAR [SIGN]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] receiving the parsed [`Cobol60ElementarySpec`] field.
+    /// * `start` - Opening span of the clause.
+    fn try_parse_cobol60_sign_or_edit_clause(
+        &mut self,
+        entry: &mut DataEntry,
+        start: SourceSpan,
+    ) -> bool {
+        if self.consume_word("SIGNED") {
+            let spec = Self::ensure_cobol60_spec(entry);
+            spec.sign = Cobol60SignPresence::Signed;
+            spec.sign_span = Some(start);
+            true
+        } else if self.consume_word_pair("ZERO", "SUPPRESS") {
+            Self::ensure_cobol60_spec(entry).edit = Some((
+                Cobol60EditKind::ZeroSuppress,
+                start.merge(self.current_span()),
+            ));
+            true
+        } else if self.consume_word_pair("CHECK", "PROTECT") {
+            Self::ensure_cobol60_spec(entry).edit = Some((
+                Cobol60EditKind::CheckProtect,
+                start.merge(self.current_span()),
+            ));
+            true
+        } else if self.consume_word_pair("FLOAT", "DOLLAR") {
+            let _ignored = self.consume_word("SIGN");
+            Self::ensure_cobol60_spec(entry).edit = Some((
+                Cobol60EditKind::FloatDollarSign,
+                start.merge(self.current_span()),
+            ));
+            true
+        } else if self.consume_word("DOLLAR") {
+            let _ignored = self.consume_word("SIGN");
+            Self::ensure_cobol60_spec(entry).edit = Some((
+                Cobol60EditKind::DollarSign,
+                start.merge(self.current_span()),
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Initializes `entry.flags.cobol60` if unset and returns a mutable reference to it.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`].
+    fn ensure_cobol60_spec(entry: &mut DataEntry) -> &mut Cobol60ElementarySpec {
+        entry
+            .flags
+            .cobol60
+            .get_or_insert_with(|| Box::new(Cobol60ElementarySpec::default()))
     }
 
     /// Returns `true` when positioned at the header of another `DATA DIVISION` section.
@@ -2872,6 +3391,7 @@ pub(crate) fn is_bare_usage_keyword(w: Option<&str>) -> bool {
                 | "PROGRAM-POINTER"
                 | "PROCEDURE-POINTER"
                 | "FUNCTION-POINTER"
+                | "ASYNC-HANDLE"
                 | "OBJECT"
         )
     )
@@ -2928,6 +3448,7 @@ fn is_non_value_clause_starter(w: Option<&str>) -> bool {
                     | "CLASS"
                     | "GLOBAL"
                     | "BASED"
+                    | "PROPERTY"
                     | "VOLATILE"
                     | "ANY"
                     | "DYNAMIC"
@@ -2967,8 +3488,8 @@ impl Parser<'_> {
         } else if self.at_word("IDENTIFIED") {
             let id_sp = self.current_span();
             self.advance();
-            let _ = self.consume_word("BY");
-            let _ = self.parse_value_atom();
+            let _ignored = self.consume_word("BY");
+            let _ignored = self.parse_value_atom();
             if *ext_form == ExternalFormPresence::Absent {
                 self.sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
@@ -3001,40 +3522,63 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn try_parse_data_validation_clause(&mut self, entry: &mut DataEntry) -> Result<bool> {
+        let clause_sp = self.current_span();
+        let matched = self.try_parse_data_validation_clause_inner(entry)?;
+        if matched {
+            self.check_era_feature(
+                coblang_diag::FeatureRuleKey::ValidateStatement,
+                "VALIDATE data-description clause",
+                clause_sp,
+            );
+        }
+        Ok(matched)
+    }
+
+    /// Parses one Data Division `VALIDATE` clause without era-gate emission.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] being populated.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn try_parse_data_validation_clause_inner(&mut self, entry: &mut DataEntry) -> Result<bool> {
         use crate::ast::data_div::{Validate88Role, ValidateDefaultSpec};
 
-        let _ = self.consume_word("ERROR");
+        let _ignored = self.consume_word("ERROR");
         if self.consume_word("CLASS") {
-            let _ = self.consume_word("IS");
-            let _ = self.eat_word();
+            let _ignored = self.consume_word("IS");
+            let _ignored = self.eat_word();
             return Ok(true);
         }
         if self.consume_word("DESTINATION") {
-            let _ = self.consume_word("IS");
-            let v = ensure_validation_spec(entry);
+            let _ignored = self.consume_word("IS");
+            let mut parsed_targets = Vec::new();
             while !self.at_end_or_period() && !is_data_clause_starter(self.current_word()) {
-                let path = self.parse_simple_qualified_syms();
-                if path.is_empty() {
+                let Some(_) = self.current_word() else {
                     break;
-                }
-                if self.peek().kind == TokenKind::LParen {
-                    let mut depth = 1_usize;
-                    self.advance();
-                    while !self.at_eof() && depth > 0 {
-                        match self.peek().kind {
-                            TokenKind::LParen => depth += 1,
-                            TokenKind::RParen => depth -= 1,
-                            _ => {}
-                        }
-                        self.advance();
-                    }
-                }
+                };
+                let dref = self.parse_data_ref()?;
+                let mut path = Vec::with_capacity(1 + dref.name.qualifiers.len());
+                path.push(dref.name.base);
+                path.extend_from_slice(&dref.name.qualifiers);
+                let explicit_ref = if !dref.subscripts.is_empty() || dref.refmod.is_some() {
+                    Some(dref)
+                } else {
+                    None
+                };
+                parsed_targets.push((path, explicit_ref));
+            }
+            let v = ensure_validation_spec(entry);
+            for (path, explicit_ref) in parsed_targets {
                 v.destinations.push(path);
+                v.destination_refs.push(explicit_ref);
             }
             return Ok(true);
         }
         if self.consume_word("DEFAULT") {
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             let spec = if self.consume_word("NONE") {
                 ValidateDefaultSpec::NoneSpec
             } else if matches!(
@@ -3056,14 +3600,14 @@ impl Parser<'_> {
             return Ok(true);
         }
         if self.consume_word("PRESENT") {
-            let _ = self.consume_word("WHEN");
+            let _ignored = self.consume_word("WHEN");
             let cond = self.parse_condition()?;
             ensure_validation_spec(entry).present_when = Some(Box::new(cond));
             return Ok(true);
         }
         if self.consume_word("VALID") {
             if self.consume_word("WHEN") {
-                let _ = self.parse_condition()?;
+                let _ignored = self.parse_condition()?;
             }
             ensure_validation_spec(entry).cond88_role = Some(Validate88Role::Valid);
             return Ok(true);
@@ -3072,7 +3616,7 @@ impl Parser<'_> {
             if entry.level == LevelNumber::Condition88 && !self.at_word("WHEN") {
                 ensure_validation_spec(entry).cond88_role = Some(Validate88Role::Invalid);
             } else {
-                let _ = self.consume_word("WHEN");
+                let _ignored = self.consume_word("WHEN");
                 let cond = self.parse_condition()?;
                 ensure_validation_spec(entry).invalid_when = Some(Box::new(cond));
             }
@@ -3096,14 +3640,14 @@ impl Parser<'_> {
     ) -> Result<crate::ast::data_div::ValidateStatusClause> {
         use crate::ast::data_div::{ValidateStageFilter, ValidateStatusClause};
 
-        let _ = self.consume_word("IS");
+        let _ignored = self.consume_word("IS");
         let saved = self.pos;
         let atom_opt = self.parse_value_atom()?;
         if let Some(err_val) = atom_opt
             && self.consume_word("WHEN")
         {
-            let _ = self.consume_word("NO");
-            let _ = self.consume_word("ERROR");
+            let _ignored = self.consume_word("NO");
+            let _ignored = self.consume_word("ERROR");
             let stage = if self.consume_word("ON") {
                 if self.consume_word("FORMAT") {
                     ValidateStageFilter::Format
@@ -3112,13 +3656,13 @@ impl Parser<'_> {
                 } else if self.consume_word("RELATION") {
                     ValidateStageFilter::Relation
                 } else {
-                    let _ = self.consume_word("ALL");
+                    let _ignored = self.consume_word("ALL");
                     ValidateStageFilter::All
                 }
             } else {
                 ValidateStageFilter::All
             };
-            let _ = self.consume_any_word(&["TO", "INTO", "FOR"]);
+            let _ignored = self.consume_any_word(&["TO", "INTO", "FOR"]);
             let target = self.parse_simple_qualified_syms();
             Ok(ValidateStatusClause {
                 target,
@@ -3160,4 +3704,170 @@ fn is_boolean_bit_pic(pic: &str) -> bool {
         && pic
             .bytes()
             .all(|b| matches!(b, b'1' | b'(' | b')' | b'0'..=b'9'))
+}
+
+/// Mutable accumulator for clauses parsed inside a single `FD` or `SD` header.
+#[derive(Debug)]
+struct FdEntryClauseAccum {
+    /// `IS EXTERNAL [AS alias]` linkage specifier.
+    external: ExternalLinkage,
+    /// `IS GLOBAL` visibility specifier.
+    global: GlobalVisibility,
+    /// Optional `RECORD CONTAINS / IS VARYING` size clause.
+    record_size: Option<RecordSizeClause>,
+    /// Optional `LINAGE IS` page-body layout clause.
+    linage: Option<LinageSpec>,
+    /// Referenced report names in `REPORT IS / REPORTS ARE`.
+    reports: Vec<SymbolId>,
+    /// `(report_sym, span)` pairs for `REPORT IS / REPORTS ARE`.
+    report_spans: Vec<(SymbolId, SourceSpan)>,
+    /// Span of `LABEL RECORD(S)`, if present.
+    label_records_span: Option<SourceSpan>,
+    /// Span of `DATA RECORD(S)`, if present.
+    data_records_span: Option<SourceSpan>,
+    /// Span of `RECORD CONTAINS / IS VARYING`, if present.
+    record_clause_span: Option<SourceSpan>,
+    /// Optional `CODE-SET IS` alphabet symbol.
+    code_set: Option<SymbolId>,
+    /// Auxiliary `FD`/`SD` syntax validation metadata.
+    syntax_meta: FdSyntaxMeta,
+    /// Whether an EOF missing-name diagnostic was already emitted by `REPORT IS`.
+    emitted_eof_err: bool,
+}
+
+impl FdEntryClauseAccum {
+    /// Creates an empty [`FdEntryClauseAccum`] with default internal/local linkage.
+    fn new() -> Self {
+        Self {
+            external: ExternalLinkage::Internal,
+            global: GlobalVisibility::Local,
+            record_size: None,
+            linage: None,
+            reports: Vec::new(),
+            report_spans: Vec::new(),
+            label_records_span: None,
+            data_records_span: None,
+            record_clause_span: None,
+            code_set: None,
+            syntax_meta: FdSyntaxMeta::default(),
+            emitted_eof_err: false,
+        }
+    }
+}
+
+/// Parenthesis depth and operand-expectation state while scanning a `78` / `01 CONSTANT` expression.
+#[derive(Debug)]
+struct ConstExprScanState {
+    /// Current open-parenthesis nesting depth.
+    paren_depth: i32,
+    /// Whether the next token is expected to be an operand or unary prefix.
+    expect_operand: bool,
+    /// Whether a syntax error has already been emitted for this constant expression.
+    had_err: bool,
+}
+
+impl ConstExprScanState {
+    /// Constructs a fresh [`ConstExprScanState`] expecting an initial operand at depth `0`.
+    const fn new() -> Self {
+        Self {
+            paren_depth: 0,
+            expect_operand: true,
+            had_err: false,
+        }
+    }
+
+    /// Diagnoses unclosed parentheses at the end of a constant expression and returns whether any error occurred.
+    ///
+    /// # Arguments
+    ///
+    /// * `parser` - Enclosing [`Parser`] receiving any unclosed-parenthesis error.
+    /// * `span` - Opening span of the constant value clause.
+    fn finish_and_has_error(&mut self, parser: &mut Parser<'_>, span: SourceSpan) -> bool {
+        if self.paren_depth > 0 && !self.had_err {
+            parser.emit_syntax_error(span, "missing right parenthesis");
+            self.had_err = true;
+        }
+        self.had_err
+    }
+}
+
+/// Appends a single non-range [`ValueAtom`] onto `values`.
+///
+/// # Arguments
+///
+/// * `values` - Output [`ValueRange`] vector.
+/// * `low` - Single [`ValueAtom`] to append.
+/// * `span` - Source span of `low`.
+fn push_const_value_atom(values: &mut Vec<ValueRange>, low: ValueAtom, span: SourceSpan) {
+    values.push(ValueRange {
+        low,
+        high: None,
+        span,
+    });
+}
+
+/// Appends an unsigned decimal magnitude [`ValueAtom::Decimal`] onto `values`.
+///
+/// # Arguments
+///
+/// * `values` - Output [`ValueRange`] vector.
+/// * `digits` - Unscaled decimal digit [`SymbolId`].
+/// * `scale` - Fractional decimal [`coblang_common::ScaleFactor`].
+/// * `span` - Source span of the literal.
+fn push_unsigned_const_decimal(
+    values: &mut Vec<ValueRange>,
+    digits: SymbolId,
+    scale: coblang_common::ScaleFactor,
+    span: SourceSpan,
+) {
+    push_const_value_atom(
+        values,
+        ValueAtom::Decimal {
+            digits,
+            scale,
+            sign: crate::token::LiteralSign::Unsigned,
+        },
+        span,
+    );
+}
+
+/// Wraps `values` into a [`ValueClause`] without a `WHEN SET TO FALSE` branch.
+///
+/// # Arguments
+///
+/// * `values` - Tokenized [`ValueRange`] entries.
+/// * `span` - Enclosing [`SourceSpan`] of the `VALUE` clause.
+#[must_use]
+const fn build_const_value_clause(values: Vec<ValueRange>, span: SourceSpan) -> ValueClause {
+    ValueClause {
+        values,
+        false_value: None,
+        span,
+    }
+}
+
+/// Computes the character or byte unit length of a string literal operand in `LENGTH OF` / `BYTE-LENGTH OF`.
+///
+/// # Arguments
+///
+/// * `bytes` - Decoded literal byte slice.
+/// * `prefix` - Literal [`crate::token::StringPrefix`].
+/// * `is_byte_len` - `true` for `BYTE-LENGTH OF`, `false` for `LENGTH OF` / `SIZE OF`.
+#[must_use]
+const fn compute_const_string_unit_len(
+    bytes: &[u8],
+    prefix: crate::token::StringPrefix,
+    is_byte_len: bool,
+) -> usize {
+    let byte_count = bytes.len();
+    if !is_byte_len
+        && matches!(
+            prefix,
+            crate::token::StringPrefix::NationalN | crate::token::StringPrefix::NationalHexNX
+        )
+    {
+        byte_count / 2
+    } else {
+        byte_count
+    }
 }

@@ -160,13 +160,14 @@ impl RandomAccessStream for File {
         Read::read(self, buf).map_err(CoblangError::Io)
     }
 
-    /// Writes all bytes via [`Write::write_all`].
+    /// Writes all bytes via [`Write::write_all`] and flushes stream buffers (`wasm32-wasip2` `OutputStream`).
     ///
     /// # Arguments
     ///
     /// * `buf` - Source buffer.
     fn write_bytes(&mut self, buf: &[u8]) -> Result<()> {
-        Write::write_all(self, buf).map_err(CoblangError::Io)
+        Write::write_all(self, buf).map_err(CoblangError::Io)?;
+        Write::flush(self).map_err(CoblangError::Io)
     }
 
     /// Flushes buffered data via [`Write::flush`].
@@ -174,13 +175,35 @@ impl RandomAccessStream for File {
         Write::flush(self).map_err(CoblangError::Io)
     }
 
-    /// Seeks via [`Seek::seek`].
+    /// Seeks via [`Seek::seek`] (invalidating cached `WASIp2` `InputStream`/`OutputStream` cursors).
     ///
     /// # Arguments
     ///
     /// * `pos` - Target seek position.
     fn seek_pos(&mut self, pos: SeekFrom) -> Result<u64> {
-        Seek::seek(self, pos).map_err(CoblangError::Io)
+        #[cfg(all(target_os = "wasi", target_env = "p2"))]
+        {
+            let target = match pos {
+                SeekFrom::Start(p) => p,
+                SeekFrom::End(delta) => {
+                    let end = self.metadata().map_err(CoblangError::Io)?.len();
+                    let signed = i128::from(end).saturating_add(i128::from(delta)).max(0);
+                    u64::try_from(signed).unwrap_or(u64::MAX)
+                }
+                SeekFrom::Current(delta) => {
+                    let cur = Seek::stream_position(self).map_err(CoblangError::Io)?;
+                    let signed = i128::from(cur).saturating_add(i128::from(delta)).max(0);
+                    u64::try_from(signed).unwrap_or(u64::MAX)
+                }
+            };
+            let _ignored = Seek::seek(self, SeekFrom::Start(target.saturating_add(1)))
+                .map_err(CoblangError::Io)?;
+            return Seek::seek(self, SeekFrom::Start(target)).map_err(CoblangError::Io);
+        }
+        #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
+        {
+            Seek::seek(self, pos).map_err(CoblangError::Io)
+        }
     }
 }
 
@@ -322,6 +345,10 @@ struct InMemoryState {
 
 impl InMemoryState {
     /// Steps the fault countdown, returning an injected [`CoblangError::Io`] when armed at `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::Io` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn check_fault(&mut self) -> Result<()> {
         let Some(mut fault) = self.scheduled_fault else {
             return Ok(());
@@ -709,11 +736,7 @@ pub trait OsRecordLockPort: std::fmt::Debug + Send + Sync {
                 first_err = Some(err);
             }
         }
-        if let Some(err) = first_err {
-            Err(err)
-        } else {
-            Ok(())
-        }
+        first_err.map_or(Ok(()), Err)
     }
 }
 
@@ -822,23 +845,30 @@ impl FileLockRegistry {
         connector: FileConnectorId,
         mode: LockMode,
     ) -> LockOutcome {
-        let mut map = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = map.entry(PathBuf::from(path)).or_default();
-        let has_conflict = entry
-            .open_connectors
-            .iter()
-            .any(|(&other_id, &other_mode)| {
-                other_id != connector
-                    && (mode == LockMode::Exclusive || other_mode == LockMode::Exclusive)
-            });
+        let has_conflict = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map.entry(PathBuf::from(path)).or_default();
+            let conflict = entry
+                .open_connectors
+                .iter()
+                .any(|(&other_id, &other_mode)| {
+                    other_id != connector
+                        && (mode == LockMode::Exclusive || other_mode == LockMode::Exclusive)
+                });
+            if !conflict {
+                let _ignored = entry.open_connectors.insert(connector, mode);
+            }
+            drop(map);
+            conflict
+        };
         if has_conflict {
-            return LockOutcome::Denied(FileStatusKind::FileSharingConflict61);
+            LockOutcome::Denied(FileStatusKind::FileSharingConflict61)
+        } else {
+            LockOutcome::Granted
         }
-        entry.open_connectors.insert(connector, mode);
-        LockOutcome::Granted
     }
 
     /// Releases all record locks AND the file-open registration held by `connector` on `path`.
@@ -874,7 +904,7 @@ impl FileLockRegistry {
             slots
         };
         if !released_slots.is_empty() {
-            let _ = self
+            let _ignored = self
                 .os_port
                 .release_all_for_connector(path, &released_slots);
         }
@@ -911,10 +941,10 @@ impl FileLockRegistry {
         }
         match self
             .os_port
-            .try_acquire_record_lock(path, slot, RecordLockKind::Exclusive)
+            .try_acquire_record_lock(path, slot, RecordLockKind::Shared)
         {
             Ok(RecordLockAttempt::Granted) => {
-                let _ = self.os_port.release_record_lock(path, slot);
+                let _ignored = self.os_port.release_record_lock(path, slot);
                 LockOutcome::Granted
             }
             Ok(RecordLockAttempt::Contended51) => {
@@ -979,11 +1009,15 @@ impl FileLockRegistry {
         }
         match self.os_port.try_acquire_record_lock(path, slot, kind)? {
             RecordLockAttempt::Granted => {
-                let entry = map.entry(PathBuf::from(path)).or_default();
-                entry.record_locks.insert(slot, connector);
+                {
+                    let entry = map.entry(PathBuf::from(path)).or_default();
+                    let _ignored = entry.record_locks.insert(slot, connector);
+                }
+                drop(map);
                 Ok(LockOutcome::Granted)
             }
             RecordLockAttempt::Contended51 => {
+                drop(map);
                 Ok(LockOutcome::Denied(FileStatusKind::RecordLocked51))
             }
         }
@@ -1056,7 +1090,7 @@ impl FileLockRegistry {
             }
         };
         if removed {
-            let _ = self.os_port.release_record_lock(path, slot);
+            let _ignored = self.os_port.release_record_lock(path, slot);
         }
     }
 
@@ -1098,10 +1132,11 @@ impl FileLockRegistry {
                     }
                 });
             }
+            drop(map);
             slots
         };
         if !released_slots.is_empty() {
-            let _ = self
+            let _ignored = self
                 .os_port
                 .release_all_for_connector(path, &released_slots);
         }
@@ -1235,11 +1270,11 @@ impl SlabWriteBuffer {
         }
         if total <= self.slab.len() {
             let mid = self.filled + first.len();
-            let _ = self
+            let _ignored = self
                 .slab
                 .get_mut(self.filled..mid)
                 .map(|dst_a| dst_a.copy_from_slice(first));
-            let _ = self
+            let _ignored = self
                 .slab
                 .get_mut(mid..mid + second.len())
                 .map(|dst_b| dst_b.copy_from_slice(second));

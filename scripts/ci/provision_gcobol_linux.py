@@ -497,14 +497,20 @@ def run_self_test() -> int:
 
     Returns:
         Exit code `0` on success.
+
+    Raises:
+        AssertionError: If any self-test assertion fails.
     """
     assert normalize_linux_arch("amd64") == "x86_64"
     assert normalize_linux_arch("ARM64") == "aarch64"
-    try:
+    import contextlib
+    import io
+    import unittest
+    import unittest.mock
+
+    tc = unittest.TestCase()
+    with tc.assertRaises(ValueError):
         normalize_linux_arch("sparc")
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
 
     echo_res = default_subprocess_runner([sys.executable, "-c", "print('ok')"])
     assert echo_res.returncode == 0
@@ -536,6 +542,14 @@ def run_self_test() -> int:
         (apt_lib / "libgcobol.so").write_bytes(b"ELF")
 
         def apt_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            """Simulates `apt-cache`, `sudo apt-get install`, and `ldconfig -p` for `gcobol-15`.
+
+            Args:
+                cmd: Command token sequence.
+
+            Returns:
+                Simulated `CompletedProcess`.
+            """
             if cmd[0] == "apt-cache":
                 return subprocess.CompletedProcess(
                     list(cmd), 0, "Package: gcobol-15\n", ""
@@ -567,6 +581,14 @@ def run_self_test() -> int:
         ppa_enabled = {"ok": False}
 
         def ppa_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            """Simulates `add-apt-repository` PPA enablement followed by `apt-get install`.
+
+            Args:
+                cmd: Command token sequence.
+
+            Returns:
+                Simulated `CompletedProcess`.
+            """
             if cmd[:2] == ["sudo", "add-apt-repository"]:
                 ppa_enabled["ok"] = True
                 return subprocess.CompletedProcess(list(cmd), 0, "", "")
@@ -582,22 +604,62 @@ def run_self_test() -> int:
 
         ppa_hit = probe_apt_gcobol(ppa_runner, (ppa_dir,))
         assert ppa_hit is not None and ppa_hit.gcobol_bin.name == "gcobol-15"
+        # APT install fail, missing bin after install, PPA fail, and nonexistent lib parent:
+        assert (
+            probe_apt_gcobol(
+                lambda c: subprocess.CompletedProcess(
+                    list(c),
+                    0 if c[0] == "apt-cache" else 1,
+                    "Package: x\n" if c[0] == "apt-cache" else "",
+                    "",
+                ),
+                (tmp / "empty_apt_dir",),
+            )
+            is None
+        )
+        empty_search = tmp / "empty_search"
+        empty_search.mkdir()
+        assert (
+            _try_apt_install_candidates(
+                lambda c: subprocess.CompletedProcess(list(c), 0, "Package: x\n", ""),
+                (empty_search,),
+            )
+            is None
+        )
+        no_lib_parent = discover_system_lib_dirs(
+            ppa_hit.gcobol_bin,
+            lambda c: subprocess.CompletedProcess(
+                list(c), 0, str(tmp / "missing_lib_dir" / "libgcobol.so"), ""
+            ),
+        )
+        assert not no_lib_parent.lib_dirs
+        assert export_github_env(no_lib_parent, None) == [
+            f"GCOBOL_BIN={no_lib_parent.gcobol_bin}",
+            f"GCOBOL_EXTRA_PATH={no_lib_parent.bin_dir}",
+        ]
 
         # 3. Tarball download & safe extraction (plus traversal guard).
         stage_src = tmp / "tar_src" / "gcobol-root"
         _make_fake_prefix(stage_src)
+        (stage_src / "VERSION").write_text("15.1", encoding="utf-8")
         good_tar = tmp / "good.tar.gz"
         with tarfile.open(good_tar, "w:gz") as tf:
             tf.add(stage_src, arcname="gcobol-root")
         tar_prefix = tmp / "tar_prefix"
         _make_fake_prefix(tar_prefix)
         shutil.rmtree(tar_prefix / "lib64")
-        (tar_prefix / "stale_file").write_text("x", encoding="utf-8")
+        (tar_prefix / "VERSION").write_text("old", encoding="utf-8")
         spec_tar = GcobolProvisionSpec(
             "x86_64", tar_prefix, False, "https://example.invalid/g.tar.gz", None
         )
 
         def copy_tar_downloader(_url: str, dest: pathlib.Path) -> None:
+            """Copies `good_tar` into `dest` as a deterministic mock tarball download.
+
+            Args:
+                _url: Ignored source URL.
+                dest: Destination archive file path.
+            """
             shutil.copyfile(good_tar, dest)
 
         tar_res = provision_gcobol(
@@ -613,23 +675,37 @@ def run_self_test() -> int:
             info = tarfile.TarInfo(name="../escape")
             info.size = 0
             tf.addfile(info)
-        try:
+        with tc.assertRaises(ValueError):
             unpack_tarball_to_prefix(bad_tar, tmp / "escape_out")
-            raise AssertionError("expected ValueError on traversal")
-        except ValueError:
-            pass
 
         # 4. Source build success and failure branches + incomplete post-build check.
         src_prefix = tmp / "src_prefix"
 
         def ok_build_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            """Simulates a successful GCC `--enable-languages=cobol` source build and `install-strip`.
+
+            Args:
+                cmd: Command token sequence.
+
+            Returns:
+                Simulated `CompletedProcess` with exit status `0`.
+            """
+            if cmd[0] == "curl":
+                pathlib.Path(cmd[3]).write_bytes(b"tar")
             if "install-strip" in cmd:
                 _make_fake_prefix(src_prefix)
             return subprocess.CompletedProcess(list(cmd), 0, "", "")
 
-        spec_src = GcobolProvisionSpec("x86_64", src_prefix, False, None, None)
+        spec_src = GcobolProvisionSpec("x86_64", src_prefix, True, None, None)
         assert provision_gcobol(
-            spec_src, ok_build_runner, (), download_url_to_file
+            spec_src,
+            lambda c: (
+                subprocess.CompletedProcess(list(c), 1, "", "")
+                if c[0] == "apt-cache" or list(c[1:2]) == ["add-apt-repository"]
+                else ok_build_runner(c)
+            ),
+            (),
+            download_url_to_file,
         ).lib_dirs
 
         for fail_step in (0, 1, 2, 3, 4, 5):
@@ -640,27 +716,44 @@ def run_self_test() -> int:
                 target_idx: int = fail_step,
                 counter: dict[str, int] = calls,
             ) -> subprocess.CompletedProcess[str]:
+                """Simulates a build subprocess failing at zero-based step `target_idx`.
+
+                Args:
+                    cmd: Command token sequence.
+                    target_idx: Zero-based step index that should return exit `1`.
+                    counter: Mutable call-count dictionary.
+
+                Returns:
+                    Simulated `CompletedProcess`.
+                """
                 idx = counter["n"]
                 counter["n"] += 1
                 rc = 1 if idx == target_idx else 0
                 return subprocess.CompletedProcess(list(cmd), rc, "", "boom")
 
-            try:
+            with tc.assertRaises(RuntimeError):
                 build_gcc_cobol_from_source(tmp / f"fail_{fail_step}", step_fail_runner)
-                raise AssertionError("expected RuntimeError")
-            except RuntimeError:
-                pass
 
-        try:
+        with tc.assertRaises(RuntimeError):
             provision_gcobol(
                 GcobolProvisionSpec("x86_64", tmp / "empty_after", False, None, None),
                 lambda c: subprocess.CompletedProcess(list(c), 0, "", ""),
                 (),
                 download_url_to_file,
             )
-            raise AssertionError("expected RuntimeError when prefix stays empty")
-        except RuntimeError:
-            pass
+
+        dl_file = tmp / "dl.bin"
+        with unittest.mock.patch(
+            "urllib.request.urlopen",
+            return_value=contextlib.closing(io.BytesIO(b"TARBYTES")),
+        ):
+            download_url_to_file("https://example.invalid/g.tar.xz", dl_file)
+        assert dl_file.read_bytes() == b"TARBYTES"
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert main(["--arch", "x86_64", "--prefix", str(p1)]) == 0
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(["--arch", "sparc"]) == 1
 
         parsed_spec, is_st = build_spec_from_args(
             ["--arch", "aarch64", "--no-apt", "--self-test"],

@@ -62,6 +62,10 @@ PROCEDURE DIVISION.
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn data_ref_subscripts_refmods_and_expr_spans_coverage() -> Result<()> {
     let body = concat!(
@@ -103,7 +107,7 @@ fn data_ref_subscripts_refmods_and_expr_spans_coverage() -> Result<()> {
         for st in &sent.statements {
             match st {
                 Stmt::Move { source, .. } => {
-                    let _ = source.span();
+                    let _ignored = source.span();
                     if let Expr::Data(dr) = source {
                         if dr.modifier == DataRefModifier::AddressOf {
                             saw_addr = true;
@@ -121,7 +125,7 @@ fn data_ref_subscripts_refmods_and_expr_spans_coverage() -> Result<()> {
                     }
                 }
                 Stmt::Compute { expr, .. } => {
-                    let _ = expr.span();
+                    let _ignored = expr.span();
                     if let Expr::Binary {
                         op: BinaryOp::Add,
                         lhs,
@@ -129,8 +133,8 @@ fn data_ref_subscripts_refmods_and_expr_spans_coverage() -> Result<()> {
                         ..
                     } = expr
                     {
-                        let _ = lhs.span();
-                        let _ = rhs.span();
+                        let _ignored = lhs.span();
+                        let _ignored = rhs.span();
                     }
                 }
                 _ => {}
@@ -182,7 +186,7 @@ fn data_ref_and_expr_truncated_eof_coverage() -> Result<()> {
             &mut s_eof,
         )?;
         let mut i_eof = SymbolInterner::new();
-        let _ = parse_preprocessed_unit(&u_eof, &dialect, &mut i_eof, &mut s_eof)?;
+        let _ignored = parse_preprocessed_unit(&u_eof, &dialect, &mut i_eof, &mut s_eof)?;
     }
     Ok(())
 }
@@ -192,6 +196,10 @@ fn data_ref_and_expr_truncated_eof_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn conditions_relational_class_sign_omitted_and_parentheses_coverage() -> Result<()> {
     let body = concat!(
@@ -304,6 +312,10 @@ fn contains_condition(cond: &Condition, pred: &dyn Fn(&Condition) -> bool) -> bo
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn abbreviated_combined_relation_conditions_coverage() -> Result<()> {
     let body = concat!(

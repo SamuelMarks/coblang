@@ -64,8 +64,13 @@ fn ensure_ok(cond: bool, msg: &str) -> Result<()> {
 }
 
 /// Covers all `SET LOCALE` categories (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`,
+///
 /// `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`, `USER-DEFAULT`, omitted), `SYSTEM-DEFAULT` / `USER-DEFAULT` /
 /// expression sources, and `SET ... FROM LOCALE` (resolved & unresolved targets).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m09a_set_locale_all_categories_and_sources_coverage() -> Result<()> {
     let ok_src = r#"IDENTIFICATION DIVISION.
@@ -107,6 +112,10 @@ PROCEDURE DIVISION.
 
 /// Covers `EXHIBIT` (`Always` vs `ChangedOnly`, `Named` vs `ValuesOnly`, identifier vs literal,
 /// mnemonic `UPON` console/stderr/stdout), `STOP` literal/run, `CONTINUE AFTER`, `COMMIT`, and `ROLLBACK`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m09a_exhibit_stop_continue_and_tx_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -140,6 +149,10 @@ PROCEDURE DIVISION.
 
 /// Covers `split_alt_entries_into_paragraphs` across initial sentences, paragraphs, sections
 /// (both section-header sentences and section paragraphs), and multi-`ENTRY` sentences.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m09a_entry_splitting_in_paragraphs_sections_and_multi_entry_sentences() -> Result<()> {
     let para_src = r#"IDENTIFICATION DIVISION.
@@ -200,8 +213,13 @@ SP1.
 }
 
 /// Covers `VALIDATE` edge cases: alphanumeric direct status, `DEFAULT IS NONE`, `PRESENT WHEN` without
+///
 /// `DEFAULT`, `REDEFINES` sibling skip, multi-range `88 VALID`, unresolved status/target fallbacks,
 /// and symbolic-constant status fallback.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m09a_validate_all_clauses_and_diagnostic_edges_coverage() -> Result<()> {
     let ok_src = r#"IDENTIFICATION DIVISION.
@@ -248,8 +266,13 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `EXHIBIT ... UPON SYSERR`, `ENTRY` in top-level initial sentences, and full `VALIDATE`
+///
 /// (`PIC A`, `DEFAULT` literal, `PRESENT WHEN` + `DEFAULT`, `INVALID WHEN`, `88 INVALID`, numeric status,
 /// and stage-filtered literal status) so `m09a_verbs` achieves 100% standalone coverage.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m09a_validate_full_stages_syserr_and_top_entry_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.

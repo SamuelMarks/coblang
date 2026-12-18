@@ -2,6 +2,8 @@
 
 use std::process::ExitCode;
 
+/// Pure-safe target linker directive planner for `tools/test-runner/build.rs`.
+pub mod build_directives;
 /// Host environment capability probing for conditional `SKIP` gating.
 pub mod capabilities;
 /// Command-line argument parsing and subcommand dispatch for `coblang-test`.
@@ -46,7 +48,8 @@ pub fn cli_main_env() -> ExitCode {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     let env_vars: Vec<(String, String)> = std::env::vars().collect();
-    let cwd = std::env::current_dir().unwrap_or(std::path::PathBuf::from("."));
+    let dot = std::path::PathBuf::from(".");
+    let cwd = std::env::current_dir().unwrap_or(dot);
     if let Some(shim_code) =
         cli::try_run_embedded_shim(&args, &cwd, &env_vars, &mut stdin, &mut stdout, &mut stderr)
     {

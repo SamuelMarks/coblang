@@ -797,7 +797,7 @@ impl ParseTargetNode {
 
     /// Returns the elementary string value if `self` is [`ParseTargetKind::Elementary`].
     #[must_use]
-    pub fn elementary_value(&self) -> Option<&str> {
+    pub const fn elementary_value(&self) -> Option<&str> {
         match &self.kind {
             ParseTargetKind::Elementary { value, .. } => Some(value.as_str()),
             ParseTargetKind::Group { .. } | ParseTargetKind::Table { .. } => None,
@@ -815,7 +815,7 @@ impl ParseTargetNode {
 
     /// Returns `(populated_count, elements_slice)` if `self` is [`ParseTargetKind::Table`].
     #[must_use]
-    pub fn table_elements(&self) -> Option<(usize, &[Self])> {
+    pub const fn table_elements(&self) -> Option<(usize, &[Self])> {
         match &self.kind {
             ParseTargetKind::Table {
                 elements,
@@ -879,24 +879,24 @@ pub fn is_zero_numeric_str(raw: &str) -> bool {
 /// and canonicalizes negative zero (`-0.00` -> `0.00`).
 ///
 /// # Arguments
-/// * `kind` - `"XML"` or `"JSON"` subsystem tag for error reporting.
+/// * `kind` - [`coblang_common::MarkupFormatKind`] (`Xml` or `Json`) subsystem tag for error reporting.
 /// * `raw` - Raw COBOL numeric text to normalize.
 ///
 /// # Errors
 /// Returns [`CoblangError::XmlJsonProcess`] if `raw` is not a valid signed decimal representation.
-pub fn normalize_cobol_number(kind: &'static str, raw: &str) -> Result<String> {
+pub fn normalize_cobol_number(kind: coblang_common::MarkupFormatKind, raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    let (negative, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, rest)
-    } else if let Some(rest) = trimmed.strip_suffix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_suffix('+') {
-        (false, rest)
-    } else {
-        (false, trimmed)
-    };
+    let (negative, unsigned) = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_suffix('-'))
+        .map(|rest| (true, rest))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('+')
+                .or_else(|| trimmed.strip_suffix('+'))
+                .map(|rest| (false, rest))
+        })
+        .unwrap_or((false, trimmed));
 
     let (int_raw, frac_opt) = match unsigned.split_once('.') {
         Some((lhs, rhs)) => (lhs, Some(rhs)),

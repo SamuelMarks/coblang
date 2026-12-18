@@ -15,6 +15,14 @@ use coblang_diag::{
 };
 
 /// Exercises case-insensitive interning, original spelling lookup, capacity limits, and errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn symbol_interner_full_branch_coverage() -> Result<()> {
     let mut interner = SymbolInterner::default();
@@ -36,12 +44,20 @@ fn symbol_interner_full_branch_coverage() -> Result<()> {
     assert!(interner.resolve_original(bogus).is_err());
 
     let mut tiny = SymbolInterner::with_limit(1);
-    let _ = tiny.intern("FIRST")?;
+    let _ignored = tiny.intern("FIRST")?;
     assert!(tiny.intern("SECOND").is_err());
     Ok(())
 }
 
 /// Exercises `SourceMap` line/column lookup (LF & CRLF), expansion unwinding, and table limits.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn source_map_and_expansion_chain_branch_coverage() -> Result<()> {
     let mut sm = SourceMap::default();
@@ -93,6 +109,17 @@ fn source_map_and_expansion_chain_branch_coverage() -> Result<()> {
     );
     assert!(sm.unwind_expansion_chain(bad_exp_span).is_err());
 
+    let bad_callsite = SourceSpan::new(
+        FileId::new(99),
+        ByteOffset::ZERO,
+        ByteLength::ZERO,
+        ExpansionId::ROOT,
+    );
+    let exp_bad_loc =
+        sm.record_expansion(ExpansionId::ROOT, bad_callsite, ExpansionKind::Copybook)?;
+    let bad_loc_span = SourceSpan::new(cpy_id, ByteOffset::ZERO, ByteLength::ZERO, exp_bad_loc);
+    assert!(sm.unwind_expansion_chain(bad_loc_span).is_err());
+
     let mut capped = SourceMap::with_limits(1, 5, 1);
     assert!(
         capped
@@ -106,7 +133,7 @@ fn source_map_and_expansion_chain_branch_coverage() -> Result<()> {
             .is_err()
     );
     let sp0 = SourceSpan::new(f0, ByteOffset::ZERO, ByteLength::ZERO, ExpansionId::ROOT);
-    let _ = capped.record_expansion(ExpansionId::ROOT, sp0, ExpansionKind::Copybook)?;
+    let _ignored = capped.record_expansion(ExpansionId::ROOT, sp0, ExpansionKind::Copybook)?;
     assert!(
         capped
             .record_expansion(ExpansionId::ROOT, sp0, ExpansionKind::Copybook)
@@ -116,6 +143,14 @@ fn source_map_and_expansion_chain_branch_coverage() -> Result<()> {
 }
 
 /// Exercises all `WarningGroup` names and `WarningPolicy` CLI transitions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn warning_policy_cli_state_machine_coverage() -> Result<()> {
     for &grp in WarningGroup::ALL {
@@ -216,6 +251,10 @@ fn warning_policy_cli_state_machine_coverage() -> Result<()> {
 }
 
 /// Exercises `GnuCOBOL`/`gcobol` warning-flag aliases and built-in `.conf` filename mappings.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn warning_and_builtin_conf_aliases_coverage() {
     for (alias, grp) in [
@@ -268,6 +307,14 @@ fn warning_and_builtin_conf_aliases_coverage() {
 }
 
 /// Exercises `DiagnosticCode`, `DiagnosticSink`, error caps, notes, and GCC/`cobc` rendering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn diagnostic_sink_and_emitter_branch_coverage() -> Result<()> {
     let all_codes = [
@@ -364,6 +411,14 @@ fn diagnostic_sink_and_emitter_branch_coverage() -> Result<()> {
 }
 
 /// Exercises span-resolution error propagation paths in `DiagnosticSink::render_all`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn diagnostic_sink_span_error_propagation_coverage() -> Result<()> {
     let mut sm = SourceMap::new();
@@ -408,6 +463,10 @@ fn diagnostic_sink_span_error_propagation_coverage() -> Result<()> {
 }
 
 /// Verifies all 17 [`Dialect`] presets and pre-COBOL-85 era feature dispositions (`COBOL-60`..=`COBOL-74`).
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_pre_cobol85_dialect_presets() {
     for &d in Dialect::ALL {
         let cfg = DialectConfig::for_dialect(d);
@@ -417,42 +476,50 @@ fn assert_pre_cobol85_dialect_presets() {
     assert_eq!(
         DialectConfig::for_dialect(Dialect::Cobol60)
             .feature_rules
-            .get("sort-statement"),
+            .get(&coblang_diag::FeatureRuleKey::SortStatement),
         Some(&FeatureDisposition::Unconformable)
     );
     assert_eq!(
         DialectConfig::for_dialect(Dialect::Cobol61Extended)
             .feature_rules
-            .get("sort-statement"),
+            .get(&coblang_diag::FeatureRuleKey::SortStatement),
         Some(&FeatureDisposition::Ok)
     );
     assert_eq!(
         DialectConfig::for_dialect(Dialect::Cobol61Extended)
             .feature_rules
-            .get("search-statement"),
+            .get(&coblang_diag::FeatureRuleKey::SearchStatement),
         Some(&FeatureDisposition::Unconformable)
     );
     assert_eq!(
         DialectConfig::for_dialect(Dialect::Cobol65)
             .feature_rules
-            .get("search-statement"),
+            .get(&coblang_diag::FeatureRuleKey::SearchStatement),
         Some(&FeatureDisposition::Ok)
     );
     assert_eq!(
         DialectConfig::for_dialect(Dialect::Cobol68)
             .feature_rules
-            .get("constant-section"),
+            .get(&coblang_diag::FeatureRuleKey::ConstantSection),
         Some(&FeatureDisposition::Unconformable)
     );
     assert_eq!(
         DialectConfig::for_dialect(Dialect::Cobol74)
             .feature_rules
-            .get("examine-statement"),
+            .get(&coblang_diag::FeatureRuleKey::ExamineStatement),
         Some(&FeatureDisposition::Obsolete)
     );
 }
 
 /// Exercises all 17 `Dialect` presets and `.conf` key/value/include parsing & error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_config_presets_and_conf_parser_coverage() -> Result<()> {
     assert_pre_cobol85_dialect_presets();
@@ -511,7 +578,7 @@ stop-literal-statement: error
         "extra.conf" => Ok(String::from("# empty include\u{000a}")),
         other => Err(CoblangError::ConfigLoad {
             path: String::from(other),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             message: String::from("missing include"),
         }),
     })?;
@@ -534,7 +601,8 @@ stop-literal-statement: error
     assert_eq!(cfg.perform_style, PerformReturnStyle::IsoStack);
     assert_eq!(cfg.assign_clause, AssignClauseDefault::Dynamic);
     assert_eq!(
-        cfg.feature_rules.get("author-paragraph"),
+        cfg.feature_rules
+            .get(&coblang_diag::FeatureRuleKey::AuthorParagraph),
         Some(&FeatureDisposition::Obsolete)
     );
     Ok(())
@@ -545,6 +613,10 @@ stop-literal-statement: error
 /// # Arguments
 ///
 /// * `cfg` - Loaded [`DialectConfig`] under test.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_parsed_reserved_words(cfg: &DialectConfig) {
     assert!(!cfg.reserved_words.contains("MY-VERB"));
     assert!(cfg.explicit_reserved_words.contains("MY-VERB*"));
@@ -556,6 +628,10 @@ fn verify_parsed_reserved_words(cfg: &DialectConfig) {
 }
 
 /// Exercises all error branches in `DialectConfig::load_conf_text` and `apply_conf_key_value`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_config_error_branches_coverage() {
     let mut cfg = DialectConfig::for_dialect(Dialect::Default);
@@ -575,7 +651,7 @@ fn dialect_config_error_branches_coverage() {
         cfg.load_conf_text(r#"include "missing.conf""#, "bad.conf", &mut |_| {
             Err(CoblangError::ConfigLoad {
                 path: String::from("missing.conf"),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 message: String::from("not found"),
             })
         })
@@ -651,6 +727,14 @@ fn dialect_config_error_branches_coverage() {
 }
 
 /// Exercises M9 `InitialBoundsChecks::apply_ec_cli_flag`, `odoslide`, and `default-colseq` config rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_bounds_odoslide_and_colseq_conf_coverage() -> Result<()> {
     use coblang_diag::{BoundCheckToggle, DefaultColSeqMode, InitialBoundsChecks, OdoSlidePolicy};
@@ -754,6 +838,14 @@ fn m9_bounds_odoslide_and_colseq_conf_coverage() -> Result<()> {
 }
 
 /// Exercises intrinsic/register CLI flags and `DiagnosticSink::downgrade_errors_since` policies.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn intrinsic_cli_flags_and_sink_downgrade_coverage() -> Result<()> {
     let mut acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
@@ -838,6 +930,14 @@ fn intrinsic_cli_flags_and_sink_downgrade_coverage() -> Result<()> {
 }
 
 /// Closes remaining branches in `warning.rs` and `dialect_conf.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_conf_and_warning_remaining_branches_coverage() -> Result<()> {
     let mut wp = WarningPolicy::new();
@@ -922,6 +1022,14 @@ fn dialect_conf_and_warning_remaining_branches_coverage() -> Result<()> {
 }
 
 /// Audits `WarningGroup` (`-Werror=<grp>` / `-Wno-error=<grp>`), `Dialect::display_label`, and `gcos`/`realia` aliases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stage11a_warning_error_override_display_label_and_gcos_realia_audit() -> Result<()> {
     let mut wp = WarningPolicy::new();

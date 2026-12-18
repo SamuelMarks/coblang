@@ -47,7 +47,7 @@ impl OracleAggregate {
     /// # Arguments
     ///
     /// * `slot` - Per-workload GNU compiler state.
-    fn record(&mut self, slot: &OracleSlotState) {
+    const fn record(&mut self, slot: &OracleSlotState) {
         match slot {
             OracleSlotState::Measured(m) => {
                 self.measured_count = self.measured_count.saturating_add(1);
@@ -200,7 +200,7 @@ fn append_workload_row(out: &mut String, row: &BenchmarkWorkloadRow) {
         row.coblang_o2.binary_size.format_kib(),
         row.coblang_o3.binary_size.format_kib()
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| `{label}` | {cobc_run} | {gcob_run} | {o2_run} | {o3_run} | {cmp_cell} | {rss_cell} | {bin_cell} |"
     );
@@ -317,7 +317,7 @@ pub fn render_benchmark_table_with_meta(
     meta: &BenchmarkTableMeta<'_>,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "> **Host Platform**: `{}` (`{}`) | **Compilers**: `{}` (`-O2`, `-O3`), `{}`, `{}`",
         meta.platform.display_name(),
@@ -327,12 +327,12 @@ pub fn render_benchmark_table_with_meta(
         meta.gcobol_header,
     );
     out.push('\n');
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| Benchmark | GnuCOBOL (`{}`) Run | GCC (`{}`) Run | `coblang -O2` Run (vs `cobc` / `gcobol`) | `coblang -O3` Run (vs `cobc` / `gcobol`) | Compile Warm (`cobc` / `gcobol` / `-O2` / `-O3`) | Peak RSS (`cobc` / `gcobol` / `-O2` / `-O3`) | Binary Size (`cobc` / `gcobol` / `-O2` / `-O3`) |",
         meta.cobc_header, meta.gcobol_header,
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
@@ -363,7 +363,7 @@ pub fn render_benchmark_table_with_meta(
     }
 
     let gm = SuiteGeomeanBundle::compute(rows);
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| **GEOMEAN / WINS (<1.00x)** | **baseline** | **baseline** | **{} / {}** | **{} / {}** | **vs `cobc`: {} / {} · vs `gcobol`: {} / {}** | **—** | **—** |",
         gm.run_o2_cobc.format_geomean_with_wins(),
@@ -391,7 +391,7 @@ pub fn render_benchmark_table_with_meta(
         format_aggregate_ratio(sum_o3_run, &gcob_agg)
     );
 
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| **TOTAL / MAX-RSS / AVG-SIZE** | **{cobc_tot_run}** | **{gcob_tot_run}** | **{} ({o2_ratios})** | **{} ({o3_ratios})** | **{cobc_tot_cmp} / {gcob_tot_cmp} / {} / {}** | **{cobc_max_rss} / {gcob_max_rss} / {} / {}** | **{cobc_avg_bin} / {gcob_avg_bin} / {} / {}** |",
         sum_o2_run.format_ms(),
@@ -418,15 +418,15 @@ fn append_wasm_subtable_if_present(out: &mut String, rows: &[BenchmarkWorkloadRo
     if !rows.iter().any(|r| r.wasm.is_some()) {
         return;
     }
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "\n#### WebAssembly (`wasm32-wasip1` / Wasmtime) JIT, Cranelift AOT & Binary-Size Telemetry\n"
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| Workload | WASM `-O2` (JIT) | WASM `-O3 +simd128 +lto` (JIT) | WASM `-O3` Cranelift AOT (`.cwasm`) | `-O3` AOT vs `-O2` JIT | Raw `.wasm` (`-O2` / `-O3` / `-Oz`) | Gzip `.wasm.gz` (`-Oz`) |"
     );
-    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let _ignored = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut count = 0_u64;
     let mut sum_o2 = Microseconds::ZERO;
     let mut sum_o3_jit = Microseconds::ZERO;
@@ -442,7 +442,7 @@ fn append_wasm_subtable_if_present(out: &mut String, rows: &[BenchmarkWorkloadRo
             sum_o3_aot = sum_o3_aot.saturating_add(w.o3_aot_execution.median);
             sum_oz_raw = sum_oz_raw.saturating_add(w.oz_raw_bytes);
             sum_oz_gz = sum_oz_gz.saturating_add(w.oz_gzip_bytes);
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 "| `{}` | {} ± {} | {} ± {} | {} ± {} | **{}** | {} / {} / {} | **{}** |",
                 row.stem.display_label(),
@@ -462,7 +462,7 @@ fn append_wasm_subtable_if_present(out: &mut String, rows: &[BenchmarkWorkloadRo
             );
         }
     }
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| **TOTAL / AVG-SIZE** | **{}** | **{}** | **{}** | **{}** | **avg `-Oz`: {}** | **avg `.wasm.gz`: {}** |",
         sum_o2.format_ms(),
@@ -504,11 +504,11 @@ pub fn render_benchmark_table(
 #[must_use]
 pub fn render_multi_platform_summary_table(reports: &[BenchmarkSuiteReport]) -> String {
     let mut out = String::new();
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| Platform | Target Triple | GNU Oracles (`cobc` / `gcobol`) | Workloads | `coblang -O2` Geomean [Wins] (`cobc` / `gcobol`) | `coblang -O3` Geomean [Wins] (`cobc` / `gcobol`) | Max Peak RSS (`-O2` / `-O3`) | Avg Binary Size (`-O2` / `-O3`) |"
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
     );
@@ -526,7 +526,7 @@ pub fn render_multi_platform_summary_table(reports: &[BenchmarkSuiteReport]) -> 
             sum_o2_bin = sum_o2_bin.saturating_add(row.coblang_o2.binary_size);
             sum_o3_bin = sum_o3_bin.saturating_add(row.coblang_o3.binary_size);
         }
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "| **{}** | `{}` | `{}` / `{}` | {} | **{} / {}** | **{} / {}** | {} / {} | {} / {} |",
             rep.platform.display_name(),
@@ -560,21 +560,21 @@ pub fn render_release_benchmark_section(
     reports: &[BenchmarkSuiteReport],
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "## Multi-Platform Compiler & Runtime Benchmarks (`{}`)\n",
         tag.as_str()
     );
-    let _ = writeln!(
+    let _ignored = writeln!(
         out,
         "All workloads were compiled and timed natively via `hyperfine --shell=none` inside isolated per-compiler sandboxes after verifying exact byte-for-byte `stdout` parity across `coblang -O2`, `coblang -O3`, and every active GNU COBOL compiler (`cobc -O2`, `gcobol -O2`). Ratios `< 1.00x` indicate `coblang` ran faster than the reference compiler; `GEOMEAN [W/N]` reports the unweighted geometric mean across all `N` workloads alongside the count `W` where `coblang < 1.00x`.\n"
     );
-    let _ = writeln!(out, "### Cross-Platform Executive Summary\n");
+    let _ignored = writeln!(out, "### Cross-Platform Executive Summary\n");
     out.push_str(&render_multi_platform_summary_table(reports));
     out.push('\n');
-    let _ = writeln!(out, "### Per-Platform Full Workload Tables\n");
+    let _ignored = writeln!(out, "### Per-Platform Full Workload Tables\n");
     for rep in reports {
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "<details>\n<summary><strong>Full {}-Workload Table — {} (<code>{}</code>)</strong></summary>\n",
             rep.rows.len(),
@@ -583,7 +583,7 @@ pub fn render_release_benchmark_section(
         );
         out.push_str(rep.rendered_table.trim_end());
         out.push('\n');
-        let _ = writeln!(out, "</details>\n");
+        let _ignored = writeln!(out, "</details>\n");
     }
     out
 }
@@ -688,7 +688,7 @@ fn push_json_str(out: &mut String, raw: &str) {
 /// * `out` - Destination JSON buffer.
 /// * `metrics` - Compiler telemetry to serialize.
 fn push_mode_metrics_json(out: &mut String, metrics: &CompilerModeMetrics) {
-    let _ = write!(
+    let _ignored = write!(
         out,
         "{{\"compile_median_us\":{},\"compile_stddev_us\":{},\"compile_peak_rss_bytes\":{},\"run_median_us\":{},\"run_stddev_us\":{},\"run_peak_rss_bytes\":{},\"binary_bytes\":{}}}",
         metrics.compile.median.as_u64(),
@@ -712,7 +712,7 @@ fn push_wasm_metrics_json(out: &mut String, wasm: &WasmWorkloadMetrics) {
     push_mode_metrics_json(out, &wasm.o2_jit);
     out.push_str(",\"o3_jit\":");
     push_mode_metrics_json(out, &wasm.o3_jit);
-    let _ = write!(
+    let _ignored = write!(
         out,
         ",\"o3_aot_median_us\":{},\"o3_aot_stddev_us\":{},\"o3_aot_peak_rss_bytes\":{},\"cwasm_bytes\":{},\"oz_raw_bytes\":{},\"oz_gzip_bytes\":{}}}",
         wasm.o3_aot_execution.median.as_u64(),
@@ -758,7 +758,7 @@ fn push_hardware_json(out: &mut String, hardware: Option<&RunnerHardwareMetadata
             push_json_str(out, &hw.os_version);
             out.push_str(",\"cpu_model\":");
             push_json_str(out, &hw.cpu_model);
-            let _ = write!(out, ",\"logical_cores\":{}", hw.logical_cores.get());
+            let _ignored = write!(out, ",\"logical_cores\":{}", hw.logical_cores.get());
             out.push_str(",\"llvm_version\":");
             push_json_str(out, &hw.llvm_version);
             out.push_str(",\"hyperfine_version\":");
@@ -777,7 +777,7 @@ fn push_hardware_json(out: &mut String, hardware: Option<&RunnerHardwareMetadata
 fn push_optional_geomean_json(out: &mut String, stats: &GeometricMeanStats) {
     match stats.geomean_ratio() {
         Some(ratio) => {
-            let _ = write!(out, "{ratio:.4}");
+            let _ignored = write!(out, "{ratio:.4}");
         }
         None => out.push_str("null"),
     }
@@ -805,31 +805,31 @@ pub fn render_benchmark_json(report: &BenchmarkSuiteReport) -> String {
     push_json_str(&mut out, &report.cobc_header);
     out.push_str(",\n  \"gcobol_header\": ");
     push_json_str(&mut out, &report.gcobol_header);
-    let _ = write!(
+    let _ignored = write!(
         out,
         ",\n  \"summary\": {{\"workload_count\":{},\"geomean_o2_vs_cobc\":",
         report.rows.len()
     );
     push_optional_geomean_json(&mut out, &gm.run_o2_cobc);
-    let _ = write!(
+    let _ignored = write!(
         out,
         ",\"wins_o2_vs_cobc\":{},\"geomean_o3_vs_cobc\":",
         gm.run_o2_cobc.faster_count()
     );
     push_optional_geomean_json(&mut out, &gm.run_o3_cobc);
-    let _ = write!(
+    let _ignored = write!(
         out,
         ",\"wins_o3_vs_cobc\":{},\"geomean_o2_vs_gcobol\":",
         gm.run_o3_cobc.faster_count()
     );
     push_optional_geomean_json(&mut out, &gm.run_o2_gcob);
-    let _ = write!(
+    let _ignored = write!(
         out,
         ",\"wins_o2_vs_gcobol\":{},\"geomean_o3_vs_gcobol\":",
         gm.run_o2_gcob.faster_count()
     );
     push_optional_geomean_json(&mut out, &gm.run_o3_gcob);
-    let _ = write!(
+    let _ignored = write!(
         out,
         ",\"wins_o3_vs_gcobol\":{}}}",
         gm.run_o3_gcob.faster_count()

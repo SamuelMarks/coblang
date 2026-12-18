@@ -97,12 +97,12 @@ pub fn normalize_display_operand_in_place(buf: &mut [u8], desc: Option<&MoveFiel
     {
         match sign {
             NumericSignSpec::EmbeddedLeading => {
-                let _ = buf
+                let _ignored = buf
                     .first_mut()
                     .map(|first| *first = strip_overpunch_digit(*first, d.overpunch).0);
             }
             NumericSignSpec::EmbeddedTrailing => {
-                let _ = buf
+                let _ignored = buf
                     .last_mut()
                     .map(|last| *last = strip_overpunch_digit(*last, d.overpunch).0);
             }
@@ -436,6 +436,10 @@ pub fn scan_next_unstring_token<'a>(
 /// * `slot` - Destination slot.
 /// * `token` - Extracted substring bytes.
 /// * `delim` - Matched delimiter bytes (`b""` when end-of-string terminated the token).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `execute_move` or a downstream fallible operation fails.
 fn store_unstring_slot(slot: &mut UnstringIntoSlot<'_>, token: &[u8], delim: &[u8]) -> Result<()> {
     let cat = slot.into_desc.category();
     let move_src =
@@ -539,11 +543,11 @@ impl<'a> UnstringByteScanner<'a> {
             (rem, self.src.len())
         };
         let copy_n = tok.len().min(dst.len());
-        let _ = dst
+        let _ignored = dst
             .get_mut(..copy_n)
             .zip(tok.get(..copy_n))
             .map(|(d_sub, s_sub)| d_sub.copy_from_slice(s_sub));
-        let _ = dst.get_mut(copy_n..).map(|tail| tail.fill(self.pad_byte));
+        let _ignored = dst.get_mut(copy_n..).map(|tail| tail.fill(self.pad_byte));
         self.pos = next_pos;
     }
 

@@ -15,6 +15,10 @@ use coblang_isam::{
 };
 
 /// Builds a 16-byte record schema with a 4-byte unique primary key (`0..4`) and 4-byte duplicate alternate key (`4..8`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed`, `try_new` or a downstream fallible operation fails.
 fn make_test_schema() -> Result<IsamSchema> {
     let bounds = RecordBounds::fixed(16)?;
     let pk = KeySpec::try_new(
@@ -29,6 +33,14 @@ fn make_test_schema() -> Result<IsamSchema> {
 }
 
 /// Exercises `IsamFile::new_vfs` primary & alternate duplicate keys across `OPEN`/`WRITE`/`READ`/`REWRITE`/`DELETE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn isam_btree_primary_and_duplicate_keys_over_memory_vfs() -> Result<()> {
     let vfs = MemoryVfs::new();
@@ -92,13 +104,26 @@ fn isam_btree_primary_and_duplicate_keys_over_memory_vfs() -> Result<()> {
 }
 
 /// Exercises all error and guard branches of [`VfsIoFactory`] and [`VfsPageIo`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn vfs_page_io_error_and_permission_guards() -> Result<()> {
     let vfs = MemoryVfs::new();
     let path = Path::new("/vfs/raw_pages.idx");
     let factory = VfsIoFactory::new(vfs.clone(), path);
     assert!(!factory.exists());
+    assert!(factory.open_existing(DiskAccessPerm::ReadOnly).is_err());
     assert!(VfsPageIo::open_existing(vfs.clone(), path, DiskAccessPerm::ReadOnly).is_err());
+
+    vfs.mount_file(Path::new("/vfs/blocker.bin"), b"x");
+    let blocked_factory = VfsIoFactory::new(vfs.clone(), Path::new("/vfs/blocker.bin/child.idx"));
+    assert!(blocked_factory.create_truncated().is_err());
 
     let mut writable_handle = factory.create_truncated()?;
     assert!(factory.exists());
@@ -137,8 +162,19 @@ fn vfs_page_io_error_and_permission_guards() -> Result<()> {
 
     writable_handle.truncate_pages(0)?;
     assert_eq!(writable_handle.page_count()?, 0);
+    assert!(
+        writable_handle
+            .write_raw_page(PageId::new(u64::MAX), &sample_page)
+            .is_err()
+    );
+    assert!(writable_handle.truncate_pages(u64::MAX).is_err());
 
     vfs.unlink_file(path)?;
     assert!(readonly_handle.page_count().is_err());
+    assert!(
+        readonly_handle
+            .read_raw_page(PageId::new(0), &mut out_page)
+            .is_err()
+    );
     Ok(())
 }

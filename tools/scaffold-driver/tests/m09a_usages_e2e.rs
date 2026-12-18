@@ -18,6 +18,10 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 /// # Arguments
 ///
 /// * `tag` - Disambiguating label for the temporary directory name.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
     let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -41,6 +45,14 @@ fn find_rt_lib_dir() -> PathBuf {
 /// * `tag` - Disambiguating scratch directory label.
 /// * `src` - Free-format COBOL source text.
 /// * `extra_flags` - Optional additional CLI compiler flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `make_tmp_dir`, `write` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_and_run(tag: &str, src: &str, extra_flags: &[&str]) -> Result<String> {
     let dir = make_tmp_dir(tag)?;
     let cob_path = dir.join("prog.cob");
@@ -97,11 +109,19 @@ fn compile_and_run(tag: &str, src: &str, extra_flags: &[&str]) -> Result<String>
         String::from_utf8_lossy(&run.stderr)
     );
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(stdout)
 }
 
 /// Verifies character, national, UTF-8, edited, zoned, packed (`COMP-3`/`COMP-6`), and binary (`BINARY`/`COMP`/`COMP-4`/`COMP-5`/`COMP-X`/`COMP-N`) usages.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section2_character_decimal_packed_and_binary_usages_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -165,7 +185,16 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies IEEE floating-point (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`, `FLOAT-DECIMAL-16`, `FLOAT-DECIMAL-34`),
+///
 /// ISO fixed-width integers (`BINARY-CHAR`/`SHORT`/`LONG`/`DOUBLE`/`C-LONG` signed & unsigned), and `USAGE BIT` (`PIC 1`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section2_floats_iso_fixed_ints_and_bit_usages_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -247,6 +276,14 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies `USAGE INDEX`, `USAGE POINTER`, `USAGE PROGRAM-POINTER`, `USAGE FUNCTION-POINTER`, and `USAGE OBJECT REFERENCE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section2_index_pointers_and_object_reference_usages_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.

@@ -2,6 +2,7 @@
 //! relational comparisons, `IS NUMERIC`/`ALPHABETIC` class checks, and `DISPLAY`/`HEX-OF` staging.
 
 use std::io::{self, Write as _};
+use std::sync::{Mutex, OnceLock};
 
 use coblang_common::{CoblangError, Result};
 use coblang_decimal::HighOrderPolicy;
@@ -39,7 +40,7 @@ use coblang_rt_core::{
     unsafe_code,
     reason = "Audited shared-slice constructor at C-ABI boundary."
 )]
-pub unsafe fn read_raw_slice<'a>(
+pub const unsafe fn read_raw_slice<'a>(
     ptr: *const u8,
     len: usize,
     symbol: &'static str,
@@ -75,7 +76,7 @@ pub unsafe fn read_raw_slice<'a>(
     unsafe_code,
     reason = "Audited mutable-slice constructor at C-ABI boundary."
 )]
-pub unsafe fn write_raw_slice<'a>(
+pub const unsafe fn write_raw_slice<'a>(
     ptr: *mut u8,
     len: usize,
     symbol: &'static str,
@@ -91,44 +92,36 @@ pub unsafe fn write_raw_slice<'a>(
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
 }
 
-/// Overlap-safe C-ABI `MOVE` entrypoint supporting all 28 COBOL `USAGE`s, `PICTURE` editing, and de-editing.
-///
-/// Returns `0` on success or `-1` on null-pointer / descriptor error.
+/// Fast-paths left-justified ASCII alphanumeric `MOVE` directly across raw buffers (including IBM byte-by-byte overlap).
 ///
 /// # Arguments
 ///
-/// * `src_kind` - [`RuntimeMoveSourceKind`] integer code (`0..=9`).
-/// * `src_ptr` - Source payload bytes.
-/// * `src_len` - Byte length of `src_ptr`.
-/// * `src_spec_ptr` - Serialized source `RuntimeFieldSpec` (`null` when `src_spec_len == 0`).
-/// * `src_spec_len` - Byte length of `src_spec_ptr`.
-/// * `dst_ptr` - Mutable destination storage bytes (may alias `src_ptr`!).
-/// * `dst_len` - Byte length of `dst_ptr`.
-/// * `dst_spec_ptr` - Serialized destination `RuntimeFieldSpec`.
-/// * `dst_spec_len` - Byte length of `dst_spec_ptr`.
+/// * `kind` - Decoded [`RuntimeMoveSourceKind`].
+/// * `move_ibm` - Whether IBM byte-by-byte overlapping `MOVE` semantics are active.
+/// * `src_raw` - `(src_ptr, src_len)` raw source slice pair.
+/// * `src_spec_raw` - `(src_spec_ptr, src_spec_len)` serialized source descriptor pair.
+/// * `dst_raw` - `(dst_ptr, dst_len)` raw destination slice pair.
+/// * `dst_spec_raw` - `(dst_spec_ptr, dst_spec_len)` serialized destination descriptor pair.
 ///
 /// # Safety
 ///
-/// Every non-zero-length pointer/length pair must reference valid readable (or writable for `dst_ptr`) bytes.
+/// Every non-zero-length pointer/length pair must reference valid readable (or writable for `dst_raw`) bytes.
 #[expect(
-    clippy::too_many_lines,
-    reason = "Single C-ABI `MOVE` entrypoint dispatching fast-path and full descriptor codecs."
+    unsafe_code,
+    reason = "Audited fast-path non-overlapping and IBM overlapping raw pointer copy for ASCII alphanumeric MOVE."
 )]
-#[expect(unsafe_code, reason = "Audited clean-room `MOVE` C-ABI entrypoint.")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn coblang_rt_move_desc(
-    src_kind: i32,
-    src_ptr: *const u8,
-    src_len: usize,
-    src_spec_ptr: *const u8,
-    src_spec_len: usize,
-    dst_ptr: *mut u8,
-    dst_len: usize,
-    dst_spec_ptr: *const u8,
-    dst_spec_len: usize,
-) -> i32 {
-    let move_ibm = (src_kind & 0x100) != 0;
-    let kind = RuntimeMoveSourceKind::from_abi_code(src_kind & 0xFF);
+unsafe fn try_fast_raw_alphanumeric_move(
+    kind: RuntimeMoveSourceKind,
+    move_ibm: bool,
+    src_raw: (*const u8, usize),
+    src_spec_raw: (*const u8, usize),
+    dst_raw: (*mut u8, usize),
+    dst_spec_raw: (*const u8, usize),
+) -> bool {
+    let (src_ptr, src_len) = src_raw;
+    let (src_spec_ptr, src_spec_len) = src_spec_raw;
+    let (dst_ptr, dst_len) = dst_raw;
+    let (dst_spec_ptr, dst_spec_len) = dst_spec_raw;
     if !dst_ptr.is_null()
         && matches!(
             kind,
@@ -178,7 +171,7 @@ pub unsafe extern "C" fn coblang_rt_move_desc(
                     // SAFETY: `dst_ptr.add(copy_n)` is valid for `dst_len - copy_n` writable bytes.
                     unsafe { core::ptr::write_bytes(dst_ptr.add(copy_n), b' ', dst_len - copy_n) };
                 }
-                return 0;
+                return true;
             }
             if move_ibm && d_addr > s_addr && d_addr < s_addr.saturating_add(copy_n) {
                 for i in 0..copy_n {
@@ -189,27 +182,121 @@ pub unsafe extern "C" fn coblang_rt_move_desc(
                     // SAFETY: `i < dst_len` within destination slice.
                     unsafe { *dst_ptr.add(i) = b' ' };
                 }
-                return 0;
+                return true;
             }
         }
+    }
+    false
+}
+
+/// Emits the `GnuCOBOL` `-debug` incompatible-numeric-data diagnostic, closes open files, and aborts or returns `1`.
+///
+/// # Arguments
+///
+/// * `src_snap` - Snapshot of offending source field bytes.
+/// * `src_spec` - Serialized source `RuntimeFieldSpec`.
+/// * `src_addr` - Source buffer address for live symbol-name lookup.
+/// * `src_len` - Source buffer byte length.
+fn abort_on_incompatible_numeric_move(
+    src_snap: &[u8],
+    src_spec: &[u8],
+    src_addr: usize,
+    src_len: usize,
+) -> i32 {
+    let sym_name = crate::cob_lifecycle_abi::lookup_live_symbol_name_by_addr(src_addr, src_len)
+        .unwrap_or_else(|| String::from("?"));
+    let file_line = crate::m13_abi::current_armed_source_and_line()
+        .or_else(crate::cob_lifecycle_abi::current_runtime_file_line)
+        .unwrap_or_else(|| String::from("prog.cob:1"));
+    let loc_tag = format!("{file_line}\t{sym_name}");
+    let diag = format_non_numeric_error(src_snap, src_spec, &loc_tag).unwrap_or_default();
+    let _ignored = crate::cob_lifecycle_abi::HostStdoutWriter.flush();
+    crate::cob_lifecycle_abi::record_exception_check_diag_text(&diag);
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.write_all(diag.as_bytes());
+    crate::fileio_abi::implicit_close_open_files_with_warning(&file_line);
+    let reason = diag
+        .split_once(": error: ")
+        .map_or("incompatible numeric data", |(_, r)| r.trim_end());
+    crate::m13_abi::emit_runtime_abort_dump(reason);
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
+    with_global_runtime(|rt| {
+        rt.record_exception("EC-DATA-INCOMPATIBLE");
+        rt.set_return_code(1);
+    });
+    crate::m11_abi::free_all_tracked_heap_blocks();
+    if crate::cob_lifecycle_abi::with_c_abi_state(|st| st.stop_run_exit_enabled) {
+        crate::exit_process_flushing_coverage(1);
+    }
+    1
+}
+
+/// Overlap-safe C-ABI `MOVE` entrypoint supporting all 28 COBOL `USAGE`s, `PICTURE` editing, and de-editing.
+///
+/// Returns `0` on success or `-1` on null-pointer / descriptor error.
+///
+/// # Arguments
+///
+/// * `src_kind` - [`RuntimeMoveSourceKind`] integer code (`0..=9`).
+/// * `src_ptr` - Source payload bytes.
+/// * `src_len` - Byte length of `src_ptr`.
+/// * `src_spec_ptr` - Serialized source `RuntimeFieldSpec` (`null` when `src_spec_len == 0`).
+/// * `src_spec_len` - Byte length of `src_spec_ptr`.
+/// * `dst_ptr` - Mutable destination storage bytes (may alias `src_ptr`!).
+/// * `dst_len` - Byte length of `dst_ptr`.
+/// * `dst_spec_ptr` - Serialized destination `RuntimeFieldSpec`.
+/// * `dst_spec_len` - Byte length of `dst_spec_ptr`.
+///
+/// # Safety
+///
+/// Every non-zero-length pointer/length pair must reference valid readable (or writable for `dst_ptr`) bytes.
+#[expect(unsafe_code, reason = "Audited clean-room `MOVE` C-ABI entrypoint.")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_move_desc(
+    src_kind: i32,
+    src_ptr: *const u8,
+    src_len: usize,
+    src_spec_ptr: *const u8,
+    src_spec_len: usize,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    dst_spec_ptr: *const u8,
+    dst_spec_len: usize,
+) -> i32 {
+    let move_ibm = (src_kind & 0x100) != 0;
+    let kind = RuntimeMoveSourceKind::from_abi_code(src_kind & 0xFF);
+    // SAFETY: Forwarded from caller preconditions.
+    if unsafe {
+        try_fast_raw_alphanumeric_move(
+            kind,
+            move_ibm,
+            (src_ptr, src_len),
+            (src_spec_ptr, src_spec_len),
+            (dst_ptr, dst_len),
+            (dst_spec_ptr, dst_spec_len),
+        )
+    } {
+        return 0;
     }
     // Snapshot `src` before creating `&mut` over `dst_ptr` so aliasing `REDEFINES` moves are UB-free,
     // using an inline 64-byte stack buffer for common scalars/strings to avoid heap allocation.
     let mut stack_src = [0_u8; 64];
-    let heap_src: Vec<u8>;
+    let mut heap_src = Vec::new();
     // SAFETY: Forwarded from caller preconditions; shared borrow ends immediately after copying.
     let Ok(raw_src) =
         (unsafe { read_raw_slice(src_ptr, src_len, "coblang_rt_move_desc", "src_ptr") })
     else {
         return -1;
     };
-    let src_snap: &[u8] = if let Some(slot) = stack_src.get_mut(..raw_src.len()) {
-        slot.copy_from_slice(raw_src);
-        slot
-    } else {
-        heap_src = raw_src.to_vec();
-        &heap_src
-    };
+    let src_snap: &[u8] = stack_src.get_mut(..raw_src.len()).map_or_else(
+        || {
+            heap_src = raw_src.to_vec();
+            heap_src.as_slice()
+        },
+        |slot| {
+            slot.copy_from_slice(raw_src);
+            &*slot
+        },
+    );
     // SAFETY: Forwarded from caller preconditions (`StaticConst` descriptor cannot alias `dst_ptr`).
     let Ok(src_spec) = (unsafe {
         read_raw_slice(
@@ -245,33 +332,9 @@ pub unsafe extern "C" fn coblang_rt_move_desc(
             decode_field_spec(dst_spec).map(|s| s.desc.ty.category()),
             Ok(coblang_hir::DataCategory::Numeric | coblang_hir::DataCategory::NumericEdited)
         )
+        && format_non_numeric_error(src_snap, src_spec, "prog.cob:1\t?").is_some()
     {
-        let sym_name =
-            crate::cob_lifecycle_abi::lookup_live_symbol_name_by_addr(src_ptr.addr(), src_len)
-                .unwrap_or_else(|| String::from("?"));
-        let file_line = crate::m13_abi::current_armed_source_and_line()
-            .or_else(crate::cob_lifecycle_abi::current_runtime_file_line)
-            .unwrap_or_else(|| String::from("prog.cob:1"));
-        let loc_tag = format!("{file_line}\t{sym_name}");
-        if let Some(diag) = format_non_numeric_error(src_snap, src_spec, &loc_tag) {
-            let _ = io::stdout().flush();
-            let _ = io::stderr().write_all(diag.as_bytes());
-            crate::fileio_abi::implicit_close_open_files_with_warning(&file_line);
-            let reason = diag
-                .split_once(": error: ")
-                .map_or("incompatible numeric data", |(_, r)| r.trim_end());
-            crate::m13_abi::emit_runtime_abort_dump(reason);
-            let _ = io::stderr().flush();
-            with_global_runtime(|rt| {
-                rt.record_exception("EC-DATA-INCOMPATIBLE");
-                rt.set_return_code(1);
-            });
-            crate::m11_abi::free_all_tracked_heap_blocks();
-            if crate::cob_lifecycle_abi::with_c_abi_state(|st| st.stop_run_exit_enabled) {
-                crate::exit_process_flushing_coverage(1);
-            }
-            return 1;
-        }
+        return abort_on_incompatible_numeric_move(src_snap, src_spec, src_ptr.addr(), src_len);
     }
     if runtime_execute_move(kind, src_snap, src_spec, dst_slice, dst_spec).is_ok() {
         0
@@ -378,11 +441,218 @@ pub unsafe extern "C" fn coblang_rt_disp_push_hex(ptr: *const u8, len: usize) ->
 
 /// Flushes the run-unit `DISPLAY` staging buffer into injectable `stdout`/`stderr` writers.
 ///
+/// Per-run-unit state for `DISPLAY ... UPON PRINTER` and `DISPLAY ... UPON SYSPUNCH` streams.
+#[derive(Default)]
+struct DisplayUponStreams {
+    /// Active `COB_DISPLAY_PRINT_PIPE` child process `(command, child)` awaiting `stdin` writes.
+    #[cfg(not(target_family = "wasm"))]
+    print_pipe: Option<(String, std::process::Child)>,
+    /// Path of `COB_DISPLAY_PUNCH_FILE` already truncated during the active run unit.
+    opened_punch_path: Option<String>,
+    /// Whether the invalid `COB_DISPLAY_PUNCH_FILE` warning has already been emitted in this run unit.
+    warned_invalid_punch: bool,
+}
+
+/// Process-wide mutex guarding [`DisplayUponStreams`].
+static DISPLAY_UPON_STREAMS: OnceLock<Mutex<DisplayUponStreams>> = OnceLock::new();
+
+/// Returns the process-wide [`DisplayUponStreams`] mutex.
+fn display_upon_streams() -> &'static Mutex<DisplayUponStreams> {
+    DISPLAY_UPON_STREAMS.get_or_init(|| Mutex::new(DisplayUponStreams::default()))
+}
+
+/// Closes any open `COB_DISPLAY_PRINT_PIPE` subprocess and resets `SYSPUNCH` run-unit tracking.
+pub fn reset_display_upon_streams() {
+    let mtx = display_upon_streams();
+    let mut guard = mtx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some((_, mut child)) = guard.print_pipe.take() {
+        drop(child.stdin.take());
+        let _ignored = child.wait();
+    }
+    guard.opened_punch_path = None;
+    guard.warned_invalid_punch = false;
+}
+
+/// Looks up `key` in `rt` environment overrides first, falling back to `std::env::var`.
+///
+/// # Arguments
+///
+/// * `key` - Environment variable name.
+fn lookup_display_upon_env(key: &str) -> Option<String> {
+    with_global_runtime(|rt| rt.lookup_env(key))
+        .or_else(|| crate::rt_pal::rt_env_var(key))
+        .map(|v| String::from(v.trim()))
+        .filter(|v| !v.is_empty())
+}
+
+/// Emits the once-per-run-unit `COB_DISPLAY_PUNCH_FILE is invalid` warning to `stderr_out`.
+///
+/// # Arguments
+///
+/// * `st` - Active [`DisplayUponStreams`] guard.
+/// * `stderr_out` - Error output stream.
+fn warn_invalid_punch_once(st: &mut DisplayUponStreams, stderr_out: &mut dyn io::Write) {
+    if !st.warned_invalid_punch {
+        st.warned_invalid_punch = true;
+        let prefix = crate::cob_lifecycle_abi::current_runtime_file_line()
+            .map_or_else(String::new, |s| format!("{s}: "));
+        let _ignored = writeln!(
+            stderr_out,
+            "libcob: {prefix}warning: COB_DISPLAY_PUNCH_FILE is invalid, output to SYSPUNCH skipped"
+        );
+        let _ignored = stderr_out.flush();
+    }
+}
+
+/// Spawns or reuses the persistent `COB_DISPLAY_PRINT_PIPE` child process and writes `payload`.
+///
+/// # Arguments
+///
+/// * `pipe_cmd` - Shell command configured in `COB_DISPLAY_PRINT_PIPE`.
+/// * `payload` - Formatted `DISPLAY` bytes to pipe into the child's `stdin`.
+///
+/// # Errors
+///
+/// Returns `io::Error` if spawning the pipe process or writing/flushing its `stdin` fails.
+#[cfg(not(target_family = "wasm"))]
+fn write_to_print_pipe(pipe_cmd: String, payload: &[u8]) -> io::Result<()> {
+    let mtx = display_upon_streams();
+    let mut st = mtx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let needs_spawn = st
+        .print_pipe
+        .as_ref()
+        .is_none_or(|(prev_cmd, _)| *prev_cmd != pipe_cmd);
+    let spawn_res = if needs_spawn {
+        if let Some((_, mut old)) = st.print_pipe.take() {
+            drop(old.stdin.take());
+            let _ignored = old.wait();
+        }
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            let _ignored = c.arg("/C").arg(&pipe_cmd);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            let _ignored = c.arg("-c").arg(&pipe_cmd);
+            c
+        };
+        cmd.stdin(std::process::Stdio::piped())
+            .spawn()
+            .map(|child| {
+                st.print_pipe = Some((pipe_cmd, child));
+            })
+    } else {
+        Ok(())
+    };
+    let out = spawn_res.and_then(|()| {
+        st.print_pipe
+            .as_mut()
+            .and_then(|(_, c)| c.stdin.as_mut())
+            .map_or(Ok(()), |stdin| {
+                stdin.write_all(payload).and_then(|()| stdin.flush())
+            })
+    });
+    drop(st);
+    out
+}
+
+/// Routes `payload` to `COB_DISPLAY_PRINT_PIPE`, `COB_DISPLAY_PRINT_FILE`, or `stdout_out`.
+///
+/// # Arguments
+///
+/// * `payload` - Formatted `DISPLAY` bytes including any trailing newline.
+/// * `stdout_out` - Fallback standard output writer.
+///
+/// # Errors
+///
+/// Returns `io::Error` if an underlying filesystem or I/O stream operation fails.
+fn flush_printer_payload(payload: &[u8], stdout_out: &mut dyn io::Write) -> io::Result<()> {
+    #[cfg(target_family = "wasm")]
+    if let Some(pipe_cmd) = lookup_display_upon_env("COB_DISPLAY_PRINT_PIPE")
+        && let Some((rc, _)) =
+            crate::wasm_host_abi::try_wasm_host_rpc_exec(&pipe_cmd, Some(payload), false)
+    {
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other("COB_DISPLAY_PRINT_PIPE failed"))
+        };
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(pipe_cmd) = lookup_display_upon_env("COB_DISPLAY_PRINT_PIPE") {
+        return write_to_print_pipe(pipe_cmd, payload);
+    }
+    if let Some(file_path) = lookup_display_upon_env("COB_DISPLAY_PRINT_FILE") {
+        return crate::rt_pal::rt_fs_append(std::path::Path::new(&file_path), payload);
+    }
+    stdout_out
+        .write_all(payload)
+        .and_then(|()| stdout_out.flush())
+}
+
+/// Routes `payload` to `COB_DISPLAY_PUNCH_FILE` (`SYSPUNCH` / `SYSPCH`), emitting a warning on failure.
+///
+/// # Arguments
+///
+/// * `payload` - Formatted `DISPLAY` bytes including any trailing newline.
+/// * `stderr_out` - Error stream receiving the invalid `COB_DISPLAY_PUNCH_FILE` warning.
+///
+/// # Errors
+///
+/// Returns `io::Error` if an underlying filesystem or I/O stream operation fails.
+fn flush_syspunch_payload(payload: &[u8], stderr_out: &mut dyn io::Write) -> io::Result<()> {
+    let mtx = display_upon_streams();
+    let Some(file_path) = lookup_display_upon_env("COB_DISPLAY_PUNCH_FILE") else {
+        let mut st = mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        warn_invalid_punch_once(&mut st, stderr_out);
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "COB_DISPLAY_PUNCH_FILE unset",
+        ));
+    };
+    let already_opened = mtx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .opened_punch_path
+        .as_deref()
+        == Some(file_path.as_str());
+    let write_res = if already_opened {
+        crate::rt_pal::rt_fs_append(std::path::Path::new(&file_path), payload)
+    } else {
+        crate::rt_pal::rt_fs_write(std::path::Path::new(&file_path), payload)
+    };
+    let mut st = mtx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if write_res.is_err() {
+        warn_invalid_punch_once(&mut st, stderr_out);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "COB_DISPLAY_PUNCH_FILE invalid",
+        ));
+    }
+    st.opened_punch_path = Some(file_path);
+    drop(st);
+    Ok(())
+}
+
+/// Flushes staged `DISPLAY` items to `stdout_out` (`0`), `stderr_out` (`1`), `PRINTER` (`2`), or `SYSPUNCH` (`3`).
+///
 /// Returns `0` on success or `-1` on I/O failure.
 ///
 /// # Arguments
 ///
-/// * `device` - `0` for `Stdout`, non-zero for `Stderr`.
+/// * `device` - `0` for `Stdout`, `1` for `Stderr`, `2` for `Printer`, `3` for `Syspunch`.
 /// * `advancing` - `0` for `NoAdvancing`, non-zero for `AdvanceLine`.
 /// * `stdout_out` - Standard output stream implementation.
 /// * `stderr_out` - Standard error stream implementation.
@@ -393,12 +663,33 @@ pub fn flush_staged_display_to(
     stderr_out: &mut dyn io::Write,
 ) -> i32 {
     let adv = LineAdvancing::from_abi_code(advancing);
+    if crate::wasm_host_abi::is_wasm_fork_replay_io_suppressed() {
+        let mut sink = io::sink();
+        let _ignored = with_global_runtime(|rt| rt.display_staging_mut().flush_to(adv, &mut sink));
+        return 0;
+    }
     let res = match OutputDevice::from_abi_code(device) {
         OutputDevice::Stdout => {
             with_global_runtime(|rt| rt.display_staging_mut().flush_to(adv, stdout_out))
         }
         OutputDevice::Stderr => {
             with_global_runtime(|rt| rt.display_staging_mut().flush_to(adv, stderr_out))
+        }
+        OutputDevice::Printer => {
+            let mut payload = Vec::new();
+            let stage_res =
+                with_global_runtime(|rt| rt.display_staging_mut().flush_to(adv, &mut payload));
+            stage_res.and_then(|()| {
+                flush_printer_payload(&payload, stdout_out).map_err(CoblangError::from)
+            })
+        }
+        OutputDevice::Syspunch => {
+            let mut payload = Vec::new();
+            let stage_res =
+                with_global_runtime(|rt| rt.display_staging_mut().flush_to(adv, &mut payload));
+            stage_res.and_then(|()| {
+                flush_syspunch_payload(&payload, stderr_out).map_err(CoblangError::from)
+            })
         }
     };
     if res.is_ok() { 0 } else { -1 }
@@ -504,19 +795,41 @@ pub extern "C" fn coblang_rt_dec_neg() {
     with_global_runtime(|rt| rt.decimal_stack_mut().negate_top());
 }
 
-/// Applies a binary arithmetic operator (`0=Add`, `1=Sub`, `2=Mul`, `3=Div`, `4=Pow`) on the `DecimalEvalStack`.
+/// Applies a binary arithmetic operator (`low byte`: `0=Add`, `1=Sub`, `2=Mul`, `3=Div`, `4=Pow`;
+/// `byte 1`: `0=Default/Active`, `1=IsoStandard`, `2=IsoStandardBinary`, `3=IsoStandardDecimal`) on `DecimalEvalStack`.
 ///
 /// # Arguments
 ///
-/// * `op` - [`DecimalArithOp`] integer opcode.
+/// * `op` - [`DecimalArithOp`] integer opcode (optionally OR'd with `(iso_mode << 8)`).
 #[expect(
     unsafe_code,
     reason = "Audited clean-room decimal binary-op C-ABI entrypoint."
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_dec_binop(op: i32) -> i32 {
-    let dop = DecimalArithOp::from_abi_code(op);
-    let ok = with_global_runtime(|rt| rt.decimal_stack_mut().apply_binop(dop).is_ok());
+    let dop = DecimalArithOp::from_abi_code(op & 0xFF);
+    let mode_tag = (op >> 8) & 0xFF;
+    let ok = with_global_runtime(|rt| {
+        let st = rt.decimal_stack_mut();
+        match mode_tag {
+            1 => st
+                .apply_binop_with_mode(dop, coblang_decimal::ArithmeticDialectMode::IsoStandard)
+                .is_ok(),
+            2 => st
+                .apply_binop_with_mode(
+                    dop,
+                    coblang_decimal::ArithmeticDialectMode::IsoStandardBinary,
+                )
+                .is_ok(),
+            3 => st
+                .apply_binop_with_mode(
+                    dop,
+                    coblang_decimal::ArithmeticDialectMode::IsoStandardDecimal,
+                )
+                .is_ok(),
+            _ => st.apply_binop(dop).is_ok(),
+        }
+    });
     if ok { 0 } else { -1 }
 }
 
@@ -597,7 +910,7 @@ pub unsafe extern "C" fn coblang_rt_dec_store(
 ///
 /// * `st` - Evaluated [`coblang_decimal::SizeErrorStatus`].
 #[must_use]
-pub fn map_size_error_to_exception_code(
+pub const fn map_size_error_to_exception_code(
     st: coblang_decimal::SizeErrorStatus,
 ) -> Option<coblang_rt_core::exceptions::ExceptionCode> {
     use coblang_decimal::SizeErrorStatus;
@@ -735,10 +1048,7 @@ pub unsafe extern "C" fn coblang_rt_dec_div_rem(
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_dec_cmp(rel: i32) -> i32 {
     let rop = RelCmpOp::from_abi_code(rel);
-    match with_global_runtime(|rt| rt.decimal_stack_mut().compare_top_two(rop)) {
-        Ok(matched) => i32::from(matched),
-        Err(_) => -1,
-    }
+    with_global_runtime(|rt| rt.decimal_stack_mut().compare_top_two(rop)).map_or(-1, i32::from)
 }
 
 /// Compares two non-numeric / group / figurative operands with ISO COBOL right-space padding.
@@ -828,10 +1138,7 @@ pub unsafe extern "C" fn coblang_rt_class_check(
     else {
         return -1;
     };
-    match runtime_check_class(bytes, spec, ClassTestKind::from_abi_code(class_code)) {
-        Ok(ok) => i32::from(ok),
-        Err(_) => -1,
-    }
+    runtime_check_class(bytes, spec, ClassTestKind::from_abi_code(class_code)).map_or(-1, i32::from)
 }
 
 /// Clears staged `INITIALIZE ... REPLACING` rules.
@@ -1133,6 +1440,50 @@ pub fn finalize_bound_disposition(disp: BoundCheckDisposition) -> i32 {
     }
 }
 
+/// Forwards bound-check diagnostics to `io::stderr()` while mirroring normalized `libcob:` lines into
+/// `cob_call_with_exception_check` error state on platforms without `dup2` pipe tees (e.g. WASI).
+struct StderrExceptionDiagTee {
+    /// Accumulated diagnostic bytes written during the bound check.
+    captured: Vec<u8>,
+}
+
+impl StderrExceptionDiagTee {
+    /// Creates an empty [`StderrExceptionDiagTee`].
+    const fn new() -> Self {
+        Self {
+            captured: Vec::new(),
+        }
+    }
+
+    /// Commits any captured `libcob:` diagnostic lines to [`crate::cob_lifecycle_abi::record_exception_check_diag_text`].
+    fn finish(self) {
+        if !self.captured.is_empty() {
+            let text = String::from_utf8_lossy(&self.captured);
+            crate::cob_lifecycle_abi::record_exception_check_diag_text(&text);
+        }
+    }
+}
+
+impl io::Write for StderrExceptionDiagTee {
+    /// Writes `buf` to process `stderr` and appends a copy to `self.captured`.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Slice of diagnostic bytes to write.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        crate::cob_lifecycle_abi::HostStderrWriter
+            .write(buf)
+            .inspect(|&n| {
+                self.captured.extend_from_slice(buf.get(..n).unwrap_or(buf));
+            })
+    }
+
+    /// Flushes process `stderr`.
+    fn flush(&mut self) -> io::Result<()> {
+        crate::cob_lifecycle_abi::HostStderrWriter.flush()
+    }
+}
+
 /// Converts a C-ABI `is_fatal` integer (`0` vs non-zero) to [`RuntimeBoundFailureMode`], flushing `stdout` on fatal checks.
 ///
 /// # Arguments
@@ -1142,7 +1493,7 @@ fn prepare_bound_mode(is_fatal: i32) -> RuntimeBoundFailureMode {
     if is_fatal == 0 {
         RuntimeBoundFailureMode::RecordOnly
     } else {
-        let _ = io::stdout().flush();
+        let _ignored = crate::cob_lifecycle_abi::HostStdoutWriter.flush();
         RuntimeBoundFailureMode::FatalAbort
     }
 }
@@ -1176,8 +1527,7 @@ pub unsafe extern "C" fn coblang_rt_check_odo(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
-    let mut eff_fatal = is_fatal;
-    if is_fatal < 0 {
+    let eff_fatal = if is_fatal < 0 {
         let dyn_en = with_global_runtime(|rt| {
             rt.exceptions()
                 .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcBoundOdo)
@@ -1197,8 +1547,10 @@ pub unsafe extern "C" fn coblang_rt_check_odo(
             }
             return 0;
         }
-        eff_fatal = 1;
-    }
+        1
+    } else {
+        is_fatal
+    };
     // SAFETY: Forwarded from caller preconditions.
     let Ok(loc_bytes) =
         (unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_check_odo", "loc_ptr") })
@@ -1207,14 +1559,9 @@ pub unsafe extern "C" fn coblang_rt_check_odo(
     };
     let site_text = String::from_utf8_lossy(loc_bytes);
     let mode = prepare_bound_mode(eff_fatal);
-    let disp = evaluate_odo_bound(
-        odo_val,
-        min_val,
-        max_val,
-        mode,
-        &site_text,
-        &mut io::stderr(),
-    );
+    let mut err_tee = StderrExceptionDiagTee::new();
+    let disp = evaluate_odo_bound(odo_val, min_val, max_val, mode, &site_text, &mut err_tee);
+    err_tee.finish();
     finalize_bound_disposition(disp)
 }
 
@@ -1245,8 +1592,7 @@ pub unsafe extern "C" fn coblang_rt_check_sub(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
-    let mut eff_fatal = is_fatal;
-    if is_fatal < 0 {
+    let eff_fatal = if is_fatal < 0 {
         let dyn_en = with_global_runtime(|rt| {
             rt.exceptions()
                 .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcBoundSubscript)
@@ -1266,8 +1612,10 @@ pub unsafe extern "C" fn coblang_rt_check_sub(
             }
             return 0;
         }
-        eff_fatal = 1;
-    }
+        1
+    } else {
+        is_fatal
+    };
     // SAFETY: Forwarded from caller preconditions.
     let Ok(loc_bytes) =
         (unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_check_sub", "loc_ptr") })
@@ -1276,7 +1624,9 @@ pub unsafe extern "C" fn coblang_rt_check_sub(
     };
     let site_text = String::from_utf8_lossy(loc_bytes);
     let mode = prepare_bound_mode(eff_fatal);
-    let disp = evaluate_subscript_bound(idx_val, max_val, mode, &site_text, &mut io::stderr());
+    let mut err_tee = StderrExceptionDiagTee::new();
+    let disp = evaluate_subscript_bound(idx_val, max_val, mode, &site_text, &mut err_tee);
+    err_tee.finish();
     finalize_bound_disposition(disp)
 }
 
@@ -1311,8 +1661,7 @@ pub unsafe extern "C" fn coblang_rt_check_refmod(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
-    let mut eff_fatal = is_fatal;
-    if is_fatal < 0 {
+    let eff_fatal = if is_fatal < 0 {
         let dyn_en = with_global_runtime(|rt| {
             rt.exceptions()
                 .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcBoundRefMod)
@@ -1340,8 +1689,10 @@ pub unsafe extern "C" fn coblang_rt_check_refmod(
             }
             return 0;
         }
-        eff_fatal = 1;
-    }
+        1
+    } else {
+        is_fatal
+    };
     // SAFETY: Forwarded from caller preconditions.
     let Ok(loc_bytes) =
         (unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_check_refmod", "loc_ptr") })
@@ -1355,19 +1706,15 @@ pub unsafe extern "C" fn coblang_rt_check_refmod(
         _ => RefModLengthArg::Explicit(length),
     };
     let mode = prepare_bound_mode(eff_fatal);
-    let disp = evaluate_refmod_bound(
-        base_len,
-        offset,
-        len_arg,
-        mode,
-        &site_text,
-        &mut io::stderr(),
-    );
+    let mut err_tee = StderrExceptionDiagTee::new();
+    let disp = evaluate_refmod_bound(base_len, offset, len_arg, mode, &site_text, &mut err_tee);
+    err_tee.finish();
     finalize_bound_disposition(disp)
 }
 
-/// Validates that a `NUMERIC DISPLAY` or `PACKED-DECIMAL` source field contains valid numeric data
-/// (`EC-DATA-INCOMPATIBLE`, `0030`), returning `0` when valid, `1` when fatal abort requires `@exit(1)`,
+/// Validates that a `NUMERIC DISPLAY` or `PACKED-DECIMAL` source field contains valid numeric data.
+///
+/// Checks `EC-DATA-INCOMPATIBLE` (`0030`), returning `0` when valid, `1` when fatal abort requires `@exit(1)`,
 /// `2` when recorded non-fatally under `>>TURN`, or `-1` on invalid pointer.
 ///
 /// # Arguments
@@ -1397,8 +1744,7 @@ pub unsafe extern "C" fn coblang_rt_check_numeric(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
-    let mut eff_fatal = is_fatal;
-    if is_fatal < 0 {
+    let eff_fatal = if is_fatal < 0 {
         let dyn_en = with_global_runtime(|rt| {
             rt.exceptions()
                 .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcDataIncompatible)
@@ -1406,8 +1752,10 @@ pub unsafe extern "C" fn coblang_rt_check_numeric(
         if !dyn_en {
             return 0;
         }
-        eff_fatal = i32::from(is_fatal != -1);
-    }
+        i32::from(is_fatal != -1)
+    } else {
+        is_fatal
+    };
     // SAFETY: Forwarded from caller preconditions.
     let Ok(bytes) = (unsafe { read_raw_slice(ptr, len, "coblang_rt_check_numeric", "ptr") }) else {
         return -1;
@@ -1442,17 +1790,18 @@ pub unsafe extern "C" fn coblang_rt_check_numeric(
         with_global_runtime(|rt| rt.record_exception("EC-DATA-INCOMPATIBLE"));
         return 0;
     }
-    let _ = io::stdout().flush();
-    let _ = io::stderr().write_all(diag.as_bytes());
+    let _ignored = crate::cob_lifecycle_abi::HostStdoutWriter.flush();
+    crate::cob_lifecycle_abi::record_exception_check_diag_text(&diag);
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.write_all(diag.as_bytes());
     let file_line = site_text
         .split_once('\t')
-        .map_or(site_text.as_ref(), |(fl, _)| fl);
+        .map_or_else(|| site_text.as_ref(), |(fl, _)| fl);
     crate::fileio_abi::implicit_close_open_files_with_warning(file_line);
     let reason = diag
         .split_once(": error: ")
         .map_or("incompatible numeric data", |(_, r)| r.trim_end());
     crate::m13_abi::emit_runtime_abort_dump(reason);
-    let _ = io::stderr().flush();
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
     with_global_runtime(|rt| {
         rt.record_exception("EC-DATA-INCOMPATIBLE");
         rt.set_return_code(1);
@@ -1656,8 +2005,9 @@ pub fn check_refmod_slice(
     }
 }
 
-/// Formats an unpacked signed `i128` (`(val_hi << 64) | val_lo`) directly into `(dst_ptr, dst_len)`
-/// using a precompiled `FastNumericEditTemplate` wire slice (`(template_ptr, template_len)`) with zero heap allocations.
+/// Formats an unpacked signed `i128` (`(val_hi << 64) | val_lo`) directly into `(dst_ptr, dst_len)`.
+///
+/// Uses a precompiled `FastNumericEditTemplate` wire slice (`(template_ptr, template_len)`) with zero heap allocations.
 ///
 /// Returns `0` on success or `-1` on null/invalid pointer or malformed template wire bytes.
 ///

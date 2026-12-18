@@ -1271,4 +1271,11 @@ impl IntrinsicId {
     pub fn return_kind(self) -> IntrinsicReturnKind {
         self.metadata().return_kind
     }
+
+    /// Returns the formal [`coblang_common::StandardEra`] in which this intrinsic's canonical spelling was standardized,
+    /// or `None` for non-standard vendor extensions (`UUID4`, `U*`, `SUBSTITUTE-CASE`, `MODULE-ID`, etc.).
+    #[must_use]
+    pub fn standard_era(self) -> Option<coblang_common::StandardEra> {
+        coblang_diag::intrinsic_standard_era(self.canonical_name())
+    }
 }

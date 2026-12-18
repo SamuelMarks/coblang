@@ -7,14 +7,16 @@ if [[ -d "$HOME/.cargo/bin" && ":$PATH:" != *":$HOME/.cargo/bin:"* ]]; then
 fi
 
 if [[ -z "${RUSTUP_HOME:-}" && -e "$HOME/.rustup" ]]; then
-    export RUSTUP_HOME="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~/.rustup")))')"
+    _coblang_rustup_home="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~/.rustup")))')"
+    export RUSTUP_HOME="$_coblang_rustup_home"
+    unset _coblang_rustup_home
 fi
 
 WANT_VER="${COBLANG_LLVM_VERSION:-}"
 if [[ "$WANT_VER" == "23" || "$WANT_VER" == "llvm-23" || "$WANT_VER" == "mlir-23" || -n "${MLIR_SYS_230_PREFIX:-}" || -n "${LLVM_SYS_231_PREFIX:-}" ]]; then
     if [[ -z "${MLIR_SYS_230_PREFIX:-}" ]]; then
         for cand23 in "/opt/homebrew/opt/llvm@23" "/opt/homebrew/opt/llvm" "/usr/local/opt/llvm@23" "/usr/local/opt/llvm" "/usr/lib/llvm-23"; do
-            if [[ -x "$cand23/bin/llvm-config" ]] && "$cand23/bin/llvm-config" --version 2>/dev/null | grep -q '^23\.'; then
+            if [[ -x "$cand23/bin/llvm-config" && "$("$cand23/bin/llvm-config" --version 2>/dev/null || true)" == 23.* ]]; then
                 export MLIR_SYS_230_PREFIX="$cand23"
                 break
             fi
@@ -43,7 +45,7 @@ else
     fi
     if [[ -z "${MLIR_SYS_200_PREFIX:-}" && -z "$WANT_VER" ]]; then
         for cand23 in "/opt/homebrew/opt/llvm@23" "/opt/homebrew/opt/llvm" "/usr/local/opt/llvm@23" "/usr/local/opt/llvm" "/usr/lib/llvm-23"; do
-            if [[ -x "$cand23/bin/llvm-config" ]] && "$cand23/bin/llvm-config" --version 2>/dev/null | grep -q '^23\.'; then
+            if [[ -x "$cand23/bin/llvm-config" && "$("$cand23/bin/llvm-config" --version 2>/dev/null || true)" == 23.* ]]; then
                 export MLIR_SYS_230_PREFIX="$cand23"
                 export LLVM_SYS_231_PREFIX="$cand23"
                 export TABLEGEN_230_PREFIX="$cand23"

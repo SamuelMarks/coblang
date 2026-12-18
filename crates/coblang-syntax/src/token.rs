@@ -59,6 +59,10 @@ pub enum LexerMode {
     Picture,
     /// Obsolete `IDENTIFICATION DIVISION` comment-entry scanning until the next header.
     IdCommentParagraph,
+    /// CODASYL `NOTE ... .` inline commentary sentence scanning (`COBOL-60`..=`COBOL-68`).
+    NoteSentence,
+    /// CODASYL paragraph-leading `NOTE` commentary paragraph scanning (`COBOL-60`..=`COBOL-68`).
+    NoteParagraph,
 }
 
 /// Decimal-point character convention active during lexical scanning.

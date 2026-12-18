@@ -1,6 +1,10 @@
 //! Audited `#[repr(C)]` LLVM 20 & LLVM 23 C-API types, enums, and `extern 'C'` declarations.
 
-#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
+#![expect(
+    non_camel_case_types,
+    non_upper_case_globals,
+    reason = "Verbatim LLVM-C C-ABI type and enum constant identifiers."
+)]
 
 use std::ffi::c_int;
 
@@ -9,6 +13,7 @@ pub type LLVMBool = c_int;
 
 /// Opaque LLVM context struct (`LLVMOpaqueContext`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMContext {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -16,6 +21,7 @@ pub struct LLVMContext {
 
 /// Opaque LLVM module struct (`LLVMOpaqueModule`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMModule {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -23,6 +29,7 @@ pub struct LLVMModule {
 
 /// Opaque LLVM IR type struct (`LLVMOpaqueType`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMType {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -30,6 +37,7 @@ pub struct LLVMType {
 
 /// Opaque LLVM IR value struct (`LLVMOpaqueValue`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMValue {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -37,6 +45,7 @@ pub struct LLVMValue {
 
 /// Opaque LLVM basic block struct (`LLVMOpaqueBasicBlock`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMBasicBlock {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -44,6 +53,7 @@ pub struct LLVMBasicBlock {
 
 /// Opaque LLVM metadata node struct (`LLVMOpaqueMetadata`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMMetadata {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -51,6 +61,7 @@ pub struct LLVMMetadata {
 
 /// Opaque LLVM memory buffer struct (`LLVMOpaqueMemoryBuffer`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMMemoryBuffer {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -58,6 +69,7 @@ pub struct LLVMMemoryBuffer {
 
 /// Opaque LLVM `DIBuilder` struct (`LLVMOpaqueDIBuilder`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMOpaqueDIBuilder {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -65,6 +77,7 @@ pub struct LLVMOpaqueDIBuilder {
 
 /// Opaque LLVM `DbgRecord` struct (`LLVMOpaqueDbgRecord`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMOpaqueDbgRecord {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -72,6 +85,7 @@ pub struct LLVMOpaqueDbgRecord {
 
 /// Opaque LLVM IR attribute struct (`LLVMOpaqueAttributeRef`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMOpaqueAttributeRef {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -79,6 +93,7 @@ pub struct LLVMOpaqueAttributeRef {
 
 /// Opaque LLVM diagnostic info struct (`LLVMOpaqueDiagnosticInfo`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct LLVMOpaqueDiagnosticInfo {
     /// Private zero-sized marker field.
     _private: [u8; 0],
@@ -800,6 +815,7 @@ pub mod target {
 
     /// Opaque target data layout struct (`LLVMOpaqueTargetData`).
     #[repr(C)]
+    #[derive(Debug)]
     pub struct LLVMOpaqueTargetData {
         /// Private zero-sized marker field.
         _private: [u8; 0],
@@ -843,6 +859,7 @@ pub mod target_machine {
 
     /// Opaque target descriptor (`LLVMTarget`).
     #[repr(C)]
+    #[derive(Debug)]
     pub struct LLVMTarget {
         /// Private zero-sized marker field.
         _private: [u8; 0],
@@ -850,6 +867,7 @@ pub mod target_machine {
 
     /// Opaque target machine instance (`LLVMOpaqueTargetMachine`).
     #[repr(C)]
+    #[derive(Debug)]
     pub struct LLVMOpaqueTargetMachine {
         /// Private zero-sized marker field.
         _private: [u8; 0],
@@ -1014,6 +1032,7 @@ pub mod comdat {
 
     /// Opaque LLVM COMDAT group handle (`LLVMComdat`).
     #[repr(C)]
+    #[derive(Debug)]
     pub struct LLVMComdat {
         /// Private zero-sized marker field.
         _private: [u8; 0],
@@ -1639,6 +1658,7 @@ pub mod error_handling {
 
     /// Opaque LLVM error object (`LLVMOpaqueError`; null represents `LLVMErrorSuccess`).
     #[repr(C)]
+    #[derive(Debug)]
     pub struct LLVMOpaqueError {
         /// Private zero-sized marker field.
         _private: [u8; 0],
@@ -1687,6 +1707,7 @@ pub mod transforms {
 
     /// Opaque `PassBuilder` configuration object (`LLVMOpaquePassBuilderOptions`).
     #[repr(C)]
+    #[derive(Debug)]
     pub struct LLVMOpaquePassBuilderOptions {
         /// Private zero-sized marker field.
         _private: [u8; 0],

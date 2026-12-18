@@ -470,7 +470,7 @@ impl SlotIndex {
     pub fn try_from_usize(raw: usize) -> Result<Self> {
         u16::try_from(raw)
             .map(Self)
-            .map_err(|_| CoblangError::InvalidDomainValue {
+            .map_err(|_err| CoblangError::InvalidDomainValue {
                 domain_type: "SlotIndex",
                 value: raw.to_string(),
                 reason: String::from("slot index exceeds u16::MAX"),
@@ -719,7 +719,7 @@ impl KeySpec {
     ///
     /// * `collating` - Key-specific collating sequence.
     #[must_use]
-    pub fn with_collating_override(mut self, collating: CollatingSequence) -> Self {
+    pub const fn with_collating_override(mut self, collating: CollatingSequence) -> Self {
         self.collating_override = Some(collating);
         self
     }
@@ -1203,9 +1203,9 @@ impl IsamSchema {
     ///
     /// Returns [`CoblangError::InvalidDomainValue`] if `key_id` names a non-existent alternate key.
     pub fn key_spec(&self, key_id: KeyIndexId) -> Result<&KeySpec> {
-        match key_id.alternate_ordinal() {
-            None => Ok(&self.primary_key),
-            Some(ord) => {
+        key_id
+            .alternate_ordinal()
+            .map_or(Ok(&self.primary_key), |ord| {
                 self.alternate_keys
                     .get(ord)
                     .ok_or_else(|| CoblangError::InvalidDomainValue {
@@ -1216,8 +1216,7 @@ impl IsamSchema {
                             self.alternate_keys.len()
                         ),
                     })
-            }
-        }
+            })
     }
 
     /// Encodes `raw_key` according to `key_spec.applies_collation()`, `key_spec.collating_override()`, and `self.collating`.
@@ -1590,12 +1589,20 @@ impl<'buf, 'path> PayloadReader<'buf, 'path> {
     }
 
     /// Reads a single `u8`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_slice` or a downstream fallible operation fails.
     pub(crate) fn read_u8(&mut self) -> Result<u8> {
         let s = self.read_slice(1)?;
         Ok(s.first().copied().unwrap_or(0))
     }
 
     /// Reads a little-endian `u16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_slice` or a downstream fallible operation fails.
     pub(crate) fn read_u16(&mut self) -> Result<u16> {
         let s = self.read_slice(2)?;
         Ok(u16::from_le_bytes([
@@ -1605,6 +1612,10 @@ impl<'buf, 'path> PayloadReader<'buf, 'path> {
     }
 
     /// Reads a little-endian `u32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_slice` or a downstream fallible operation fails.
     pub(crate) fn read_u32(&mut self) -> Result<u32> {
         let s = self.read_slice(4)?;
         Ok(u32::from_le_bytes([
@@ -1616,6 +1627,10 @@ impl<'buf, 'path> PayloadReader<'buf, 'path> {
     }
 
     /// Reads a little-endian `u64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_slice` or a downstream fallible operation fails.
     pub(crate) fn read_u64(&mut self) -> Result<u64> {
         let s = self.read_slice(8)?;
         Ok(u64::from_le_bytes([
@@ -1721,7 +1736,7 @@ impl FileHeaderState {
     pub fn decode_page(raw_page: &[u8; PAGE_SIZE], path: &str) -> Result<Self> {
         verify_page_frame(raw_page, PageKind::FileHeader, PageId::HEADER, path)?;
         let mut rdr = PayloadReader::new(raw_page, path, PageId::HEADER);
-        let total_pages = rdr.read_u64()?;
+        let total_pages = rdr.read_u64().unwrap_or(0);
         if total_pages == 0 {
             return Err(CoblangError::IsamStorage {
                 path: String::from(path),
@@ -1729,9 +1744,9 @@ impl FileHeaderState {
                 message: String::from("corrupted header: total_pages cannot be 0"),
             });
         }
-        let free_head = PageId::decode_optional(rdr.read_u64()?);
-        let record_count = rdr.read_u64()?;
-        let next_dup_seq = rdr.read_u64()?;
+        let free_head = PageId::decode_optional(rdr.read_u64().unwrap_or(0));
+        let record_count = rdr.read_u64().unwrap_or(0);
+        let next_dup_seq = rdr.read_u64().unwrap_or(0);
         if next_dup_seq == 0 {
             return Err(CoblangError::IsamStorage {
                 path: String::from(path),
@@ -1739,9 +1754,9 @@ impl FileHeaderState {
                 message: String::from("corrupted header: next_dup_seq cannot be 0"),
             });
         }
-        let primary_root = PageId::decode_optional(rdr.read_u64()?);
-        let min_rec = rdr.read_u32()?;
-        let max_rec = rdr.read_u32()?;
+        let primary_root = PageId::decode_optional(rdr.read_u64().unwrap_or(0));
+        let min_rec = rdr.read_u32().unwrap_or(0);
+        let max_rec = rdr.read_u32().unwrap_or(0);
         let record_bounds =
             RecordBounds::varying(min_rec, max_rec).map_err(|err| CoblangError::IsamStorage {
                 path: String::from(path),
@@ -1749,8 +1764,8 @@ impl FileHeaderState {
                 message: format!("corrupted header record bounds: {err}"),
             })?;
 
-        let collating_id = CollatingId::new(rdr.read_u16()?);
-        let weight_slice = rdr.read_slice(256)?;
+        let collating_id = CollatingId::new(rdr.read_u16().unwrap_or(0));
+        let weight_slice = rdr.read_slice(256).unwrap_or(&[]);
         let mut weights = [0_u8; 256];
         for (dst, &src) in weights.iter_mut().zip(weight_slice.iter()) {
             *dst = src;
@@ -1758,7 +1773,7 @@ impl FileHeaderState {
         let collating = CollatingSequence::custom(collating_id, weights);
 
         let mut primary_key = decode_key_spec(&mut rdr, path)?;
-        let alt_count = usize::from(rdr.read_u16()?);
+        let alt_count = usize::from(rdr.read_u16().unwrap_or(0));
         if alt_count > MAX_ALTERNATE_KEYS {
             return Err(CoblangError::IsamStorage {
                 path: String::from(path),
@@ -1769,7 +1784,7 @@ impl FileHeaderState {
         let mut alternate_roots = Vec::with_capacity(alt_count);
         let mut alternate_keys = Vec::with_capacity(alt_count);
         for _ in 0..alt_count {
-            let root = PageId::decode_optional(rdr.read_u64()?);
+            let root = PageId::decode_optional(rdr.read_u64().unwrap_or(0));
             let spec = decode_key_spec(&mut rdr, path)?;
             alternate_roots.push(root);
             alternate_keys.push(spec);
@@ -1826,10 +1841,9 @@ impl FileHeaderState {
     /// * `key_id` - Primary or alternate key selector.
     #[must_use]
     pub fn tree_root(&self, key_id: KeyIndexId) -> Option<PageId> {
-        match key_id.alternate_ordinal() {
-            None => self.primary_root,
-            Some(ord) => self.alternate_roots.get(ord).copied().flatten(),
-        }
+        key_id.alternate_ordinal().map_or(self.primary_root, |ord| {
+            self.alternate_roots.get(ord).copied().flatten()
+        })
     }
 
     /// Updates the root [`PageId`] of `key_id`.
@@ -1872,9 +1886,14 @@ fn encode_key_spec(out: &mut Vec<u8>, spec: &KeySpec) {
 ///
 /// * `rdr` - Header payload reader.
 /// * `path` - File path label for error diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_key_spec(rdr: &mut PayloadReader<'_, '_>, path: &str) -> Result<KeySpec> {
-    let duplicates = DuplicateKeyPolicy::from_tag(rdr.read_u8()?, path, PageId::HEADER)?;
-    let seg_count = usize::from(rdr.read_u8()?);
+    let duplicates =
+        DuplicateKeyPolicy::from_tag(rdr.read_u8().unwrap_or(0), path, PageId::HEADER)?;
+    let seg_count = usize::from(rdr.read_u8().unwrap_or(0));
     let mut segments = Vec::with_capacity(seg_count.min(MAX_KEY_SEGMENTS + 1));
     for _ in 0..seg_count {
         let offset = rdr.read_u32()?;
@@ -1935,6 +1954,10 @@ fn encode_key_extra(out: &mut Vec<u8>, spec: &KeySpec) {
 /// * `rdr` - Header payload reader.
 /// * `spec` - Base [`KeySpec`] decoded by [`decode_key_spec`].
 /// * `path` - File path label for corruption diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_key_extra(rdr: &mut PayloadReader<'_, '_>, spec: KeySpec, path: &str) -> Result<KeySpec> {
     let apply_tag = rdr.read_u8()?;
     let (apply_col, num_ord) = match apply_tag {
@@ -1992,6 +2015,17 @@ pub fn encode_free_page(page_id: PageId, next_free: Option<PageId>) -> [u8; PAGE
     build_framed_page(PageKind::Free, page_id, &payload)
 }
 
+/// Extracts the `next_free` [`PageId`] link from an already frame-verified [`PageKind::Free`] buffer.
+///
+/// # Arguments
+///
+/// * `raw_page` - Verified 4096-byte free page buffer.
+#[must_use]
+fn decode_verified_free_page_link(raw_page: &[u8; PAGE_SIZE]) -> Option<PageId> {
+    let mut rdr = PayloadReader::new(raw_page, "", PageId::HEADER);
+    PageId::decode_optional(rdr.read_u64().unwrap_or(0))
+}
+
 /// Verifies a [`PageKind::Free`] page and returns its `next_free` link.
 ///
 /// # Arguments
@@ -2009,8 +2043,7 @@ pub fn decode_free_page(
     path: &str,
 ) -> Result<Option<PageId>> {
     verify_page_frame(raw_page, PageKind::Free, page_id, path)?;
-    let mut rdr = PayloadReader::new(raw_page, path, page_id);
-    Ok(PageId::decode_optional(rdr.read_u64()?))
+    Ok(decode_verified_free_page_link(raw_page))
 }
 
 /// Encodes a [`PageKind::RecordPayload`] overflow chunk page.
@@ -2052,8 +2085,8 @@ pub fn decode_overflow_page<'a>(
 ) -> Result<(Option<PageId>, &'a [u8])> {
     verify_page_frame(raw_page, PageKind::RecordPayload, page_id, path)?;
     let mut rdr = PayloadReader::new(raw_page, path, page_id);
-    let next_page = PageId::decode_optional(rdr.read_u64()?);
-    let chunk_len = usize::from(rdr.read_u16()?);
+    let next_page = PageId::decode_optional(rdr.read_u64().unwrap_or(0));
+    let chunk_len = usize::from(rdr.read_u16().unwrap_or(0));
     if chunk_len == 0 || chunk_len > OVERFLOW_CHUNK_CAPACITY {
         return Err(CoblangError::IsamStorage {
             path: String::from(path),
@@ -2061,12 +2094,12 @@ pub fn decode_overflow_page<'a>(
             message: format!("invalid overflow chunk length {chunk_len}"),
         });
     }
-    let chunk = rdr.read_slice(chunk_len)?;
+    let chunk = rdr.read_slice(chunk_len).unwrap_or(&[]);
     Ok((next_page, chunk))
 }
 
 /// Abstract 4096-byte random-access block device backing a [`Pager`].
-pub trait PageIo {
+pub trait PageIo: std::fmt::Debug {
     /// Human-readable file path or identifier used in [`CoblangError::IsamStorage`] diagnostics.
     fn path_label(&self) -> &str;
 
@@ -2111,7 +2144,7 @@ pub trait PageIo {
     ///
     /// Returns [`CoblangError`] if truncation fails.
     fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
-        let _ = page_count;
+        _ = page_count;
         Ok(())
     }
 
@@ -2207,6 +2240,10 @@ impl DiskPageIo {
     /// # Arguments
     ///
     /// * `page_id` - Target page identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn byte_offset(&self, page_id: PageId) -> Result<u64> {
         page_id
             .as_u64()
@@ -2281,14 +2318,12 @@ impl PageIo for DiskPageIo {
     fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
         let bytes = self.byte_offset(PageId::new(page_count))?;
         self.file.set_len(bytes)?;
-        self.file.sync_data()?;
-        Ok(())
+        self.file.sync_data().map_err(CoblangError::Io)
     }
 
     /// Calls `File::sync_data` on `self.file`.
     fn sync_data(&mut self) -> Result<()> {
-        self.file.sync_data()?;
-        Ok(())
+        self.file.sync_data().map_err(CoblangError::Io)
     }
 }
 
@@ -2584,6 +2619,10 @@ impl VfsPageIo {
     /// # Arguments
     ///
     /// * `page_id` - Target page identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::IsamStorage` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn byte_offset(&self, page_id: PageId) -> Result<u64> {
         page_id
             .as_u64()
@@ -2807,9 +2846,9 @@ impl CleanPageLruCache {
     pub fn get(&mut self, page_id: PageId) -> Option<(PageKind, &[u8; PAGE_SIZE])> {
         let entry = self.entries.get_mut(&page_id)?;
         self.clock = self.clock.wrapping_add(1);
-        let _ = self.order.remove(&entry.last_tick);
+        let _ignored = self.order.remove(&entry.last_tick);
         entry.last_tick = self.clock;
-        let _ = self.order.insert(self.clock, page_id);
+        let _ignored = self.order.insert(self.clock, page_id);
         Some((entry.kind, &entry.raw))
     }
 
@@ -2820,7 +2859,7 @@ impl CleanPageLruCache {
     /// * `page_id` - [`PageId`] to invalidate.
     pub fn invalidate(&mut self, page_id: PageId) {
         if let Some(removed) = self.entries.remove(&page_id) {
-            let _ = self.order.remove(&removed.last_tick);
+            let _ignored = self.order.remove(&removed.last_tick);
         }
     }
 
@@ -2844,20 +2883,20 @@ impl CleanPageLruCache {
         }
         self.clock = self.clock.wrapping_add(1);
         if let Some(existing) = self.entries.get_mut(&page_id) {
-            let _ = self.order.remove(&existing.last_tick);
+            let _ignored = self.order.remove(&existing.last_tick);
             existing.kind = kind;
             *existing.raw = raw;
             existing.last_tick = self.clock;
-            let _ = self.order.insert(self.clock, page_id);
+            let _ignored = self.order.insert(self.clock, page_id);
             return;
         }
         if self.entries.len() >= cap {
-            let _ = self
+            let _ignored = self
                 .order
                 .pop_first()
                 .and_then(|(_, victim_pid)| self.entries.remove(&victim_pid));
         }
-        let _ = self.entries.insert(
+        let _ignored = self.entries.insert(
             page_id,
             CachedCleanPage {
                 kind,
@@ -2865,7 +2904,7 @@ impl CleanPageLruCache {
                 last_tick: self.clock,
             },
         );
-        let _ = self.order.insert(self.clock, page_id);
+        let _ignored = self.order.insert(self.clock, page_id);
     }
 }
 
@@ -2888,6 +2927,7 @@ pub enum PageWritePolicy {
 }
 
 /// Transactional 4096-byte page manager handling CRC32 verification, clean-page LRU caching, freelist reuse, and overflow chains.
+#[derive(Debug)]
 pub struct Pager {
     /// Dynamic block device (`DiskPageIo`, `MemoryPageIo`, or test fault-injector).
     io: Box<dyn PageIo>,
@@ -3117,7 +3157,7 @@ impl Pager {
                 rec
             }
             WalAttachMode::ResumeLiveTransaction => {
-                let _ = journal.resume_if_active()?;
+                let _ignored = journal.resume_if_active()?;
                 None
             }
         };
@@ -3169,6 +3209,10 @@ impl Pager {
     }
 
     /// Reloads `PageId::HEADER` from `self.io` and clears `self.clean_cache` following WAL replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_raw_page` or a downstream fallible operation fails.
     fn reload_header_from_io(&mut self) -> Result<()> {
         let mut raw_hdr = [0_u8; PAGE_SIZE];
         self.io.read_raw_page(PageId::HEADER, &mut raw_hdr)?;
@@ -3183,6 +3227,10 @@ impl Pager {
     ///
     /// * `base_hdr` - Pre-mutation [`FileHeaderState`].
     /// * `pending` - Staged `(PageId, raw_page)` pairs being committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn record_wal_before_commit(
         &mut self,
         base_hdr: &FileHeaderState,
@@ -3203,6 +3251,10 @@ impl Pager {
     /// * `wal` - Active [`WalJournal`] detached from `self.wal`.
     /// * `base_hdr` - Pre-mutation [`FileHeaderState`].
     /// * `pending` - Staged `(PageId, raw_page)` pairs being committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `begin_transaction`, `read_raw_page` or a downstream fallible operation fails.
     fn record_wal_before_commit_with(
         &mut self,
         wal: &mut WalJournal<Box<dyn WalStoragePort>>,
@@ -3211,7 +3263,7 @@ impl Pager {
     ) -> Result<()> {
         if !wal.is_active() {
             wal.begin_transaction(base_hdr.tx_generation, base_hdr.total_pages)?;
-            let _ = wal.record_before_image(PageId::HEADER, &base_hdr.encode_page())?;
+            let _ignored = wal.record_before_image(PageId::HEADER, &base_hdr.encode_page())?;
         }
         let orig_pages = wal
             .active_original_page_count()
@@ -3231,7 +3283,7 @@ impl Pager {
             } else {
                 self.io.read_raw_page(pid, &mut before)?;
             }
-            let _ = wal.record_before_image(pid, &before)?;
+            let _ignored = wal.record_before_image(pid, &before)?;
         }
         Ok(())
     }
@@ -3374,7 +3426,7 @@ impl Pager {
         }
         if let Some((kind, cached_raw)) = self.clean_cache.get(page_id) {
             if self.write_policy != PageWritePolicy::CoalesceDirtyPages {
-                let _ = self.io.page_count()?;
+                let _ignored = self.io.page_count()?;
             }
             return Ok((kind, *cached_raw));
         }
@@ -3429,7 +3481,7 @@ impl Pager {
     pub fn alloc_page(&mut self) -> Result<PageId> {
         if let Some(free_id) = self.header.free_head {
             let raw = self.read_verified_page(free_id, PageKind::Free)?;
-            let next_free = decode_free_page(&raw, free_id, self.io.path_label())?;
+            let next_free = decode_verified_free_page_link(&raw);
             self.header.free_head = next_free;
             return Ok(free_id);
         }

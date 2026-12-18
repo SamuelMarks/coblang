@@ -97,6 +97,10 @@ fn serial_guard() -> MutexGuard<'static, ()> {
 }
 
 /// Creates a unique temporary directory for file/directory C-ABI tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_temp_dir() -> Result<PathBuf> {
     let seq = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-cabi-{}-{seq}", std::process::id()));
@@ -123,11 +127,15 @@ const fn make_attr(field_type: u8, digits: u8, scale: i16, flags: u8) -> CobFiel
 }
 
 /// Sample in-binary 0-arg C-ABI subprogram returning `77`.
-extern "C" fn sample_subprog() -> i32 {
+const extern "C" fn sample_subprog() -> i32 {
     77
 }
 
 /// Verifies `cob_types` descriptors, `CobDecimal` NaN/scale bounds, `CobFile`, and `validate_cob_field_*` branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_types_and_field_validation_branches() {
     let mut dec = CobDecimal::default();
@@ -171,7 +179,7 @@ fn cob_types_and_field_validation_branches() {
         make_attr(COB_TYPE_ALPHANUMERIC, 0, 0, COB_FLAG_JUSTIFIED),
     ];
     for a in attr_variants {
-        let _ = cob_types::cob_attr_to_move_desc(4, a);
+        let _ignored = cob_types::cob_attr_to_move_desc(4, a);
     }
 
     let mut assign_buf = *b"input.dat";
@@ -223,6 +231,10 @@ fn cob_types_and_field_validation_branches() {
 }
 
 /// Verifies `cob_init_nomain`, `cob_stop_run`, `cob_module_enter`/`leave`, and `cob_set_location`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_lifecycle_and_module_frames_abi() {
     let _g = serial_guard();
@@ -249,14 +261,14 @@ fn cob_lifecycle_and_module_frames_abi() {
                 cob_stop_run(0);
             } else if pid1 > 0 {
                 let mut st = 0;
-                let _ = waitpid(pid1, &raw mut st, 0);
+                let _ignored = waitpid(pid1, &raw mut st, 0);
             }
             let pid2 = fork();
             if pid2 == 0 {
                 posix_exit(0);
             } else if pid2 > 0 {
                 let mut st = 0;
-                let _ = waitpid(pid2, &raw mut st, 0);
+                let _ignored = waitpid(pid2, &raw mut st, 0);
             }
         }
         #[cfg(windows)]
@@ -330,6 +342,10 @@ fn cob_lifecycle_and_module_frames_abi() {
 }
 
 /// Verifies `cob_resolve`, `cob_call_error`, `cob_cancel`, `cob_call`, `cob_func`, and `cob_alloc_base`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_subprogram_and_alloc_base_abi() {
     let _g = serial_guard();
@@ -362,7 +378,7 @@ fn cob_subprogram_and_alloc_base_abi() {
         let b2 = cob_alloc_base(16, core::ptr::null_mut());
         cob_free(b2);
 
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ignored = catch_unwind(AssertUnwindSafe(|| {
             let _guard = c_abi_runtime_state().lock();
             std::panic::resume_unwind(Box::new("poison c_abi_state"));
         }));
@@ -372,6 +388,10 @@ fn cob_subprogram_and_alloc_base_abi() {
 
 /// Verifies `cob_move`, `cob_cmp`, `cob_numeric_cmp`, `cob_cmp_int`, `cob_cmp_uint`,
 /// `cob_get_int`, and `cob_set_int`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_move_compare_and_int_abi() {
     let _g = serial_guard();
@@ -448,6 +468,10 @@ fn cob_move_compare_and_int_abi() {
 }
 
 /// Verifies `cob_real_get_sign` and `cob_real_put_sign` across unsigned, separate, and overpunch modes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_real_sign_extraction_and_restoration_abi() {
     let _g = serial_guard();
@@ -533,6 +557,10 @@ fn cob_real_sign_extraction_and_restoration_abi() {
 }
 
 /// Verifies `cob_decimal_*`, `cob_add_int`, and `cob_sub_int` across valid, rounded, overflow, and NaN cases.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_decimal_engine_and_overflow_branches() {
     let _g = serial_guard();
@@ -629,6 +657,10 @@ fn cob_decimal_engine_and_overflow_branches() {
 }
 
 /// Verifies `cob_display`, `cob_accept*`, and `cob_set_environment`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_display_accept_and_environment_abi() {
     let _g = serial_guard();
@@ -722,6 +754,10 @@ fn cob_display_accept_and_environment_abi() {
 }
 
 /// Verifies `cob_string_*` staging, pointer updates, and overflow paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_string_abi_branches() {
     let _g = serial_guard();
@@ -775,6 +811,10 @@ fn cob_string_abi_branches() {
 }
 
 /// Verifies `cob_unstring_*` staging, pointer/tally updates, normal completion, and overflow paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_unstring_abi_branches() {
     let _g = serial_guard();
@@ -872,6 +912,10 @@ fn cob_unstring_abi_branches() {
 }
 
 /// Verifies `cob_inspect_*` across `TALLYING`, `REPLACING`, and `CONVERTING` modes with `BEFORE`/`AFTER`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_inspect_tally_replace_and_convert_abi() {
     let _g = serial_guard();
@@ -944,6 +988,10 @@ fn cob_inspect_tally_replace_and_convert_abi() {
 
 /// Verifies `SYSTEM`, `CBL_AND`/`OR`/`XOR`/`EQ`/`IMP`/`NIMP`/`NOT`, `CBL_TOUPPER`/`TOLOWER`,
 /// `C_TOUPPER`/`TOLOWER`, and `C_JUSTIFY`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_bitwise_case_justify_and_system_abi() {
     let _g = serial_guard();
@@ -1012,6 +1060,14 @@ fn cbl_bitwise_case_justify_and_system_abi() {
 }
 
 /// Verifies `CBL_CREATE_FILE`, `CBL_WRITE_FILE`, and `CBL_FLUSH_FILE` byte-stream write paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_bytestream_create_write_and_flush_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1102,11 +1158,19 @@ fn cbl_bytestream_create_write_and_flush_abi() -> Result<()> {
         assert_eq!(CBL_CLOSE_FILE(handle.as_ptr()), 0);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `CBL_OPEN_FILE` and `CBL_READ_FILE` normal, size-probe (`flags=128`), and EOF paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_bytestream_open_and_read_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1191,11 +1255,19 @@ fn cbl_bytestream_open_and_read_abi() -> Result<()> {
         assert_eq!(CBL_CLOSE_FILE(handle.as_ptr()), 0);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies 0-byte `CBL_READ_FILE`, 0-byte truncation `CBL_WRITE_FILE`, `CBL_CLOSE_FILE`, and open modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_bytestream_truncate_close_and_open_modes_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1271,12 +1343,20 @@ fn cbl_bytestream_truncate_close_and_open_modes_abi() -> Result<()> {
         );
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `CBL_CHECK_FILE_EXIST`, `CBL_COPY_FILE`, `CBL_RENAME_FILE`, `CBL_DELETE_FILE`,
 /// `C_DELETE`, `C_COPY`, and `C_FILEINFO`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_file_metadata_copy_rename_delete_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1313,12 +1393,20 @@ fn cbl_file_metadata_copy_rename_delete_abi() -> Result<()> {
         assert_eq!(C_DELETE(f1.as_ptr(), core::ptr::null()), 0);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `CBL_GET_CURRENT_DIR`, `CBL_CHANGE_DIR`, `CBL_CREATE_DIR`, `CBL_DELETE_DIR`,
 /// `C_MAKEDIR`, `CBL_OC_NANOSLEEP`, and `C_SLEEP`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_directory_and_sleep_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1357,11 +1445,19 @@ fn cbl_directory_and_sleep_abi() -> Result<()> {
         assert_eq!(C_SLEEP(sec_bin.as_ptr()), 0);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `C_NARG`, `C_PARAMSIZE`, `C_CALLEDBY`, and `try_dispatch_builtin_c_abi` through `cob_call`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_dollar_call_frame_introspection_and_dispatch_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1423,7 +1519,7 @@ fn c_dollar_call_frame_introspection_and_dispatch_abi() -> Result<()> {
         let argv_n = [(&raw mut narg).cast::<c_void>()];
         assert_eq!(cob_call(c"C$NARG".as_ptr(), 1, argv_n.as_ptr()), 0);
         let param_args = [(&raw const idx1).cast_mut().cast::<c_void>()];
-        let _ = cob_call(c"C$PARAMSIZE".as_ptr(), 1, param_args.as_ptr());
+        let _ignored = cob_call(c"C$PARAMSIZE".as_ptr(), 1, param_args.as_ptr());
         let argv_cb = [
             caller_b.as_mut_ptr().cast::<c_void>(),
             8_usize as *mut c_void,
@@ -1441,20 +1537,28 @@ fn c_dollar_call_frame_introspection_and_dispatch_abi() -> Result<()> {
             sub1.as_ptr().cast_mut().cast::<c_void>(),
             core::ptr::null_mut(),
         ];
-        let _ = cob_call(c"C$COPY".as_ptr(), 3, copy_args.as_ptr());
+        let _ignored = cob_call(c"C$COPY".as_ptr(), 3, copy_args.as_ptr());
         let mut fi_b = [0_u8; 16];
         let argv_fi = [
             sub2.as_ptr().cast_mut().cast::<c_void>(),
             fi_b.as_mut_ptr().cast::<c_void>(),
         ];
-        let _ = cob_call(c"C$FILEINFO".as_ptr(), 2, argv_fi.as_ptr());
+        let _ignored = cob_call(c"C$FILEINFO".as_ptr(), 2, argv_fi.as_ptr());
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `__gg__*` `libgcobol` compatibility shims and `posix_*` bindings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn gcobol_compat_and_posix_shims_abi() -> Result<()> {
     let _g = serial_guard();
@@ -1502,8 +1606,8 @@ fn gcobol_compat_and_posix_shims_abi() -> Result<()> {
             -1
         );
         let mut msg = [0_u8; 32];
-        let _ = posix_errno(core::ptr::null_mut(), 0);
-        let _ = posix_errno(msg.as_mut_ptr(), msg.len());
+        let _ignored = posix_errno(core::ptr::null_mut(), 0);
+        let _ignored = posix_errno(msg.as_mut_ptr(), msg.len());
 
         let write_fd = posix_open(
             pfile.as_ptr().cast::<c_char>(),
@@ -1563,12 +1667,16 @@ fn gcobol_compat_and_posix_shims_abi() -> Result<()> {
         assert_eq!(st_buf.st_size, 5);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises remaining null, mixed-type, sign, and invalid-descriptor branches across
 /// `cob_types`, `cob_lifecycle_abi`, and `cob_field_decimal_abi`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_edge_branches_types_lifecycle_and_decimal() {
     let _g = serial_guard();
@@ -1635,7 +1743,7 @@ fn c_abi_edge_branches_types_lifecycle_and_decimal() {
         assert_eq!(cob_call(c"EDGE_SUB".as_ptr(), -1, core::ptr::null()), 77);
         assert_eq!(cob_call(c"EDGE_SUB".as_ptr(), 2, core::ptr::null()), 77);
 
-        let _ = cob_cmp(&raw const n_f, &raw const a_f);
+        let _ignored = cob_cmp(&raw const n_f, &raw const a_f);
         cob_real_put_sign(&raw mut n_f, -1);
         n_b.copy_from_slice(b"123");
         cob_real_put_sign(&raw mut n_f, -1);
@@ -1650,6 +1758,10 @@ fn c_abi_edge_branches_types_lifecycle_and_decimal() {
 }
 
 /// Exercises remaining null/invalid-descriptor branches across `cob_io_string_abi` and `cob_gcobol_posix_abi`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_edge_branches_io_string_and_gcobol_posix() {
     let _g = serial_guard();
@@ -1737,7 +1849,7 @@ fn c_abi_edge_branches_io_string_and_gcobol_posix() {
 
         gg_display_to_writer(core::ptr::null(), 3, 0, &mut out_v);
         assert_eq!(__gg__add(&raw mut n_f, core::ptr::null(), 0), 1);
-        let _ = posix_errno(core::ptr::null_mut(), 8);
+        let _ignored = posix_errno(core::ptr::null_mut(), 8);
         assert_eq!(posix_read(0, core::ptr::null_mut(), 4), -1);
         assert_eq!(posix_write(1, core::ptr::null(), 4), -1);
         assert_eq!(
@@ -1753,6 +1865,14 @@ fn c_abi_edge_branches_io_string_and_gcobol_posix() {
 }
 
 /// Exercises `CBL_OPEN_FILE` / `CBL_CREATE_FILE` / `CBL_CHECK_FILE_EXIST` null and missing-path branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_edge_branches_cbl_open_and_exist_errors() -> Result<()> {
     let _g = serial_guard();
@@ -1830,11 +1950,19 @@ fn c_abi_edge_branches_cbl_open_and_exist_errors() -> Result<()> {
         );
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises `CBL_READ_FILE` and `CBL_WRITE_FILE` null-parameter and read-only/write-only handle failures.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_edge_branches_cbl_read_write_permission_and_nulls() -> Result<()> {
     let _g = serial_guard();
@@ -1934,11 +2062,19 @@ fn c_abi_edge_branches_cbl_read_write_permission_and_nulls() -> Result<()> {
         assert_eq!(CBL_CLOSE_FILE(handle.as_ptr()), 0);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises `COMP-5` parameter widths `1..=3` and unknown handle (`999`) branches on `CBL_*_FILE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_edge_branches_cbl_widths_and_ghost_handles() -> Result<()> {
     let _g = serial_guard();
@@ -1973,14 +2109,14 @@ fn c_abi_edge_branches_cbl_widths_and_ghost_handles() -> Result<()> {
             });
             let o_b = [0_u8; 4];
             let mut c_b = [1_u8, 0, 0, 0];
-            let _ = CBL_READ_FILE(
+            let _ignored = CBL_READ_FILE(
                 handle.as_ptr(),
                 o_b.as_ptr(),
                 c_b.as_mut_ptr(),
                 core::ptr::null(),
                 rbuf.as_mut_ptr(),
             );
-            let _ = CBL_WRITE_FILE(
+            let _ignored = CBL_WRITE_FILE(
                 handle.as_ptr(),
                 o_b.as_ptr(),
                 c_b.as_ptr(),
@@ -2026,11 +2162,19 @@ fn c_abi_edge_branches_cbl_widths_and_ghost_handles() -> Result<()> {
         assert_eq!(CBL_FLUSH_FILE(ghost.as_ptr()), -1);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises filesystem error paths, ASCII sleep durations, write-only `CBL_READ_FILE`, and signal `SYSTEM`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_edge_branches_cbl_fs_sleep_and_system() -> Result<()> {
     let _g = serial_guard();
@@ -2101,11 +2245,15 @@ fn c_abi_edge_branches_cbl_fs_sleep_and_system() -> Result<()> {
         assert_eq!(SYSTEM(c"kill -9 $$".as_ptr().cast::<u8>()), 1);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `CBL_NOR`, `C_GETPID`, and `C_PRINTABLE`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_printable_getpid_and_nor() {
     let _g = serial_guard();
@@ -2148,6 +2296,10 @@ fn c_abi_printable_getpid_and_nor() {
 }
 
 /// Verifies sized and endian-aware `C$NARG`, `C$PARAMSIZE`, and `C$CALLEDBY` dispatch.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_sized_endian_introspection_dispatch() {
     let _g = serial_guard();
@@ -2245,6 +2397,10 @@ fn c_abi_sized_endian_introspection_dispatch() {
 }
 
 /// Verifies `coblang_rt_get_call_param`, `coblang_rt_current_narg`, `coblang_rt_copy_cli_arg`, and `coblang_rt_cancel_by_slice`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_m11_params_chaining_and_cancel() {
     let _g = serial_guard();
@@ -2293,6 +2449,10 @@ fn c_abi_m11_params_chaining_and_cancel() {
 }
 
 /// Verifies `coblang_rt_call_invoke` across registered modules, code pointers, and negative-cache misses.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_m11_call_invoke_registered_and_cache() {
     let _g = serial_guard();
@@ -2348,6 +2508,10 @@ fn c_abi_m11_call_invoke_registered_and_cache() {
 }
 
 /// Verifies `coblang_rt_call_invoke` null-target, non-empty stack, and arity-error paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_m11_call_invoke_error_and_arity_branches() {
     let _g = serial_guard();
@@ -2430,6 +2594,10 @@ fn c_abi_m11_call_invoke_error_and_arity_branches() {
 }
 
 /// Exercises all remaining `CBL_*` bitwise arms in `try_dispatch_builtin_with_meta`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_try_dispatch_builtin_bitwise_and_getpid_arms() {
     let _g = serial_guard();
@@ -2469,6 +2637,10 @@ fn c_abi_try_dispatch_builtin_bitwise_and_getpid_arms() {
 }
 
 /// Verifies `coblang_rt_push_call_frame`, `coblang_rt_pop_call_frame`, and `coblang_rt_raw_copy`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_push_pop_call_frame_and_raw_copy_branches() {
     let _g = serial_guard();
@@ -2485,7 +2657,7 @@ fn c_abi_push_pop_call_frame_and_raw_copy_branches() {
         let s2 =
             coblang_rt_push_call_frame(c"sub1".as_ptr(), c"sub2".as_ptr(), 0, core::ptr::null());
         assert_eq!(s2, 21);
-        let _ =
+        let _ignored =
             coblang_rt_push_call_frame(core::ptr::null(), c"sub3".as_ptr(), 0, core::ptr::null());
         with_global_runtime(|rt| rt.set_return_code(99));
         assert_eq!(coblang_rt_pop_call_frame(s2, 0), 99);
@@ -2493,7 +2665,7 @@ fn c_abi_push_pop_call_frame_and_raw_copy_branches() {
         assert_eq!(coblang_rt_pop_call_frame(s1, 1), 99);
         assert_eq!(with_global_runtime(|rt| rt.return_code()), 21);
         cob_tidy();
-        let _ = coblang_rt_push_call_frame(
+        let _ignored = coblang_rt_push_call_frame(
             core::ptr::null(),
             c"sub_empty".as_ptr(),
             0,
@@ -2513,6 +2685,10 @@ fn c_abi_push_pop_call_frame_and_raw_copy_branches() {
 }
 
 /// Verifies `"POSIX_CLOCK_GETTIME"` and `"EXTFH"` built-in dispatch arms and pointer/size guards.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn c_abi_posix_clock_gettime_and_extfh_dispatch_coverage() {
     let _g = serial_guard();
@@ -2603,6 +2779,10 @@ fn c_abi_posix_clock_gettime_and_extfh_dispatch_coverage() {
 
 /// Verifies `COBLANG_FAST_SLEEP` in `C$SLEEP` plus `CBL_GC_WINDOW`, `CBL_GC_SET_SCR_SIZE`,
 /// `CBL_GET_CSR_POS`, `POSIX-ERRNO`, `POSIX_ERRNO`, and `STRERROR` dispatch arms.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_screen_errno_and_fast_sleep_builtins_coverage() {
     let _g = serial_guard();
@@ -2670,13 +2850,17 @@ fn cbl_screen_errno_and_fast_sleep_builtins_coverage() {
                 .is_some()
             );
         }
-        let _ = std::thread::spawn(coblang_rt::fileio_abi::close_all_open_connectors).join();
+        let _ignored = std::thread::spawn(coblang_rt::fileio_abi::close_all_open_connectors).join();
         cob_tidy();
     }
 }
 
 /// Verifies `m12_abi` edge branches: `NUMVAL` empty-args salvage, `BYTE-LENGTH`/`LENGTH` on staged
 /// `Decimal` argument, and `ABS` display formatting when `digits <= 0` or `scale < 0`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_numval_salvage_len_decimal_and_abs_display_coverage() {
     use coblang_intrinsics::IntrinsicId;
@@ -2734,6 +2918,10 @@ fn m12_numval_salvage_len_decimal_and_abs_display_coverage() {
 }
 
 /// Verifies `CBL_ALLOC_MEM` and `CBL_FREE_MEM` (null, oversize, `BY VALUE`, `BY REFERENCE`, and double-free).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_alloc_and_free_mem_coverage() {
     use coblang_rt::{CBL_ALLOC_MEM, CBL_FREE_MEM};
@@ -2807,6 +2995,10 @@ fn cbl_alloc_and_free_mem_coverage() {
 }
 
 /// Verifies portable `/dev/null` and `/dev/zero` virtual character devices in `CBL_*_FILE`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_virtual_char_devices_abi() {
     let _g = serial_guard();
@@ -2891,6 +3083,14 @@ fn cbl_virtual_char_devices_abi() {
 }
 
 /// Verifies `CALL "mkdir"` builtin directory creation and POSIX `errno` (`EEXIST = 17`, `ENOENT = 2`) latching.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cbl_posix_mkdir_builtin_errno_abi() -> Result<()> {
     let _g = serial_guard();
@@ -2942,6 +3142,26 @@ fn cbl_posix_mkdir_builtin_errno_abi() -> Result<()> {
         assert_eq!(posix_errno(core::ptr::null_mut(), 0), 2);
         cob_tidy();
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Verifies `collect_rt_abi_build_directives` across ELF Unix, macOS, and non-Unix targets.
+///
+/// # Panics
+///
+/// Panics if any expected directive assertion fails.
+#[test]
+fn rt_abi_build_directives_all_targets_coverage() {
+    use coblang_rt::build_directives::{
+        collect_rt_abi_build_directives, collect_rt_abi_build_directives_from_env,
+    };
+
+    assert_ne!(collect_rt_abi_build_directives_from_env().len(), 0);
+    let linux = collect_rt_abi_build_directives("unix", "linux");
+    assert!(linux.contains(&String::from("cargo:rustc-cdylib-link-arg=-Wl,-z,nodelete")));
+    let macos = collect_rt_abi_build_directives("unix", "macos");
+    assert_eq!(macos.len(), 3);
+    let win = collect_rt_abi_build_directives("windows", "windows");
+    assert_eq!(win.len(), 3);
 }

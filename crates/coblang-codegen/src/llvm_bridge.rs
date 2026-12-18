@@ -1,5 +1,6 @@
 //! Audited `coblang-mlir-ffi` MLIR 20/23 -> LLVM 20/23 translation and `TargetMachine` artifact emission.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Once;
 use std::{ptr, slice};
@@ -543,7 +544,7 @@ pub fn collect_llvm_module_wasm_exports(module: &OwnedLlvmModule) -> Vec<String>
             if LLVMIsDeclaration(f) == 0 {
                 let (_name_ptr, sym_bytes) = borrow_llvm_value_name(f);
                 if is_auto_exportable_wasm_c_function(sym_bytes) {
-                    let _ = exports.insert(String::from_utf8_lossy(sym_bytes).into_owned());
+                    let _ignored = exports.insert(String::from_utf8_lossy(sym_bytes).into_owned());
                 }
             }
             f = LLVMGetNextFunction(f);
@@ -587,7 +588,7 @@ unsafe fn internalize_module_private_symbols(llvm_ctx: LLVMContextRef, llvm_mod:
                     && let Some(pos) = rest.windows(2).position(|w| w == b"__")
                 {
                     let alt_enc: Vec<u8> = rest.iter().copied().skip(pos + 2).collect();
-                    let _ = alt_entry_suffixes.insert(alt_enc);
+                    let _ignored = alt_entry_suffixes.insert(alt_enc);
                 }
             }
             scan_f = LLVMGetNextFunction(scan_f);
@@ -621,6 +622,7 @@ unsafe fn internalize_module_private_symbols(llvm_ctx: LLVMContextRef, llvm_mod:
 }
 
 /// Annotates zero-argument `call` instructions immediately followed by `ret` (`ret void` or
+///
 /// `ret <ty> %call_res`) with `LLVMSetTailCall(inst, 1)` so LLVM's WebAssembly `+tail-call`
 /// backend lowers tail-position `__cobol_proc_*` `PERFORM` chains and C-ABI wrappers to `return_call`.
 ///
@@ -741,23 +743,24 @@ pub const fn map_codegen_opt_level(opt: OptimizationLevel) -> LLVMCodeGenOptLeve
     }
 }
 
-/// Rewrites LLVM 23+ ELF `.prefalign <pow2>, <end_sym>, <fill>` directives into portable
-/// `.p2align <pow2>` directives accepted by GNU `as` and older Clang assemblers.
+/// Normalizes LLVM 19+/23+ target assembly directives for GNU `as` compatibility.
+///
+/// Rewrites `.prefalign <pow2>, <end_sym>, <fill>` into `.p2align <pow2>` and strips implied
+/// RISC-V `.attribute 5` sub-extensions (`_zaamo1p0`, `_zalrsc1p0`, `_zca1p0`, `_zcd1p0`).
 ///
 /// # Arguments
 ///
 /// * `raw_asm` - Target assembly text emitted by `LLVMTargetMachineEmitToMemoryBuffer`.
 #[must_use]
 pub fn normalize_target_assembly_for_gnu_as(raw_asm: &str) -> String {
-    if !raw_asm.contains(".prefalign") {
+    if !raw_asm.contains(".prefalign") && !raw_asm.contains("_zaamo") {
         return String::from(raw_asm);
     }
     let mut out = String::with_capacity(raw_asm.len());
     for line in raw_asm.split_inclusive('\n') {
-        let (body, nl) = match line.strip_suffix('\n') {
-            Some(stripped) => (stripped, "\n"),
-            None => (line, ""),
-        };
+        let (body, nl) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |stripped| (stripped, "\n"));
         let trimmed = body.trim_start();
         if let Some(after_dir) = trimmed.strip_prefix(".prefalign")
             && let Some(arg_head) = after_dir.strip_prefix(|c: char| c.is_ascii_whitespace())
@@ -774,6 +777,13 @@ pub fn normalize_target_assembly_for_gnu_as(raw_asm: &str) -> String {
             out.push_str(".p2align\t");
             out.push_str(pow2);
             out.push_str(nl);
+        } else if trimmed.starts_with(".attribute") && line.contains("_zaamo") {
+            let cleaned = line
+                .replace("_zaamo1p0", "")
+                .replace("_zalrsc1p0", "")
+                .replace("_zca1p0", "")
+                .replace("_zcd1p0", "");
+            out.push_str(&cleaned);
         } else {
             out.push_str(line);
         }
@@ -847,6 +857,7 @@ unsafe extern "C" fn capture_llvm_context_diagnostic(
 }
 
 /// Strips COFF `@feat.00` / `"@feat.00"` symbol definitions from standalone `.s` assembly
+///
 /// before feeding it into `LLVMSetModuleInlineAsm2`, preventing `@feat.00` redefinition errors
 /// when `AsmPrinter::emitStartOfAsmFile` emits its own `@feat.00` symbol on LLVM 23+.
 ///
@@ -880,6 +891,47 @@ pub fn strip_coff_feat00_directives(asm_source: &str) -> String {
     out
 }
 
+/// Strips WebAssembly `.custom_section.target_features` and `.custom_section.producers` directives
+///
+/// from standalone `.s` assembly text before feeding it into `LLVMSetModuleInlineAsm2`, preventing
+/// duplicate concatenated custom-section headers when `AsmPrinter::emitEndOfAsmFile` emits fresh metadata.
+///
+/// # Arguments
+///
+/// * `asm_source` - Standalone assembly text (`.s`).
+#[must_use]
+pub fn strip_wasm_custom_metadata_sections(asm_source: &str) -> String {
+    if !asm_source.contains(".custom_section.target_features")
+        && !asm_source.contains(".custom_section.producers")
+    {
+        return String::from(asm_source);
+    }
+    let mut out = String::with_capacity(asm_source.len());
+    let mut skip_custom = false;
+    for line in asm_source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(".section") {
+            skip_custom = trimmed.contains(".custom_section.target_features")
+                || trimmed.contains(".custom_section.producers");
+            if skip_custom {
+                continue;
+            }
+        } else if skip_custom
+            && (trimmed.starts_with(".text")
+                || trimmed.starts_with(".data")
+                || trimmed.starts_with(".rodata")
+                || trimmed.starts_with(".bss"))
+        {
+            skip_custom = false;
+        }
+        if !skip_custom {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Assembles standalone `.s` / `.asm` text into a native relocatable object file via LLVM's integrated MC assembler.
 ///
 /// # Arguments
@@ -897,7 +949,8 @@ pub fn assemble_inline_asm_to_object(
     opt: OptimizationLevel,
 ) -> Result<CompiledObjectArtifact> {
     ensure_llvm_targets_initialized();
-    let sanitized_asm = strip_coff_feat00_directives(asm_source);
+    let coff_clean = strip_coff_feat00_directives(asm_source);
+    let sanitized_asm = strip_wasm_custom_metadata_sections(&coff_clean);
     let mut diag_slot: Option<String> = None;
     #[expect(
         unsafe_code,
@@ -1120,12 +1173,8 @@ fn run_lto_pre_link_passes_with_wasm(
     )?;
     run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, pipeline, opt).map_err(|err| {
         CoblangError::LtoPipeline {
-            mode: if lto_mode == LtoMode::Thin {
-                "ThinLTO"
-            } else {
-                "FatLTO"
-            },
-            stage: "pre-link-passes",
+            mode: lto_mode,
+            stage: coblang_common::LtoPipelineStage::PreLinkPasses,
             message: err.to_string(),
         }
     })
@@ -1160,7 +1209,7 @@ fn emit_lto_bitcode_object(
             options.wasm_features,
         )?;
     } else {
-        let _ = create_configured_target_machine_with_options(
+        let _ignored = create_configured_target_machine_with_options(
             module,
             triple,
             opt,
@@ -1293,21 +1342,28 @@ pub fn select_baseline_cpu_for_triple(triple: &str) -> &'static CStr {
     }
 }
 
-/// Normalizes Rust WASI Preview 1/2 triple variants (`wasm32-wasip1*`, `wasm32-wasip2`) into
-/// `"wasm32-wasi"` so both LLVM 20 and LLVM 23 `TargetMachine` registries resolve identically.
+/// Normalizes Rust target triples into canonical LLVM 20/23 and `clang --target` triple strings.
+///
+/// Maps `wasm32-wasip1*` / `wasm32-wasip2` to `"wasm32-wasi"` and `riscv64gc-<rest>` to `"riscv64-<rest>"`.
 ///
 /// # Arguments
 ///
 /// * `triple` - User-requested target triple string.
 #[must_use]
-pub fn normalize_llvm_target_triple(triple: &str) -> &str {
-    match WasmTargetTripleKind::parse_triple(triple) {
-        Ok(kind) => kind.llvm_target_triple_str(),
-        Err(_) => triple,
-    }
+pub fn normalize_llvm_target_triple(triple: &str) -> Cow<'_, str> {
+    WasmTargetTripleKind::parse_triple(triple).map_or_else(
+        |_| {
+            triple.strip_prefix("riscv64gc-").map_or_else(
+                || Cow::Borrowed(triple),
+                |rest| Cow::Owned(format!("riscv64-{rest}")),
+            )
+        },
+        |kind| Cow::Borrowed(kind.llvm_target_triple_str()),
+    )
 }
 
 /// Selects baseline target subtarget features for `triple` (`"+neon,+crc,+lse"` on Windows ARM64,
+///
 /// `"+m,+a,+f,+d,+c"` on `riscv64gc-*`, modern post-MVP WebAssembly features on `wasm32-*`/`wasm64-*`,
 /// and `""` otherwise).
 ///
@@ -1367,17 +1423,22 @@ pub fn resolve_target_cpu_and_features_for_opt(
     opt: OptimizationLevel,
     wasm_override: Option<WasmFeatureSet>,
 ) -> Result<(CString, CString)> {
-    let wasm_feat_cstr: Option<CString> = if let Some(mut explicit_ws) = wasm_override {
-        explicit_ws.disable(coblang_common::WasmSubtargetFeature::Memory64);
-        CString::new(explicit_ws.to_llvm_feature_csv()).ok()
-    } else if let Ok(kind) = WasmTargetTripleKind::parse_triple(triple) {
-        let prof = WasmFeatureProfile::default_for_target(kind, opt);
-        let mut ws = WasmFeatureSet::from_profile(prof);
-        ws.disable(coblang_common::WasmSubtargetFeature::Memory64);
-        CString::new(ws.to_llvm_feature_csv()).ok()
-    } else {
-        None
-    };
+    let wasm_feat_cstr: Option<CString> = wasm_override.map_or_else(
+        || {
+            WasmTargetTripleKind::parse_triple(triple)
+                .ok()
+                .and_then(|kind| {
+                    let prof = WasmFeatureProfile::default_for_target(kind, opt);
+                    let mut ws = WasmFeatureSet::from_profile(prof);
+                    ws.disable(coblang_common::WasmSubtargetFeature::Memory64);
+                    CString::new(ws.to_llvm_feature_csv()).ok()
+                })
+        },
+        |mut explicit_ws| {
+            explicit_ws.disable(coblang_common::WasmSubtargetFeature::Memory64);
+            CString::new(explicit_ws.to_llvm_feature_csv()).ok()
+        },
+    );
 
     match cpu_spec {
         TargetCpuSpec::BaselineForTriple => Ok((
@@ -1403,10 +1464,11 @@ pub fn resolve_target_cpu_and_features_for_opt(
             }
         }
         TargetCpuSpec::ExplicitCpu(explicit) => {
-            let cpu = CString::new(explicit.as_str()).map_err(|_| CoblangError::CodegenTarget {
-                triple: String::from(triple),
-                message: String::from("explicit target CPU contains interior NUL byte"),
-            })?;
+            let cpu =
+                CString::new(explicit.as_str()).map_err(|_err| CoblangError::CodegenTarget {
+                    triple: String::from(triple),
+                    message: String::from("explicit target CPU contains interior NUL byte"),
+                })?;
             Ok((
                 cpu,
                 wasm_feat_cstr
@@ -1483,10 +1545,11 @@ fn create_configured_target_machine_with_options(
 ) -> Result<(CString, OwnedTargetMachine)> {
     ensure_llvm_targets_initialized();
     let llvm_triple = normalize_llvm_target_triple(triple);
-    let c_triple = CString::new(llvm_triple).map_err(|_| CoblangError::CodegenTarget {
-        triple: String::from(triple),
-        message: String::from("target triple contains interior NUL byte"),
-    })?;
+    let c_triple =
+        CString::new(llvm_triple.as_ref()).map_err(|_err| CoblangError::CodegenTarget {
+            triple: String::from(triple),
+            message: String::from("target triple contains interior NUL byte"),
+        })?;
     let (c_cpu, c_features) =
         resolve_target_cpu_and_features_for_opt(triple, cpu_spec, opt, wasm_override)?;
     let is_wasm = TargetObjectFormat::from_target_triple(triple).is_wasm();
@@ -1557,7 +1620,7 @@ fn run_passes_on_configured_tm(
     pipeline: &str,
     opt: OptimizationLevel,
 ) -> Result<()> {
-    let c_passes = CString::new(pipeline).map_err(|_| CoblangError::LlvmPassBuilderFailure {
+    let c_passes = CString::new(pipeline).map_err(|_err| CoblangError::LlvmPassBuilderFailure {
         pipeline: String::from(pipeline),
         triple: String::from(triple),
         message: String::from("pass pipeline contains interior NUL byte"),
@@ -1689,27 +1752,32 @@ fn emit_machine_buffer_with_options(
         cpu_spec,
         wasm_override,
     )?;
-    if let Some(passes) = LlvmPassPipelinePreset::from_opt_level(opt).pipeline_str() {
-        run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)?;
-    }
+    let ok_unit: Result<()> = Ok(());
+    let pass_res = LlvmPassPipelinePreset::from_opt_level(opt)
+        .pipeline_str()
+        .map_or(ok_unit, |passes| {
+            run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)
+        });
 
-    #[expect(
-        unsafe_code,
-        reason = "Audited LLVM 20/23 `TargetMachine` memory-buffer codegen."
-    )]
-    // SAFETY: `tm.raw` and `module.llvm_mod` are valid; `check_emit_buffer_result` disposes `mem_buf` or `emit_err`.
-    unsafe {
-        let mut mem_buf: LLVMMemoryBufferRef = ptr::null_mut();
-        let mut emit_err: *mut c_char = ptr::null_mut();
-        let emit_rc = LLVMTargetMachineEmitToMemoryBuffer(
-            tm.raw,
-            module.llvm_mod,
-            file_type,
-            &raw mut emit_err,
-            &raw mut mem_buf,
-        );
-        check_emit_buffer_result(emit_rc, emit_err, mem_buf, triple)
-    }
+    pass_res.and_then(|()| {
+        #[expect(
+            unsafe_code,
+            reason = "Audited LLVM 20/23 `TargetMachine` memory-buffer codegen."
+        )]
+        // SAFETY: `tm.raw` and `module.llvm_mod` are valid; `check_emit_buffer_result` disposes `mem_buf` or `emit_err`.
+        unsafe {
+            let mut mem_buf: LLVMMemoryBufferRef = ptr::null_mut();
+            let mut emit_err: *mut c_char = ptr::null_mut();
+            let emit_rc = LLVMTargetMachineEmitToMemoryBuffer(
+                tm.raw,
+                module.llvm_mod,
+                file_type,
+                &raw mut emit_err,
+                &raw mut mem_buf,
+            );
+            check_emit_buffer_result(emit_rc, emit_err, mem_buf, triple)
+        }
+    })
 }
 
 /// Validates the return status of `LLVMTargetMachineEmitToMemoryBuffer` and extracts owned bytes.

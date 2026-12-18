@@ -99,11 +99,11 @@ fn set_env_overrides(vars: &[(&str, &str)]) {
         // SAFETY: `k` and `v` are valid UTF-8 string slices.
         unsafe {
             coblang_rt::coblang_rt_disp_begin();
-            let _ = coblang_rt::coblang_rt_disp_push_raw(k.as_ptr(), k.len());
-            let _ = coblang_rt::coblang_rt_disp_flush_env(0);
+            let _ignored = coblang_rt::coblang_rt_disp_push_raw(k.as_ptr(), k.len());
+            let _ignored = coblang_rt::coblang_rt_disp_flush_env(0);
             coblang_rt::coblang_rt_disp_begin();
-            let _ = coblang_rt::coblang_rt_disp_push_raw(v.as_ptr(), v.len());
-            let _ = coblang_rt::coblang_rt_disp_flush_env(1);
+            let _ignored = coblang_rt::coblang_rt_disp_push_raw(v.as_ptr(), v.len());
+            let _ignored = coblang_rt::coblang_rt_disp_flush_env(1);
         }
     }
 }
@@ -117,7 +117,7 @@ struct CurrentDirRestoreGuard {
 impl Drop for CurrentDirRestoreGuard {
     /// Restores `self.orig` as the process working directory.
     fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.orig);
+        let _ignored = std::env::set_current_dir(&self.orig);
     }
 }
 
@@ -126,6 +126,10 @@ impl Drop for CurrentDirRestoreGuard {
 /// # Errors
 ///
 /// Returns an error if scratch directory setup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -204,7 +208,7 @@ fn cob_builtins_cbl_file_hint_errors_and_posix_stat_makefile() -> Result<()> {
     });
 
     exercise_posix_stat_makefile(&dir)?;
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -217,6 +221,10 @@ fn cob_builtins_cbl_file_hint_errors_and_posix_stat_makefile() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if working-directory or file operations fail.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Passes valid stack buffers to `try_dispatch_builtin_with_meta`."
@@ -231,7 +239,7 @@ fn exercise_posix_stat_makefile(dir: &Path) -> Result<()> {
     let stat_sz = size_of::<CobPosixStatBuf>();
     // SAFETY: Valid stack buffers matching sizes passed to `POSIX-STAT`.
     unsafe {
-        let _ = cob_builtins_abi::try_dispatch_builtin_with_meta(
+        let _ignored = cob_builtins_abi::try_dispatch_builtin_with_meta(
             "POSIX-STAT",
             &[
                 ret4.as_mut_ptr().addr(),
@@ -308,6 +316,10 @@ extern "C" fn s11_any_numeric_callee() -> i32 {
 }
 
 /// Covers cached `ANY NUMERIC` resolution (`-7` control op) and defensive `sync_any_numeric_writebacks` guards.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -373,6 +385,10 @@ fn cob_lifecycle_any_numeric_cache_and_writeback_guards() {
 }
 
 /// Covers `m12_abi` National UTF-16BE (`cat_code == 4`) inside `ActiveSeriesCollector::Bytes` and `MAX` over `BytesSlice`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -380,17 +396,17 @@ fn cob_lifecycle_any_numeric_cache_and_writeback_guards() {
 )]
 fn m12_national_bytes_series_and_alpha_slice_max() {
     let _g = acquire_clean_guard();
-    let _ = coblang_rt_m12_begin(i32::from(IntrinsicId::Max.to_abi_code()), 0);
-    let _ = coblang_rt_m12_series_begin(0);
+    let _ignored = coblang_rt_m12_begin(i32::from(IntrinsicId::Max.to_abi_code()), 0);
+    let _ignored = coblang_rt_m12_series_begin(0);
     let nat_a = [0x00_u8, b'A'];
     let nat_c = [0x00_u8, b'C'];
     let mut out_ptr: *const u8 = ptr::NonNull::<u8>::dangling().as_ptr();
     let mut out_len: i64 = 0;
     // SAFETY: `nat_a`, `nat_c`, `out_ptr`, and `out_len` are valid stack buffers.
     unsafe {
-        let _ = coblang_rt_m12_push_bytes_arg(nat_a.as_ptr(), nat_a.len(), 4);
-        let _ = coblang_rt_m12_push_bytes_arg(nat_c.as_ptr(), nat_c.len(), 4);
-        let _ = coblang_rt_m12_series_end();
+        let _ignored = coblang_rt_m12_push_bytes_arg(nat_a.as_ptr(), nat_a.len(), 4);
+        let _ignored = coblang_rt_m12_push_bytes_arg(nat_c.as_ptr(), nat_c.len(), 4);
+        let _ignored = coblang_rt_m12_series_end();
         assert_eq!(
             coblang_rt_m12_eval_bytes(&raw mut out_ptr, &raw mut out_len),
             0
@@ -447,6 +463,10 @@ fn m13_prof_op(
 /// # Errors
 ///
 /// Returns an error if scratch directory creation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_prof_module_leave_guards_and_prev_para_combinations() -> Result<()> {
     let _g = acquire_clean_guard();
@@ -459,33 +479,33 @@ fn m13_prof_module_leave_guards_and_prev_para_combinations() -> Result<()> {
 
     assert_eq!(m13_prof_op(0x104, 10, "M1\tm1.cob", "\t\t", 1, 0, 3), 0);
 
-    let _ = m13_prof_op(0x103, 12, "M1\tm1.cob", "\t\tSUB", 12, 4, 0);
+    let _ignored = m13_prof_op(0x103, 12, "M1\tm1.cob", "\t\tSUB", 12, 4, 0);
     assert_eq!(m13_prof_op(0x104, 15, "M1\tm1.cob", "\t\t", 1, 0, 3), 0);
     assert_eq!(m13_prof_op(0x104, 16, "M2\tm2.cob", "\t\t", 1, 0, 3), 0);
-    let _ = m13_prof_op(0x104, 17, "M1\tm1.cob", "\t\tSUB", 12, 4, 0);
+    let _ignored = m13_prof_op(0x104, 17, "M1\tm1.cob", "\t\tSUB", 12, 4, 0);
 
-    let _ = m13_prof_op(0x103, 1, "M1\tm1.cob", "\t\t", 1, 0, 0);
-    let _ = m13_prof_op(0x103, 20, "M1\tm1.cob", "\tP1\t", 20, 3, 0);
-    let _ = m13_prof_op(0x103, 40, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
-    let _ = m13_prof_op(0x104, 50, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
+    let _ignored = m13_prof_op(0x103, 1, "M1\tm1.cob", "\t\t", 1, 0, 0);
+    let _ignored = m13_prof_op(0x103, 20, "M1\tm1.cob", "\tP1\t", 20, 3, 0);
+    let _ignored = m13_prof_op(0x103, 40, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
+    let _ignored = m13_prof_op(0x104, 50, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
     assert_eq!(m13_prof_op(0x104, 50, "M1\tm1.cob", "\t\t", 1, 0, 3), 0);
 
-    let _ = m13_prof_op(0x103, 40, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
-    let _ = m13_prof_op(0x104, 51, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
-    let _ = m13_prof_op(0x104, 51, "OTHER\tm2.cob", "\t\t", 1, 0, 1);
+    let _ignored = m13_prof_op(0x103, 40, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
+    let _ignored = m13_prof_op(0x104, 51, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
+    let _ignored = m13_prof_op(0x104, 51, "OTHER\tm2.cob", "\t\t", 1, 0, 1);
 
-    let _ = m13_prof_op(0x103, 1, "M1\tm1.cob", "\t\t", 1, 0, 0);
-    let _ = m13_prof_op(0x103, 40, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
-    let _ = m13_prof_op(0x104, 52, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
-    let _ = m13_prof_op(0x104, 99, "M1\tm1.cob", "\t\t", 1, 0, 1);
+    let _ignored = m13_prof_op(0x103, 1, "M1\tm1.cob", "\t\t", 1, 0, 0);
+    let _ignored = m13_prof_op(0x103, 40, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
+    let _ignored = m13_prof_op(0x104, 52, "M1\tm1.cob", "\tP2\t", 40, 3, 0);
+    let _ignored = m13_prof_op(0x104, 99, "M1\tm1.cob", "\t\t", 1, 0, 1);
 
-    let _ = m13_prof_op(0x103, 1, "OTHER\tm2.cob", "\t\t", 1, 0, 0);
-    let _ = m13_prof_op(0x103, 58, "M1\tm1.cob", "\tP3\t", 58, 3, 0);
-    let _ = m13_prof_op(0x104, 60, "M1\tm1.cob", "\tP3\t", 58, 3, 0);
-    let _ = m13_prof_op(0x104, 60, "M1\tm1.cob", "\t\t", 1, 0, 1);
+    let _ignored = m13_prof_op(0x103, 1, "OTHER\tm2.cob", "\t\t", 1, 0, 0);
+    let _ignored = m13_prof_op(0x103, 58, "M1\tm1.cob", "\tP3\t", 58, 3, 0);
+    let _ignored = m13_prof_op(0x104, 60, "M1\tm1.cob", "\tP3\t", 58, 3, 0);
+    let _ignored = m13_prof_op(0x104, 60, "M1\tm1.cob", "\t\t", 1, 0, 1);
 
-    let _ = m13_prof_op(0x105, 70, "M1\tm1.cob", "\t\t", 0, 0, 0);
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = m13_prof_op(0x105, 70, "M1\tm1.cob", "\t\t", 0, 0, 0);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -624,6 +644,10 @@ fn build_indexed_spec(
 /// # Errors
 ///
 /// Returns an error if scratch file operations fail.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -646,7 +670,7 @@ fn fileio_rollback_armed_site_dual_open_and_mf_bare_path() -> Result<()> {
     let rec8 = *b"REC00001";
     // SAFETY: Valid spec, record, and 2-byte status pointers.
     unsafe {
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_new.as_ptr(),
             spec_new.len(),
             ptr::null(),
@@ -660,9 +684,9 @@ fn fileio_rollback_armed_site_dual_open_and_mf_bare_path() -> Result<()> {
             st2.as_mut_ptr(),
             0,
         );
-        let _ = fs::remove_file(&new_p);
-        let _ = CBL_OC_COMMIT();
-        let _ = coblang_rt_file_write(
+        let _ignored = fs::remove_file(&new_p);
+        let _ignored = CBL_OC_COMMIT();
+        let _ignored = coblang_rt_file_write(
             spec_new.as_ptr(),
             spec_new.len(),
             rec8.as_ptr(),
@@ -675,13 +699,14 @@ fn fileio_rollback_armed_site_dual_open_and_mf_bare_path() -> Result<()> {
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_close(spec_new.as_ptr(), spec_new.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_new.as_ptr(), spec_new.len(), 0, st2.as_mut_ptr(), 0);
     }
     assert_eq!(CBL_OC_ROLLBACK(), 0);
 
     exercise_rollback_pipe_reopen(&dir, &rec8, &mut st2)?;
     exercise_fileio_armed_site_and_dual_open(&dir, &mut st2)?;
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -696,6 +721,10 @@ fn fileio_rollback_armed_site_dual_open_and_mf_bare_path() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if writing `rb_existing.txt` fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Passes valid spec, record, and status slices to `coblang_rt_file_*`."
@@ -713,7 +742,7 @@ fn exercise_rollback_pipe_reopen(dir: &Path, rec8: &[u8; 8], st2: &mut [u8; 2]) 
     );
     // SAFETY: Valid spec, record, and 2-byte status pointers.
     unsafe {
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_ex.as_ptr(),
             spec_ex.len(),
             ptr::null(),
@@ -727,7 +756,7 @@ fn exercise_rollback_pipe_reopen(dir: &Path, rec8: &[u8; 8], st2: &mut [u8; 2]) 
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_write(
+        let _ignored = coblang_rt_file_write(
             spec_ex.as_ptr(),
             spec_ex.len(),
             rec8.as_ptr(),
@@ -740,9 +769,10 @@ fn exercise_rollback_pipe_reopen(dir: &Path, rec8: &[u8; 8], st2: &mut [u8; 2]) 
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_close(spec_ex.as_ptr(), spec_ex.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_ex.as_ptr(), spec_ex.len(), 0, st2.as_mut_ptr(), 0);
         set_env_overrides(&[("DD_RBEXS11", "|cat >/dev/null")]);
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_ex.as_ptr(),
             spec_ex.len(),
             ptr::null(),
@@ -760,7 +790,8 @@ fn exercise_rollback_pipe_reopen(dir: &Path, rec8: &[u8; 8], st2: &mut [u8; 2]) 
     assert_eq!(CBL_OC_ROLLBACK(), 0);
     // SAFETY: Valid spec and status pointers.
     unsafe {
-        let _ = coblang_rt_file_close(spec_ex.as_ptr(), spec_ex.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_ex.as_ptr(), spec_ex.len(), 0, st2.as_mut_ptr(), 0);
     }
     Ok(())
 }
@@ -791,9 +822,9 @@ fn exercise_fileio_armed_site_and_dual_open(dir: &Path, st2: &mut [u8; 2]) -> Re
     let stmt_s = b"OPEN";
     // SAFETY: Valid readable byte slices and valid spec/status pointers.
     unsafe {
-        let _ =
+        let _ignored =
             coblang_rt_m13_set_stmt_loc(loc_s.as_ptr(), loc_s.len(), stmt_s.as_ptr(), stmt_s.len());
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_mf_bare.as_ptr(),
             spec_mf_bare.len(),
             ptr::null(),
@@ -807,8 +838,8 @@ fn exercise_fileio_armed_site_and_dual_open(dir: &Path, st2: &mut [u8; 2]) -> Re
             ptr::null_mut(),
             0,
         );
-        let _ = coblang_rt_file_fatal_abort(spec_mf_bare.as_ptr(), spec_mf_bare.len());
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_fatal_abort(spec_mf_bare.as_ptr(), spec_mf_bare.len());
+        let _ignored = coblang_rt_file_open(
             spec_mf_bare.as_ptr(),
             spec_mf_bare.len(),
             ptr::null(),
@@ -842,7 +873,7 @@ fn exercise_fileio_armed_site_and_dual_open(dir: &Path, st2: &mut [u8; 2]) -> Re
     );
     // SAFETY: Valid spec and status slices.
     unsafe {
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_c1.as_ptr(),
             spec_c1.len(),
             ptr::null(),
@@ -856,7 +887,7 @@ fn exercise_fileio_armed_site_and_dual_open(dir: &Path, st2: &mut [u8; 2]) -> Re
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_c2.as_ptr(),
             spec_c2.len(),
             ptr::null(),
@@ -870,8 +901,10 @@ fn exercise_fileio_armed_site_and_dual_open(dir: &Path, st2: &mut [u8; 2]) -> Re
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_close(spec_c2.as_ptr(), spec_c2.len(), 0, st2.as_mut_ptr(), 0);
-        let _ = coblang_rt_file_close(spec_c1.as_ptr(), spec_c1.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_c2.as_ptr(), spec_c2.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_c1.as_ptr(), spec_c1.len(), 0, st2.as_mut_ptr(), 0);
     }
     Ok(())
 }
@@ -881,6 +914,10 @@ fn exercise_fileio_armed_site_and_dual_open(dir: &Path, st2: &mut [u8; 2]) -> Re
 /// # Errors
 ///
 /// Returns an error if scratch directory setup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -896,7 +933,7 @@ fn fileio_fh_reg_sync_binary_key_orders_gnu_rewrite23_and_extfh_close() -> Resul
     let spec_bin = build_indexed_spec(20, "GNUIDX", &idx_p, FileDialectProfile::GnuStandard, true);
     // SAFETY: Valid spec, record, and 2-byte status pointers.
     unsafe {
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_bin.as_ptr(),
             spec_bin.len(),
             ptr::null(),
@@ -910,8 +947,9 @@ fn fileio_fh_reg_sync_binary_key_orders_gnu_rewrite23_and_extfh_close() -> Resul
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_close(spec_bin.as_ptr(), spec_bin.len(), 0, st2.as_mut_ptr(), 0);
-        let _ = coblang_rt_file_open(
+        let _ignored =
+            coblang_rt_file_close(spec_bin.as_ptr(), spec_bin.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored = coblang_rt_file_open(
             spec_bin.as_ptr(),
             spec_bin.len(),
             ptr::null(),
@@ -926,7 +964,7 @@ fn fileio_fh_reg_sync_binary_key_orders_gnu_rewrite23_and_extfh_close() -> Resul
             0,
         );
         rec.copy_from_slice(b"NOPE00010002    ");
-        let _ = coblang_rt_file_rewrite(
+        let _ignored = coblang_rt_file_rewrite(
             spec_bin.as_ptr(),
             spec_bin.len(),
             rec.as_ptr(),
@@ -937,12 +975,13 @@ fn fileio_fh_reg_sync_binary_key_orders_gnu_rewrite23_and_extfh_close() -> Resul
             0,
         );
         assert_eq!(&st2, b"23");
-        let _ = coblang_rt_file_close(spec_bin.as_ptr(), spec_bin.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_bin.as_ptr(), spec_bin.len(), 0, st2.as_mut_ptr(), 0);
     }
 
     exercise_fh_reg_malformed_and_oob_kdb(&dir, &mut rec, &mut st2);
     exercise_extfh_close_handle_mismatch(&dir, &mut rec);
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -968,7 +1007,7 @@ fn exercise_fh_reg_malformed_and_oob_kdb(dir: &Path, rec: &mut [u8; 16], st2: &m
             coblang_rt_file_fh_keydef_ptr(spec_fh1.as_ptr(), spec_fh1.len(), rec.as_mut_ptr());
         core::slice::from_raw_parts_mut(fcd_ptr.add(54), 2).copy_from_slice(&0_u16.to_be_bytes());
         core::slice::from_raw_parts_mut(kdb_ptr.add(6), 2).copy_from_slice(&999_u16.to_be_bytes());
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_fh1.as_ptr(),
             spec_fh1.len(),
             ptr::null(),
@@ -982,7 +1021,8 @@ fn exercise_fh_reg_malformed_and_oob_kdb(dir: &Path, rec: &mut [u8; 16], st2: &m
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_close(spec_fh1.as_ptr(), spec_fh1.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_fh1.as_ptr(), spec_fh1.len(), 0, st2.as_mut_ptr(), 0);
     }
 
     let fh_p2 = dir.join("fh2.dat");
@@ -992,7 +1032,7 @@ fn exercise_fh_reg_malformed_and_oob_kdb(dir: &Path, rec: &mut [u8; 16], st2: &m
         let kdb_ptr =
             coblang_rt_file_fh_keydef_ptr(spec_fh2.as_ptr(), spec_fh2.len(), rec.as_mut_ptr());
         core::slice::from_raw_parts_mut(kdb_ptr.add(64), 4).copy_from_slice(&500_u32.to_be_bytes());
-        let _ = coblang_rt_file_open(
+        let _ignored = coblang_rt_file_open(
             spec_fh2.as_ptr(),
             spec_fh2.len(),
             ptr::null(),
@@ -1006,7 +1046,8 @@ fn exercise_fh_reg_malformed_and_oob_kdb(dir: &Path, rec: &mut [u8; 16], st2: &m
             st2.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_close(spec_fh2.as_ptr(), spec_fh2.len(), 0, st2.as_mut_ptr(), 0);
+        let _ignored =
+            coblang_rt_file_close(spec_fh2.as_ptr(), spec_fh2.len(), 0, st2.as_mut_ptr(), 0);
     }
 }
 
@@ -1016,6 +1057,10 @@ fn exercise_fh_reg_malformed_and_oob_kdb(dir: &Path, rec: &mut [u8; 16], st2: &m
 ///
 /// * `dir` - Scratch directory.
 /// * `rec` - 16-byte record buffer.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Passes a valid 216-byte `FCD3` buffer to `EXTFH`."
@@ -1047,21 +1092,26 @@ fn exercise_extfh_close_handle_mismatch(dir: &Path, rec: &mut [u8; 16]) {
     let op_close = [0xFA_u8, 0x80];
     // SAFETY: `fcd` embeds valid pointers to `rec` and `ext_p_bytes`.
     unsafe {
-        let _ = EXTFH(op_open_out.as_ptr(), fcd.as_mut_ptr());
+        let _ignored = EXTFH(op_open_out.as_ptr(), fcd.as_mut_ptr());
         if let Some(h_slot) = fcd.get_mut(144..152) {
             h_slot.copy_from_slice(&999_999_u64.to_ne_bytes());
         }
-        let _ = EXTFH(op_close.as_ptr(), fcd.as_mut_ptr());
+        let _ignored = EXTFH(op_close.as_ptr(), fcd.as_mut_ptr());
     }
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 }
 
 /// Closes the remaining branches in `field_abi::coblang_rt_move_desc` (equal-length non-empty ASCII alpha fast path)
+///
 /// and `m13_abi` (non-numeric statement line, file dump with `COB_STACKTRACE=0`, and `0x106` trace toggle without `COB_SET_TRACE`).
 ///
 /// # Errors
 ///
 /// Returns an error if scratch directory creation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -1101,7 +1151,8 @@ fn field_abi_and_m13_remaining_branch_closure() -> Result<()> {
     let bad_loc = b"M;P;NOTANUM\tsrc.cob";
     // SAFETY: Valid UTF-8 slices passed to `coblang_rt_m13_set_stmt_loc`.
     unsafe {
-        let _ = coblang_rt_m13_set_stmt_loc(bad_loc.as_ptr(), bad_loc.len(), b"MOVE".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_m13_set_stmt_loc(bad_loc.as_ptr(), bad_loc.len(), b"MOVE".as_ptr(), 4);
     }
     assert_eq!(current_armed_source_and_line(), None);
 
@@ -1126,7 +1177,7 @@ fn field_abi_and_m13_remaining_branch_closure() -> Result<()> {
 
     set_env_overrides(&[]);
     assert_eq!(m13_prof_op(0x106, 1, "m.cob\tM", "", 2, 0, 0), 0);
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     exercise_companion_c_unconsumed_call_params();
     exercise_m13_rich_dump_frame_and_fd_blocks(&dir)?;
     Ok(())
@@ -1147,6 +1198,10 @@ fn field_abi_and_m13_remaining_branch_closure() -> Result<()> {
 /// # Arguments
 ///
 /// * `base_dir` - Test `&Path` base dir argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_m13_rich_dump_frame_and_fd_blocks(base_dir: &Path) -> Result<()> {
     use coblang_rt_core::exceptions::DumpValueSpec;
 
@@ -1220,14 +1275,19 @@ fn exercise_m13_rich_dump_frame_and_fd_blocks(base_dir: &Path) -> Result<()> {
     assert!(txt.contains("FD F1") && txt.contains("FILE STATUS  '00'"));
     assert!(txt.contains("FD F2") && txt.contains("File is CLOSED"));
     assert!(txt.contains("FD F3") && txt.contains("FILE STATUS  '00'"));
-    assert!(!txt.contains("SKIP-CHILD") && !txt.contains("SKIP-BAD-CHILD"));
+    assert!(
+        !txt.contains("SKIP-CHILD")
+            && txt.contains(">>>> Dump of BAD-G aborted! <<<<")
+            && !txt.contains("SKIP-BAD-CHILD-2")
+            && txt.contains("BAD-ELEM")
+    );
     assert!(txt.contains("IND-77") && txt.contains("'CD'"));
     assert_eq!(m13_prof_op(0x10A, 29, "M\tf.cob", "\x01POP\t", 0, 0, 0), 0);
     assert_eq!(
         m13_prof_op(0x10A, 30, "M\tf.cob", "\x01FALLTHROUGH\t", 0, 0, 0),
         0
     );
-    let _ = fs::remove_dir_all(base_dir);
+    let _ignored = fs::remove_dir_all(base_dir);
     Ok(())
 }
 
@@ -1249,7 +1309,7 @@ fn register_rich_m13_test_vars() {
     let reg = |sec: i64, bits: i64, s3: i64, nm: &[u8], p: *const u8, len: usize| {
         // SAFETY: `nm` is a valid byte slice and `0x10B` only records `p.expose_provenance()` without dereferencing `p`.
         unsafe {
-            let _ = coblang_rt_m13_debug_prepare(
+            let _ignored = coblang_rt_m13_debug_prepare(
                 ptr::null_mut(),
                 0,
                 1,
@@ -1300,6 +1360,30 @@ fn register_rich_m13_test_vars() {
         rec_bytes.as_ptr(),
         2,
     );
+    reg(
+        1,
+        ch10_bits,
+        14,
+        b"\tSKIP-BAD-CHILD-2\t",
+        rec_bytes.as_ptr(),
+        2,
+    );
+    reg(
+        1,
+        sub_grp_bits,
+        15,
+        b"\tBAD-G-EMPTY\t",
+        ptr::with_exposed_provenance::<u8>(0xDEAD_0000),
+        4,
+    );
+    reg(
+        1,
+        a1_bits,
+        16,
+        b"\tBAD-ELEM\t",
+        ptr::with_exposed_provenance::<u8>(0xDEAD_0000),
+        2,
+    );
     let s3_off2_slot10 = (0x02_i64 << 32) | 0x0A_i64;
     reg(1, a1_bits, s3_off2_slot10, b"\tDYN-X\t1", ptr::null(), 2);
     reg(
@@ -1317,6 +1401,10 @@ fn register_rich_m13_test_vars() {
 
 /// Companion C test helper that directly enters a 2-argument COBOL frame without overwriting `cob_call_params`,
 /// then enters a second frame after `UNCONSUMED_C_CALLEE_CP` was consumed.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Invokes `coblang_rt_push_call_frame`, `coblang_rt_get_call_param`, and `coblang_rt_pop_call_frame`."
@@ -1371,6 +1459,10 @@ extern "C" fn companion_c_direct_cobol_caller() -> i32 {
 }
 
 /// Covers `UNCONSUMED_C_CALLEE_CP` preservation vs explicit `cob_call_params` truncation across companion C calls.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[expect(
     unsafe_code,
     reason = "Registers in-binary `CompanionC` function and invokes `cob_call` with 1 argument."
@@ -1470,6 +1562,10 @@ impl std::io::BufRead for ChunkThenFailBufRead {
 /// # Errors
 ///
 /// Returns an error if `DigitCount` construction fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_field_abi_decimal_and_size_errors() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
     use coblang_decimal::SizeErrorStatus;
@@ -1559,6 +1655,10 @@ fn exercise_field_abi_decimal_and_size_errors() -> Result<()> {
 }
 
 /// Exercises `check_odo_slice`, `check_sub_slice`, and `check_refmod_slice` across dynamic `>>TURN` modes.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_field_abi_dynamic_bounds() {
     use coblang_rt::field_abi::{check_odo_slice, check_refmod_slice, check_sub_slice};
     use coblang_rt::m13_abi::coblang_rt_m13_set_turn;
@@ -1601,6 +1701,10 @@ fn exercise_field_abi_dynamic_bounds() {
 ///
 /// * `payload` - Bytes written to the pipe before closing its write end.
 /// * `f` - Closure executed while `fd 0` reads from the pipe.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[cfg_attr(
     unix,
     expect(
@@ -1651,15 +1755,15 @@ fn with_piped_stdin<R>(payload: &[u8], f: impl FnOnce() -> R) -> R {
         unsafe {
             assert_eq!(pipe(fds.as_mut_ptr()), 0);
             let [rfd, wfd] = fds;
-            let _ = write(wfd, payload.as_ptr().cast::<c_void>(), payload.len());
-            let _ = close(wfd);
+            let _ignored = write(wfd, payload.as_ptr().cast::<c_void>(), payload.len());
+            let _ignored = close(wfd);
             let saved_in = dup(0);
-            let _ = dup2(rfd, 0);
-            let _ = close(rfd);
+            let _ignored = dup2(rfd, 0);
+            let _ignored = close(rfd);
             let out = f();
             if saved_in >= 0 {
-                let _ = dup2(saved_in, 0);
-                let _ = close(saved_in);
+                let _ignored = dup2(saved_in, 0);
+                let _ignored = close(saved_in);
             }
             out
         }
@@ -1675,6 +1779,10 @@ fn with_piped_stdin<R>(payload: &[u8], f: impl FnOnce() -> R) -> R {
 }
 
 /// Exercises `m10_abi` `accept_field_slice` and `execute_console_field_accept` 80-column continuation arms.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_m10_console_80col_continuation() {
     use coblang_rt::m10_abi::{accept_field_slice, execute_console_field_accept};
 
@@ -1707,7 +1815,7 @@ fn exercise_m10_console_80col_continuation() {
     );
     let mut fail1 = ChunkThenFailBufRead::new(&[]);
     assert_eq!(run_acc(&mut dst4, &alpha4, &mut fail1), -1);
-    let _ = run_acc(&mut dst4, &alpha4, &mut std::io::Cursor::new(b""));
+    let _ignored = run_acc(&mut dst4, &alpha4, &mut std::io::Cursor::new(b""));
     assert_eq!(
         run_acc(&mut dst4, &alpha4, &mut std::io::Cursor::new(b"HI\r\n")),
         0
@@ -1750,6 +1858,10 @@ fn exercise_m10_console_80col_continuation() {
 /// # Errors
 ///
 /// Returns an error if `DigitCount` construction fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_m10_console_zoned_and_wrappers() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
     use coblang_decimal::OverpunchDialect;
@@ -1808,21 +1920,21 @@ fn exercise_m10_console_zoned_and_wrappers() -> Result<()> {
         0
     );
     assert_eq!(dst4, [0xF1, 0xF2, 0xF3, 0xF4]);
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut dst4,
         &zd4_ascii,
         &mut std::io::Cursor::new(b"12\n"),
         &mut err_sink,
         &mut no_env,
     );
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut dst4,
         &zd4_ascii,
         &mut std::io::Cursor::new(b"12AB\n"),
         &mut err_sink,
         &mut no_env,
     );
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut [],
         &zd4_ascii,
         &mut std::io::Cursor::new(b"12\n"),
@@ -1858,6 +1970,14 @@ fn field_and_m10_abi_slice_and_console_accept_closure() -> Result<()> {
 }
 
 /// Covers `coblang_rt_edit_i128_fast` positive/negative `i128` formatting and null/malformed pointer guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -1939,6 +2059,10 @@ fn phase5_edit_i128_fast_abi_surface_and_guards() -> Result<()> {
 }
 
 /// Covers Phase 6 `coblang_rt_unstring_byte_fast` and `unstring_byte_fast_checked` outcomes and null guards.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -2043,4 +2167,170 @@ fn phase6_unstring_byte_fast_abi_surface_and_guards() {
             -1
         );
     }
+}
+
+/// Covers `DISPLAY ... UPON PRINTER` (`stdout`, `COB_DISPLAY_PRINT_FILE`, and `COB_DISPLAY_PRINT_PIPE`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn display_upon_printer_abi_coverage() -> Result<()> {
+    let _g = acquire_clean_guard();
+    let tmp = make_scratch_dir("upon-prt")?;
+
+    coblang_rt::field_abi::reset_display_upon_streams();
+    set_env_overrides(&[]);
+    coblang_rt::field_abi::coblang_rt_disp_begin();
+    with_global_runtime(|rt| rt.display_staging_mut().push_raw(b"PRN-STDOUT"));
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    assert_eq!(
+        coblang_rt::field_abi::flush_staged_display_to(2, 1, &mut out_buf, &mut err_buf),
+        0
+    );
+    assert_eq!(out_buf, b"PRN-STDOUT\n");
+
+    let prt_file = tmp.join("prt.log");
+    set_env_overrides(&[("COB_DISPLAY_PRINT_FILE", &prt_file.to_string_lossy())]);
+    coblang_rt::field_abi::coblang_rt_disp_begin();
+    with_global_runtime(|rt| rt.display_staging_mut().push_raw(b"PRN-FILE"));
+    assert_eq!(
+        coblang_rt::field_abi::flush_staged_display_to(2, 1, &mut out_buf, &mut err_buf),
+        0
+    );
+    assert_eq!(fs::read(&prt_file)?, b"PRN-FILE\n");
+
+    let pipe_out1 = tmp.join("pipe1.log");
+    let pipe_out2 = tmp.join("pipe2.log");
+    let cmd1 = format!("cat > \"{}\"", pipe_out1.display());
+    let cmd2 = format!("cat > \"{}\"", pipe_out2.display());
+    for (cmd, msg) in [
+        (&cmd1, &b"P1A"[..]),
+        (&cmd1, &b"P1B"[..]),
+        (&cmd2, &b"P2A"[..]),
+    ] {
+        set_env_overrides(&[("COB_DISPLAY_PRINT_PIPE", cmd)]);
+        coblang_rt::field_abi::coblang_rt_disp_begin();
+        with_global_runtime(|rt| rt.display_staging_mut().push_raw(msg));
+        assert_eq!(
+            coblang_rt::field_abi::flush_staged_display_to(2, 1, &mut out_buf, &mut err_buf),
+            0
+        );
+    }
+    coblang_rt::field_abi::reset_display_upon_streams();
+    assert_eq!(fs::read(&pipe_out1)?, b"P1A\nP1B\n");
+    assert_eq!(fs::read(&pipe_out2)?, b"P2A\n");
+    set_env_overrides(&[]);
+    let _ignored = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Covers `DISPLAY ... UPON SYSPUNCH` (`COB_DISPLAY_PUNCH_FILE` unset/invalid/truncate/append) and `validate_and_write_display` device routing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[expect(
+    unsafe_code,
+    reason = "Exercises `validate_and_write_display` with valid stack descriptor slices."
+)]
+#[test]
+fn display_upon_syspunch_and_validate_write_display_abi_coverage() -> Result<()> {
+    let _g = acquire_clean_guard();
+    let tmp = make_scratch_dir("upon-punch")?;
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    coblang_rt::field_abi::reset_display_upon_streams();
+
+    set_env_overrides(&[]);
+    coblang_rt::field_abi::coblang_rt_disp_begin();
+    with_global_runtime(|rt| rt.display_staging_mut().push_raw(b"SKIP1"));
+    assert_eq!(
+        coblang_rt::field_abi::flush_staged_display_to(3, 1, &mut out_buf, &mut err_buf),
+        -1
+    );
+    let first_err_len = err_buf.len();
+    assert!(first_err_len > 0);
+    coblang_rt::field_abi::coblang_rt_disp_begin();
+    with_global_runtime(|rt| rt.display_staging_mut().push_raw(b"SKIP2"));
+    assert_eq!(
+        coblang_rt::field_abi::flush_staged_display_to(3, 1, &mut out_buf, &mut err_buf),
+        -1
+    );
+    assert_eq!(err_buf.len(), first_err_len);
+
+    coblang_rt::field_abi::reset_display_upon_streams();
+    let loc_bytes = b"PROG;;42\tpunch.cob";
+    let verb_bytes = b"DISPLAY";
+    // SAFETY: `loc_bytes` and `verb_bytes` point to valid readable static byte slices.
+    unsafe {
+        let _ignored = coblang_rt_m13_set_stmt_loc(
+            loc_bytes.as_ptr(),
+            loc_bytes.len(),
+            verb_bytes.as_ptr(),
+            verb_bytes.len(),
+        );
+    }
+    set_env_overrides(&[("COB_DISPLAY_PUNCH_FILE", &tmp.to_string_lossy())]);
+    coblang_rt::field_abi::coblang_rt_disp_begin();
+    with_global_runtime(|rt| rt.display_staging_mut().push_raw(b"BAD-DIR"));
+    assert_eq!(
+        coblang_rt::field_abi::flush_staged_display_to(3, 1, &mut out_buf, &mut err_buf),
+        -1
+    );
+    assert!(String::from_utf8_lossy(&err_buf).contains("punch.cob:42: warning:"));
+    // SAFETY: zero-length slices clear armed statement location without reading pointers.
+    unsafe {
+        let _ignored = coblang_rt_m13_set_stmt_loc(ptr::null(), 0, ptr::null(), 0);
+    }
+
+    let punch_file = tmp.join("punch.out");
+    fs::write(&punch_file, b"OLD-STALE")?;
+    for msg in [&b"LINE1"[..], &b"LINE2"[..]] {
+        set_env_overrides(&[("COB_DISPLAY_PUNCH_FILE", &punch_file.to_string_lossy())]);
+        coblang_rt::field_abi::coblang_rt_disp_begin();
+        with_global_runtime(|rt| rt.display_staging_mut().push_raw(msg));
+        assert_eq!(
+            coblang_rt::field_abi::flush_staged_display_to(3, 1, &mut out_buf, &mut err_buf),
+            0
+        );
+    }
+    assert_eq!(fs::read(&punch_file)?, b"LINE1\nLINE2\n");
+
+    let item = b"V";
+    let ptrs = [item.as_ptr()];
+    let lens = [1_usize];
+    let kinds = [0_u8];
+    let scales = [0_i16];
+    for dev in [2, 3] {
+        // SAFETY: `ptrs`, `lens`, `kinds`, and `scales` each span 1 valid element.
+        unsafe {
+            coblang_rt::validate_and_write_display(
+                dev,
+                1,
+                (
+                    ptrs.as_ptr(),
+                    lens.as_ptr(),
+                    kinds.as_ptr(),
+                    scales.as_ptr(),
+                    1,
+                ),
+                &mut out_buf,
+                &mut err_buf,
+            )?;
+        }
+    }
+    set_env_overrides(&[]);
+    coblang_rt::field_abi::reset_display_upon_streams();
+    let _ignored = fs::remove_dir_all(&tmp);
+    Ok(())
 }

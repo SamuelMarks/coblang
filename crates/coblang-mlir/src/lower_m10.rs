@@ -30,8 +30,8 @@ use melior::ir::{Block, Identifier, Location, Region, RegionLike, Type, Value};
 use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, const_to_display_bytes, emit_const_slice,
     emit_display_operand, emit_i32, emit_i64, emit_rt_call, emit_spec_slice, emit_storage_ptr,
-    eval_expr_as_i64, expr_span, is_static_sbcs_item, lower_intrinsic_as_move_source,
-    lower_place_view, lower_stmt, unimpl,
+    eval_expr_as_i64_ok, expr_span, finish_ok, is_static_sbcs_item, keep_ok, keep_unit,
+    lower_intrinsic_as_move_source, lower_place_view_ok, lower_stmt_ok, unimpl,
 };
 use crate::ops::{RtDispatchTarget, llvm_ptr_type};
 use crate::storage_init::make_runtime_field_spec;
@@ -58,29 +58,32 @@ pub(crate) fn lower_display_env_stmt<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(span)?;
-    let _ = emit_rt_call(
+    let loc = state.loc_or_unknown(span);
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DispBegin,
         &[],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     for op_expr in operands {
-        emit_display_operand(op_expr, block, prog_ctx, state, loc)?;
+        keep_unit(
+            emit_display_operand(op_expr, block, prog_ctx, state, loc),
+            state,
+        );
     }
     let code = map_env_target(target).to_abi_code();
     let code_v = emit_i32(code, block, prog_ctx, state, loc);
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DispFlushEnv,
         &[code_v],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    Ok(())
+    );
+    finish_ok((), state)
 }
 
 /// Lowers `HirStmt::Accept` via `@coblang_rt_accept` + optional `ON EXCEPTION` `scf.if`.
@@ -101,7 +104,7 @@ pub(crate) fn lower_accept_stmt<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(spec.span)?;
+    let loc = state.loc_or_unknown(spec.span);
     let src_v = emit_i32(
         map_accept_source(spec.source).to_abi_code(),
         block,
@@ -111,13 +114,13 @@ pub(crate) fn lower_accept_stmt<'ctx, 'b, 'e: 'b>(
     );
     let (omit_v, dst_ptr, dst_len, sp_ptr, sp_len) = match &spec.target {
         HirAcceptTarget::Omitted => {
-            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc);
             let one = emit_i32(1, block, prog_ctx, state, loc);
             (one, empty_p, zero_l, empty_p, zero_l)
         }
         HirAcceptTarget::Place(pl) => {
-            let pv = lower_place_view(pl, block, prog_ctx, state)?;
-            let (s_ptr, s_len) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc)?;
+            let pv = lower_place_view_ok(pl, block, prog_ctx, state);
+            let (s_ptr, s_len) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc);
             let zero = emit_i32(0, block, prog_ctx, state, loc);
             (zero, pv.ptr, pv.len_i64, s_ptr, s_len)
         }
@@ -129,7 +132,7 @@ pub(crate) fn lower_accept_stmt<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     if !spec.on_exception.is_empty() || !spec.not_on_exception.is_empty() {
         let zero_32 = emit_i32(0, block, prog_ctx, state, loc);
         let cond = append_val(
@@ -137,17 +140,20 @@ pub(crate) fn lower_accept_stmt<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_m10_cond_branches(
-            cond,
-            &spec.on_exception,
-            &spec.not_on_exception,
-            loc,
-            block,
-            prog_ctx,
+        keep_unit(
+            emit_m10_cond_branches(
+                cond,
+                &spec.on_exception,
+                &spec.not_on_exception,
+                loc,
+                block,
+                prog_ctx,
+                state,
+            ),
             state,
-        )?;
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Lowers `HirStmt::StringVerb` via `@coblang_rt_str_*`, `WITH POINTER`, and `ON OVERFLOW`.
@@ -168,42 +174,57 @@ pub(crate) fn lower_string_stmt<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(spec.span)?;
-    if try_lower_fast_string_delimited_by_size(spec, block, prog_ctx, state, loc)? {
+    let loc = state.loc_or_unknown(spec.span);
+    if keep_ok(
+        try_lower_fast_string_delimited_by_size(spec, block, prog_ctx, state, loc),
+        false,
+        state,
+    ) {
         return Ok(());
     }
     let init_ptr = match &spec.pointer {
-        Some(p_pl) => eval_expr_as_i64(&HirExpr::Place(p_pl.clone()), block, prog_ctx, state)?,
+        Some(p_pl) => eval_expr_as_i64_ok(&HirExpr::Place(p_pl.clone()), block, prog_ctx, state),
         None => emit_i64(1, block, prog_ctx, state, loc),
     };
-    let _ = emit_rt_call(RtDispatchTarget::StrBegin, &[], block, prog_ctx, state, loc)?;
+    let _ignored = emit_rt_call(RtDispatchTarget::StrBegin, &[], block, prog_ctx, state, loc);
     for (src_expr, delim) in &spec.pieces {
-        emit_string_delim(delim, block, prog_ctx, state, loc)?;
-        let (src_ptr, src_len, spec_ptr, spec_len) =
-            lower_char_operand_slices(src_expr, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
+        keep_unit(emit_string_delim(delim, block, prog_ctx, state, loc), state);
+        let (src_ptr, src_len, spec_ptr, spec_len) = keep_ok(
+            lower_char_operand_slices(src_expr, block, prog_ctx, state, loc),
+            (
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+            ),
+            state,
+        );
+        let _ignored = emit_rt_call(
             RtDispatchTarget::StrPushSrc,
-            &[src_ptr, src_len, spec_ptr, spec_len],
+            &<[_; 4]>::from((src_ptr, src_len, spec_ptr, spec_len)),
             block,
             prog_ctx,
             state,
             loc,
-        )?;
+        );
     }
-    let into_pv = lower_place_view(&spec.into, block, prog_ctx, state)?;
+    let into_pv = lower_place_view_ok(&spec.into, block, prog_ctx, state);
     if matches!(
         spec.into.effective_ty,
-        HirType::National { .. } | HirType::NationalEdited { .. } | HirType::Utf8 { .. }
+        HirType::National { .. }
+            | HirType::NationalEdited { .. }
+            | HirType::Utf8 { .. }
+            | HirType::Utf8Chars { .. }
     ) {
-        let (into_sp_p, into_sp_l) = emit_spec_slice(&into_pv.spec, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
+        let (into_sp_p, into_sp_l) = emit_spec_slice(&into_pv.spec, block, prog_ctx, state, loc);
+        let _ignored = emit_rt_call(
             RtDispatchTarget::StrSetDstSpec,
-            &[into_sp_p, into_sp_l],
+            &<[_; 2]>::from((into_sp_p, into_sp_l)),
             block,
             prog_ctx,
             state,
             loc,
-        )?;
+        );
     }
     let st = emit_rt_call(
         RtDispatchTarget::StrExec,
@@ -212,7 +233,7 @@ pub(crate) fn lower_string_stmt<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     if let Some(p_pl) = &spec.pointer {
         let last_ptr = emit_rt_call(
             RtDispatchTarget::StrLastPtr,
@@ -221,8 +242,11 @@ pub(crate) fn lower_string_stmt<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        store_i64_to_place(last_ptr, p_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            store_i64_to_place(last_ptr, p_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
     if !spec.on_overflow.is_empty() || !spec.not_on_overflow.is_empty() {
         let zero_32 = emit_i32(0, block, prog_ctx, state, loc);
@@ -231,17 +255,20 @@ pub(crate) fn lower_string_stmt<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_m10_cond_branches(
-            cond,
-            &spec.on_overflow,
-            &spec.not_on_overflow,
-            loc,
-            block,
-            prog_ctx,
+        keep_unit(
+            emit_m10_cond_branches(
+                cond,
+                &spec.on_overflow,
+                &spec.not_on_overflow,
+                loc,
+                block,
+                prog_ctx,
+                state,
+            ),
             state,
-        )?;
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Lowers `HirStmt::Unstring` via `@coblang_rt_unstr_*`, `COUNT IN`, `POINTER`, `TALLYING`, and `ON OVERFLOW`.
@@ -262,50 +289,36 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(spec.span)?;
-    if try_lower_fast_unstring_byte(spec, block, prog_ctx, state, loc)? {
+    let loc = state.loc_or_unknown(spec.span);
+    if keep_ok(
+        try_lower_fast_unstring_byte(spec, block, prog_ctx, state, loc),
+        false,
+        state,
+    ) {
         return Ok(());
     }
     let init_ptr = match &spec.pointer {
-        Some(p_pl) => eval_expr_as_i64(&HirExpr::Place(p_pl.clone()), block, prog_ctx, state)?,
+        Some(p_pl) => eval_expr_as_i64_ok(&HirExpr::Place(p_pl.clone()), block, prog_ctx, state),
         None => emit_i64(1, block, prog_ctx, state, loc),
     };
-    let src_pv = lower_place_view(&spec.source, block, prog_ctx, state)?;
-    let (src_sp_ptr, src_sp_len) = emit_spec_slice(&src_pv.spec, block, prog_ctx, state, loc)?;
-    let _ = emit_rt_call(
+    let src_pv = lower_place_view_ok(&spec.source, block, prog_ctx, state);
+    let (src_sp_ptr, src_sp_len) = emit_spec_slice(&src_pv.spec, block, prog_ctx, state, loc);
+    let _ignored = emit_rt_call(
         RtDispatchTarget::UnstrBegin,
         &[src_pv.ptr, src_pv.len_i64, src_sp_ptr, src_sp_len, init_ptr],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
-    for (mode, pat_expr) in &spec.delimiters {
-        let is_all = emit_i32(
-            match mode {
-                HirUnstringMode::Single => 0,
-                HirUnstringMode::AllRepeated => 1,
-            },
-            block,
-            prog_ctx,
-            state,
-            loc,
-        );
-        let (p_ptr, p_len, p_sp_ptr, p_sp_len) =
-            lower_char_operand_slices(pat_expr, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
-            RtDispatchTarget::UnstrPushDelim,
-            &[is_all, p_ptr, p_len, p_sp_ptr, p_sp_len],
-            block,
-            prog_ctx,
-            state,
-            loc,
-        )?;
-    }
+    emit_unstring_delimiters(&spec.delimiters, block, prog_ctx, state, loc);
 
     for tgt in &spec.targets {
-        lower_unstring_target_step(tgt, block, prog_ctx, state, loc)?;
+        keep_unit(
+            lower_unstring_target_step(tgt, block, prog_ctx, state, loc),
+            state,
+        );
     }
 
     let st = emit_rt_call(
@@ -315,7 +328,7 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     if let Some(p_pl) = &spec.pointer {
         let last_ptr = emit_rt_call(
             RtDispatchTarget::StrLastPtr,
@@ -324,8 +337,11 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        store_i64_to_place(last_ptr, p_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            store_i64_to_place(last_ptr, p_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
     if let Some(t_pl) = &spec.tallying {
         let delta = emit_rt_call(
@@ -335,8 +351,11 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        add_i64_delta_to_place(delta, t_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            add_i64_delta_to_place(delta, t_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
     if !spec.on_overflow.is_empty() || !spec.not_on_overflow.is_empty() {
         let zero_32 = emit_i32(0, block, prog_ctx, state, loc);
@@ -345,17 +364,20 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_m10_cond_branches(
-            cond,
-            &spec.on_overflow,
-            &spec.not_on_overflow,
-            loc,
-            block,
-            prog_ctx,
+        keep_unit(
+            emit_m10_cond_branches(
+                cond,
+                &spec.on_overflow,
+                &spec.not_on_overflow,
+                loc,
+                block,
+                prog_ctx,
+                state,
+            ),
             state,
-        )?;
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Emits an `scf.if` pair for M10 `ON EXCEPTION` / `ON OVERFLOW` handlers while resetting
@@ -387,21 +409,21 @@ fn emit_m10_cond_branches<'ctx, 'b, 'e: 'b>(
     let then_blk = then_reg.append_block(Block::new(&[]));
     state.last_emitted_stmt_trace = None;
     for st in on_stmts {
-        lower_stmt(st, &then_blk, prog_ctx, state)?;
+        lower_stmt_ok(st, &then_blk, prog_ctx, state);
     }
-    let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = then_blk.append_operation(scf::r#yield(&[], loc));
 
     let else_reg = Region::new();
     let else_blk = else_reg.append_block(Block::new(&[]));
     state.last_emitted_stmt_trace = None;
     for st in not_on_stmts {
-        lower_stmt(st, &else_blk, prog_ctx, state)?;
+        lower_stmt_ok(st, &else_blk, prog_ctx, state);
     }
-    let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = else_blk.append_operation(scf::r#yield(&[], loc));
 
     state.last_emitted_stmt_trace = None;
-    let _ = block.append_operation(scf::r#if(cond_i1, &[], then_reg, else_reg, loc));
-    Ok(())
+    let _ignored = block.append_operation(scf::r#if(cond_i1, &[], then_reg, else_reg, loc));
+    finish_ok((), state)
 }
 
 /// Lowers one `INTO` target triplet inside `UNSTRING`.
@@ -413,6 +435,10 @@ fn emit_m10_cond_branches<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_place_view`, `emit_spec_slice` or a downstream fallible operation fails.
 fn lower_unstring_target_step<'ctx, 'b, 'e: 'b>(
     tgt: &HirUnstringTargetSpec,
     block: &'b Block<'ctx>,
@@ -420,19 +446,19 @@ fn lower_unstring_target_step<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let into_pv = lower_place_view(&tgt.into, block, prog_ctx, state)?;
-    let (into_sp_ptr, into_sp_len) = emit_spec_slice(&into_pv.spec, block, prog_ctx, state, loc)?;
+    let into_pv = lower_place_view_ok(&tgt.into, block, prog_ctx, state);
+    let (into_sp_ptr, into_sp_len) = emit_spec_slice(&into_pv.spec, block, prog_ctx, state, loc);
     let (delim_ptr, delim_len) = if let Some(delim_place) = &tgt.delimiter_in {
-        let delim_view = lower_place_view(delim_place, block, prog_ctx, state)?;
-        let (d_sp_ptr, d_sp_len) = emit_spec_slice(&delim_view.spec, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
+        let delim_view = lower_place_view_ok(delim_place, block, prog_ctx, state);
+        let (d_sp_ptr, d_sp_len) = emit_spec_slice(&delim_view.spec, block, prog_ctx, state, loc);
+        let _ignored = emit_rt_call(
             RtDispatchTarget::UnstrSetDelimSpec,
-            &[d_sp_ptr, d_sp_len],
+            &<[_; 2]>::from((d_sp_ptr, d_sp_len)),
             block,
             prog_ctx,
             state,
             loc,
-        )?;
+        );
         (delim_view.ptr, delim_view.len_i64)
     } else {
         let null_p = append_val(
@@ -457,7 +483,7 @@ fn lower_unstring_target_step<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     if let Some(c_pl) = &tgt.count_in {
         let z64 = emit_i64(0, block, prog_ctx, state, loc);
         let acted = append_val(
@@ -467,14 +493,17 @@ fn lower_unstring_target_step<'ctx, 'b, 'e: 'b>(
         );
         let then_reg = Region::new();
         let then_blk = then_reg.append_block(Block::new(&[]));
-        store_i64_to_place(cnt_i64, c_pl, &then_blk, prog_ctx, state, loc)?;
-        let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+        keep_unit(
+            store_i64_to_place(cnt_i64, c_pl, &then_blk, prog_ctx, state, loc),
+            state,
+        );
+        let _ignored = then_blk.append_operation(scf::r#yield(&[], loc));
         let else_reg = Region::new();
         let else_blk = else_reg.append_block(Block::new(&[]));
-        let _ = else_blk.append_operation(scf::r#yield(&[], loc));
-        let _ = block.append_operation(scf::r#if(acted, &[], then_reg, else_reg, loc));
+        let _ignored = else_blk.append_operation(scf::r#yield(&[], loc));
+        let _ignored = block.append_operation(scf::r#if(acted, &[], then_reg, else_reg, loc));
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Lowers `HirStmt::Inspect` (`TALLYING`, `REPLACING`, `CONVERTING`, and `TRANSFORM`).
@@ -495,13 +524,17 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
-    let loc = state.loc(spec.span)?;
+    let loc = state.loc_or_unknown(spec.span);
     let is_backward = is_inspect_backward_in_source(spec, state.source_map);
-    if try_lower_fast_single_byte_inspect(spec, is_backward, block, prog_ctx, state, loc)? {
+    if keep_ok(
+        try_lower_fast_single_byte_inspect(spec, is_backward, block, prog_ctx, state, loc),
+        false,
+        state,
+    ) {
         return Ok(());
     }
-    let t_pv = lower_place_view(&spec.target, block, prog_ctx, state)?;
-    let (t_sp_ptr, t_sp_len) = emit_spec_slice(&t_pv.spec, block, prog_ctx, state, loc)?;
+    let t_pv = lower_place_view_ok(&spec.target, block, prog_ctx, state);
+    let (t_sp_ptr, t_sp_len) = emit_spec_slice(&t_pv.spec, block, prog_ctx, state, loc);
 
     match &spec.action {
         HirInspectAction::TallyAndReplace {
@@ -518,21 +551,33 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
             loc,
         ),
         HirInspectAction::Converting(conv) => {
-            emit_inspect_window(&conv.window, block, prog_ctx, state, loc)?;
+            keep_unit(
+                emit_inspect_window(&conv.window, block, prog_ctx, state, loc),
+                state,
+            );
             if is_backward {
-                emit_inspect_direction(InspectDirection::Backward, block, prog_ctx, state, loc)?;
+                keep_unit(
+                    emit_inspect_direction(InspectDirection::Backward, block, prog_ctx, state, loc),
+                    state,
+                );
             }
-            emit_inspect_reg(0, &conv.from, block, prog_ctx, state, loc)?;
-            emit_inspect_reg(1, &conv.to, block, prog_ctx, state, loc)?;
-            let _ = emit_rt_call(
+            keep_unit(
+                emit_inspect_reg(0, &conv.from, block, prog_ctx, state, loc),
+                state,
+            );
+            keep_unit(
+                emit_inspect_reg(1, &conv.to, block, prog_ctx, state, loc),
+                state,
+            );
+            let _ignored = emit_rt_call(
                 RtDispatchTarget::InspConvert,
                 &[t_pv.ptr, t_pv.len_i64, t_sp_ptr, t_sp_len],
                 block,
                 prog_ctx,
                 state,
                 loc,
-            )?;
-            Ok(())
+            );
+            finish_ok((), state)
         }
     }
 }
@@ -548,6 +593,10 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `emit_rt_call`, `emit_inspect_direction` or a downstream fallible operation fails.
 fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
     target_view: (
         Value<'ctx, 'b>,
@@ -575,19 +624,25 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
         state,
         loc,
     );
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::InspBegin,
         &[cnt_n],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     if is_backward {
-        emit_inspect_direction(InspectDirection::Backward, block, prog_ctx, state, loc)?;
+        keep_unit(
+            emit_inspect_direction(InspectDirection::Backward, block, prog_ctx, state, loc),
+            state,
+        );
     }
     for tc in tallies {
-        emit_inspect_window(&tc.window, block, prog_ctx, state, loc)?;
+        keep_unit(
+            emit_inspect_window(&tc.window, block, prog_ctx, state, loc),
+            state,
+        );
         if let Some(pat_expr) = &tc.pattern {
             emit_inspect_reg(0, pat_expr, block, prog_ctx, state, loc)?;
         }
@@ -605,45 +660,24 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
             state,
             loc,
         );
-        let _ = emit_rt_call(
+        let _ignored = emit_rt_call(
             RtDispatchTarget::InspPushTally,
             &[slot_v, kind_v],
             block,
             prog_ctx,
             state,
             loc,
-        )?;
-    }
-    for rc in replaces {
-        emit_inspect_window(&rc.window, block, prog_ctx, state, loc)?;
-        if let Some(pat_expr) = &rc.pattern {
-            emit_inspect_reg(0, pat_expr, block, prog_ctx, state, loc)?;
-        }
-        emit_inspect_reg(1, &rc.by, block, prog_ctx, state, loc)?;
-        let kind_v = emit_i32(
-            encode_inspect_match_kind(map_inspect_qual_with_dir(rc.qualifier, is_backward)),
-            block,
-            prog_ctx,
-            state,
-            loc,
         );
-        let _ = emit_rt_call(
-            RtDispatchTarget::InspPushReplace,
-            &[kind_v],
-            block,
-            prog_ctx,
-            state,
-            loc,
-        )?;
     }
-    let _ = emit_rt_call(
+    emit_inspect_replaces(replaces, is_backward, block, prog_ctx, state, loc);
+    let _ignored = emit_rt_call(
         RtDispatchTarget::InspExec,
-        &[t_ptr, t_len, t_sp_ptr, t_sp_len],
+        &<[_; 4]>::from((t_ptr, t_len, t_sp_ptr, t_sp_len)),
         block,
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     for (slot_idx, c_pl) in counters.iter().enumerate() {
         let slot_v = emit_i64(
             i64::try_from(slot_idx).unwrap_or(0),
@@ -659,10 +693,108 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        add_i64_delta_to_place(delta, c_pl, block, prog_ctx, state, loc)?;
+        );
+        keep_unit(
+            add_i64_delta_to_place(delta, c_pl, block, prog_ctx, state, loc),
+            state,
+        );
     }
-    Ok(())
+    finish_ok((), state)
+}
+
+/// Pushes all `DELIMITED BY` specifications for an `UNSTRING` statement.
+///
+/// # Arguments
+///
+/// * `delimiters` - Slice of `(mode, pattern_expr)` delimiter pairs.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_unstring_delimiters<'ctx, 'b, 'e: 'b>(
+    delimiters: &[(HirUnstringMode, HirExpr)],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let fb = prog_ctx.fallback_val;
+    for (mode, pat_expr) in delimiters {
+        let is_all = emit_i32(
+            match mode {
+                HirUnstringMode::Single => 0,
+                HirUnstringMode::AllRepeated => 1,
+            },
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let (p_ptr, p_len, p_sp_ptr, p_sp_len) = keep_ok(
+            lower_char_operand_slices(pat_expr, block, prog_ctx, state, loc),
+            (fb, fb, fb, fb),
+            state,
+        );
+        let _ignored = emit_rt_call(
+            RtDispatchTarget::UnstrPushDelim,
+            &[is_all, p_ptr, p_len, p_sp_ptr, p_sp_len],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+}
+
+/// Pushes all `REPLACING` clauses for an `INSPECT` statement.
+///
+/// # Arguments
+///
+/// * `replaces` - Slice of [`HirInspectReplaceClause`] items.
+/// * `is_backward` - Whether `BACKWARD` direction is active.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_inspect_replaces<'ctx, 'b, 'e: 'b>(
+    replaces: &[HirInspectReplaceClause],
+    is_backward: bool,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    for rc in replaces {
+        keep_unit(
+            emit_inspect_window(&rc.window, block, prog_ctx, state, loc),
+            state,
+        );
+        if let Some(pat_expr) = &rc.pattern {
+            keep_unit(
+                emit_inspect_reg(0, pat_expr, block, prog_ctx, state, loc),
+                state,
+            );
+        }
+        keep_unit(
+            emit_inspect_reg(1, &rc.by, block, prog_ctx, state, loc),
+            state,
+        );
+        let kind_v = emit_i32(
+            encode_inspect_match_kind(map_inspect_qual_with_dir(rc.qualifier, is_backward)),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let _ignored = emit_rt_call(
+            RtDispatchTarget::InspPushReplace,
+            &[kind_v],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
 }
 
 /// Emits `StrSetDelim` for a single `STRING` piece's [`HirStringDelim`].
@@ -674,6 +806,10 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `emit_const_slice`, `lower_char_operand_slices` or a downstream fallible operation fails.
 fn emit_string_delim<'ctx, 'b, 'e: 'b>(
     delim: &HirStringDelim,
     block: &'b Block<'ctx>,
@@ -681,7 +817,7 @@ fn emit_string_delim<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc);
     let (kind_v, p_ptr, p_len, sp_ptr, sp_len) = match delim {
         HirStringDelim::Size => (
             emit_i32(0, block, prog_ctx, state, loc),
@@ -701,7 +837,7 @@ fn emit_string_delim<'ctx, 'b, 'e: 'b>(
                     false,
                 )
             {
-                let (bp, bl) = emit_const_slice(&[b], block, prog_ctx, state, loc)?;
+                let (bp, bl) = emit_const_slice(&[b], block, prog_ctx, state, loc);
                 (
                     emit_i32(2, block, prog_ctx, state, loc),
                     bp,
@@ -710,21 +846,29 @@ fn emit_string_delim<'ctx, 'b, 'e: 'b>(
                     zero_l,
                 )
             } else {
-                let (p, l, sp, sl) =
-                    lower_char_operand_slices(pat_expr, block, prog_ctx, state, loc)?;
+                let (p, l, sp, sl) = keep_ok(
+                    lower_char_operand_slices(pat_expr, block, prog_ctx, state, loc),
+                    (
+                        prog_ctx.fallback_val,
+                        prog_ctx.fallback_val,
+                        prog_ctx.fallback_val,
+                        prog_ctx.fallback_val,
+                    ),
+                    state,
+                );
                 (emit_i32(1, block, prog_ctx, state, loc), p, l, sp, sl)
             }
         }
     };
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::StrSetDelim,
-        &[kind_v, p_ptr, p_len, sp_ptr, sp_len],
+        &<[_; 5]>::from((kind_v, p_ptr, p_len, sp_ptr, sp_len)),
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    Ok(())
+    );
+    finish_ok((), state)
 }
 
 /// Emits `InspClearWin` + optional `InspSetWin` calls for `window`.
@@ -736,6 +880,10 @@ fn emit_string_delim<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `emit_rt_call`, `lower_inspect_operand_args` or a downstream fallible operation fails.
 fn emit_inspect_window<'ctx, 'b, 'e: 'b>(
     window: &HirInspectWindow,
     block: &'b Block<'ctx>,
@@ -743,41 +891,59 @@ fn emit_inspect_window<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::InspClearWin,
         &[],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
+    );
     if let Some(after_expr) = &window.after {
         let edge_v = emit_i32(0, block, prog_ctx, state, loc);
-        let (ok, p, l, sp, sl) =
-            lower_inspect_operand_args(after_expr, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
+        let (ok, p, l, sp, sl) = keep_ok(
+            lower_inspect_operand_args(after_expr, block, prog_ctx, state, loc),
+            (
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+            ),
+            state,
+        );
+        let _ignored = emit_rt_call(
             RtDispatchTarget::InspSetWin,
             &[edge_v, ok, p, l, sp, sl],
             block,
             prog_ctx,
             state,
             loc,
-        )?;
+        );
     }
     if let Some(before_expr) = &window.before {
         let edge_v = emit_i32(1, block, prog_ctx, state, loc);
-        let (ok, p, l, sp, sl) =
-            lower_inspect_operand_args(before_expr, block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
+        let (ok, p, l, sp, sl) = keep_ok(
+            lower_inspect_operand_args(before_expr, block, prog_ctx, state, loc),
+            (
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+                prog_ctx.fallback_val,
+            ),
+            state,
+        );
+        let _ignored = emit_rt_call(
             RtDispatchTarget::InspSetWin,
             &[edge_v, ok, p, l, sp, sl],
             block,
             prog_ctx,
             state,
             loc,
-        )?;
+        );
     }
-    Ok(())
+    finish_ok((), state)
 }
 
 /// Emits `InspSetOp` for register `slot` (`0` = pattern/`FROM`, `1` = `BY`/`TO`).
@@ -790,6 +956,10 @@ fn emit_inspect_window<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_inspect_operand_args`, `emit_rt_call` or a downstream fallible operation fails.
 fn emit_inspect_reg<'ctx, 'b, 'e: 'b>(
     slot: i32,
     expr: &HirExpr,
@@ -800,15 +970,15 @@ fn emit_inspect_reg<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let slot_v = emit_i32(slot, block, prog_ctx, state, loc);
     let (ok, p, l, sp, sl) = lower_inspect_operand_args(expr, block, prog_ctx, state, loc)?;
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::InspSetOp,
         &[slot_v, ok, p, l, sp, sl],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    Ok(())
+    );
+    finish_ok((), state)
 }
 
 /// Lowers an `INSPECT` operand into `(op_kind_i32, ptr, len_i64, spec_ptr, spec_len_i64)`.
@@ -820,6 +990,10 @@ fn emit_inspect_reg<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `Err(Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>, ))` when validation, decoding, or execution fails.
 fn lower_inspect_operand_args<'ctx, 'b, 'e: 'b>(
     expr: &HirExpr,
     block: &'b Block<'ctx>,
@@ -841,8 +1015,8 @@ fn lower_inspect_operand_args<'ctx, 'b, 'e: 'b>(
         if let HirFigurative::All(pat) = fig
             && pat.len() > 1
         {
-            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
-            let (bp, bl) = emit_const_slice(pat, block, prog_ctx, state, loc)?;
+            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc);
+            let (bp, bl) = emit_const_slice(pat, block, prog_ctx, state, loc);
             return Ok((
                 emit_i32(2, block, prog_ctx, state, loc),
                 bp,
@@ -854,8 +1028,8 @@ fn lower_inspect_operand_args<'ctx, 'b, 'e: 'b>(
         if let Some(b) =
             crate::lower_m17::figurative_single_byte_for_program_m17(fig, prog_ctx.prog, false)
         {
-            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
-            let (bp, bl) = emit_const_slice(&[b], block, prog_ctx, state, loc)?;
+            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc);
+            let (bp, bl) = emit_const_slice(&[b], block, prog_ctx, state, loc);
             return Ok((
                 emit_i32(1, block, prog_ctx, state, loc),
                 bp,
@@ -866,7 +1040,10 @@ fn lower_inspect_operand_args<'ctx, 'b, 'e: 'b>(
         }
     }
     let (p, l, sp, sl) = lower_char_operand_slices(expr, block, prog_ctx, state, loc)?;
-    Ok((emit_i32(0, block, prog_ctx, state, loc), p, l, sp, sl))
+    finish_ok(
+        (emit_i32(0, block, prog_ctx, state, loc), p, l, sp, sl),
+        state,
+    )
 }
 
 /// Lowers a character operand `expr` into `(ptr, len_i64, spec_ptr, spec_len_i64)`.
@@ -878,7 +1055,11 @@ fn lower_inspect_operand_args<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
-fn lower_char_operand_slices<'ctx, 'b, 'e: 'b>(
+///
+/// # Errors
+///
+/// Returns `Err(Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>, ))` when validation, decoding, or execution fails.
+pub(crate) fn lower_char_operand_slices<'ctx, 'b, 'e: 'b>(
     expr: &HirExpr,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
@@ -890,32 +1071,52 @@ fn lower_char_operand_slices<'ctx, 'b, 'e: 'b>(
     Value<'ctx, 'b>,
     Value<'ctx, 'b>,
 )> {
-    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc);
     match expr {
         HirExpr::Place(pl) => {
-            let pv = lower_place_view(pl, block, prog_ctx, state)?;
-            let (sp, sl) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc)?;
+            let pv = lower_place_view_ok(pl, block, prog_ctx, state);
+            let (sp, sl) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc);
             Ok((pv.ptr, pv.len_i64, sp, sl))
         }
         HirExpr::Const { value, .. } => {
             let bytes = const_to_display_bytes(value, state.interner);
-            let (p, l) = emit_const_slice(&bytes, block, prog_ctx, state, loc)?;
+            let (p, l) = emit_const_slice(&bytes, block, prog_ctx, state, loc);
             Ok((p, l, empty_p, zero_l))
         }
         HirExpr::CallFunction { name, args, span } => {
-            let (_, p, l, _, _) =
-                lower_intrinsic_as_move_source(*name, args, *span, block, prog_ctx, state, loc)?;
+            let (_, p, l, _, _) = keep_ok(
+                lower_intrinsic_as_move_source(*name, args, *span, block, prog_ctx, state, loc),
+                (
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                ),
+                state,
+            );
             Ok((p, l, empty_p, zero_l))
         }
         HirExpr::M12Call(c) => {
-            if let Some((_, p, l, _, _)) =
-                crate::lower_m20::try_lower_m12_call_move_source(c, block, prog_ctx, state, loc)?
-            {
+            if let Some((_, p, l, _, _)) = keep_ok(
+                crate::lower_m20::try_lower_m12_call_move_source(c, block, prog_ctx, state, loc),
+                None,
+                state,
+            ) {
                 return Ok((p, l, empty_p, zero_l));
             }
-            let (_, p, l, sp, sl) =
-                crate::lower_m12::lower_m12_call_move_source(c, block, prog_ctx, state, loc)?;
-            Ok((p, l, sp, sl))
+            let (_, p, l, sp, sl) = keep_ok(
+                crate::lower_m12::lower_m12_call_move_source(c, block, prog_ctx, state, loc),
+                (
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                    prog_ctx.fallback_val,
+                ),
+                state,
+            );
+            finish_ok((p, l, sp, sl), state)
         }
         other => Err(unimpl(
             FeatureTag::FeatureStringInspect,
@@ -951,29 +1152,37 @@ pub(crate) fn store_i64_to_place<'ctx, 'b, 'e: 'b>(
     if !prog_ctx.has_ec_tracking && can_emit_fast_counter_add(place) {
         return emit_fast_counter_store(val_i64, place, block, prog_ctx, state, loc);
     }
-    let pv = lower_place_view(place, block, prog_ctx, state)?;
-    let (dst_sp_p, dst_sp_l) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc)?;
-    let (scr_ptr, eight, scr_sp_p, scr_sp_l) =
-        stage_i64_scratch(val_i64, block, prog_ctx, state, loc)?;
+    let pv = lower_place_view_ok(place, block, prog_ctx, state);
+    let (dst_sp_p, dst_sp_l) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc);
+    let (scr_ptr, eight, scr_sp_p, scr_sp_l) = keep_ok(
+        stage_i64_scratch(val_i64, block, prog_ctx, state, loc),
+        (
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+        ),
+        state,
+    );
     let z0 = emit_i32(0, block, prog_ctx, state, loc);
-    let _ = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc)?;
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc);
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DecPushField,
-        &[scr_ptr, eight, scr_sp_p, scr_sp_l],
+        &<[_; 4]>::from((scr_ptr, eight, scr_sp_p, scr_sp_l)),
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    let _ = emit_rt_call(
+    );
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DecStore,
         &[pv.ptr, pv.len_i64, dst_sp_p, dst_sp_l, z0, z0, z0],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    Ok(())
+    );
+    finish_ok((), state)
 }
 
 /// Adds a signed `i64` delta onto `place` (`place = place + delta`) inline or via `DecimalEvalStack`.
@@ -986,6 +1195,10 @@ pub(crate) fn store_i64_to_place<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_place_view`, `emit_spec_slice` or a downstream fallible operation fails.
 fn add_i64_delta_to_place<'ctx, 'b, 'e: 'b>(
     delta_i64: Value<'ctx, 'b>,
     place: &HirPlace,
@@ -997,10 +1210,18 @@ fn add_i64_delta_to_place<'ctx, 'b, 'e: 'b>(
     if !prog_ctx.has_ec_tracking && can_emit_fast_counter_add(place) {
         return emit_fast_counter_add(delta_i64, place, block, prog_ctx, state, loc);
     }
-    let pv = lower_place_view(place, block, prog_ctx, state)?;
-    let (dst_sp_p, dst_sp_l) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc)?;
-    let (scr_ptr, eight, scr_sp_p, scr_sp_l) =
-        stage_i64_scratch(delta_i64, block, prog_ctx, state, loc)?;
+    let pv = lower_place_view_ok(place, block, prog_ctx, state);
+    let (dst_sp_p, dst_sp_l) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc);
+    let (scr_ptr, eight, scr_sp_p, scr_sp_l) = keep_ok(
+        stage_i64_scratch(delta_i64, block, prog_ctx, state, loc),
+        (
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+            prog_ctx.fallback_val,
+        ),
+        state,
+    );
     let add_op = emit_i32(
         DecimalArithOp::Add.to_abi_code(),
         block,
@@ -1009,40 +1230,40 @@ fn add_i64_delta_to_place<'ctx, 'b, 'e: 'b>(
         loc,
     );
     let z0 = emit_i32(0, block, prog_ctx, state, loc);
-    let _ = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc)?;
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc);
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DecPushField,
         &[pv.ptr, pv.len_i64, dst_sp_p, dst_sp_l],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    let _ = emit_rt_call(
+    );
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DecPushField,
-        &[scr_ptr, eight, scr_sp_p, scr_sp_l],
+        &<[_; 4]>::from((scr_ptr, eight, scr_sp_p, scr_sp_l)),
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    let _ = emit_rt_call(
+    );
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DecBinop,
         &[add_op],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    let _ = emit_rt_call(
+    );
+    let _ignored = emit_rt_call(
         RtDispatchTarget::DecStore,
         &[pv.ptr, pv.len_i64, dst_sp_p, dst_sp_l, z0, z0, z0],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    Ok(())
+    );
+    finish_ok((), state)
 }
 
 /// Writes `val_i64` into `prog_ctx.idx_scratch_sym` and returns `(scratch_ptr, 8_i64, spec_ptr, spec_len)`.
@@ -1054,6 +1275,10 @@ fn add_i64_delta_to_place<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `Err(Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>, ))` when validation, decoding, or execution fails.
 fn stage_i64_scratch<'ctx, 'b, 'e: 'b>(
     val_i64: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
@@ -1066,8 +1291,8 @@ fn stage_i64_scratch<'ctx, 'b, 'e: 'b>(
     Value<'ctx, 'b>,
     Value<'ctx, 'b>,
 )> {
-    let scr_ptr = emit_storage_ptr(&prog_ctx.idx_scratch_sym, 0, 8, block, prog_ctx, state, loc)?;
-    let _ = block.append_operation(llvm::store(
+    let scr_ptr = emit_storage_ptr(&prog_ctx.idx_scratch_sym, 0, 8, block, prog_ctx, state, loc);
+    let _ignored = block.append_operation(llvm::store(
         state.ctx.raw(),
         val_i64,
         scr_ptr,
@@ -1083,9 +1308,9 @@ fn stage_i64_scratch<'ctx, 'b, 'e: 'b>(
         trunc: TruncationPolicy::FullBinaryRange,
     };
     let scr_spec = make_runtime_field_spec(scr_ty, prog_ctx.prog.formatting);
-    let (sp_p, sp_l) = emit_spec_slice(&scr_spec, block, prog_ctx, state, loc)?;
+    let (sp_p, sp_l) = emit_spec_slice(&scr_spec, block, prog_ctx, state, loc);
     let eight = emit_i64(8, block, prog_ctx, state, loc);
-    Ok((scr_ptr, eight, sp_p, sp_l))
+    finish_ok((scr_ptr, eight, sp_p, sp_l), state)
 }
 
 /// Maps [`HirEnvTargetKind`] to [`EnvDisplayTarget`].
@@ -1136,6 +1361,10 @@ const fn map_accept_source(src: HirAcceptSourceKind) -> RuntimeAcceptSource {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `emit_const_slice`, `emit_rt_call` or a downstream fallible operation fails.
 fn emit_inspect_direction<'ctx, 'b, 'e: 'b>(
     dir: InspectDirection,
     block: &'b Block<'ctx>,
@@ -1143,18 +1372,18 @@ fn emit_inspect_direction<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc);
     let edge_v = emit_i32(2, block, prog_ctx, state, loc);
     let kind_v = emit_i32(dir.to_abi_code(), block, prog_ctx, state, loc);
-    let _ = emit_rt_call(
+    let _ignored = emit_rt_call(
         RtDispatchTarget::InspSetWin,
         &[edge_v, kind_v, empty_p, zero_l, empty_p, zero_l],
         block,
         prog_ctx,
         state,
         loc,
-    )?;
-    Ok(())
+    );
+    finish_ok((), state)
 }
 
 /// Detects whether an `INSPECT` statement specified `BACKWARD` (`INSPECT BACKWARD target` or
@@ -1239,6 +1468,7 @@ fn cobol_header_words(slice: &str) -> Vec<&str> {
 }
 
 /// Maps [`HirInspectQualifier`] to [`InspectMatchKind`], restoring the true source `LEADING`/`TRAILING`
+///
 /// qualifier when `is_backward` is `true` (undoing `coblang-syntax`'s `orient_inspect_qualifier` swap so
 /// `coblang-pic` applies backward `LEADING`/`TRAILING` within the resolved `BEFORE`/`AFTER` window).
 ///
@@ -1274,7 +1504,7 @@ enum FastStringPiece<'a> {
 impl FastStringPiece<'_> {
     /// Static byte length of this `DELIMITED BY SIZE` piece.
     #[must_use]
-    fn byte_len(&self) -> usize {
+    const fn byte_len(&self) -> usize {
         match self {
             Self::ConstBytes(b) => b.len(),
             Self::StaticPlace(_, n) => *n,
@@ -1383,6 +1613,157 @@ fn try_const_single_byte_expr(expr: &HirExpr, prog: &HirProgram) -> Option<u8> {
     }
 }
 
+/// Classifies all `DELIMITED BY SIZE` pieces of `spec` when eligible for inline copy lowering,
+/// returning `(pieces, dst_byte_len, total_src_byte_len)`.
+///
+/// # Arguments
+///
+/// * `spec` - Resolved `HirStringSpec`.
+/// * `prog_ctx` - Program lowering context.
+fn classify_fast_string_pieces<'a>(
+    spec: &'a HirStringSpec,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+) -> Option<(Vec<FastStringPiece<'a>>, usize, usize)> {
+    let into_base_ty = base_hir_type_of(&spec.into, prog_ctx.prog);
+    if prog_ctx.has_ec_tracking
+        || spec.pointer.is_some()
+        || spec.into.refmod.is_some()
+        || !is_plain_left_alpha_or_static_group(&spec.into.effective_ty)
+        || !is_static_sbcs_item(spec.into.item, into_base_ty, prog_ctx.prog)
+    {
+        return None;
+    }
+    let dst_root = resolve_place_root_id(&spec.into, prog_ctx);
+    let dst_len = (spec.into.effective_ty.static_byte_size() as usize).max(1);
+    let mut classified = Vec::with_capacity(spec.pieces.len());
+    let mut total_src_len = 0_usize;
+
+    for (src_expr, delim) in &spec.pieces {
+        let HirStringDelim::Size = delim else {
+            return None;
+        };
+        let piece = match src_expr {
+            HirExpr::Const {
+                value: HirConstValue::Bytes(b),
+                ..
+            } => FastStringPiece::ConstBytes(b.clone()),
+            HirExpr::Const {
+                value: HirConstValue::Figurative(fig),
+                ..
+            } => {
+                let b = crate::lower_m17::figurative_single_byte_for_program_m17(
+                    fig,
+                    prog_ctx.prog,
+                    false,
+                )?;
+                FastStringPiece::ConstBytes(vec![b])
+            }
+            HirExpr::Place(sp) => {
+                let src_base_ty = base_hir_type_of(sp, prog_ctx.prog);
+                let non_alias = resolve_place_root_id(sp, prog_ctx)
+                    .zip(dst_root)
+                    .is_some_and(|(sr, dr)| sr != dr);
+                if sp.refmod.is_some()
+                    || !non_alias
+                    || !is_raw_sbcs_source_type(&sp.effective_ty)
+                    || !is_static_sbcs_item(sp.item, src_base_ty, prog_ctx.prog)
+                {
+                    return None;
+                }
+                let p_len = (sp.effective_ty.static_byte_size() as usize).max(1);
+                FastStringPiece::StaticPlace(sp, p_len)
+            }
+            _ => return None,
+        };
+        total_src_len = total_src_len.saturating_add(piece.byte_len());
+        classified.push(piece);
+    }
+    Some((classified, dst_len, total_src_len))
+}
+
+/// Emits clamped `i8` stores and `llvm.intr.memcpy` operations for classified `STRING` pieces.
+///
+/// # Arguments
+///
+/// * `into_ptr` - Destination base `!llvm.ptr`.
+/// * `dst_len` - Static byte capacity of the destination buffer.
+/// * `classified` - Validated `FastStringPiece` slice.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_fast_string_copies<'ctx, 'b, 'e: 'b>(
+    into_ptr: Value<'ctx, 'b>,
+    dst_len: usize,
+    classified: &[FastStringPiece<'_>],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let mut cursor_off = 0_usize;
+
+    for piece in classified {
+        let copy_len = piece.byte_len().min(dst_len - cursor_off);
+        if copy_len == 0 {
+            continue;
+        }
+        let dst_ptr = if cursor_off == 0 {
+            into_ptr
+        } else {
+            let off_v = emit_i64(
+                i64::try_from(cursor_off).unwrap_or(0),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, into_ptr, &[off_v], i8_ty, ptr_ty, loc),
+                into_ptr,
+            )
+        };
+        match piece {
+            FastStringPiece::ConstBytes(bytes) if copy_len == 1 => {
+                let b0 = i64::from(bytes.first().copied().unwrap_or(b' '));
+                let b_val = append_val(
+                    block,
+                    arith::constant(raw, IntegerAttribute::new(i8_ty, b0).into(), loc),
+                    prog_ctx.fallback_val,
+                );
+                let _ignored = block.append_operation(llvm::store(
+                    raw,
+                    b_val,
+                    dst_ptr,
+                    loc,
+                    llvm::LoadStoreOptions::new(),
+                ));
+            }
+            FastStringPiece::ConstBytes(bytes) => {
+                let prefix = bytes.get(..copy_len).unwrap_or(bytes.as_slice());
+                let (src_ptr, len_v) = emit_const_slice(prefix, block, prog_ctx, state, loc);
+                emit_inline_memcpy(dst_ptr, src_ptr, len_v, block, state, loc);
+            }
+            FastStringPiece::StaticPlace(sp, _) => {
+                let src_pv = lower_place_view_ok(sp, block, prog_ctx, state);
+                let len_v = emit_i64(
+                    i64::try_from(copy_len).unwrap_or(0),
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                );
+                emit_inline_memcpy(dst_ptr, src_pv.ptr, len_v, block, state, loc);
+            }
+        }
+        cursor_off += copy_len;
+    }
+}
+
 /// Lowers `STRING ... DELIMITED BY SIZE ... INTO dst` directly into inline `llvm.intr.memcpy` / `i8` stores
 /// when all source pieces and `into` have static single-byte lengths without source/target aliasing.
 ///
@@ -1397,10 +1778,6 @@ fn try_const_single_byte_expr(expr: &HirExpr, prog: &HirProgram) -> Option<u8> {
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if place view or overflow handler lowering fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Validates static piece/destination invariants, emits inline clamped memcpy/store sequence, and lowers static overflow branch."
-)]
 fn try_lower_fast_string_delimited_by_size<'ctx, 'b, 'e: 'b>(
     spec: &HirStringSpec,
     block: &'b Block<'ctx>,
@@ -1408,125 +1785,20 @@ fn try_lower_fast_string_delimited_by_size<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<bool> {
-    let into_base_ty = base_hir_type_of(&spec.into, prog_ctx.prog);
-    if prog_ctx.has_ec_tracking
-        || spec.pointer.is_some()
-        || spec.into.refmod.is_some()
-        || !is_plain_left_alpha_or_static_group(&spec.into.effective_ty)
-        || !is_static_sbcs_item(spec.into.item, into_base_ty, prog_ctx.prog)
-    {
+    let Some((classified, dst_len, total_src_len)) = classify_fast_string_pieces(spec, prog_ctx)
+    else {
         return Ok(false);
-    }
-    let dst_root = resolve_place_root_id(&spec.into, prog_ctx);
-    let dst_len = (spec.into.effective_ty.static_byte_size() as usize).max(1);
-    let mut classified = Vec::with_capacity(spec.pieces.len());
-    let mut total_src_len = 0_usize;
-
-    for (src_expr, delim) in &spec.pieces {
-        let HirStringDelim::Size = delim else {
-            return Ok(false);
-        };
-        let piece = match src_expr {
-            HirExpr::Const {
-                value: HirConstValue::Bytes(b),
-                ..
-            } => FastStringPiece::ConstBytes(b.clone()),
-            HirExpr::Const {
-                value: HirConstValue::Figurative(fig),
-                ..
-            } => {
-                let Some(b) = crate::lower_m17::figurative_single_byte_for_program_m17(
-                    fig,
-                    prog_ctx.prog,
-                    false,
-                ) else {
-                    return Ok(false);
-                };
-                FastStringPiece::ConstBytes(vec![b])
-            }
-            HirExpr::Place(sp) => {
-                let src_base_ty = base_hir_type_of(sp, prog_ctx.prog);
-                let non_alias = resolve_place_root_id(sp, prog_ctx)
-                    .zip(dst_root)
-                    .is_some_and(|(sr, dr)| sr != dr);
-                if sp.refmod.is_some()
-                    || !non_alias
-                    || !is_raw_sbcs_source_type(&sp.effective_ty)
-                    || !is_static_sbcs_item(sp.item, src_base_ty, prog_ctx.prog)
-                {
-                    return Ok(false);
-                }
-                let p_len = (sp.effective_ty.static_byte_size() as usize).max(1);
-                FastStringPiece::StaticPlace(sp, p_len)
-            }
-            _ => return Ok(false),
-        };
-        total_src_len = total_src_len.saturating_add(piece.byte_len());
-        classified.push(piece);
-    }
-
-    let raw = state.ctx.raw();
-    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
-    let into_pv = lower_place_view(&spec.into, block, prog_ctx, state)?;
-    let mut cursor_off = 0_usize;
-
-    for piece in &classified {
-        let copy_len = piece.byte_len().min(dst_len - cursor_off);
-        if copy_len == 0 {
-            continue;
-        }
-        let dst_ptr = if cursor_off == 0 {
-            into_pv.ptr
-        } else {
-            let off_v = emit_i64(
-                i64::try_from(cursor_off).unwrap_or(0),
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
-            append_val(
-                block,
-                llvm::get_element_ptr_dynamic(raw, into_pv.ptr, &[off_v], i8_ty, ptr_ty, loc),
-                into_pv.ptr,
-            )
-        };
-        match piece {
-            FastStringPiece::ConstBytes(bytes) if copy_len == 1 => {
-                let b0 = i64::from(bytes.first().copied().unwrap_or(b' '));
-                let b_val = append_val(
-                    block,
-                    arith::constant(raw, IntegerAttribute::new(i8_ty, b0).into(), loc),
-                    prog_ctx.fallback_val,
-                );
-                let _ = block.append_operation(llvm::store(
-                    raw,
-                    b_val,
-                    dst_ptr,
-                    loc,
-                    llvm::LoadStoreOptions::new(),
-                ));
-            }
-            FastStringPiece::ConstBytes(bytes) => {
-                let prefix = bytes.get(..copy_len).unwrap_or(bytes.as_slice());
-                let (src_ptr, len_v) = emit_const_slice(prefix, block, prog_ctx, state, loc)?;
-                emit_inline_memcpy(dst_ptr, src_ptr, len_v, block, state, loc);
-            }
-            FastStringPiece::StaticPlace(sp, _) => {
-                let src_pv = lower_place_view(sp, block, prog_ctx, state)?;
-                let len_v = emit_i64(
-                    i64::try_from(copy_len).unwrap_or(0),
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                );
-                emit_inline_memcpy(dst_ptr, src_pv.ptr, len_v, block, state, loc);
-            }
-        }
-        cursor_off += copy_len;
-    }
+    };
+    let into_pv = lower_place_view_ok(&spec.into, block, prog_ctx, state);
+    emit_fast_string_copies(
+        into_pv.ptr,
+        dst_len,
+        &classified,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
 
     let chosen_branch = if total_src_len > dst_len {
         &spec.on_overflow
@@ -1534,9 +1806,9 @@ fn try_lower_fast_string_delimited_by_size<'ctx, 'b, 'e: 'b>(
         &spec.not_on_overflow
     };
     for st in chosen_branch {
-        lower_stmt(st, block, prog_ctx, state)?;
+        lower_stmt_ok(st, block, prog_ctx, state);
     }
-    Ok(true)
+    finish_ok(true, state)
 }
 
 /// Appends an `llvm.intr.memcpy(dst_ptr, src_ptr, len_i64, isVolatile=false)` operation to `block`.
@@ -1558,7 +1830,7 @@ fn emit_inline_memcpy<'ctx, 'b>(
     loc: Location<'ctx>,
 ) {
     let raw = state.ctx.raw();
-    let _ = OperationBuilder::new("llvm.intr.memcpy", loc)
+    let _ignored = OperationBuilder::new("llvm.intr.memcpy", loc)
         .add_operands(&[dst_ptr, src_ptr, len_i64])
         .add_attributes(&[(
             Identifier::new(raw, "isVolatile"),
@@ -1613,6 +1885,10 @@ const fn pow10_i64(digits: u8) -> i64 {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_place_view` or a downstream fallible operation fails.
 fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
     val_i64: Value<'ctx, 'b>,
     place: &HirPlace,
@@ -1623,7 +1899,7 @@ fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let raw = state.ctx.raw();
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let pv = lower_place_view(place, block, prog_ctx, state)?;
+    let pv = lower_place_view_ok(place, block, prog_ctx, state);
     let idx_bw = state.pointer_width.as_u8();
     let idx_digits: u8 = if idx_bw == 4 { 9 } else { 18 };
     let (byte_width, sign, trunc, digits) = match &place.effective_ty {
@@ -1672,8 +1948,8 @@ fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
         v
     };
     let align_opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));
-    let _ = block.append_operation(llvm::store(raw, stored, pv.ptr, loc, align_opts));
-    Ok(())
+    let _ignored = block.append_operation(llvm::store(raw, stored, pv.ptr, loc, align_opts));
+    finish_ok((), state)
 }
 
 /// Adds non-negative `delta_i64` onto fast native counter `place` inline without FFI calls.
@@ -1686,6 +1962,10 @@ fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_place_view` or a downstream fallible operation fails.
 fn emit_fast_counter_add<'ctx, 'b, 'e: 'b>(
     delta_i64: Value<'ctx, 'b>,
     place: &HirPlace,
@@ -1696,7 +1976,7 @@ fn emit_fast_counter_add<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let raw = state.ctx.raw();
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let pv = lower_place_view(place, block, prog_ctx, state)?;
+    let pv = lower_place_view_ok(place, block, prog_ctx, state);
     let idx_bw = state.pointer_width.as_u8();
     let idx_digits: u8 = if idx_bw == 4 { 9 } else { 18 };
     let (byte_width, sign, trunc, digits) = match &place.effective_ty {
@@ -1752,8 +2032,234 @@ fn emit_fast_counter_add<'ctx, 'b, 'e: 'b>(
     } else {
         sum_i64
     };
-    let _ = block.append_operation(llvm::store(raw, stored, pv.ptr, loc, align_opts));
-    Ok(())
+    let _ignored = block.append_operation(llvm::store(raw, stored, pv.ptr, loc, align_opts));
+    finish_ok((), state)
+}
+
+/// Emits `(target_ptr, zero_i64, zero_idx, ub_idx, one_idx)` bounds for an inline 1-byte `INSPECT` `scf.for` loop.
+///
+/// # Arguments
+///
+/// * `target` - Inspected target `HirPlace`.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_fast_inspect_loop_bounds<'ctx, 'b, 'e: 'b>(
+    target: &HirPlace,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+) {
+    let idx_ty = Type::index(state.ctx.raw());
+    let t_pv = lower_place_view_ok(target, block, prog_ctx, state);
+    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+    let one64 = emit_i64(1, block, prog_ctx, state, loc);
+    let zero_idx = append_val(
+        block,
+        arith::index_cast(z64, idx_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let one_idx = append_val(
+        block,
+        arith::index_cast(one64, idx_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let ub_idx = append_val(
+        block,
+        arith::index_cast(t_pv.len_i64, idx_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    (t_pv.ptr, z64, zero_idx, ub_idx, one_idx)
+}
+
+/// Emits a vectorizable `scf.for` accumulator loop for a single 1-byte `INSPECT ... TALLYING ... FOR ALL` clause.
+///
+/// # Arguments
+///
+/// * `target` - Inspected target `HirPlace`.
+/// * `c_pl` - Counter `HirPlace`.
+/// * `tc` - Single `HirInspectTallyClause`.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn try_emit_fast_single_byte_tally<'ctx, 'b, 'e: 'b>(
+    target: &HirPlace,
+    c_pl: &HirPlace,
+    tc: &HirInspectTallyClause,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> bool {
+    if tc.qualifier != HirInspectQualifier::All
+        || tc.window.after.is_some()
+        || tc.window.before.is_some()
+        || !can_emit_fast_counter_add(c_pl)
+    {
+        return false;
+    }
+    let Some(pat_b) = tc
+        .pattern
+        .as_ref()
+        .and_then(|e| try_const_single_byte_expr(e, prog_ctx.prog))
+    else {
+        return false;
+    };
+    let raw = state.ctx.raw();
+    let idx_ty = Type::index(raw);
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let (t_ptr, z64, zero_idx, ub_idx, one_idx) =
+        emit_fast_inspect_loop_bounds(target, block, prog_ctx, state, loc);
+    let pat_i8 = append_val(
+        block,
+        arith::constant(
+            raw,
+            IntegerAttribute::new(i8_ty, i64::from(pat_b)).into(),
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+
+    let body_reg = Region::new();
+    let body_blk = body_reg.append_block(Block::new(&[(idx_ty, loc), (i64_ty, loc)]));
+    let iv = body_blk
+        .argument(0)
+        .map_or(prog_ctx.fallback_val, Into::into);
+    let acc = body_blk.argument(1).map_or(z64, Into::into);
+    let iv_i64 = append_val(&body_blk, arith::index_cast(iv, i64_ty, loc), z64);
+    let elem_ptr = append_val(
+        &body_blk,
+        llvm::get_element_ptr_dynamic(raw, t_ptr, &[iv_i64], i8_ty, ptr_ty, loc),
+        t_ptr,
+    );
+    let ch = append_val(
+        &body_blk,
+        llvm::load(raw, elem_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
+        pat_i8,
+    );
+    let hit = append_val(
+        &body_blk,
+        arith::cmpi(raw, CmpiPredicate::Eq, ch, pat_i8, loc),
+        prog_ctx.fallback_val,
+    );
+    let hit_i64 = append_val(&body_blk, arith::extui(hit, i64_ty, loc), z64);
+    let next_acc = append_val(&body_blk, arith::addi(acc, hit_i64, loc), z64);
+    let _ignored = body_blk.append_operation(scf::r#yield(&[next_acc], loc));
+
+    let total_hits = OperationBuilder::new("scf.for", loc)
+        .add_operands(&[zero_idx, ub_idx, one_idx, z64])
+        .add_results(&[i64_ty])
+        .add_regions([body_reg])
+        .build()
+        .map_or(z64, |for_op| append_val(block, for_op, z64));
+    keep_unit(
+        emit_fast_counter_add(total_hits, c_pl, block, prog_ctx, state, loc),
+        state,
+    );
+    true
+}
+
+/// Emits a vectorizable `scf.for` loop for a single 1-byte `INSPECT ... REPLACING ALL` clause.
+///
+/// # Arguments
+///
+/// * `target` - Inspected target `HirPlace`.
+/// * `rc` - Single `HirInspectReplaceClause`.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn try_emit_fast_single_byte_replace<'ctx, 'b, 'e: 'b>(
+    target: &HirPlace,
+    rc: &HirInspectReplaceClause,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> bool {
+    if rc.qualifier != HirInspectQualifier::All
+        || rc.window.after.is_some()
+        || rc.window.before.is_some()
+    {
+        return false;
+    }
+    let (Some(from_b), Some(to_b)) = (
+        rc.pattern
+            .as_ref()
+            .and_then(|e| try_const_single_byte_expr(e, prog_ctx.prog)),
+        try_const_single_byte_expr(&rc.by, prog_ctx.prog),
+    ) else {
+        return false;
+    };
+    let raw = state.ctx.raw();
+    let idx_ty = Type::index(raw);
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let (t_ptr, z64, zero_idx, ub_idx, one_idx) =
+        emit_fast_inspect_loop_bounds(target, block, prog_ctx, state, loc);
+    let from_i8 = append_val(
+        block,
+        arith::constant(
+            raw,
+            IntegerAttribute::new(i8_ty, i64::from(from_b)).into(),
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+    let to_i8 = append_val(
+        block,
+        arith::constant(
+            raw,
+            IntegerAttribute::new(i8_ty, i64::from(to_b)).into(),
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+
+    let body_reg = Region::new();
+    let body_blk = body_reg.append_block(Block::new(&[(idx_ty, loc)]));
+    let iv = body_blk
+        .argument(0)
+        .map_or(prog_ctx.fallback_val, Into::into);
+    let iv_i64 = append_val(&body_blk, arith::index_cast(iv, i64_ty, loc), z64);
+    let elem_ptr = append_val(
+        &body_blk,
+        llvm::get_element_ptr_dynamic(raw, t_ptr, &[iv_i64], i8_ty, ptr_ty, loc),
+        t_ptr,
+    );
+    let ch = append_val(
+        &body_blk,
+        llvm::load(raw, elem_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
+        from_i8,
+    );
+    let hit = append_val(
+        &body_blk,
+        arith::cmpi(raw, CmpiPredicate::Eq, ch, from_i8, loc),
+        prog_ctx.fallback_val,
+    );
+    let out_b = append_val(&body_blk, arith::select(hit, to_i8, ch, loc), ch);
+    let _ignored = body_blk.append_operation(llvm::store(
+        raw,
+        out_b,
+        elem_ptr,
+        loc,
+        llvm::LoadStoreOptions::new(),
+    ));
+    let _ignored = body_blk.append_operation(scf::r#yield(&[], loc));
+    let _ignored = block.append_operation(scf::r#for(zero_idx, ub_idx, one_idx, body_reg, loc));
+    true
 }
 
 /// Lowers eligible forward single-clause 1-byte `INSPECT ... TALLYING` or `INSPECT ... REPLACING`
@@ -1771,10 +2277,6 @@ fn emit_fast_counter_add<'ctx, 'b, 'e: 'b>(
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if target/counter place lowering fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Handles both inline `INSPECT TALLYING` accumulator `scf.for` and inline `INSPECT REPLACING` `scf.for`."
-)]
 fn try_lower_fast_single_byte_inspect<'ctx, 'b, 'e: 'b>(
     spec: &HirInspectSpec,
     is_backward: bool,
@@ -1798,178 +2300,30 @@ fn try_lower_fast_single_byte_inspect<'ctx, 'b, 'e: 'b>(
         return Ok(false);
     };
 
-    let raw = state.ctx.raw();
-    let idx_ty = Type::index(raw);
-    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
-
     if let ([c_pl], [tc], []) = (counters.as_slice(), tallies.as_slice(), replaces.as_slice()) {
-        if tc.qualifier != HirInspectQualifier::All
-            || tc.window.after.is_some()
-            || tc.window.before.is_some()
-            || !can_emit_fast_counter_add(c_pl)
-        {
-            return Ok(false);
-        }
-        let Some(pat_b) = tc
-            .pattern
-            .as_ref()
-            .and_then(|e| try_const_single_byte_expr(e, prog_ctx.prog))
-        else {
-            return Ok(false);
-        };
-        let t_pv = lower_place_view(&spec.target, block, prog_ctx, state)?;
-        let z64 = emit_i64(0, block, prog_ctx, state, loc);
-        let one64 = emit_i64(1, block, prog_ctx, state, loc);
-        let zero_idx = append_val(
+        return Ok(try_emit_fast_single_byte_tally(
+            &spec.target,
+            c_pl,
+            tc,
             block,
-            arith::index_cast(z64, idx_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let one_idx = append_val(
-            block,
-            arith::index_cast(one64, idx_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let ub_idx = append_val(
-            block,
-            arith::index_cast(t_pv.len_i64, idx_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let pat_i8 = append_val(
-            block,
-            arith::constant(
-                raw,
-                IntegerAttribute::new(i8_ty, i64::from(pat_b)).into(),
-                loc,
-            ),
-            prog_ctx.fallback_val,
-        );
-
-        let body_reg = Region::new();
-        let body_blk = body_reg.append_block(Block::new(&[(idx_ty, loc), (i64_ty, loc)]));
-        let iv = body_blk
-            .argument(0)
-            .map_or(prog_ctx.fallback_val, Into::into);
-        let acc = body_blk.argument(1).map_or(z64, Into::into);
-        let iv_i64 = append_val(&body_blk, arith::index_cast(iv, i64_ty, loc), z64);
-        let elem_ptr = append_val(
-            &body_blk,
-            llvm::get_element_ptr_dynamic(raw, t_pv.ptr, &[iv_i64], i8_ty, ptr_ty, loc),
-            t_pv.ptr,
-        );
-        let ch = append_val(
-            &body_blk,
-            llvm::load(raw, elem_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
-            pat_i8,
-        );
-        let hit = append_val(
-            &body_blk,
-            arith::cmpi(raw, CmpiPredicate::Eq, ch, pat_i8, loc),
-            prog_ctx.fallback_val,
-        );
-        let hit_i64 = append_val(&body_blk, arith::extui(hit, i64_ty, loc), z64);
-        let next_acc = append_val(&body_blk, arith::addi(acc, hit_i64, loc), z64);
-        let _ = body_blk.append_operation(scf::r#yield(&[next_acc], loc));
-
-        let total_hits = OperationBuilder::new("scf.for", loc)
-            .add_operands(&[zero_idx, ub_idx, one_idx, z64])
-            .add_results(&[i64_ty])
-            .add_regions([body_reg])
-            .build()
-            .map_or(z64, |for_op| append_val(block, for_op, z64));
-        emit_fast_counter_add(total_hits, c_pl, block, prog_ctx, state, loc)?;
-        return Ok(true);
+            prog_ctx,
+            state,
+            loc,
+        ));
     }
 
     if let ([], [], [rc]) = (counters.as_slice(), tallies.as_slice(), replaces.as_slice()) {
-        if rc.qualifier != HirInspectQualifier::All
-            || rc.window.after.is_some()
-            || rc.window.before.is_some()
-        {
-            return Ok(false);
-        }
-        let (Some(from_b), Some(to_b)) = (
-            rc.pattern
-                .as_ref()
-                .and_then(|e| try_const_single_byte_expr(e, prog_ctx.prog)),
-            try_const_single_byte_expr(&rc.by, prog_ctx.prog),
-        ) else {
-            return Ok(false);
-        };
-        let t_pv = lower_place_view(&spec.target, block, prog_ctx, state)?;
-        let z64 = emit_i64(0, block, prog_ctx, state, loc);
-        let one64 = emit_i64(1, block, prog_ctx, state, loc);
-        let zero_idx = append_val(
+        return Ok(try_emit_fast_single_byte_replace(
+            &spec.target,
+            rc,
             block,
-            arith::index_cast(z64, idx_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let one_idx = append_val(
-            block,
-            arith::index_cast(one64, idx_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let ub_idx = append_val(
-            block,
-            arith::index_cast(t_pv.len_i64, idx_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let from_i8 = append_val(
-            block,
-            arith::constant(
-                raw,
-                IntegerAttribute::new(i8_ty, i64::from(from_b)).into(),
-                loc,
-            ),
-            prog_ctx.fallback_val,
-        );
-        let to_i8 = append_val(
-            block,
-            arith::constant(
-                raw,
-                IntegerAttribute::new(i8_ty, i64::from(to_b)).into(),
-                loc,
-            ),
-            prog_ctx.fallback_val,
-        );
-
-        let body_reg = Region::new();
-        let body_blk = body_reg.append_block(Block::new(&[(idx_ty, loc)]));
-        let iv = body_blk
-            .argument(0)
-            .map_or(prog_ctx.fallback_val, Into::into);
-        let iv_i64 = append_val(&body_blk, arith::index_cast(iv, i64_ty, loc), z64);
-        let elem_ptr = append_val(
-            &body_blk,
-            llvm::get_element_ptr_dynamic(raw, t_pv.ptr, &[iv_i64], i8_ty, ptr_ty, loc),
-            t_pv.ptr,
-        );
-        let ch = append_val(
-            &body_blk,
-            llvm::load(raw, elem_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
-            from_i8,
-        );
-        let hit = append_val(
-            &body_blk,
-            arith::cmpi(raw, CmpiPredicate::Eq, ch, from_i8, loc),
-            prog_ctx.fallback_val,
-        );
-        let out_b = append_val(&body_blk, arith::select(hit, to_i8, ch, loc), ch);
-        let _ = body_blk.append_operation(llvm::store(
-            raw,
-            out_b,
-            elem_ptr,
+            prog_ctx,
+            state,
             loc,
-            llvm::LoadStoreOptions::new(),
         ));
-        let _ = body_blk.append_operation(scf::r#yield(&[], loc));
-        let _ = block.append_operation(scf::r#for(zero_idx, ub_idx, one_idx, body_reg, loc));
-        return Ok(true);
     }
 
-    Ok(false)
+    finish_ok(false, state)
 }
 
 /// Validates whether `spec` qualifies for single-call `coblang_rt_unstring_byte_fast` lowering,
@@ -2041,10 +2395,10 @@ fn try_lower_fast_unstring_byte<'ctx, 'b, 'e: 'b>(
     let k_i64 = i64::try_from(spec.targets.len()).unwrap_or(1);
     let ptrs_arr = crate::lower_m11::emit_entry_seed_alloca(k_i64, ptr_ty, prog_ctx, state, loc);
     let lens_arr = crate::lower_m11::emit_entry_seed_alloca(k_i64, i64_ty, prog_ctx, state, loc);
-    let src_pv = lower_place_view(&spec.source, block, prog_ctx, state)?;
+    let src_pv = lower_place_view_ok(&spec.source, block, prog_ctx, state);
 
     for (idx, tgt) in spec.targets.iter().enumerate() {
-        let tv = lower_place_view(&tgt.into, block, prog_ctx, state)?;
+        let tv = lower_place_view_ok(&tgt.into, block, prog_ctx, state);
         let (slot_ptr_p, slot_len_p) = if idx == 0 {
             (ptrs_arr, lens_arr)
         } else {
@@ -2061,14 +2415,14 @@ fn try_lower_fast_unstring_byte<'ctx, 'b, 'e: 'b>(
             );
             (pp, lp)
         };
-        let _ = block.append_operation(llvm::store(
+        let _ignored = block.append_operation(llvm::store(
             raw,
             tv.ptr,
             slot_ptr_p,
             loc,
             llvm::LoadStoreOptions::new(),
         ));
-        let _ = block.append_operation(llvm::store(
+        let _ignored = block.append_operation(llvm::store(
             raw,
             tv.len_i64,
             slot_len_p,
@@ -2096,7 +2450,7 @@ fn try_lower_fast_unstring_byte<'ctx, 'b, 'e: 'b>(
         prog_ctx,
         state,
         loc,
-    )?;
+    );
 
     if !spec.on_overflow.is_empty() || !spec.not_on_overflow.is_empty() {
         let zero_32 = emit_i32(0, block, prog_ctx, state, loc);
@@ -2105,17 +2459,20 @@ fn try_lower_fast_unstring_byte<'ctx, 'b, 'e: 'b>(
             arith::cmpi(raw, CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_m10_cond_branches(
-            cond,
-            &spec.on_overflow,
-            &spec.not_on_overflow,
-            loc,
-            block,
-            prog_ctx,
+        keep_unit(
+            emit_m10_cond_branches(
+                cond,
+                &spec.on_overflow,
+                &spec.not_on_overflow,
+                loc,
+                block,
+                prog_ctx,
+                state,
+            ),
             state,
-        )?;
+        );
     }
-    Ok(true)
+    finish_ok(true, state)
 }
 
 /// Unit tests exercising M10/M10E `INSPECT BACKWARD`, `STRING`, `UNSTRING`, and `ACCEPT` MLIR lowering.
@@ -2151,7 +2508,7 @@ mod tests {
     /// * `cond` - Condition that must hold.
     #[track_caller]
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Extracts a `SourceSpan` from `st` when `st` is `HirStmt::Inspect`.
@@ -2311,7 +2668,7 @@ mod tests {
                     }
                 }
             }
-            let _ = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner);
+            let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner);
             ok_mod
         })
         .is_some()
@@ -2327,8 +2684,8 @@ mod tests {
             HirInspectQualifier::Leading,
             HirInspectQualifier::Trailing,
         ] {
-            let _ = map_inspect_qual_with_dir(q, false);
-            let _ = map_inspect_qual_with_dir(q, true);
+            let _ignored = map_inspect_qual_with_dir(q, false);
+            let _ignored = map_inspect_qual_with_dir(q, true);
         }
         must(
             map_inspect_qual_with_dir(HirInspectQualifier::Trailing, true)
@@ -2356,7 +2713,7 @@ mod tests {
             HirAcceptSourceKind::EnvironmentValue,
             HirAcceptSourceKind::OperatorStopPrompt,
         ] {
-            let _ = map_accept_source(s);
+            let _ignored = map_accept_source(s);
         }
         for e in [
             HirEnvTargetKind::EnvironmentName,
@@ -2364,7 +2721,7 @@ mod tests {
             HirEnvTargetKind::ArgumentNumber,
             HirEnvTargetKind::CommandLine,
         ] {
-            let _ = map_env_target(e);
+            let _ignored = map_env_target(e);
         }
 
         let words =
@@ -2544,6 +2901,6 @@ mod tests {
             STOP RUN.
         END PROGRAM M10U.
         ";
-        let _ = compile_m10_cobol(cob_udf);
+        let _ignored = compile_m10_cobol(cob_udf);
     }
 }

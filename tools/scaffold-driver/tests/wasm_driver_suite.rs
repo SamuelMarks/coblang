@@ -19,6 +19,10 @@ use coblang_scaffold_driver::{execute_compiler_driver_typed, parse_driver_args};
 static WASM_DRV_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates an isolated temporary directory for WebAssembly driver tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_temp_dir() -> Result<PathBuf> {
     let id = WASM_DRV_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-wasm-drv-{}-{id}", std::process::id()));
@@ -62,6 +66,14 @@ fn build_minimal_ar_archive(member_name: &str, member_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Covers WebAssembly CLI parsing helpers (`--target`, `--wasm-*`, `-mwasm-profile`, `-fwasm-opt`, `-Oz`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn parsed_driver_wasm_flags_and_validation() -> Result<()> {
     let p = parse_driver_args(
@@ -208,6 +220,14 @@ const WASM_E2E_COBOL_SRC: &str = concat!(
 );
 
 /// Verifies invalid `-mwasm-profile=` / `--wasm-stack-size=` rejection and WebAssembly `.s` / `.o` emission.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_wasm_validation_and_object_assembly_emission() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -281,6 +301,14 @@ fn driver_wasm_validation_and_object_assembly_emission() -> Result<()> {
 }
 
 /// Executes end-to-end `-x` (`wasm32-unknown-unknown`) and `-m` stdin (`wasm64-unknown-unknown`) `.wasm` links.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_end_to_end_wasm32_and_wasm64_freestanding_links() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -381,6 +409,14 @@ fn driver_end_to_end_wasm32_and_wasm64_freestanding_links() -> Result<()> {
 
 /// Covers [`coblang_scaffold_driver::pipeline::resolve_wasm_companion_clang_bin`] and
 /// [`coblang_scaffold_driver::pipeline::resolve_wasi_c_sysroot_with_headers`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_companion_clang_and_sysroot_header_resolution() -> Result<()> {
     use coblang_scaffold_driver::pipeline::{
@@ -441,7 +477,7 @@ fn wasm_companion_clang_and_sysroot_header_resolution() -> Result<()> {
         DriverFlavor::Coblang,
         &svec(&["-c", "--target=wasm32-wasip1", "a.cob"]),
     )?;
-    let _ = resolve_wasi_c_sysroot_with_headers(&parsed_no_sys, &tmp, &|_| None);
+    let _ignored = resolve_wasi_c_sysroot_with_headers(&parsed_no_sys, &tmp, &|_| None);
     assert_eq!(
         resolve_wasi_c_sysroot_with_headers(&parsed_no_sys, &tmp, &|k| {
             (k == "COBLANG_WASM_SYSROOT").then(|| String::from("/nonexistent_coblang_sysroot"))
@@ -460,6 +496,14 @@ fn wasm_companion_clang_and_sysroot_header_resolution() -> Result<()> {
 }
 
 /// Covers WebAssembly `.s` and `.c` companion object cross-compilation under flat and multiarch WASI sysroots.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_companion_c_and_asm_object_compilation() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -563,6 +607,14 @@ fn wasm_companion_c_and_asm_object_compilation() -> Result<()> {
 }
 
 /// Covers freestanding C11 companion object compilation and missing-clang / syntax-error failure paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_companion_c_freestanding_and_error_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -718,6 +770,14 @@ fn find_host_wasmtime() -> Option<PathBuf> {
 }
 
 /// Compiles [`WASM_FULL_RUNTIME_COBOL_SRC`] + a companion C function to `wasm32-wasip1` and runs it under `wasmtime`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm32_wasip1_full_cobol_runtime_wasmtime_execution() -> Result<()> {
     let sysroot_res = coblang_codegen::discover_wasm_sysroot(
@@ -785,6 +845,7 @@ fn wasm32_wasip1_full_cobol_runtime_wasmtime_execution() -> Result<()> {
 }
 
 /// Phase W5 COBOL-2023 test source exercising 18-digit & 31-digit `ROUNDED` `COMP-3`, 16-digit Zoned
+///
 /// Decimal `simd128`, `4 MB` `.bss` `UniformFillBss` (`50,000 x 80` `SPACES`), 64-byte relational
 /// string comparison, `+tail-call` `return_call`, and `100,000` `GO TO` intra-function iterations.
 const WASM_PHASE_W5_VERIFY_SRC: &str = concat!(
@@ -828,6 +889,14 @@ const WASM_PHASE_W5_VERIFY_SRC: &str = concat!(
 
 /// Verifies Phase W5 WASM assembly codegen (`0` `*ti3` libcalls, `v128.*`, `memory.fill`, `return_call`),
 /// `< 32 KiB` `.o` size for a `4 MB` space-filled `WORKING-STORAGE` table, and `wasmtime` execution parity.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm32_wasip1_phase_w5_asm_binary_size_and_wasmtime_verification() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -916,6 +985,14 @@ fn wasm32_wasip1_phase_w5_asm_binary_size_and_wasmtime_verification() -> Result<
 
 /// Covers `-fwasm-preinit` (`wizer.initialize` export), `--wasm-initial-memory`, `--wasm-max-memory`,
 /// `--wasm-component`, `--emit-wit`, and `--emit-js-glue` CLI flag parsing, validation, and linking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_preinit_memory_bounds_and_component_cli_flags_coverage() -> Result<()> {
     let p_flags = parse_driver_args(
@@ -974,6 +1051,14 @@ fn wasm_preinit_memory_bounds_and_component_cli_flags_coverage() -> Result<()> {
 }
 
 /// Verifies that `-fwasm-preinit` links and exports `wizer.initialize` in the emitted `.wasm` module.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_preinit_wizer_initialize_export_link() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -1027,6 +1112,14 @@ fn wasm_preinit_wizer_initialize_export_link() -> Result<()> {
 
 /// Verifies whole-program cross-language `ThinLTO` (`-O3 -flto=thin`) against `libcoblang_rt_lto.a`
 /// on `wasm32-wasip1` and executes the resulting dead-stripped `.wasm` binary under `wasmtime`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm32_wasip1_cross_language_lto_link_and_wasmtime_execution() -> Result<()> {
     let lto_sysroot = coblang_codegen::discover_wasm_sysroot(
@@ -1093,7 +1186,7 @@ fn wasm32_wasip1_cross_language_lto_link_and_wasmtime_execution() -> Result<()> 
 ///
 /// * `format` - Core module vs WASI P2 component format.
 /// * `exports` - Decoded export entries.
-fn sample_wasm_summary(
+const fn sample_wasm_summary(
     format: coblang_wasm::WasmArtifactFormat,
     exports: Vec<coblang_wasm::WasmExportEntry>,
 ) -> coblang_wasm::ValidatedWasmArtifactSummary {
@@ -1111,6 +1204,14 @@ fn sample_wasm_summary(
 }
 
 /// Covers `\0asm` header detection, `wasmtime` binary probing, and `cobcrun` `.wasm` module lookup.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_runtime_magic_wasmtime_and_cobcrun_discovery_coverage() -> Result<()> {
     use coblang_scaffold_driver::wasm_runtime::{
@@ -1208,6 +1309,10 @@ fn wasm_runtime_magic_wasmtime_and_cobcrun_discovery_coverage() -> Result<()> {
 }
 
 /// Covers reactor `--invoke` export resolution across components, commands, and reactors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_runtime_reactor_export_resolution_coverage() {
     use coblang_scaffold_driver::wasm_runtime::resolve_wasm_reactor_invoke_export;
@@ -1285,6 +1390,10 @@ fn wasm_runtime_reactor_export_resolution_coverage() {
 }
 
 /// Covers Wasmtime preopen/CLI argument building and `--invoke` trailing return-line stripping.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_runtime_preopen_args_and_return_strip_coverage() {
     use coblang_scaffold_driver::wasm_runtime::{
@@ -1343,9 +1452,20 @@ fn wasm_runtime_preopen_args_and_return_strip_coverage() {
     assert!(!build_wasmtime_run_args(&no_a0_plan).contains(&String::from("--argv0")));
     let inv_plan = WasmtimeInvocationPlan {
         invoke_export: Some("SUB_MOD"),
-        ..cmd_plan
+        ..cmd_plan.clone()
     };
     assert!(build_wasmtime_run_args(&inv_plan).contains(&String::from("--invoke")));
+    if let Ok(tmp_comp_dir) = make_temp_dir() {
+        let comp_path = tmp_comp_dir.join("p2_comp.wasm");
+        let _ignored = fs::write(&comp_path, b"\0asm\x0d\x00\x01\x00");
+        let comp_plan = WasmtimeInvocationPlan {
+            wasm_path: &comp_path,
+            ..cmd_plan
+        };
+        let comp_args = build_wasmtime_run_args(&comp_plan);
+        assert!(comp_args.contains(&String::from("cli-exit-with-code=y")));
+        let _ignored = fs::remove_dir_all(&tmp_comp_dir);
+    }
 
     assert_eq!(
         strip_wasmtime_invoke_return_line(b"0\n"),
@@ -1370,6 +1490,14 @@ fn wasm_runtime_preopen_args_and_return_strip_coverage() {
 }
 
 /// Covers `--emit-wit[=<path>]` and `--emit-js-glue[=<dir>]` across `-fsyntax-only`, `-c -o`, and stdin `-`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_sidecar_wit_and_js_glue_emission_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -1476,6 +1604,14 @@ fn wasm_sidecar_wit_and_js_glue_emission_coverage() -> Result<()> {
 }
 
 /// Covers `maybe_package_wasm_component` fallback and error branches deterministically across all hosts.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_component_packaging_fallback_and_error_branches() -> Result<()> {
     use coblang_scaffold_driver::wasm_runtime::maybe_package_wasm_component;
@@ -1518,12 +1654,34 @@ fn wasm_component_packaging_fallback_and_error_branches() -> Result<()> {
         WasmTargetTripleKind::Wasm32Wasip2,
         &dummy_wasm,
         None,
+        &|k| (k == "COBLANG_WASM_TOOLS").then(|| String::from("/no/such/wasm-tools")),
+    )?;
+    maybe_package_wasm_component(
+        &p_p1,
+        WasmTargetTripleKind::Wasm32Wasip2,
+        &dummy_wasm,
+        None,
         &|k| match k {
             "COBLANG_WASM_TOOLS" => Some(dummy_wasm.display().to_string()),
             "COBLANG_WASI_P2_ADAPTER" => Some(String::from("/no/such/adapter.wasm")),
             _ => None,
         },
     )?;
+
+    let p_forced_reactor = parse_driver_args(
+        DriverFlavor::Coblang,
+        &svec(&["-m", "--wasm-component", "a.cob"]),
+    )?;
+    assert!(
+        maybe_package_wasm_component(
+            &p_forced_reactor,
+            WasmTargetTripleKind::Wasm32Wasip1,
+            &dummy_wasm,
+            None,
+            &|k| (k == "COBLANG_WASM_TOOLS").then(|| String::from("/no/such/wasm-tools")),
+        )
+        .is_err()
+    );
 
     let p_forced = parse_driver_args(
         DriverFlavor::Coblang,
@@ -1544,6 +1702,14 @@ fn wasm_component_packaging_fallback_and_error_branches() -> Result<()> {
 }
 
 /// Covers end-to-end `wasm32-wasip2` Component Model binary packaging when sysroot, `wasm-tools`, and adapter exist.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm32_wasip2_end_to_end_component_packaging_coverage() -> Result<()> {
     let p2_sysroot = coblang_codegen::discover_wasm_sysroot(
@@ -1597,6 +1763,14 @@ fn wasm32_wasip2_end_to_end_component_packaging_coverage() -> Result<()> {
 }
 
 /// Covers `--run` / `--run=<args>` Wasmtime job execution and missing-runtime / malformed-binary errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_job_run_and_execute_via_wasmtime_coverage() -> Result<()> {
     use coblang_scaffold_driver::wasm_runtime::{
@@ -1681,6 +1855,14 @@ fn wasm_job_run_and_execute_via_wasmtime_coverage() -> Result<()> {
 }
 
 /// Covers `execute_cobcrun_driver` reactor `.wasm` execution (`--invoke` + return code) and missing runtime failure.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_cobcrun_driver_reactor_execution_coverage() -> Result<()> {
     use coblang_scaffold_driver::execute_cobcrun_driver;
@@ -1774,6 +1956,14 @@ fn wasm_cobcrun_driver_reactor_execution_coverage() -> Result<()> {
 
 /// Covers multi-unit `-fsyntax-only` WASM flags (`-mwasm-profile`, `--wasm-*-memory`), `-o -` WIT sidecar,
 /// and `-K wizer.initialize` deduplication in `build_wasm_exported_symbols`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_pipeline_multi_unit_flags_and_wizer_dedup_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -1844,6 +2034,14 @@ fn wasm_pipeline_multi_unit_flags_and_wizer_dedup_coverage() -> Result<()> {
 
 /// Covers deterministic stubbed `wasm-tools` component packaging (`Ok(())`) and command `.wasm` exit-0
 /// execution under `execute_wasm_via_wasmtime`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_stubbed_component_and_command_execution_coverage() -> Result<()> {
     use coblang_scaffold_driver::wasm_runtime::{

@@ -123,6 +123,7 @@ pub fn json_generate(
 }
 
 /// Generates JSON into a fixed-length COBOL destination byte slice, leaving trailing bytes
+///
 /// untouched and setting [`JsonCode::BUFFER_OVERFLOW`] / [`JsonStatus::BUFFER_OVERFLOW`] (`400`)
 /// when the destination buffer is smaller than the generated JSON.
 ///
@@ -163,6 +164,10 @@ enum GroupLevel {
 /// * `root_key` - Property key for the outer JSON object.
 /// * `root` - Root COBOL [`DataNode`].
 /// * `options` - Active `JSON GENERATE` options.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `render_json_value` or a downstream fallible operation fails.
 fn render_wrapped_root(
     root_key: &str,
     root: &DataNode,
@@ -186,6 +191,10 @@ fn render_wrapped_root(
 /// * `node` - Source [`DataNode`] to render.
 /// * `options` - Active `JSON GENERATE` options.
 /// * `level` - Whether `node` is a top-level unwrapped group or subordinate node.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `normalize_cobol_number`, `collect_group_members` or a downstream fallible operation fails.
 fn render_json_value(
     node: &DataNode,
     options: &JsonGenerateOptions,
@@ -213,7 +222,8 @@ fn render_json_value(
             }
             match category {
                 ValueCategory::Numeric => {
-                    let num = normalize_cobol_number("JSON", value)?;
+                    let num =
+                        normalize_cobol_number(coblang_common::MarkupFormatKind::Json, value)?;
                     Ok(Some(num))
                 }
                 ValueCategory::Alphanumeric | ValueCategory::National => {
@@ -275,6 +285,10 @@ fn render_json_value(
 /// * `children` - Ordered child nodes of a COBOL group.
 /// * `options` - Active `JSON GENERATE` options.
 /// * `members` - Output accumulator of rendered `"key":value` strings.
+///
+/// # Errors
+///
+/// Returns `CoblangError::XmlJsonProcess` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn collect_group_members(
     children: &[DataNode],
     options: &JsonGenerateOptions,
@@ -293,7 +307,7 @@ fn collect_group_members(
                 }
                 DataNodeKind::Elementary { .. } | DataNodeKind::Table { .. } => {
                     return Err(CoblangError::XmlJsonProcess {
-                        kind: "JSON",
+                        kind: coblang_common::MarkupFormatKind::Json,
                         offset: 0,
                         message: format!(
                             "NAME OF `{}` IS OMITTED inside a group requires a group item",

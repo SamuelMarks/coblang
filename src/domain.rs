@@ -56,7 +56,7 @@ impl CompilationMode {
             "compile-module" => Ok(Self::CompileModule),
             "build-exe" => Ok(Self::BuildExecutable),
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown compilation mode `{token}`"),
             }),
         }
@@ -101,7 +101,7 @@ impl SourceFormat {
             "fixed" => Ok(Self::Fixed),
             "free" => Ok(Self::Free),
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown source format `{token}`"),
             }),
         }
@@ -356,7 +356,7 @@ impl OptimizationLevel {
             "-Os" => Ok(Self::Os),
             "-Oz" => Ok(Self::Oz),
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown optimization flag `{flag}`"),
             }),
         }
@@ -408,7 +408,7 @@ impl TextEncoding {
             return Ok(Self::Codepage(String::from(cp)));
         }
         Err(CoblangError::ManifestFormat {
-            line,
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: format!("unknown text encoding `{token}`"),
         })
     }
@@ -469,7 +469,7 @@ impl SuiteId {
             "gnucobol" => Ok(Self::GnuCobol),
             "nist85" => Ok(Self::Nist85),
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown suite `{token}`"),
             }),
         }
@@ -514,7 +514,7 @@ impl DiagnosticSeverity {
             "warning" => Ok(Self::Warning),
             "note" => Ok(Self::Note),
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown diagnostic severity `{token}`"),
             }),
         }
@@ -567,7 +567,7 @@ impl TestOutcome {
             "XPASS" => Ok(Self::XPass),
             "SKIP" => Ok(Self::Skip),
             _ => Err(CoblangError::ManifestFormat {
-                line,
+                line: crate::span::LineNumber::from_one_based_clamped(line),
                 message: format!("unknown test outcome `{token}`"),
             }),
         }
@@ -649,7 +649,7 @@ impl Capability {
                     return Ok(Self::IconvCodepage(String::from(cp)));
                 }
                 Err(CoblangError::ManifestFormat {
-                    line,
+                    line: crate::span::LineNumber::from_one_based_clamped(line),
                     message: format!("unknown capability `{token}`"),
                 })
             }
@@ -732,6 +732,18 @@ pub enum FeatureTag {
     FeatureCInterop,
     /// EBCDIC character set and collating sequence support.
     FeatureEbcdic,
+    /// CODASYL COBOL-60 standard dialect profile (`dialect:cobol60`).
+    DialectCobol60,
+    /// CODASYL COBOL-61 standard dialect profile (`dialect:cobol61`).
+    DialectCobol61,
+    /// CODASYL COBOL-61 Extended standard dialect profile (`dialect:cobol61ext`).
+    DialectCobol61Extended,
+    /// CODASYL COBOL-65 standard dialect profile (`dialect:cobol65`).
+    DialectCobol65,
+    /// ANS X3.23-1968 COBOL-68 standard dialect profile (`dialect:cobol68`).
+    DialectCobol68,
+    /// ANS X3.23-1974 COBOL-74 standard dialect profile (`dialect:cobol74`).
+    DialectCobol74,
     /// ANS/ISO COBOL-85 standard dialect profile (`dialect:iso85`).
     DialectIso85,
     /// ISO COBOL 2002 standard dialect profile (`dialect:iso2002`).
@@ -787,6 +799,12 @@ impl FeatureTag {
         Self::FeatureOo,
         Self::FeatureCInterop,
         Self::FeatureEbcdic,
+        Self::DialectCobol60,
+        Self::DialectCobol61,
+        Self::DialectCobol61Extended,
+        Self::DialectCobol65,
+        Self::DialectCobol68,
+        Self::DialectCobol74,
         Self::DialectIso85,
         Self::DialectIso2002,
         Self::DialectIso2014,
@@ -836,6 +854,12 @@ impl FeatureTag {
             Self::FeatureOo => "feature:oo",
             Self::FeatureCInterop => "feature:c-interop",
             Self::FeatureEbcdic => "feature:ebcdic",
+            Self::DialectCobol60 => "dialect:cobol60",
+            Self::DialectCobol61 => "dialect:cobol61",
+            Self::DialectCobol61Extended => "dialect:cobol61ext",
+            Self::DialectCobol65 => "dialect:cobol65",
+            Self::DialectCobol68 => "dialect:cobol68",
+            Self::DialectCobol74 => "dialect:cobol74",
             Self::DialectIso85 => "dialect:iso85",
             Self::DialectIso2002 => "dialect:iso2002",
             Self::DialectIso2014 => "dialect:iso2014",
@@ -863,13 +887,13 @@ impl FeatureTag {
             }
         }
         Err(CoblangError::ManifestFormat {
-            line,
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: format!("unknown feature tag `{token}`"),
         })
     }
 }
 
-/// Twelve standard validation modules of the NIST CCVS-85 (COBOL-85) test suite.
+/// Thirteen standard validation modules of the NIST CCVS-85 (COBOL-85) test suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NistModule {
     /// `NC` — Nucleus.
@@ -896,10 +920,12 @@ pub enum NistModule {
     Rw,
     /// `DB` — Debug Module.
     Db,
+    /// `CM` — Communications Module.
+    Cm,
 }
 
 impl NistModule {
-    /// Ordered slice of all 12 NIST CCVS-85 modules.
+    /// Ordered slice of all 13 NIST CCVS-85 modules.
     pub const ALL: &'static [Self] = &[
         Self::Nc,
         Self::Sm,
@@ -913,6 +939,7 @@ impl NistModule {
         Self::If,
         Self::Rw,
         Self::Db,
+        Self::Cm,
     ];
 
     /// Returns the uppercase two-letter NIST module code.
@@ -931,6 +958,7 @@ impl NistModule {
             Self::If => "IF",
             Self::Rw => "RW",
             Self::Db => "DB",
+            Self::Cm => "CM",
         }
     }
 
@@ -943,7 +971,7 @@ impl NistModule {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::ImportParse`] if `code` is not one of the 12 NIST modules.
+    /// Returns [`CoblangError::ImportParse`] if `code` is not one of the 13 NIST modules.
     pub fn from_code(code: &str, line: usize) -> Result<Self> {
         for m in Self::ALL {
             if m.code() == code {
@@ -952,7 +980,7 @@ impl NistModule {
         }
         Err(CoblangError::ImportParse {
             source_file: String::from("newcob.val"),
-            line,
+            line: crate::span::LineNumber::from_one_based_clamped(line),
             message: format!("unknown NIST CCVS-85 module `{code}`"),
         })
     }
@@ -1223,17 +1251,36 @@ impl StorageLinkageScope {
 }
 
 /// Target machine pointer and `usize` / `size_t` storage byte width (`4` bytes on `wasm32`, `8` bytes on 64-bit targets).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PointerByteWidth {
     /// 32-bit linear addressing (`4` bytes, `wasm32-*` `ILP32`).
-    #[cfg_attr(target_pointer_width = "32", default)]
     Bytes4,
     /// 64-bit addressing (`8` bytes, `x86_64`, `aarch64`, and `wasm64-*` `Memory64`).
-    #[cfg_attr(not(target_pointer_width = "32"), default)]
     Bytes8,
 }
 
+impl Default for PointerByteWidth {
+    /// Returns the pointer byte width of the active host target (`size_of::<usize>()`).
+    fn default() -> Self {
+        Self::from_usize_byte_width(size_of::<usize>())
+    }
+}
+
 impl PointerByteWidth {
+    /// Classifies a host or target `usize` byte width (`<= 4` -> [`Self::Bytes4`], otherwise [`Self::Bytes8`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `usize_bytes` - Size of `usize` / `void *` in bytes (`4` or `8`).
+    #[must_use]
+    pub const fn from_usize_byte_width(usize_bytes: usize) -> Self {
+        if usize_bytes <= 4 {
+            Self::Bytes4
+        } else {
+            Self::Bytes8
+        }
+    }
+
     /// Derives the pointer byte width of a target triple string.
     ///
     /// # Arguments
@@ -1414,6 +1461,16 @@ pub enum TargetEndianness {
 }
 
 impl TargetEndianness {
+    /// Derives the byte endianness of a target triple string.
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - LLVM/Rust target triple string.
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        TargetArch::from_target_triple(triple).endianness()
+    }
+
     /// Returns `true` when this target stores multi-byte native integers most-significant-byte first (`Big`).
     #[must_use]
     pub const fn is_big_endian(self) -> bool {
@@ -1675,6 +1732,17 @@ impl MsvcCrtLinkage {
     }
 }
 
+impl core::fmt::Display for MsvcCrtLinkage {
+    /// Formats this CRT linkage mode as its MSVC flag (`"/MD"` or `"/MT"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.cl_flag())
+    }
+}
+
 /// Debug metadata format emitted into compiled LLVM modules and object files when `-g` is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DebugInfoFormat {
@@ -1713,6 +1781,17 @@ impl DebugInfoFormat {
             Self::DwarfV5 => "DWARF-v5",
             Self::CodeViewPdb => "CodeView-PDB",
         }
+    }
+}
+
+impl core::fmt::Display for DebugInfoFormat {
+    /// Formats this debug info format using [`Self::label`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -1796,6 +1875,17 @@ impl LtoMode {
             Self::Thin => "ThinLTO",
             Self::Fat => "FatLTO",
         }
+    }
+}
+
+impl core::fmt::Display for LtoMode {
+    /// Formats this LTO mode using [`Self::label`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -1915,7 +2005,13 @@ impl WasmExecutionModel {
                     Self::WasiCommand
                 }
             }
-            WasmTargetTripleKind::Wasm32Wasip2 => Self::WasiP2Component,
+            WasmTargetTripleKind::Wasm32Wasip2 => {
+                if is_shared_module {
+                    Self::WasiReactor
+                } else {
+                    Self::WasiP2Component
+                }
+            }
             WasmTargetTripleKind::Wasm32UnknownUnknown
             | WasmTargetTripleKind::Wasm64UnknownUnknown => Self::FreestandingReactor,
         }
@@ -2727,5 +2823,579 @@ impl SanitizerSet {
             }
         }
         Ok(true)
+    }
+}
+
+/// Micro Focus `$SET SSRANGE` / `$SET NOSSRANGE` reference-modification and subscript bounds-checking level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SsrangeMode {
+    /// `$SET NOSSRANGE`: bounds checking disabled.
+    #[default]
+    Off,
+    /// `$SET SSRANGE"1"`: subscript/ODO bounds checked; reference modification rejects `len <= 0` while allowing group overflow.
+    Level1,
+    /// `$SET SSRANGE` / `$SET SSRANGE"2"`: strict reference modification (`offset >= 1`, `len >= 1`, `offset + len - 1 <= max_len`).
+    Level2,
+    /// `$SET SSRANGE"3"`: strict reference modification allowing zero-length slices (`len >= 0`, `offset + len - 1 <= max_len`).
+    Level3,
+}
+
+impl SsrangeMode {
+    /// Parses an unquoted `$SET SSRANGE` option value (`"1"`, `"2"`, or `"3"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Trimmed, unquoted option string following `$SET SSRANGE`.
+    #[must_use]
+    pub fn parse_directive_option(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "1" => Some(Self::Level1),
+            "2" => Some(Self::Level2),
+            "3" => Some(Self::Level3),
+            _ => None,
+        }
+    }
+}
+
+/// Link-Time Optimization (`LTO`) pipeline stage classification for [`CoblangError::LtoPipeline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LtoPipelineStage {
+    /// Pre-link LLVM New Pass Manager bitcode optimization pipeline (`"pre-link-passes"`).
+    PreLinkPasses,
+    /// Bitcode module summary and object serialization (`"bitcode-write"`).
+    BitcodeWrite,
+    /// Cross-module `lld` LTO link stage (`"lld-link"`).
+    LldLink,
+}
+
+impl LtoPipelineStage {
+    /// Returns the canonical diagnostic slug for this LTO pipeline stage.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreLinkPasses => "pre-link-passes",
+            Self::BitcodeWrite => "bitcode-write",
+            Self::LldLink => "lld-link",
+        }
+    }
+}
+
+impl core::fmt::Display for LtoPipelineStage {
+    /// Formats this LTO pipeline stage via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured markup payload format classification for [`CoblangError::XmlJsonProcess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarkupFormatKind {
+    /// ISO COBOL `XML PARSE` / `XML GENERATE` (`"XML"`).
+    Xml,
+    /// ISO COBOL `JSON PARSE` / `JSON GENERATE` (`"JSON"`).
+    Json,
+}
+
+impl MarkupFormatKind {
+    /// Returns `"XML"` or `"JSON"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xml => "XML",
+            Self::Json => "JSON",
+        }
+    }
+}
+
+impl core::fmt::Display for MarkupFormatKind {
+    /// Formats this markup format via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Embedded host precompiler statement family for [`CoblangError::ExecPreprocess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecStatementKind {
+    /// Embedded `EXEC SQL ... END-EXEC` block (`"EXEC SQL"`).
+    Sql,
+    /// Embedded `EXEC CICS ... END-EXEC` block (`"EXEC CICS"`).
+    Cics,
+}
+
+impl ExecStatementKind {
+    /// Returns `"EXEC SQL"` or `"EXEC CICS"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sql => "EXEC SQL",
+            Self::Cics => "EXEC CICS",
+        }
+    }
+}
+
+impl core::fmt::Display for ExecStatementKind {
+    /// Formats this embedded statement family via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// External compiler, runtime, or timing binary role for [`CoblangError::BenchmarkToolMissing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BenchmarkToolRole {
+    /// Primary `coblang` compiler under benchmark (`"coblang"`).
+    Coblang,
+    /// `GnuCOBOL` oracle compiler (`"cobc"`).
+    Cobc,
+    /// GCC COBOL oracle compiler (`"gcobol"`).
+    Gcobol,
+    /// Either `GnuCOBOL` (`cobc`) or GCC COBOL (`gcobol`) when at least one oracle is required (`"cobc|gcobol"`).
+    CobcOrGcobol,
+    /// `hyperfine` statistical benchmark harness (`"hyperfine"`).
+    Hyperfine,
+    /// `wasmtime` WebAssembly runtime (`"wasmtime"`).
+    Wasmtime,
+    /// Binaryen `wasm-opt` WebAssembly optimizer (`"wasm-opt"`).
+    WasmOpt,
+}
+
+impl BenchmarkToolRole {
+    /// Returns the canonical CLI tool role identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coblang => "coblang",
+            Self::Cobc => "cobc",
+            Self::Gcobol => "gcobol",
+            Self::CobcOrGcobol => "cobc|gcobol",
+            Self::Hyperfine => "hyperfine",
+            Self::Wasmtime => "wasmtime",
+            Self::WasmOpt => "wasm-opt",
+        }
+    }
+}
+
+impl core::fmt::Display for BenchmarkToolRole {
+    /// Formats this benchmark tool role via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Performance ratchet metric category for [`CoblangError::BenchmarkRegressionExceeded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BenchmarkRegressionMetric {
+    /// Individual workload runtime ratio ceiling (`"workload-ratio"`).
+    WorkloadRatio,
+    /// Geometric-mean runtime ratio ceiling (`"geomean-ratio"`).
+    GeomeanRatio,
+    /// Aggregate wall-time ratio ceiling (`"total-ratio"`).
+    TotalRatio,
+    /// `-O3` vs `-O2` non-regression ratio (`"o3-vs-o2"`).
+    O3VsO2,
+    /// WebAssembly `-O3` JIT vs `-O2` JIT non-regression ratio (`"wasm-o3-jit-vs-o2"`).
+    WasmO3JitVsO2,
+    /// WebAssembly `-O3` AOT vs `-O2` JIT non-regression ratio (`"wasm-o3-aot-vs-o2"`).
+    WasmO3AotVsO2,
+    /// `-Oz` WebAssembly code-size ceiling (`"wasm-oz-bytes"`).
+    WasmOzBytes,
+}
+
+impl BenchmarkRegressionMetric {
+    /// Returns the canonical metric identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkloadRatio => "workload-ratio",
+            Self::GeomeanRatio => "geomean-ratio",
+            Self::TotalRatio => "total-ratio",
+            Self::O3VsO2 => "o3-vs-o2",
+            Self::WasmO3JitVsO2 => "wasm-o3-jit-vs-o2",
+            Self::WasmO3AotVsO2 => "wasm-o3-aot-vs-o2",
+            Self::WasmOzBytes => "wasm-oz-bytes",
+        }
+    }
+}
+
+impl core::fmt::Display for BenchmarkRegressionMetric {
+    /// Formats this benchmark regression metric via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Probed Windows/MSVC toolchain component for [`CoblangError::MsvcToolchainDiscovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsvcDiscoveryComponent {
+    /// Target architecture validation (`"arch"`).
+    Arch,
+    /// Visual Studio `vswhere.exe` locator (`"vswhere"`).
+    VsWhere,
+    /// Visual C++ `VC/Tools/MSVC` installation (`"vc-tools"`).
+    VcTools,
+    /// Windows 10/11 SDK Universal CRT & `um` libraries (`"windows-sdk-ucrt"`).
+    WindowsSdkUcrt,
+    /// PE/COFF linker (`lld-link.exe` / `link.exe`, `"linker"`).
+    Linker,
+    /// C/C++ companion compiler (`cl.exe` / `clang-cl.exe`, `"cl"`).
+    Cl,
+}
+
+impl MsvcDiscoveryComponent {
+    /// Returns the canonical component identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Arch => "arch",
+            Self::VsWhere => "vswhere",
+            Self::VcTools => "vc-tools",
+            Self::WindowsSdkUcrt => "windows-sdk-ucrt",
+            Self::Linker => "linker",
+            Self::Cl => "cl",
+        }
+    }
+}
+
+impl core::fmt::Display for MsvcDiscoveryComponent {
+    /// Formats this MSVC discovery component via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// WASI Preview 2 component packaging stage for [`CoblangError::WasmComponentPackaging`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmComponentStage {
+    /// Locating `wasm-tools` binary (`"tool-locate"`).
+    ToolLocate,
+    /// Spawning `wasm-tools` subprocess (`"tool-spawn"`).
+    ToolSpawn,
+    /// Locating WASI Preview 1->2 adapter `.wasm` (`"adapter-locate"`).
+    AdapterLocate,
+    /// Embedding WIT custom section via `wasm-tools component embed` (`"wit-embed"`).
+    WitEmbed,
+    /// Building component via `wasm-tools component new` (`"component-new"`).
+    ComponentNew,
+}
+
+impl WasmComponentStage {
+    /// Returns the canonical packaging stage slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolLocate => "tool-locate",
+            Self::ToolSpawn => "tool-spawn",
+            Self::AdapterLocate => "adapter-locate",
+            Self::WitEmbed => "wit-embed",
+            Self::ComponentNew => "component-new",
+        }
+    }
+}
+
+impl core::fmt::Display for WasmComponentStage {
+    /// Formats this WASI component stage via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// MLIR dialect verification stage for [`CoblangError::MlirVerification`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MlirVerifyStage {
+    /// Builtin MLIR module structural verifier (`"cobol.builtin"`).
+    BuiltinModule,
+    /// `cobol.*` dialect operation name lookup (`"cobol.dialect"`).
+    DialectLookup,
+    /// `cobol.*` operation arity, attribute, or region schema check (`"cobol.operation"`).
+    DialectOperation,
+    /// `cobol.storage` hexadecimal initializer decoding (`"cobol.storage"`).
+    StorageHexInit,
+    /// `cobol.*` `OperationBuilder` construction check (`"cobol.op_build"`).
+    OperationBuild,
+    /// Post-pass or lowering invariant check (`"cobol.pass"`).
+    PassInvariant,
+}
+
+impl MlirVerifyStage {
+    /// Returns the canonical MLIR verification stage label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuiltinModule => "cobol.builtin",
+            Self::DialectLookup => "cobol.dialect",
+            Self::DialectOperation => "cobol.operation",
+            Self::StorageHexInit => "cobol.storage",
+            Self::OperationBuild => "cobol.op_build",
+            Self::PassInvariant => "cobol.pass",
+        }
+    }
+}
+
+impl core::fmt::Display for MlirVerifyStage {
+    /// Formats this MLIR verification stage via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// HIR construct classification for [`CoblangError::HirLowering`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirConstructKind {
+    /// Whole `HirModule` compilation group (`"HirModule"`).
+    HirModule,
+    /// AST-to-HIR compilation group lowering (`"lower_compilation_group"`).
+    CompilationGroup,
+    /// `MOVE CORRESPONDING` group-item lowering (`"MOVE CORRESPONDING"`).
+    MoveCorresponding,
+    /// Single `PROGRAM-ID` / `FUNCTION-ID` unit (`"ProgramUnit"`).
+    ProgramUnit,
+}
+
+impl HirConstructKind {
+    /// Returns the canonical HIR construct label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HirModule => "HirModule",
+            Self::CompilationGroup => "lower_compilation_group",
+            Self::MoveCorresponding => "MOVE CORRESPONDING",
+            Self::ProgramUnit => "ProgramUnit",
+        }
+    }
+}
+
+impl core::fmt::Display for HirConstructKind {
+    /// Formats this HIR construct via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// MLIR C-API IR construction locus for [`CoblangError::MlirIrBuild`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MlirBuildConstruct {
+    /// `cf.switch` operation builder (`"cf.switch"`).
+    CfSwitch,
+    /// `DenseElementsAttribute::new` (`"DenseElementsAttribute::new"`).
+    DenseElementsAttributeNew,
+    /// `DenseI32ArrayAttribute::element` (`"DenseI32ArrayAttribute::element"`).
+    DenseI32ArrayAttributeElement,
+    /// `DenseI32ArrayAttribute::try_from` (`"DenseI32ArrayAttribute::try_from"`).
+    DenseI32ArrayAttributeTryFrom,
+    /// `IntegerAttribute::try_from` (`"IntegerAttribute::try_from"`).
+    IntegerAttributeTryFrom,
+    /// `StringAttribute::try_from` (`"StringAttribute::try_from"`).
+    StringAttributeTryFrom,
+    /// `BlockLike::argument` (`"BlockLike::argument"`).
+    BlockArgument,
+    /// `OperationBuilder::build` (`"OperationBuilder::build"`).
+    OperationBuilderBuild,
+    /// `OperationLike::attribute` (`"OperationLike::attribute"`).
+    OperationAttribute,
+    /// `OperationLike::operand` (`"OperationLike::operand"`).
+    OperationOperand,
+    /// `OperationLike::region` (`"OperationLike::region"`).
+    OperationRegion,
+    /// `OperationLike::result` (`"OperationLike::result"`).
+    OperationResult,
+    /// `Attribute::parse` (`"Attribute::parse"`).
+    AttributeParse,
+    /// `Module::parse` (`"Module::parse"`).
+    ModuleParse,
+    /// `Type::parse` (`"Type::parse"`).
+    TypeParse,
+}
+
+impl MlirBuildConstruct {
+    /// Returns the canonical MLIR builder construct identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CfSwitch => "cf.switch",
+            Self::DenseElementsAttributeNew => "DenseElementsAttribute::new",
+            Self::DenseI32ArrayAttributeElement => "DenseI32ArrayAttribute::element",
+            Self::DenseI32ArrayAttributeTryFrom => "DenseI32ArrayAttribute::try_from",
+            Self::IntegerAttributeTryFrom => "IntegerAttribute::try_from",
+            Self::StringAttributeTryFrom => "StringAttribute::try_from",
+            Self::BlockArgument => "BlockLike::argument",
+            Self::OperationBuilderBuild => "OperationBuilder::build",
+            Self::OperationAttribute => "OperationLike::attribute",
+            Self::OperationOperand => "OperationLike::operand",
+            Self::OperationRegion => "OperationLike::region",
+            Self::OperationResult => "OperationLike::result",
+            Self::AttributeParse => "Attribute::parse",
+            Self::ModuleParse => "Module::parse",
+            Self::TypeParse => "Type::parse",
+        }
+    }
+}
+
+impl core::fmt::Display for MlirBuildConstruct {
+    /// Formats this MLIR build construct via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Exact decimal, BCD, or floating-point operation category for [`CoblangError::DecimalDomain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecimalOpKind {
+    /// Binary integer (`COMP` / `COMP-4` / `COMP-5`) layout or decoding (`"binary-codec"`).
+    BinaryCodec,
+    /// Packed BCD (`COMP-3` / `PACKED-DECIMAL`) decoding (`"packed-codec"`).
+    PackedCodec,
+    /// Zoned `USAGE DISPLAY` overpunch decoding (`"zoned-codec"`).
+    ZonedCodec,
+    /// IEEE / IBM HFP binary float (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`) conversion (`"float-binary-codec"`).
+    FloatBinaryCodec,
+    /// IEEE 754-2008 BID/DPD decimal float (`FLOAT-DECIMAL-16` / `FLOAT-DECIMAL-34`) conversion (`"float-decimal-codec"`).
+    FloatDecimalCodec,
+    /// `FixedDecimal` construction or precision check (`"fixed-decimal-construct"`).
+    FixedDecimalConstruct,
+    /// `FixedDecimal` ASCII literal parsing (`"fixed-decimal-parse"`).
+    FixedDecimalParse,
+    /// `FixedDecimal` scale alignment or rounding (`"fixed-decimal-rescale"`).
+    FixedDecimalRescale,
+    /// Division or remainder (`DIVIDE` / `checked_div`, `"divide"`).
+    Divide,
+    /// Power-of-10 or exponentiation (`"power"`).
+    Power,
+    /// Wide integer digit parsing (`"wide-int-parse"`).
+    WideIntParse,
+    /// Numeric `MOVE` conversion (`"move-numeric"`).
+    MoveNumeric,
+    /// Numeric `DISPLAY` formatting (`"format-display"`).
+    FormatDisplay,
+    /// Runtime `DecimalEvalStack` push, pop, or store (`"decimal-eval-stack"`).
+    EvalStack,
+    /// `INITIALIZE ... REPLACING` numeric conversion (`"initialize-replacing"`).
+    InitializeReplacing,
+    /// Compile-time decimal constant folding (`"constant-fold"`).
+    ConstantFold,
+}
+
+impl DecimalOpKind {
+    /// Returns the canonical decimal operation slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BinaryCodec => "binary-codec",
+            Self::PackedCodec => "packed-codec",
+            Self::ZonedCodec => "zoned-codec",
+            Self::FloatBinaryCodec => "float-binary-codec",
+            Self::FloatDecimalCodec => "float-decimal-codec",
+            Self::FixedDecimalConstruct => "fixed-decimal-construct",
+            Self::FixedDecimalParse => "fixed-decimal-parse",
+            Self::FixedDecimalRescale => "fixed-decimal-rescale",
+            Self::Divide => "divide",
+            Self::Power => "power",
+            Self::WideIntParse => "wide-int-parse",
+            Self::MoveNumeric => "move-numeric",
+            Self::FormatDisplay => "format-display",
+            Self::EvalStack => "decimal-eval-stack",
+            Self::InitializeReplacing => "initialize-replacing",
+            Self::ConstantFold => "constant-fold",
+        }
+    }
+}
+
+impl core::fmt::Display for DecimalOpKind {
+    /// Formats this decimal operation category via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// WIT interface generation construct category for [`CoblangError::WitGeneration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WitConstructKind {
+    /// WIT identifier sanitization (`"IDENTIFIER"`).
+    Identifier,
+    /// HIR module unit discovery (`"MODULE"`).
+    Module,
+    /// WIT `package namespace:name` header (`"PACKAGE"`).
+    Package,
+    /// COBOL `LINKAGE SECTION` item mapping (`"LINKAGE SECTION"`).
+    LinkageSection,
+    /// `PROCEDURE DIVISION USING` parameter mapping (`"PROCEDURE USING"`).
+    ProcedureUsing,
+    /// `PROCEDURE DIVISION RETURNING` value mapping (`"PROCEDURE RETURNING"`).
+    ProcedureReturning,
+    /// `FUNCTION-ID` `RETURNING` value mapping (`"FUNCTION RETURNING"`).
+    FunctionReturning,
+    /// Group `01`/nested record child mapping (`"GROUP RECORD"`).
+    GroupRecord,
+}
+
+impl WitConstructKind {
+    /// Returns the canonical WIT construct label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Identifier => "IDENTIFIER",
+            Self::Module => "MODULE",
+            Self::Package => "PACKAGE",
+            Self::LinkageSection => "LINKAGE SECTION",
+            Self::ProcedureUsing => "PROCEDURE USING",
+            Self::ProcedureReturning => "PROCEDURE RETURNING",
+            Self::FunctionReturning => "FUNCTION RETURNING",
+            Self::GroupRecord => "GROUP RECORD",
+        }
+    }
+}
+
+impl core::fmt::Display for WitConstructKind {
+    /// Formats this WIT construct category via [`Self::as_str`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
     }
 }

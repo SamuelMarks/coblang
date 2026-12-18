@@ -145,7 +145,7 @@ impl Uuid4Generator {
     }
 
     /// Fills 16 raw entropy bytes from two consecutive 64-bit steps.
-    fn next_entropy_16(&mut self) -> [u8; 16] {
+    const fn next_entropy_16(&mut self) -> [u8; 16] {
         let [a0, a1, a2, a3, a4, a5, a6, a7] = self.next_u64().to_le_bytes();
         let [b0, b1, b2, b3, b4, b5, b6, b7] = self.next_u64().to_le_bytes();
         [
@@ -819,7 +819,7 @@ pub fn meta_exception_status_trimmed(state: &ExceptionReflectionState) -> String
 ///
 /// * `generator` - Mutable [`Uuid4Generator`] state.
 #[must_use]
-pub fn meta_uuid4(generator: &mut Uuid4Generator) -> [u8; 36] {
+pub const fn meta_uuid4(generator: &mut Uuid4Generator) -> [u8; 36] {
     meta_uuid4_from_entropy(generator.next_entropy_16())
 }
 
@@ -877,6 +877,10 @@ pub const fn meta_uuid4_from_entropy(entropy: [u8; 16]) -> [u8; 36] {
 /// # Arguments
 ///
 /// * `input` - Candidate [`UnicodeSlice`].
+///
+/// # Errors
+///
+/// Returns `Err(usize)` when validation, decoding, or execution fails.
 fn scan_unicode_scalars(input: UnicodeSlice<'_>) -> core::result::Result<Vec<ScalarSpan>, usize> {
     match input {
         UnicodeSlice::Utf8(bytes) => match core::str::from_utf8(bytes) {
@@ -902,6 +906,10 @@ fn scan_unicode_scalars(input: UnicodeSlice<'_>) -> core::result::Result<Vec<Sca
 ///
 /// * `bytes` - Raw `UTF-16` byte slice.
 /// * `endian` - [`NationalByteOrder`] byte order.
+///
+/// # Errors
+///
+/// Returns `Err(usize)` when validation, decoding, or execution fails.
 fn scan_utf16_scalars(
     bytes: &[u8],
     endian: NationalByteOrder,

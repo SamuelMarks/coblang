@@ -267,7 +267,7 @@ impl WordDirectiveTable {
                     if up == "REMOVE" {
                         continue;
                     }
-                    let _ = active_reserved.remove(&up);
+                    let _ignored = active_reserved.remove(&up);
                     let sym = interner.intern(raw)?;
                     self.unreserved_syms.insert(sym);
                     self.unsupported_reserved_syms.remove(&sym);
@@ -510,7 +510,11 @@ fn parse_call_convention_directive(s: &str) -> Option<CallConvDirectiveKind> {
     if !rest.eq_ignore_ascii_case("CALL-CONVENTION") {
         return None;
     }
-    let tail = after_chevrons.get(15..)?.trim().trim_end_matches('.');
+    let tail = after_chevrons
+        .get(15..)
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.');
     if tail.eq_ignore_ascii_case("STATIC") {
         Some(CallConvDirectiveKind::Static)
     } else {
@@ -530,7 +534,7 @@ fn strip_cobol_words_prefix(s: &str) -> Option<&str> {
     if !rest.eq_ignore_ascii_case("COBOL-WORDS") {
         return None;
     }
-    let tail = after_chevrons.get(11..)?;
+    let tail = after_chevrons.get(11..).unwrap_or("");
     if tail
         .bytes()
         .next()

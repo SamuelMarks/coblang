@@ -39,7 +39,7 @@ use coblang_rt_core as _;
 /// # Arguments
 ///
 /// * `fid` - Owning [`FileId`].
-fn mk_span(fid: FileId) -> SourceSpan {
+const fn mk_span(fid: FileId) -> SourceSpan {
     SourceSpan::new(fid, ByteOffset::ZERO, ByteLength::new(4), ExpansionId::ROOT)
 }
 
@@ -51,6 +51,10 @@ fn mk_span(fid: FileId) -> SourceSpan {
 /// * `format` - [`SourceFormat`] (`Free` or `Fixed`).
 /// * `src` - COBOL source text.
 /// * `dcfg` - [`DialectConfig`] controlling checks, tracing, dump, and profiling.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
 fn compile_group_to_mlir(
     file_name: &str,
     format: SourceFormat,
@@ -104,6 +108,7 @@ fn empty_hir_program(
         scope: ScopeId::new(0),
         name,
         formatting,
+        arithmetic_mode: coblang_hir::HirArithmeticMode::Native,
         perform_style,
         segment_limit: 50,
         odo_slide: HirOdoSlideMode::FixedOffsets,
@@ -119,6 +124,7 @@ fn empty_hir_program(
         pic_l_depending: BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
+        comm_cds: Vec::new(),
         report_plans: Vec::new(),
         screen_plans: Vec::new(),
         screen_special_regs: HirScreenSpecialRegs::default(),
@@ -198,36 +204,26 @@ fn mk_m12_expr(
     }))
 }
 
-/// Constructs synthetic [`HirStmt`] items exercising `lower_m12` UTF-8, figurative, `DISPLAY`, and UDF paths.
+/// Builds the four `DISPLAY` operand expressions for [`build_m12_test_stmts`].
 ///
 /// # Arguments
 ///
 /// * `syms` - `[udf_sym, iso_sym, loc_sym]` interned symbols.
-/// * `places` - `[odo_pl, dst_pl, utf8_pl]` places.
+/// * `odo_pl` - ODO counter [`HirPlace`].
+/// * `utf8_pl` - UTF-8 source [`HirPlace`].
 /// * `sp` - Source span.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Builds a single end-to-end synthetic M12 statement table for MLIR lowering coverage."
-)]
-fn build_m12_test_stmts(
+fn build_m12_display_operands(
     syms: [SymbolId; 3],
-    places: [HirPlace; 3],
+    odo_pl: HirPlace,
+    utf8_pl: HirPlace,
     sp: SourceSpan,
-) -> Result<Vec<HirStmt>> {
+) -> Vec<HirExpr> {
     let [udf_sym, iso_sym, loc_sym] = syms;
-    let [odo_pl, dst_pl, utf8_pl] = places;
     let bin_ty = odo_pl.effective_ty.clone();
-    let zoned_ty = HirType::ZonedDecimal {
-        digits: DigitCount::try_new(4)?,
-        scale: ScaleFactor::ZERO,
-        sign: NumericSignSpec::Unsigned,
-        blank_zero: BlankZeroSpec::RetainZero,
-    };
     let nat_ty = HirType::National {
         char_len: 4,
         justified: JustifiedSpec::Left,
     };
-    let utf8_ty = HirType::Utf8 { byte_len: 8 };
     let udf_callee = HirM12Callee::UserDefined {
         external_name: udf_sym,
     };
@@ -238,6 +234,68 @@ fn build_m12_test_stmts(
         }),
         length: None,
     });
+    let odo_probe = HirM12Arg::OdoLengthProbe {
+        base_bytes: 5,
+        odo_place: odo_pl,
+        elem_stride: 0,
+    };
+    vec![
+        mk_m12_expr(
+            udf_callee.clone(),
+            Vec::new(),
+            None,
+            bin_ty.clone(),
+            loc_sym,
+            sp,
+        ),
+        mk_m12_expr(udf_callee, Vec::new(), rm_zero, nat_ty.clone(), loc_sym, sp),
+        mk_m12_expr(
+            HirM12Callee::Intrinsic { abi_code: 63 },
+            vec![odo_probe, HirM12Arg::Keyword(iso_sym)],
+            None,
+            bin_ty,
+            loc_sym,
+            sp,
+        ),
+        mk_m12_expr(
+            HirM12Callee::Intrinsic { abi_code: 94 },
+            vec![HirM12Arg::Expr(HirExpr::Place(utf8_pl))],
+            None,
+            nat_ty,
+            loc_sym,
+            sp,
+        ),
+    ]
+}
+
+/// Constructs synthetic [`HirStmt`] items exercising `lower_m12` UTF-8, figurative, `DISPLAY`, and UDF paths.
+///
+/// # Arguments
+///
+/// * `syms` - `[udf_sym, iso_sym, loc_sym]` interned symbols.
+/// * `places` - `[odo_pl, dst_pl, utf8_pl]` places.
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
+fn build_m12_test_stmts(
+    syms: [SymbolId; 3],
+    places: [HirPlace; 3],
+    sp: SourceSpan,
+) -> Result<Vec<HirStmt>> {
+    let [udf_sym, _, loc_sym] = syms;
+    let [odo_pl, dst_pl, utf8_pl] = places;
+    let zoned_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+    let utf8_ty = HirType::Utf8 { byte_len: 8 };
+    let udf_callee = HirM12Callee::UserDefined {
+        external_name: udf_sym,
+    };
     let inner_utf8 = mk_m12_expr(
         HirM12Callee::Intrinsic { abi_code: 70 },
         Vec::new(),
@@ -271,45 +329,7 @@ fn build_m12_test_stmts(
             span: sp,
         })
         .collect();
-    let odo_probe = HirM12Arg::OdoLengthProbe {
-        base_bytes: 5,
-        odo_place: odo_pl,
-        elem_stride: 0,
-    };
-    let disp_ops = vec![
-        mk_m12_expr(
-            udf_callee.clone(),
-            Vec::new(),
-            None,
-            bin_ty.clone(),
-            loc_sym,
-            sp,
-        ),
-        mk_m12_expr(
-            udf_callee.clone(),
-            Vec::new(),
-            rm_zero,
-            nat_ty.clone(),
-            loc_sym,
-            sp,
-        ),
-        mk_m12_expr(
-            HirM12Callee::Intrinsic { abi_code: 63 },
-            vec![odo_probe, HirM12Arg::Keyword(iso_sym)],
-            None,
-            bin_ty,
-            loc_sym,
-            sp,
-        ),
-        mk_m12_expr(
-            HirM12Callee::Intrinsic { abi_code: 94 },
-            vec![HirM12Arg::Expr(HirExpr::Place(utf8_pl))],
-            None,
-            nat_ty,
-            loc_sym,
-            sp,
-        ),
-    ];
+    let disp_ops = build_m12_display_operands(syms, odo_pl, utf8_pl, sp);
     out.extend([
         HirStmt::Display {
             operands: disp_ops,
@@ -332,6 +352,10 @@ fn build_m12_test_stmts(
 }
 
 /// Exercises `lower_m12` UTF-8, figurative (`Quote`), `NationalBytes`, `DISPLAY`, and UDF branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn lower_m12_utf8_figuratives_display_and_udf_branches() -> Result<()> {
     let mut sm = SourceMap::new();
@@ -375,6 +399,7 @@ fn lower_m12_utf8_figuratives_display_and_udf_branches() -> Result<()> {
         total_byte_size: sz,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp,
     };
@@ -463,15 +488,85 @@ fn mk_dbg(
 
 /// Builds the synthetic `__M13_RT__:*` hook statement list for `lower_m13` integration tests.
 ///
+/// Appends core, `SYNC_IO`, `NOTE_EC`, and `PROF` M13 debug-trace hooks onto `out`.
+///
+/// # Arguments
+///
+/// * `pl` - Scratch [`HirPlace`].
+/// * `sp_rdy` - Primary `READY TRACE` [`SourceSpan`].
+/// * `out` - Output statement accumulator.
+fn append_m13_core_io_and_prof_hooks(pl: &HirPlace, sp_rdy: SourceSpan, out: &mut Vec<HirStmt>) {
+    out.push(mk_dbg(
+        "G:0",
+        "M13H",
+        HirDebugContents::PlaceValue(pl.clone()),
+        sp_rdy,
+    ));
+    for (line_text, name_text) in [
+        ("10", "M13H"),
+        ("__M13_RT__:IMP_GOBACK", "PROCEDURE DIVISION"),
+        ("__M13_RT__:SEC_EXIT:0", "SEC-A"),
+        ("__M13_RT__:SEC_EXIT:99", "SEC-A"),
+        ("__M13_RT__:SEC_EXIT:bad", "SEC-A"),
+        ("__M13_RT__:UNKNOWN_CMD", ""),
+    ] {
+        out.push(mk_dbg(
+            line_text,
+            name_text,
+            HirDebugContents::Spaces,
+            sp_rdy,
+        ));
+    }
+    out.push(mk_dbg(
+        "__M13_RT__:SYNC_IO:OPEN",
+        "PAR-A	F1",
+        HirDebugContents::PlaceValue(pl.clone()),
+        sp_rdy,
+    ));
+    out.push(mk_dbg(
+        "__M13_RT__:SYNC_IO:READ",
+        "F1",
+        HirDebugContents::PlaceValue(pl.clone()),
+        sp_rdy,
+    ));
+    for (line_text, name_text) in [
+        ("__M13_RT__:SYNC_IO:CLOSE", "F1"),
+        ("__M13_RT__:NOTE_EC:15:DIVIDE", "PAR-A"),
+        ("__M13_RT__:NOTE_EC:15", ""),
+        ("__M13_RT__:NOTE_EC:bad", ""),
+        ("__M13_RT__:PROF:FLUSH", ""),
+        ("__M13_RT__:PROF:ALT_FT", ""),
+        ("__M13_RT__:PROF:REG:0", "		"),
+        ("__M13_RT__:PROF:REG:bad", ""),
+        ("__M13_RT__:PROF:ENTER:0", "		"),
+        ("__M13_RT__:PROF:ENTER:4:ALT", "	CALLEE	"),
+        ("__M13_RT__:PROF:ENTER:bad", ""),
+        ("__M13_RT__:PROF:LEAVE:0:1", "		"),
+        ("__M13_RT__:PROF:LEAVE:4", "	CALLEE	"),
+        ("__M13_RT__:PROF:LEAVE:bad:0", ""),
+        ("__M13_RT__:PROF:OTHER", ""),
+    ] {
+        out.push(mk_dbg(
+            line_text,
+            name_text,
+            HirDebugContents::Spaces,
+            sp_rdy,
+        ));
+    }
+}
+
+/// Appends `TRACE`, `DUMP`, `MEM`, and final `STOP RUN` M13 hooks onto `out`.
+///
 /// # Arguments
 ///
 /// * `pl` - Scratch [`HirPlace`].
 /// * `spans` - `[rdy, rst, cnt, mov, ntr, rdy_now, rst_now]` spans.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Enumerates every `__M13_RT__:*` hook variant in one deterministic fixture vector."
-)]
-fn build_m13_hook_stmts(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> {
+/// * `out` - Output statement accumulator.
+fn append_m13_trace_dump_and_mem_hooks(
+    pl: &HirPlace,
+    spans: [SourceSpan; 7],
+    out: &mut Vec<HirStmt>,
+) {
     let [
         sp_rdy,
         sp_rst,
@@ -481,307 +576,92 @@ fn build_m13_hook_stmts(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> {
         sp_rdy_now,
         sp_rst_now,
     ] = spans;
-    vec![
-        mk_dbg(
-            "G:0",
-            "M13H",
-            HirDebugContents::PlaceValue(pl.clone()),
-            sp_rdy,
-        ),
-        mk_dbg("10", "M13H", HirDebugContents::Spaces, sp_rdy),
-        mk_dbg(
-            "__M13_RT__:IMP_GOBACK",
-            "PROCEDURE DIVISION",
+    for (line_text, name_text, span) in [
+        ("__M13_RT__:TRACE:TOGGLE:2", "", sp_rdy),
+        ("__M13_RT__:TRACE:TOGGLE:bad", "", sp_rdy),
+        ("__M13_RT__:TRACE:EV:2", "PAR-A", sp_rdy),
+        ("__M13_RT__:TRACE:EV:bad", "PAR-A", sp_rdy),
+        ("__M13_RT__:TRACE:OTHER", "", sp_rdy),
+        ("__M13_RT__:TRACE:EV:2", "SUPPRESSED", sp_ntr),
+        ("__M13_RT__:TRACE:CONT:1", "", sp_rdy),
+        ("__M13_RT__:TRACE:CONT:0", "", sp_rdy),
+        ("__M13_RT__:TRACE:CONT:1", "", sp_rst),
+        ("__M13_RT__:TRACE:CONT:0", "", sp_rst),
+        ("__M13_RT__:TRACE:CONT:1", "", sp_cnt),
+        ("__M13_RT__:TRACE:CONT:0", "", sp_cnt),
+        ("__M13_RT__:TRACE:CONT:1", "", sp_mov),
+        ("__M13_RT__:TRACE:CONT:1", "", sp_rdy_now),
+        ("__M13_RT__:TRACE:CONT:1", "", sp_rst_now),
+        ("__M13_RT__:DUMP:ENTER:1", "	Jan 01", sp_rdy),
+        ("__M13_RT__:DUMP:ENTER:0", "	Jan 01", sp_rdy),
+        ("__M13_RT__:DUMP:LOC", "PAR-A	MOVE", sp_rdy),
+        ("__M13_RT__:DUMP:LEAVE", "", sp_rdy),
+    ] {
+        out.push(mk_dbg(line_text, name_text, HirDebugContents::Spaces, span));
+    }
+    out.push(mk_dbg(
+        "__M13_RT__:DUMP:VAR:1:1:0",
+        "WS-A",
+        HirDebugContents::PlaceValue(pl.clone()),
+        sp_rdy,
+    ));
+    out.push(mk_dbg(
+        "__M13_RT__:DUMP:VAR:bad",
+        "WS-A",
+        HirDebugContents::Spaces,
+        sp_rdy,
+    ));
+    out.push(mk_dbg(
+        "__M13_RT__:DUMP:OTHER",
+        "",
+        HirDebugContents::Spaces,
+        sp_rdy,
+    ));
+    out.push(mk_dbg(
+        "__M13_RT__:MEM:INIT",
+        "WS-A",
+        HirDebugContents::PlaceValue(pl.clone()),
+        sp_rdy,
+    ));
+    for (line_text, name_text) in [
+        ("__M13_RT__:MEM:INIT", "WS-A"),
+        ("__M13_RT__:MEM:CHECK", ""),
+        ("__M13_RT__:MEM:OTHER", ""),
+    ] {
+        out.push(mk_dbg(
+            line_text,
+            name_text,
             HirDebugContents::Spaces,
             sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:SEC_EXIT:0",
-            "SEC-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:SEC_EXIT:99",
-            "SEC-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:SEC_EXIT:bad",
-            "SEC-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:UNKNOWN_CMD",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:SYNC_IO:OPEN",
-            "PAR-A	F1",
-            HirDebugContents::PlaceValue(pl.clone()),
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:SYNC_IO:READ",
-            "F1",
-            HirDebugContents::PlaceValue(pl.clone()),
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:SYNC_IO:CLOSE",
-            "F1",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:NOTE_EC:15:DIVIDE",
-            "PAR-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:NOTE_EC:15",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:NOTE_EC:bad",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:FLUSH",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:ALT_FT",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:REG:0",
-            "		",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:REG:bad",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:ENTER:0",
-            "		",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:ENTER:4:ALT",
-            "	CALLEE	",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:ENTER:bad",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:LEAVE:0:1",
-            "		",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:LEAVE:4",
-            "	CALLEE	",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:LEAVE:bad:0",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:PROF:OTHER",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:TOGGLE:2",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:TOGGLE:bad",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:EV:2",
-            "PAR-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:EV:bad",
-            "PAR-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:OTHER",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:EV:2",
-            "SUPPRESSED",
-            HirDebugContents::Spaces,
-            sp_ntr,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:1",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:0",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:1",
-            "",
-            HirDebugContents::Spaces,
-            sp_rst,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:0",
-            "",
-            HirDebugContents::Spaces,
-            sp_rst,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:1",
-            "",
-            HirDebugContents::Spaces,
-            sp_cnt,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:0",
-            "",
-            HirDebugContents::Spaces,
-            sp_cnt,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:1",
-            "",
-            HirDebugContents::Spaces,
-            sp_mov,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:1",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy_now,
-        ),
-        mk_dbg(
-            "__M13_RT__:TRACE:CONT:1",
-            "",
-            HirDebugContents::Spaces,
-            sp_rst_now,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:ENTER:1",
-            "	Jan 01",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:ENTER:0",
-            "	Jan 01",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:LOC",
-            "PAR-A	MOVE",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:LEAVE",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:VAR:1:1:0",
-            "WS-A",
-            HirDebugContents::PlaceValue(pl.clone()),
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:VAR:bad",
-            "WS-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:DUMP:OTHER",
-            "",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:MEM:INIT",
-            "WS-A",
-            HirDebugContents::PlaceValue(pl.clone()),
-            sp_rdy,
-        ),
-        mk_dbg(
-            "__M13_RT__:MEM:INIT",
-            "WS-A",
-            HirDebugContents::Spaces,
-            sp_rdy,
-        ),
-        mk_dbg("__M13_RT__:MEM:CHECK", "", HirDebugContents::Spaces, sp_rdy),
-        mk_dbg("__M13_RT__:MEM:OTHER", "", HirDebugContents::Spaces, sp_rdy),
-        HirStmt::Return {
-            mode: HirReturnMode::StopRun,
-            code: None,
-            span: sp_rdy,
-        },
-    ]
+        ));
+    }
+    out.push(HirStmt::Return {
+        mode: HirReturnMode::StopRun,
+        code: None,
+        span: sp_rdy,
+    });
 }
 
-/// Exercises all `__M13_RT__:*` runtime control hooks and `$SET`/`$set`/`$Set` directives in `lower_m13`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Single end-to-end integration test exercising all M13 control hooks and `$SET` trace directives."
-)]
-fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
+/// Builds the synthetic `__M13_RT__:*` hook statement list for `lower_m13` integration tests.
+///
+/// # Arguments
+///
+/// * `pl` - Scratch [`HirPlace`].
+/// * `spans` - `[rdy, rst, cnt, mov, ntr, rdy_now, rst_now]` spans.
+fn build_m13_hook_stmts(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> {
+    let [sp_rdy, ..] = spans;
+    let mut out = Vec::with_capacity(50);
+    append_m13_core_io_and_prof_hooks(pl, sp_rdy, &mut out);
+    append_m13_trace_dump_and_mem_hooks(pl, spans, &mut out);
+    out
+}
+
+/// Constructs the synthetic `$SET TRACE` / `$SET NOTRACE` [`SourceMap`] and 7 probe spans for M13 hook tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `SourceMap::add_file` fails.
+fn build_m13_trace_source_map() -> Result<(SourceMap, [SourceSpan; 7])> {
     let src_text = "      $SET FOO TRACE\n      $set trace\n      $Set trace\n      *c\n       READY TRACE.\n       RESET TRACE.\n       CONTINUE.\n       MOVE A TO B.\n       READY NOW.\n       RESET NOW.\n      $SET NOTRACE\n       CONTINUE.\n";
     let mut sm = SourceMap::new();
     let fid = sm.add_file(String::from("dir/m13h.cob"), String::from(src_text))?;
@@ -801,7 +681,27 @@ fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
         ByteLength::new(8),
         ExpansionId::ROOT,
     );
-    let sp_rdy = span_at("READY TRACE");
+    let spans = [
+        span_at("READY TRACE"),
+        span_at("RESET TRACE"),
+        span_at("CONTINUE"),
+        span_at("MOVE A"),
+        sp_ntr,
+        span_at("READY NOW"),
+        span_at("RESET NOW"),
+    ];
+    Ok((sm, spans))
+}
+
+/// Exercises all `__M13_RT__:*` runtime control hooks and `$SET`/`$set`/`$Set` directives in `lower_m13`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
+    let (sm, spans) = build_m13_trace_source_map()?;
+    let [sp_rdy, ..] = spans;
 
     let mut interner = SymbolInterner::new();
     let prog_sym = interner.intern("M13H")?;
@@ -823,6 +723,7 @@ fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
         total_byte_size: 8,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp_rdy,
     };
@@ -835,18 +736,7 @@ fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
         check_mask: ExceptionCheckMask::NONE,
         span: sp_rdy,
     };
-    let hooks = build_m13_hook_stmts(
-        &pl,
-        [
-            sp_rdy,
-            span_at("RESET TRACE"),
-            span_at("CONTINUE"),
-            span_at("MOVE A"),
-            sp_ntr,
-            span_at("READY NOW"),
-            span_at("RESET NOW"),
-        ],
-    );
+    let hooks = build_m13_hook_stmts(&pl, spans);
 
     for (style, name_sym, empty_procs) in [
         (HirPerformStyle::IsoStack, prog_sym, false),
@@ -888,6 +778,10 @@ fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
 }
 
 /// Exercises `m09a_verbs` `EXHIBIT` (`PIC S9(9) COMP` signed zoned coercion), `m8_flow` `traceall`, and `m9_tables` `SEARCH`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn sema_exhibit_traceall_search_perform_evaluate_and_bounds() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -896,12 +790,16 @@ fn sema_exhibit_traceall_search_perform_evaluate_and_bounds() -> Result<()> {
     cfg.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.ref_mod_zero_length = RefModZeroLengthPolicy::Allowed;
-    cfg.feature_rules
-        .insert(String::from("traceall"), FeatureDisposition::Ok);
-    cfg.feature_rules
-        .insert(String::from("section-exit-check"), FeatureDisposition::Ok);
     cfg.feature_rules.insert(
-        String::from("implicit-goback-check"),
+        coblang_diag::FeatureRuleKey::Traceall,
+        FeatureDisposition::Ok,
+    );
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        FeatureDisposition::Ok,
+    );
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
         FeatureDisposition::Ok,
     );
 
@@ -967,24 +865,27 @@ SUB-PAR.
 }
 
 /// Exercises `m13_exceptions` `-fprof`, `-fdump`, `-fmemory-check`, and `EC-SIZE-*` hoisting across divisions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn sema_prof_fdump_memcheck_and_ec_size_hoisting() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cfg.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
+    cfg.dump_divisions_mask.enable_all();
+    cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::AllStorage;
     for key in [
-        "prof",
-        "fdump",
-        "memory-check",
-        "stack-check",
-        "ec-size-overflow",
-        "ec-size-truncation",
-        "ec-size-zero-divide",
-        "ec-size-exponentiation",
+        coblang_diag::FeatureRuleKey::Prof,
+        coblang_diag::FeatureRuleKey::StackCheck,
+        coblang_diag::FeatureRuleKey::EcSizeOverflow,
+        coblang_diag::FeatureRuleKey::EcSizeTruncation,
+        coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+        coblang_diag::FeatureRuleKey::EcSizeExponentiation,
     ] {
-        cfg.feature_rules
-            .insert(String::from(key), FeatureDisposition::Ok);
+        cfg.feature_rules.insert(key, FeatureDisposition::Ok);
     }
 
     let src = "
@@ -1028,6 +929,10 @@ END PROGRAM PROFDMP1.
 }
 
 /// Exercises `opt_fastpath` `fast_expr_has_div` rejection branches via `IF` integer comparisons.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn opt_fastpath_div_cmp_branches_via_hir() -> Result<()> {
     let mut sm = SourceMap::new();
@@ -1059,6 +964,7 @@ fn opt_fastpath_div_cmp_branches_via_hir() -> Result<()> {
         total_byte_size: 4,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp,
     };
@@ -1131,6 +1037,10 @@ fn opt_fastpath_div_cmp_branches_via_hir() -> Result<()> {
 }
 
 /// Exercises `opt_fastpath` `try_classify_fast_move` when `src_root` is absent (`None`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn opt_fastpath_missing_root_move_via_hir() -> Result<()> {
     let mut sm = SourceMap::new();
@@ -1164,6 +1074,7 @@ fn opt_fastpath_missing_root_move_via_hir() -> Result<()> {
             total_byte_size: 4,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: None,
             span: sp,
         }],
@@ -1194,6 +1105,6 @@ fn opt_fastpath_missing_root_move_via_hir() -> Result<()> {
         programs: vec![bad_move_prog],
         ..HirModule::default()
     });
-    let _ = lower_hir_to_cobol_mlir(&ctx, &bad_mod, &sm, &interner);
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &bad_mod, &sm, &interner);
     Ok(())
 }

@@ -37,7 +37,30 @@ pub struct UsingParam {
     pub span: SourceSpan,
 }
 
-/// `PROCEDURE DIVISION [USING ...] [RETURNING ...] [CHAINING ...]` header.
+/// Target exception permitted to propagate out of a unit via `PROCEDURE DIVISION ... RAISING ...` (`ISO/IEC 1989:2014`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RaisingTarget {
+    /// `RAISING [EXCEPTION] [CONDITION] ec-name` (standard `EC-*` condition or `EC-ALL`).
+    Condition {
+        /// Exception condition symbol (e.g. `EC-SIZE-ZERO-DIVIDE`, `EC-ALL`).
+        ec_sym: SymbolId,
+        /// Clause item span.
+        span: SourceSpan,
+    },
+    /// `RAISING [EXCEPTION] [OBJECT] [FACTORY [OF]] class-name` (OO exception class or interface).
+    ExceptionObject {
+        /// Target class or interface symbol.
+        class_sym: SymbolId,
+        /// Whether `FACTORY [OF]` was specified.
+        is_factory: bool,
+        /// Clause item span.
+        span: SourceSpan,
+    },
+    /// `RAISING LAST [EXCEPTION]` (permits whatever last exception is active).
+    Last(SourceSpan),
+}
+
+/// `PROCEDURE DIVISION [USING ...] [RETURNING ...] [CHAINING ...] [RAISING ...]` header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProcedureHeader {
     /// `USING` formal parameters.
@@ -48,6 +71,10 @@ pub struct ProcedureHeader {
     pub returning: Option<SymbolId>,
     /// Source span when `RETURNING OMITTED` / `RETURNING NOTHING` was explicitly specified.
     pub returning_omitted: Option<SourceSpan>,
+    /// Source span when `RAISING ...` was explicitly specified on `PROCEDURE DIVISION`.
+    pub raising_span: Option<SourceSpan>,
+    /// Declared ISO-2014 `RAISING` exception propagation targets.
+    pub raising: Vec<RaisingTarget>,
 }
 
 /// Monitored subject in a `USE FOR DEBUGGING ON ...` declarative clause (NIST `DB` module).
@@ -229,7 +256,7 @@ pub enum Expr {
     /// Inline OO method call `receiver::"method-name"([args])`.
     InlineInvoke {
         /// Target object or class receiver.
-        receiver: Box<Expr>,
+        receiver: Box<Self>,
         /// Method name symbol or string literal symbol.
         method: SymbolId,
         /// Arguments.
@@ -242,7 +269,7 @@ pub enum Expr {
         /// Operator (`Plus` or `Minus`).
         op: UnaryOp,
         /// Inner operand.
-        operand: Box<Expr>,
+        operand: Box<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -251,9 +278,9 @@ pub enum Expr {
         /// Operator.
         op: BinaryOp,
         /// Left-hand operand.
-        lhs: Box<Expr>,
+        lhs: Box<Self>,
         /// Right-hand operand.
-        rhs: Box<Expr>,
+        rhs: Box<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -271,7 +298,7 @@ pub enum FunctionCallSyntax {
 impl Expr {
     /// Returns the [`SourceSpan`] of any [`Expr`] variant.
     #[must_use]
-    pub fn span(&self) -> SourceSpan {
+    pub const fn span(&self) -> SourceSpan {
         match self {
             Self::Data(d) => d.span,
             Self::Literal { span, .. }
@@ -356,17 +383,19 @@ pub enum AbbrevRhs {
         /// Logical connective (`And` or `Or`).
         logic: AbbrevLogicOp,
         /// Left abbreviated branch.
-        lhs: Box<AbbrevRhs>,
+        lhs: Box<Self>,
         /// Right abbreviated branch.
-        rhs: Box<AbbrevRhs>,
+        rhs: Box<Self>,
     },
 }
 
-/// Logical connective (`AND` vs `OR`) inside [`AbbrevRhs`].
+/// Logical connective (`AND`, `XOR`, or `OR`) inside [`AbbrevRhs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbbrevLogicOp {
     /// `AND`.
     And,
+    /// `XOR` (`ISO/IEC 1989:2023`).
+    Xor,
     /// `OR`.
     Or,
 }
@@ -428,25 +457,34 @@ pub enum Condition {
     /// Logical negation (`NOT cond`).
     Not {
         /// Inner condition.
-        inner: Box<Condition>,
+        inner: Box<Self>,
         /// Source span.
         span: SourceSpan,
     },
     /// Logical conjunction (`lhs AND rhs`).
     And {
         /// Left condition.
-        lhs: Box<Condition>,
+        lhs: Box<Self>,
         /// Right condition.
-        rhs: Box<Condition>,
+        rhs: Box<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// Logical exclusive disjunction (`lhs XOR rhs`, `ISO/IEC 1989:2023`).
+    Xor {
+        /// Left condition.
+        lhs: Box<Self>,
+        /// Right condition.
+        rhs: Box<Self>,
         /// Source span.
         span: SourceSpan,
     },
     /// Logical disjunction (`lhs OR rhs`).
     Or {
         /// Left condition.
-        lhs: Box<Condition>,
+        lhs: Box<Self>,
         /// Right condition.
-        rhs: Box<Condition>,
+        rhs: Box<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -465,6 +503,7 @@ impl Condition {
             | Self::BooleanConst { span, .. }
             | Self::Not { span, .. }
             | Self::And { span, .. }
+            | Self::Xor { span, .. }
             | Self::Or { span, .. } => *span,
         }
     }
@@ -1053,6 +1092,8 @@ pub enum Stmt {
         /// Source span.
         span: SourceSpan,
     },
+    /// ANSI COBOL-68 / 74 / 85 Communications Module statement (`ENABLE`, `DISABLE`, `SEND`, `RECEIVE`, `PURGE`, `ACCEPT ... COUNT`).
+    Comm(Box<super::comm::CommStmtAst>),
     /// `COMMIT`
     Commit {
         /// Source span.
@@ -1144,7 +1185,7 @@ pub enum Stmt {
         /// `WHEN` branches.
         branches: Vec<EvaluateWhenBranch>,
         /// Optional `WHEN OTHER` fallback statements.
-        when_other: Vec<Stmt>,
+        when_other: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1212,9 +1253,9 @@ pub enum Stmt {
         /// Condition predicate.
         condition: Condition,
         /// `THEN` statements (`NEXT SENTENCE` represented as `Stmt::NextSentence`).
-        then_body: Vec<Stmt>,
+        then_body: Vec<Self>,
         /// `ELSE` statements.
-        else_body: Vec<Stmt>,
+        else_body: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1362,7 +1403,7 @@ pub enum Stmt {
         /// Iteration control (`Once`, `Times`, `Until`, `Varying`).
         control: PerformControl,
         /// Loop body statements.
-        body: Vec<Stmt>,
+        body: Vec<Self>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1463,9 +1504,9 @@ pub enum Stmt {
         /// Optional `VARYING` index/identifier.
         varying: Option<DataRef>,
         /// Optional `AT END` statements.
-        at_end: Vec<Stmt>,
+        at_end: Vec<Self>,
         /// `(condition, statements)` `WHEN` arms.
-        when_arms: Vec<(Condition, Vec<Stmt>)>,
+        when_arms: Vec<(Condition, Vec<Self>)>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1664,6 +1705,22 @@ pub enum Stmt {
         /// Source span.
         span: SourceSpan,
     },
+    /// CODASYL `COBOL-60`..=`COBOL-74` `ENTER language-name [routine-name]` inter-language context verb.
+    Enter {
+        /// Target language name symbol (e.g. `COBOL`, `LINKAGE`, `FORTRAN`).
+        language: SymbolId,
+        /// Optional foreign routine symbol when switching out of `COBOL`.
+        routine: Option<SymbolId>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// CODASYL `COBOL-61`..=`COBOL-68` `SEEK file-name [RECORD]` mass-storage positioning verb.
+    Seek {
+        /// File connector symbol.
+        file: SymbolId,
+        /// Source span.
+        span: SourceSpan,
+    },
     /// `XML PARSE src PROCESSING PROCEDURE proc-1 [THRU proc-2] [ON EXCEPTION ...]`
     XmlParse {
         /// Input XML document expression.
@@ -1683,6 +1740,8 @@ pub enum Stmt {
         /// Source span.
         span: SourceSpan,
     },
+    /// ISO/IEC 1989:2023 Asynchronous Execution (`CALL/PERFORM ... ASYNC`, `WAIT FOR`) and MCS (`SEND`, `RECEIVE`).
+    Cobol2023(Box<super::cobol2023::Cobol2023StmtAst>),
 }
 
 impl Stmt {
@@ -1703,6 +1762,7 @@ impl Stmt {
             | Self::Delete { span, .. }
             | Self::Display { span, .. }
             | Self::Divide { span, .. }
+            | Self::Enter { span, .. }
             | Self::Entry { span, .. }
             | Self::EntryForGoTo { span, .. }
             | Self::Evaluate { span, .. }
@@ -1735,6 +1795,7 @@ impl Stmt {
             | Self::Rewrite { span, .. }
             | Self::Rollback { span }
             | Self::Search { span, .. }
+            | Self::Seek { span, .. }
             | Self::Set { span, .. }
             | Self::SortFile { span, .. }
             | Self::SortTable { span, .. }
@@ -1752,6 +1813,8 @@ impl Stmt {
             | Self::XmlGenerate { span, .. }
             | Self::XmlParse { span, .. } => *span,
             Self::AcceptOmitted(spec) => spec.span,
+            Self::Comm(spec) => spec.span(),
+            Self::Cobol2023(spec) => spec.span(),
         }
     }
 }

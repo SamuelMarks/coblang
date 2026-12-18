@@ -136,6 +136,7 @@ pub(crate) fn lower_sentence_list(
 }
 
 /// Emits `-Wunreachable` (`WarningGroup::Unreachable`) on statements following an unconditional
+///
 /// control transfer (`GO TO`, `GOBACK`, `STOP RUN`, `EXIT PROGRAM/SECTION/PARAGRAPH`) within a
 /// paragraph or section sentence list, exempting plain `CONTINUE` (`syn_misc/0023`).
 ///
@@ -261,6 +262,7 @@ pub(crate) fn alloc_temp_place(
         total_byte_size,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span,
     });
@@ -655,7 +657,16 @@ struct LoweredVaryingTier {
     until: HirCondition,
 }
 
-/// Lowers 1..N `PERFORM VARYING ... AFTER ...` tiers per ANSI X3.23-1985 Figures 1 (`Before`) & 2 (`After`).
+/// Era-specific reset/step sequence for `PERFORM VARYING ... AFTER` tiers (`TEST BEFORE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VaryingResetOrder {
+    /// Pre-COBOL-85 (`COBOL-60`..=`COBOL-74`): reset immediate inner `AFTER` variable to `FROM` *before* stepping `cur`.
+    PreCobol85ResetBeforeStep,
+    /// ANSI X3.23-1985+ (`COBOL-85`..=`COBOL-2023`): step `cur` *before* resetting inner `AFTER` variables.
+    Iso85StepBeforeReset,
+}
+
+/// Lowers 1..N `PERFORM VARYING ... AFTER ...` tiers per ANS X3.23-1974 / X3.23-1985 Figures 1 (`Before`) & 2 (`After`).
 ///
 /// # Arguments
 ///
@@ -692,10 +703,15 @@ fn emit_perform_varying(
         out.extend(core_body);
         return;
     };
+    let reset_order = if ctx.dialect.base_dialect.is_pre_cobol85() {
+        VaryingResetOrder::PreCobol85ResetBeforeStep
+    } else {
+        VaryingResetOrder::Iso85StepBeforeReset
+    };
 
     match test_pos {
         PerformTestPosition::Before => {
-            // ANSI-85 Figure 1 (`TEST BEFORE`): initialize ALL counters v_1..v_k in order up front.
+            // Initialize ALL counters v_1..v_k in order up front.
             for tier in &tiers {
                 out.push(make_counter_init_stmt(tier, span));
             }
@@ -703,6 +719,7 @@ fn emit_perform_varying(
                 first,
                 rest,
                 HirLoopKind::UserPerform,
+                reset_order,
                 core_body,
                 span,
             ));
@@ -728,6 +745,7 @@ fn emit_perform_varying(
 /// * `cur` - Current `VARYING` or `AFTER` tier.
 /// * `rest` - Remaining inner `AFTER` tiers.
 /// * `kind` - `UserPerform` for outermost tier, `InternalAfterTier` for inner tiers.
+/// * `reset_order` - Pre-COBOL-85 vs ANSI-85+ inner counter reset ordering.
 /// * `core_body` - Innermost user statements.
 /// * `span` - Statement span.
 #[must_use]
@@ -735,18 +753,31 @@ fn build_varying_before_tier(
     cur: &LoweredVaryingTier,
     rest: &[LoweredVaryingTier],
     kind: HirLoopKind,
+    reset_order: VaryingResetOrder,
     core_body: Vec<HirStmt>,
     span: SourceSpan,
 ) -> HirStmt {
-    let mut cycle_step = vec![make_counter_step_stmt(cur, span)];
-    for inner in rest {
-        cycle_step.push(make_counter_init_stmt(inner, span));
+    let mut cycle_step = Vec::with_capacity(rest.len() + 1);
+    match reset_order {
+        VaryingResetOrder::PreCobol85ResetBeforeStep => {
+            if let Some(immediate_inner) = rest.first() {
+                cycle_step.push(make_counter_init_stmt(immediate_inner, span));
+            }
+            cycle_step.push(make_counter_step_stmt(cur, span));
+        }
+        VaryingResetOrder::Iso85StepBeforeReset => {
+            cycle_step.push(make_counter_step_stmt(cur, span));
+            for inner in rest {
+                cycle_step.push(make_counter_init_stmt(inner, span));
+            }
+        }
     }
     let body = if let Some((next_tier, tail)) = rest.split_first() {
         vec![build_varying_before_tier(
             next_tier,
             tail,
             HirLoopKind::InternalAfterTier,
+            reset_order,
             core_body,
             span,
         )]
@@ -1240,41 +1271,110 @@ fn match_subject_against_object(
         },
         NormalizedWhenObject::Range { negated, low, high } => match subj {
             LoweredEvalSubject::Value(subj_expr) => {
-                let (lo_h, _) = lower_expr_with_cat(low, ctx);
-                let base_cmp = if let Some(hi_ast) = high {
-                    let (hi_h, _) = lower_expr_with_cat(hi_ast, ctx);
-                    HirCondition::And(
-                        Box::new(HirCondition::Compare {
-                            op: HirRelOp::Ge,
-                            lhs: subj_expr.clone(),
-                            rhs: lo_h,
-                        }),
-                        Box::new(HirCondition::Compare {
-                            op: HirRelOp::Le,
-                            lhs: subj_expr.clone(),
-                            rhs: hi_h,
-                        }),
-                    )
-                } else {
-                    HirCondition::Compare {
-                        op: HirRelOp::Eq,
-                        lhs: subj_expr.clone(),
-                        rhs: lo_h,
-                    }
-                };
-                let full_cmp = apply_polarity(base_cmp, negated);
-                emit_const_numlit_cond_warnings(&full_cmp, low.span(), ctx);
-                full_cmp
+                build_evaluate_range_comparison(subj_expr, negated, low, high, ctx)
             }
             LoweredEvalSubject::ConstBool(_) | LoweredEvalSubject::RuntimeBool(_) => {
-                let _ = lower_expr_with_cat(low, ctx);
+                let _ignored = lower_expr_with_cat(low, ctx);
                 if let Some(hi_ast) = high {
-                    let _ = lower_expr_with_cat(hi_ast, ctx);
+                    let _ignored = lower_expr_with_cat(hi_ast, ctx);
                 }
                 HirCondition::BoolConst(HirTruthValue::False)
             }
         },
     }
+}
+
+/// Lowers and validates an `EVALUATE` value-subject vs `WHEN [NOT] low [THRU high]` range comparison.
+///
+/// # Arguments
+///
+/// * `subj_expr` - Lowered subject [`HirExpr`].
+/// * `negated` - `WHEN NOT` negation mode.
+/// * `low` - Lower bound (or single equality) AST [`Expr`].
+/// * `high` - Optional `THRU` upper bound AST [`Expr`].
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn build_evaluate_range_comparison(
+    subj_expr: &HirExpr,
+    negated: NegationMode,
+    low: &Expr,
+    high: Option<&Expr>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirCondition {
+    let subj_strong = crate::typecheck::resolve_hir_expr_strong_type(
+        subj_expr,
+        &ctx.layout.items,
+        ctx.udf_sigs,
+        ctx.interner,
+    );
+    let (lo_h, _) = lower_expr_with_cat(low, ctx);
+    let lo_strong = crate::typecheck::resolve_hir_expr_strong_type(
+        &lo_h,
+        &ctx.layout.items,
+        ctx.udf_sigs,
+        ctx.interner,
+    );
+    crate::typecheck::validate_strong_typedef_pair(
+        subj_strong.as_deref(),
+        lo_strong.as_deref(),
+        "EVALUATE",
+        low.span(),
+        ctx.sink,
+    );
+    let base_cmp = if let Some(hi_ast) = high {
+        let (upper_hir, _) = lower_expr_with_cat(hi_ast, ctx);
+        let hi_strong = crate::typecheck::resolve_hir_expr_strong_type(
+            &upper_hir,
+            &ctx.layout.items,
+            ctx.udf_sigs,
+            ctx.interner,
+        );
+        crate::typecheck::validate_strong_typedef_pair(
+            subj_strong.as_deref(),
+            hi_strong.as_deref(),
+            "EVALUATE",
+            hi_ast.span(),
+            ctx.sink,
+        );
+        let (ge_lhs, ge_rhs) = crate::lower_hir::normalize_bit_relation_operands(
+            subj_expr,
+            lo_h,
+            low.span(),
+            ctx.interner,
+        );
+        let (le_lhs, le_rhs) = crate::lower_hir::normalize_bit_relation_operands(
+            subj_expr,
+            upper_hir,
+            hi_ast.span(),
+            ctx.interner,
+        );
+        HirCondition::And(
+            Box::new(HirCondition::Compare {
+                op: HirRelOp::Ge,
+                lhs: ge_lhs,
+                rhs: ge_rhs,
+            }),
+            Box::new(HirCondition::Compare {
+                op: HirRelOp::Le,
+                lhs: le_lhs,
+                rhs: le_rhs,
+            }),
+        )
+    } else {
+        let (eq_lhs, eq_rhs) = crate::lower_hir::normalize_bit_relation_operands(
+            subj_expr,
+            lo_h,
+            low.span(),
+            ctx.interner,
+        );
+        HirCondition::Compare {
+            op: HirRelOp::Eq,
+            lhs: eq_lhs,
+            rhs: eq_rhs,
+        }
+    };
+    let full_cmp = apply_polarity(base_cmp, negated);
+    emit_const_numlit_cond_warnings(&full_cmp, low.span(), ctx);
+    full_cmp
 }
 
 /// Builds a boolean biconditional comparison between a materialized `0`/`1` `flag_pl` subject and `oc`.
@@ -1289,7 +1389,7 @@ fn match_runtime_bool_subject(
     flag_pl: &HirPlace,
     oc: HirCondition,
     span: SourceSpan,
-    ctx: &mut UnitLowerCtx<'_>,
+    ctx: &UnitLowerCtx<'_>,
 ) -> HirCondition {
     let is_one = HirCondition::Compare {
         op: HirRelOp::Eq,
@@ -1329,22 +1429,46 @@ pub(crate) fn lower_set_actions(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     for act in actions {
-        let is_repo_proto_entry = matches!(
+        let is_repo_proto_entry = match act {
+            SetAction::ToEntry { entry: rhs, .. } | SetAction::ToValue { value: rhs, .. } => {
+                match rhs {
+                    Expr::Data(dref) => {
+                        dref.modifier == DataRefModifier::Plain
+                            && dref.name.qualifiers.is_empty()
+                            && dref.subscripts.is_empty()
+                            && dref.refmod.is_none()
+                            && (ctx.repo_scope.program_imports.contains_key(&dref.name.base)
+                                || ctx.repo_scope.udf_imports.contains_key(&dref.name.base)
+                                || ctx
+                                    .interner
+                                    .resolve_canonical(dref.name.base)
+                                    .is_ok_and(|c| ctx.udf_sigs.contains_key(c)))
+                            && ctx
+                                .symtab
+                                .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
+                                .is_none()
+                    }
+                    Expr::FunctionCall {
+                        args, refmod: None, ..
+                    } => args.is_empty(),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        let is_dyntbl_step = matches!(
             act,
-            SetAction::ToEntry {
-                entry: Expr::Data(dref),
-                ..
-            } if dref.modifier == DataRefModifier::Plain
-                && dref.name.qualifiers.is_empty()
-                && dref.subscripts.is_empty()
-                && dref.refmod.is_none()
-                && ctx.repo_scope.program_imports.contains_key(&dref.name.base)
-                && ctx
-                    .symtab
-                    .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
-                    .is_none()
+            SetAction::StepIndex { targets, .. } if targets.iter().any(|t| {
+                t.subscripts.is_empty()
+                    && matches!(
+                        ctx.symtab.resolve_symbol_silent(ctx.scope, t.name.base, &t.name.qualifiers),
+                        Some(ResolvedSymbol::DataItem(id))
+                            if ctx.layout.dyntbl_by_table_item.contains_key(&id)
+                                || ctx.layout.dyntbl_by_cap_item.contains_key(&id)
+                    )
+            })
         );
-        if !is_repo_proto_entry {
+        if !is_repo_proto_entry && !is_dyntbl_step {
             validate_set_action(
                 act,
                 ctx.scope,
@@ -1403,7 +1527,17 @@ fn lower_set_to_value_action(
         ));
         return;
     }
+    if let Some(factory_expr) = try_lower_set_factory_class_rhs(value, span, ctx) {
+        emit_oo_set_ref_targets(targets, &factory_expr, span, out, ctx);
+        return;
+    }
+    if try_lower_cobol2014_fn_ptr_set(targets, value, span, out, ctx) {
+        return;
+    }
     let (val_hir, val_cat) = lower_expr_with_cat(value, ctx);
+    if try_lower_cobol2014_dyntbl_cap_set(targets, &val_hir, val_cat, span, out, ctx) {
+        return;
+    }
     let any_obj_target = targets.iter().any(|t| {
         t.modifier != DataRefModifier::AddressOf
             && ctx
@@ -1416,13 +1550,7 @@ fn lower_set_to_value_action(
                 .is_some_and(|it| matches!(it.ty, HirType::ObjectRef { .. }))
     });
     if val_cat == DataCategory::ObjectReference || any_obj_target {
-        for t in targets {
-            if let Some(dst_pl) = resolve_place(t, ctx) {
-                out.push(HirStmt::M20(Box::new(coblang_hir::HirM20Stmt::OoSetRef(
-                    Box::new((dst_pl, val_hir.clone(), span)),
-                ))));
-            }
-        }
+        emit_oo_set_ref_targets(targets, &val_hir, span, out, ctx);
         return;
     }
     let is_ptr_rhs = val_cat == DataCategory::Pointer
@@ -1450,6 +1578,182 @@ fn lower_set_to_value_action(
         return;
     }
     emit_scalar_set_targets(targets, &val_hir, val_cat, span, out, ctx);
+}
+
+/// Intercepts `SET fp TO FUNCTION proto` when `value` is a bare function identifier rather than a data item.
+///
+/// # Arguments
+///
+/// * `targets` - Target [`DataRef`] slice.
+/// * `value` - Right-hand [`Expr`].
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn try_lower_cobol2014_fn_ptr_set(
+    targets: &[DataRef],
+    value: &Expr,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> bool {
+    let any_fp = targets.iter().any(|t| {
+        t.modifier == DataRefModifier::Plain
+            && matches!(
+                ctx.symtab
+                    .resolve_symbol_silent(ctx.scope, t.name.base, &t.name.qualifiers),
+                Some(ResolvedSymbol::DataItem(id)) if ctx.layout.fn_ptr_items.contains(&id)
+            )
+    });
+    let is_bare_fn_rhs = match value {
+        Expr::Data(dref) => {
+            dref.name.qualifiers.is_empty()
+                && dref.subscripts.is_empty()
+                && ctx
+                    .symtab
+                    .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
+                    .is_none()
+        }
+        Expr::FunctionCall {
+            args, refmod: None, ..
+        } => args.is_empty(),
+        _ => false,
+    };
+    if any_fp && is_bare_fn_rhs {
+        crate::m11_pointers::lower_set_to_entry(targets, value, span, out, ctx);
+        return true;
+    }
+    false
+}
+
+/// Intercepts `SET cap-name TO integer-expr` when any target in `targets` is an `OCCURS DYNAMIC` `CAPACITY` item.
+///
+/// # Arguments
+///
+/// * `targets` - Target [`DataRef`] slice.
+/// * `val_hir` - Lowered right-hand [`HirExpr`].
+/// * `val_cat` - Right-hand [`DataCategory`].
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn try_lower_cobol2014_dyntbl_cap_set(
+    targets: &[DataRef],
+    val_hir: &HirExpr,
+    val_cat: DataCategory,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> bool {
+    let any_cap = targets.iter().any(|t| {
+        t.modifier == DataRefModifier::Plain
+            && matches!(
+                ctx.symtab
+                    .resolve_symbol_silent(ctx.scope, t.name.base, &t.name.qualifiers),
+                Some(ResolvedSymbol::DataItem(id)) if ctx.layout.dyntbl_by_cap_item.contains_key(&id)
+            )
+    });
+    if !any_cap {
+        return false;
+    }
+    for t in targets {
+        if let Some(ResolvedSymbol::DataItem(id)) =
+            ctx.symtab
+                .resolve_symbol_silent(ctx.scope, t.name.base, &t.name.qualifiers)
+            && let Some(&table_item) = ctx.layout.dyntbl_by_cap_item.get(&id)
+        {
+            out.push(HirStmt::M20(Box::new(
+                coblang_hir::HirM20Stmt::DynTableResize(Box::new(
+                    coblang_hir::HirDynTableResizeStmt {
+                        table_item,
+                        mode: coblang_hir::HirDynTableResizeMode::Absolute,
+                        operand: val_hir.clone(),
+                        span,
+                    },
+                )),
+            )));
+        } else {
+            emit_scalar_set_targets(core::slice::from_ref(t), val_hir, val_cat, span, out, ctx);
+        }
+    }
+    true
+}
+
+/// Validates `OBJECT REFERENCE` modifiers/subtyping and emits [`coblang_hir::HirM20Stmt::OoSetRef`] for each target in `targets`.
+///
+/// # Arguments
+///
+/// * `targets` - Destination `OBJECT REFERENCE` [`DataRef`] slice.
+/// * `src_hir` - Lowered source [`HirExpr`].
+/// * `span` - Enclosing `SET` statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn emit_oo_set_ref_targets(
+    targets: &[DataRef],
+    src_hir: &HirExpr,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let src_oo = crate::oo_iso2002::infer_hir_expr_oo_ref_type(src_hir, ctx);
+    for t in targets {
+        if let Some(dst_pl) = resolve_place(t, ctx) {
+            if let (Some(dst_oo), Some(s_oo)) = (
+                crate::oo_iso2002::resolve_item_oo_ref_type(dst_pl.item, ctx),
+                src_oo.as_ref(),
+            ) {
+                crate::oo_iso2002::validate_oo_ref_compatibility(&dst_oo, s_oo, "SET", t.span, ctx);
+            }
+            out.push(HirStmt::M20(Box::new(coblang_hir::HirM20Stmt::OoSetRef(
+                Box::new((dst_pl, src_hir.clone(), span)),
+            ))));
+        }
+    }
+}
+
+/// Lowers `SET fac-ref TO ClassName` when `value` names a `REPOSITORY` `CLASS` into a `"FACTORY-OBJECT"` inline invoke.
+///
+/// # Arguments
+///
+/// * `value` - Right-hand AST [`Expr`].
+/// * `span` - Enclosing `SET` statement span.
+/// * `ctx` - Unit lowering context.
+fn try_lower_set_factory_class_rhs(
+    value: &Expr,
+    span: SourceSpan,
+    ctx: &UnitLowerCtx<'_>,
+) -> Option<HirExpr> {
+    let Expr::Data(dref) = value else {
+        return None;
+    };
+    if !dref.name.qualifiers.is_empty()
+        || !dref.subscripts.is_empty()
+        || dref.refmod.is_some()
+        || dref.modifier != DataRefModifier::Plain
+        || ctx
+            .symtab
+            .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
+            .is_some()
+    {
+        return None;
+    }
+    let canon = ctx.interner.resolve_canonical(dref.name.base).unwrap_or("");
+    let cls_ext = match ctx.oo_repo.by_internal.get(canon) {
+        Some(crate::m20_xml_json_oo::OoRepoTarget::Class(ext)) => ext.clone(),
+        _ => return None,
+    };
+    Some(HirExpr::M20(Box::new(
+        coblang_hir::HirM20Expr::OoInlineInvoke(Box::new(coblang_hir::HirOoInlineInvokeExpr {
+            receiver: coblang_hir::HirOoReceiver::FactoryClass(cls_ext),
+            method_name: HirExpr::Const {
+                value: HirConstValue::Bytes(b"FACTORY-OBJECT".to_vec()),
+                span,
+            },
+            args: Vec::new(),
+            return_ty: HirType::ObjectRef {
+                class_sym: Some(dref.name.base),
+            },
+            span,
+        })),
+    )))
 }
 
 /// Lowers `SET <targets> TO ADDRESS OF {FH--FCD | FH--KEYDEF} [OF <file>]` (`$SET FCDREG`).
@@ -1680,7 +1984,7 @@ fn lower_single_set_action(
                     span,
                 });
             } else {
-                let _ = ctx.symtab.resolve_symbol(
+                let _ignored = ctx.symtab.resolve_symbol(
                     ctx.scope,
                     *switch_name,
                     &[],
@@ -1782,6 +2086,38 @@ fn lower_set_step_index(
                 out,
                 ctx,
             );
+            continue;
+        }
+        if target.subscripts.is_empty()
+            && target.refmod.is_none()
+            && let Some(ResolvedSymbol::DataItem(raw_id)) = ctx.symtab.resolve_symbol_silent(
+                ctx.scope,
+                target.name.base,
+                &target.name.qualifiers,
+            )
+            && (ctx.layout.dyntbl_by_table_item.contains_key(&raw_id)
+                || ctx.layout.dyntbl_by_cap_item.contains_key(&raw_id))
+        {
+            let table_item = ctx
+                .layout
+                .dyntbl_by_cap_item
+                .get(&raw_id)
+                .copied()
+                .unwrap_or(raw_id);
+            let mode = match direction {
+                StepDirection::Up => coblang_hir::HirDynTableResizeMode::StepUp,
+                StepDirection::Down => coblang_hir::HirDynTableResizeMode::StepDown,
+            };
+            out.push(HirStmt::M20(Box::new(
+                coblang_hir::HirM20Stmt::DynTableResize(Box::new(
+                    coblang_hir::HirDynTableResizeStmt {
+                        table_item,
+                        mode,
+                        operand: amt_hir.clone(),
+                        span,
+                    },
+                )),
+            )));
             continue;
         }
         if let Some(dst_pl) = resolve_place(target, ctx) {
@@ -1975,6 +2311,10 @@ fn is_const_false_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolI
         HirCondition::And(lhs, rhs) => {
             is_const_false_hir_cond(lhs, interner) || is_const_false_hir_cond(rhs, interner)
         }
+        HirCondition::Xor(lhs, rhs) => {
+            (is_const_false_hir_cond(lhs, interner) && is_const_false_hir_cond(rhs, interner))
+                || (is_const_true_hir_cond(lhs, interner) && is_const_true_hir_cond(rhs, interner))
+        }
         HirCondition::Or(lhs, rhs) => {
             is_const_false_hir_cond(lhs, interner) && is_const_false_hir_cond(rhs, interner)
         }
@@ -1998,6 +2338,10 @@ fn is_const_true_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolIn
         HirCondition::Not(inner) => is_const_false_hir_cond(inner, interner),
         HirCondition::And(lhs, rhs) => {
             is_const_true_hir_cond(lhs, interner) && is_const_true_hir_cond(rhs, interner)
+        }
+        HirCondition::Xor(lhs, rhs) => {
+            (is_const_true_hir_cond(lhs, interner) && is_const_false_hir_cond(rhs, interner))
+                || (is_const_false_hir_cond(lhs, interner) && is_const_true_hir_cond(rhs, interner))
         }
         HirCondition::Or(lhs, rhs) => {
             is_const_true_hir_cond(lhs, interner) || is_const_true_hir_cond(rhs, interner)
@@ -2083,7 +2427,7 @@ pub(crate) fn emit_const_numlit_cond_warnings(
 ) {
     match cond {
         HirCondition::Not(inner) => emit_const_numlit_cond_warnings(inner, span, ctx),
-        HirCondition::And(lhs, rhs) | HirCondition::Or(lhs, rhs) => {
+        HirCondition::And(lhs, rhs) | HirCondition::Xor(lhs, rhs) | HirCondition::Or(lhs, rhs) => {
             emit_const_numlit_cond_warnings(lhs, span, ctx);
             emit_const_numlit_cond_warnings(rhs, span, ctx);
         }
@@ -2171,12 +2515,14 @@ pub(crate) fn resolve_perform_proc_bounds(
 ) -> Option<(ProcedureId, ProcedureId)> {
     let cur_sec = current_section_symbol(ctx);
     let start_p = ctx.symtab.resolve_procedure_in_section(
-        ctx.scope,
-        start.base,
-        start.qualifiers.first().copied(),
-        cur_sec,
-        false,
-        start.span,
+        crate::symbols::SectionProcedureLookup {
+            scope: ctx.scope,
+            name: start.base,
+            section_qual: start.qualifiers.first().copied(),
+            current_section: cur_sec,
+            emit_goto_warnings: false,
+            span: start.span,
+        },
         ctx.interner,
         ctx.sink,
     )?;
@@ -2191,12 +2537,14 @@ pub(crate) fn resolve_perform_proc_bounds(
     );
     let raw_end = if let Some(t) = thru {
         let ep = ctx.symtab.resolve_procedure_in_section(
-            ctx.scope,
-            t.base,
-            t.qualifiers.first().copied(),
-            cur_sec,
-            false,
-            t.span,
+            crate::symbols::SectionProcedureLookup {
+                scope: ctx.scope,
+                name: t.base,
+                section_qual: t.qualifiers.first().copied(),
+                current_section: cur_sec,
+                emit_goto_warnings: false,
+                span: t.span,
+            },
             ctx.interner,
             ctx.sink,
         )?;
@@ -2238,7 +2586,7 @@ pub(crate) fn lower_alter_stmt(
     let alter_disp = ctx
         .dialect
         .feature_rules
-        .get("alter-statement")
+        .get(&coblang_diag::FeatureRuleKey::AlterStatement)
         .copied()
         .unwrap_or(
             if matches!(
@@ -2263,27 +2611,41 @@ pub(crate) fn lower_alter_stmt(
             Some(span),
             format!("ALTER is obsolete in {lbl}"),
         ));
+    } else if matches!(
+        alter_disp,
+        coblang_diag::FeatureDisposition::Unconformable | coblang_diag::FeatureDisposition::Error
+    ) {
+        let lbl = ctx.dialect.base_dialect.display_label();
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!("ALTER statement does not conform to {lbl}"),
+        ));
     }
     let cur_sec = current_section_symbol(ctx);
     let mut resolved = Vec::with_capacity(pairs.len());
     for (p1, p2) in pairs {
         let r1 = ctx.symtab.resolve_procedure_in_section(
-            ctx.scope,
-            p1.base,
-            p1.qualifiers.first().copied(),
-            cur_sec,
-            false,
-            p1.span,
+            crate::symbols::SectionProcedureLookup {
+                scope: ctx.scope,
+                name: p1.base,
+                section_qual: p1.qualifiers.first().copied(),
+                current_section: cur_sec,
+                emit_goto_warnings: false,
+                span: p1.span,
+            },
             ctx.interner,
             ctx.sink,
         );
         let r2 = ctx.symtab.resolve_procedure_in_section(
-            ctx.scope,
-            p2.base,
-            p2.qualifiers.first().copied(),
-            cur_sec,
-            false,
-            p2.span,
+            crate::symbols::SectionProcedureLookup {
+                scope: ctx.scope,
+                name: p2.base,
+                section_qual: p2.qualifiers.first().copied(),
+                current_section: cur_sec,
+                emit_goto_warnings: false,
+                span: p2.span,
+            },
             ctx.interner,
             ctx.sink,
         );

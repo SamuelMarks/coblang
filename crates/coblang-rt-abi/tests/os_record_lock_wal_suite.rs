@@ -16,15 +16,27 @@ use coblang_rt::fileio_abi::new_os_byte_range_lock_registry;
 static PROC_LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a fresh temporary directory for cross-process lock testing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_lock_dir() -> Result<PathBuf> {
     let id = PROC_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-os-rlock-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ignored = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// Verifies true cross-process OS kernel byte-range record locking (`"51"` contention & unlock).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cross_process_os_byte_range_record_lock_contention() -> Result<()> {
     let slot = RecordLockSlotOffset::from_key_bytes(b"ACCT-PRIMARY-0001");
@@ -37,7 +49,7 @@ fn cross_process_os_byte_range_record_lock_contention() -> Result<()> {
         println!("LOCKED");
         std::io::stdout().flush()?;
         let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line)?;
+        let _ignored = std::io::stdin().read_line(&mut line)?;
         reg.release_single_lock_slot(&data_file, FileConnectorId::new(1), slot);
         println!("RELEASED");
         std::io::stdout().flush()?;
@@ -61,8 +73,8 @@ fn cross_process_os_byte_range_record_lock_contention() -> Result<()> {
         .spawn()?;
 
     let Some(child_out) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ignored = child.kill();
+        let _ignored = child.wait();
         return Ok(());
     };
     let mut reader = BufReader::new(child_out);

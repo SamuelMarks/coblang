@@ -69,21 +69,30 @@ pub fn spawn_command_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> 
 /// # Arguments
 ///
 /// * `cmd` - Mutable `std::process::Command` to configure prior to `.spawn()`.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "OS process-group syscalls on Unix and Windows prevent `const fn`."
+    )
+)]
 pub fn configure_isolated_command(cmd: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let _ = cmd.process_group(0);
+        let _ignored = cmd.process_group(0);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         /// `CREATE_NEW_PROCESS_GROUP` (`0x0000_0200`).
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        let _ = cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        let _ignored = cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
     #[cfg(target_family = "wasm")]
-    let _ = cmd;
+    {
+        _ = cmd;
+    }
 }
 
 #[cfg(unix)]
@@ -292,10 +301,11 @@ impl ProcessTreeGuard {
             )]
             // SAFETY: `self.job_handle` is a live `CreateJobObjectW` handle owned by `self`.
             unsafe {
-                let _ = win32_job::TerminateJobObject(self.job_handle as *mut core::ffi::c_void, 1);
+                let _ignored =
+                    win32_job::TerminateJobObject(self.job_handle as *mut core::ffi::c_void, 1);
             }
         }
-        let _ = child.kill();
+        let _ignored = child.kill();
     }
 }
 
@@ -304,6 +314,13 @@ impl ProcessTreeGuard {
 /// # Arguments
 ///
 /// * `pid` - Process group leader PID.
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "POSIX `kill(-pgid, SIGKILL)` on Unix prevents `const fn`."
+    )
+)]
 pub fn send_group_sigkill_for_pid(pid: u32) {
     #[cfg(unix)]
     if pid > 1
@@ -315,11 +332,13 @@ pub fn send_group_sigkill_for_pid(pid: u32) {
         )]
         // SAFETY: `pgid > 1` targets only the isolated child process group created with `process_group(0)`.
         unsafe {
-            let _ = kill(-pgid, 9);
+            let _ignored = kill(-pgid, 9);
         }
     }
     #[cfg(not(unix))]
-    let _ = pid;
+    {
+        _ = pid;
+    }
 }
 
 #[cfg(windows)]
@@ -433,7 +452,7 @@ impl Win32JobBackend for Kernel32JobBackend {
         #[expect(unsafe_code, reason = "Audited `CloseHandle` release.")]
         // SAFETY: `handle` is an owned Win32 handle.
         unsafe {
-            let _ = win32_job::CloseHandle(core::ptr::with_exposed_provenance_mut(handle));
+            let _ignored = win32_job::CloseHandle(core::ptr::with_exposed_provenance_mut(handle));
         }
     }
 }
@@ -489,7 +508,7 @@ impl Drop for ProcessTreeGuard {
             )]
             // SAFETY: `self.job_handle` was created by `CreateJobObjectW` and is closed once in `Drop`.
             unsafe {
-                let _ = win32_job::CloseHandle(self.job_handle as *mut core::ffi::c_void);
+                let _ignored = win32_job::CloseHandle(self.job_handle as *mut core::ffi::c_void);
             }
         }
     }
@@ -613,7 +632,7 @@ mod win32_job_tests {
                 assert_eq!(live_guard.child_pid(), child.id());
                 zero_guard.kill_tree(&mut child);
                 live_guard.kill_tree(&mut child);
-                let _ = child.wait();
+                let _ignored = child.wait();
             }
         }
     }

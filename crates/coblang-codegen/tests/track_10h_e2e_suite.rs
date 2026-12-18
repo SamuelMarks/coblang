@@ -35,6 +35,10 @@ use coblang_rt_core as _;
 static E2E_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a fresh temporary directory for native binary execution.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_e2e_dir() -> Result<PathBuf> {
     let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-10h-e2e-{}-{seq}", std::process::id()));
@@ -43,6 +47,10 @@ fn make_e2e_dir() -> Result<PathBuf> {
 }
 
 /// Resolves the directory containing `libcoblang_rt`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `current_exe` or a downstream fallible operation fails.
 fn find_rt_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     locate_runtime_lib_dir(None, Some(&exe), &[])
@@ -58,6 +66,14 @@ fn find_rt_dir() -> Result<PathBuf> {
 /// * `dcfg` - Configured [`DialectConfig`].
 /// * `rt_dir` - Runtime library directory.
 /// * `bin_name` - Output binary name inside `dir`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `preprocess_source_file`, `parse_preprocessed_unit` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn build_native_exe(
     dir: &Path,
     file_name: &str,
@@ -155,6 +171,10 @@ fn build_native_exe(
 /// * `bin` - Compiled executable path.
 /// * `dir` - Working directory.
 /// * `envs` - Environment `(key, val)` pairs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `output` or a downstream fallible operation fails.
 fn run_bin(bin: &Path, dir: &Path, envs: &[(&str, &str)]) -> Result<Output> {
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir);
@@ -173,6 +193,14 @@ fn run_bin(bin: &Path, dir: &Path, envs: &[(&str, &str)]) -> Result<Output> {
 }
 
 /// Verifies `-fsection-exit-check` and `-fimplicit-goback-check` end-to-end termination diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_flow_checks_section_exit_and_implicit_goback() -> Result<()> {
     let rt_dir = find_rt_dir()?;
@@ -192,9 +220,10 @@ SEC-B SECTION.
     STOP RUN.
 ";
     let mut sec_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    sec_cfg
-        .feature_rules
-        .insert(String::from("section-exit-check"), FeatureDisposition::Ok);
+    sec_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        FeatureDisposition::Ok,
+    );
     let sec_exe = build_native_exe(&dir, "sectest.cob", sec_src, &sec_cfg, &rt_dir, "sectest")?;
     let sec_res = run_bin(&sec_exe, &dir, &[])?;
     assert_ne!(sec_res.status.code(), Some(0));
@@ -213,7 +242,7 @@ P1.
 ";
     let mut gob_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     gob_cfg.feature_rules.insert(
-        String::from("implicit-goback-check"),
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
         FeatureDisposition::Ok,
     );
     let gob_exe = build_native_exe(&dir, "gobtest.cob", gob_src, &gob_cfg, &rt_dir, "gobtest")?;
@@ -224,7 +253,7 @@ P1.
         gob_stderr.contains("error: code execution leaving PROCEDURE DIVISION"),
         "stderr was: {gob_stderr}"
     );
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -246,6 +275,14 @@ MAIN-PAR.
 ";
 
 /// Verifies `READY TRACE` / `RESET TRACE`, `-ftraceall`, `-fdump` (`COB_DUMP_FILE`), and `-fprof` CSV/live trace.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_trace_dump_and_profiling_reports() -> Result<()> {
     let rt_dir = find_rt_dir()?;
@@ -263,9 +300,10 @@ P-TWO.
     STOP RUN.
 ";
     let mut trace_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    trace_cfg
-        .feature_rules
-        .insert(String::from("traceall"), FeatureDisposition::Ok);
+    trace_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Traceall,
+        FeatureDisposition::Ok,
+    );
     let trace_exe = build_native_exe(&dir, "trmod.cob", trace_src, &trace_cfg, &rt_dir, "trmod")?;
     let trace_res = run_bin(&trace_exe, &dir, &[])?;
     assert_eq!(trace_res.status.code(), Some(0));
@@ -286,7 +324,7 @@ PAR-WORK.
     let mut prof_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     prof_cfg
         .feature_rules
-        .insert(String::from("prof"), FeatureDisposition::Ok);
+        .insert(coblang_diag::FeatureRuleKey::Prof, FeatureDisposition::Ok);
     let prof_exe = build_native_exe(&dir, "profmod.cob", prof_src, &prof_cfg, &rt_dir, "profmod")?;
     let prof_res = run_bin(
         &prof_exe,
@@ -314,12 +352,11 @@ PAR-WORK.
     dump_cfg
         .bounds_checks
         .apply_ec_cli_flag(BoundCheckToggle::EnabledFatal, "bound");
-    dump_cfg
-        .feature_rules
-        .insert(String::from("ec-size-zero-divide"), FeatureDisposition::Ok);
-    dump_cfg
-        .feature_rules
-        .insert(String::from("fdump"), FeatureDisposition::Ok);
+    dump_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+        FeatureDisposition::Ok,
+    );
+    dump_cfg.dump_divisions_mask.enable_all();
     let dump_exe = build_native_exe(&dir, "dumpmod.cob", DUMP_SRC, &dump_cfg, &rt_dir, "dumpmod")?;
     let dump_res = run_bin(&dump_exe, &dir, &[("COB_DUMP_FILE", "dumpout.txt")])?;
     assert_ne!(dump_res.status.code(), Some(0));
@@ -335,11 +372,19 @@ PAR-WORK.
             && dump_txt.contains("<NULL> address"),
         "dump file was: {dump_txt}"
     );
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `EC-SIZE-ZERO-DIVIDE` and `EC-SIZE-EXPONENTIATION` hoisting in subscripts and conditions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_ec_size_hoisting_in_conditions_and_subscripts() -> Result<()> {
     let rt_dir = find_rt_dir()?;
@@ -357,8 +402,10 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
     let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-    dcfg.feature_rules
-        .insert(String::from("ec-size-zero-divide"), FeatureDisposition::Ok);
+    dcfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+        FeatureDisposition::Ok,
+    );
     let bin = build_native_exe(&dir, "ecsize.cob", ec_src, &dcfg, &rt_dir, "ecsize")?;
     let out = run_bin(&bin, &dir, &[])?;
     assert_eq!(out.status.code(), Some(1));
@@ -378,9 +425,7 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
     let mut mem_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    mem_cfg
-        .feature_rules
-        .insert(String::from("memory-check"), FeatureDisposition::Ok);
+    mem_cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::AllStorage;
     let mem_exe = build_native_exe(&dir, "memguard.cob", mem_src, &mem_cfg, &rt_dir, "memguard")?;
     let mem_res = run_bin(&mem_exe, &dir, &[])?;
     assert_eq!(mem_res.status.code(), Some(0));
@@ -424,12 +469,20 @@ PROCEDURE DIVISION.
     assert_eq!(no_set_out.status.code(), Some(0));
     assert_eq!(no_set_out.stderr, b"");
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies Phase 3 inline `FUNCTION MOD`/`REM` across all 4 sign quadrants, zero dividend/divisor,
 /// `>>TURN EC-ARGUMENT-FUNCTION CHECKING ON`, `INDEXED BY` `SET`, `SEARCH`, and `SEARCH ALL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase3_inline_mod_rem_quadrants_ec_and_search() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -502,11 +555,19 @@ PROCEDURE DIVISION.
         String::from_utf8_lossy(&out1.stdout).trim(),
         "+000000001|+000000002|-000000002|-000000001|+000000000|+000000000|+000000000|+000000001|-000000001|+000000001|-000000001|+000000000|+000000700"
     );
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `>>TURN EC-ARGUMENT-FUNCTION CHECKING ON` raises `EC-ARGUMENT-FUNCTION` on inline `MOD(a, 0)`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase3_inline_mod_zero_divisor_ec_declarative() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -545,11 +606,19 @@ M-PAR.
         "+000000000|0001"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies Phase 4 inline `COMP-3`, `COMP-6`, `ZonedDecimal`, 31-digit `i256` `DIVIDE ROUNDED` (both `u128` and `u256` runtime branches), `SIZE ERROR`, and `REDEFINES` alias invalidation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase4_comp3_comp6_zoned_i256_roundings_and_size_error() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -557,7 +626,7 @@ fn e2e_phase4_comp3_comp6_zoned_i256_roundings_and_size_error() -> Result<()> {
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     dcfg.max_pic_digits = 38;
     dcfg.feature_rules
-        .insert(String::from("comp-6"), FeatureDisposition::Ok);
+        .insert(coblang_diag::FeatureRuleKey::Comp6, FeatureDisposition::Ok);
 
     let p4_src = "
 IDENTIFICATION DIVISION.
@@ -616,11 +685,19 @@ PROCEDURE DIVISION.
         "+00005.25|+00315.25|+13.34|0002|0001|+30000000000000000000000.18518518|+00000000000000000000003.33333333|2222"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies Phase 5 `FastNumericEditTemplate` `MOVE`, constant `RefMod`, and inline `1..=16`-byte alphanumeric comparisons.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase5_fast_edited_move_and_inline_refmod_alpha_cmp() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -660,11 +737,19 @@ PROCEDURE DIVISION.
         "    $12,345.67CR|     12,345.67-|******0.00|0006"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies Phase 6 inline `STRING ... DELIMITED BY SIZE`, inline single-byte `INSPECT TALLYING` / `REPLACING`, and `coblang_rt_unstring_byte_fast` E2E semantics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase6_fast_string_inspect_and_unstring_tokens() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -717,12 +802,20 @@ PROCEDURE DIVISION.
         "ACCT_042|REG_WEST|STAT_ACTZZ|000013|LEFT      |RIGHT     |UNTOUCHED!|0001|0002"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies Phase 5 inline signed `USAGE DISPLAY` (`EmbeddedTrailing`, `EmbeddedLeading`,
 /// `SeparateTrailing`, `SeparateLeading`), 25-digit hoisted loops, and `-0` preservation semantics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase5_signed_zoned_display_and_negative_zero_semantics() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -782,12 +875,20 @@ PROCEDURE DIVISION.
         "-0018.00|-0039.25|-001007.000000|+0010.75|0p|0p\n00"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies zoned `PIC 99` loop counters used as table subscripts (`TBL(K)` and `TBL(FUNCTION MOD(K, 2) + 1)`)
 /// remain synchronized in memory while independent scalar accumulators (`WS-SUM`) hoist cleanly.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn e2e_phase5_zoned_subscript_loop_pinning_and_odo_exclusion() -> Result<()> {
     let dir = make_e2e_dir()?;
@@ -825,6 +926,6 @@ PROCEDURE DIVISION.
         "10110304|+0000"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

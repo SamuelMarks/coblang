@@ -189,7 +189,7 @@ impl WasmLinkerSpec {
         } else {
             WasmMemoryPages::DEFAULT_WASM32
         };
-        if self.target_kind.is_threaded() || self.memory_pages != default_pages {
+        if self.memory_pages != default_pages {
             args.push(format!(
                 "--initial-memory={}",
                 self.memory_pages.initial_bytes()
@@ -201,8 +201,13 @@ impl WasmLinkerSpec {
             args.extend([
                 String::from("--shared-memory"),
                 String::from("--import-memory"),
-                String::from("--export=__wasm_init_memory"),
-                String::from("--export=__tls_base"),
+                String::from("--export-memory"),
+            ]);
+        }
+        if self.target_kind == WasmTargetTripleKind::Wasm32Wasip2 {
+            args.extend([
+                String::from("--undefined=cabi_realloc"),
+                String::from("--export-if-defined=cabi_realloc"),
             ]);
         }
 
@@ -238,6 +243,14 @@ impl WasmLinkerSpec {
             args.push(format!("-L{}", dir.display()));
         }
         if self.sysroot.wasi_lib_dir.is_some() {
+            if matches!(
+                self.target_kind,
+                WasmTargetTripleKind::Wasm32Wasip1
+                    | WasmTargetTripleKind::Wasm32Wasip1Threads
+                    | WasmTargetTripleKind::Wasm32Wasip2
+            ) {
+                args.push(String::from("--wrap=fopen"));
+            }
             args.push(String::from("-lc"));
             for stem in &self.sysroot.wasi_emulated_libs {
                 args.push(format!("-l{stem}"));
@@ -562,15 +575,14 @@ pub fn discover_wasm_sysroot(
             | WasmTargetTripleKind::Wasm32Wasip2
     );
     if !needs_wasi_libc {
-        let builtins = locate_clang_builtins(&rt_dir, env_lookup, fs_probe);
-        return Ok(DiscoveredWasmSysroot {
+        return Ok(build_freestanding_sysroot(
+            target_kind,
+            &rt_dir,
             runtime_archive,
-            wasi_lib_dir: None,
-            wasi_emulated_libs: Vec::new(),
-            crt1_command_obj: None,
-            crt1_reactor_obj: None,
-            clang_builtins_archive: builtins,
-        });
+            explicit_sysroot,
+            env_lookup,
+            fs_probe,
+        ));
     }
 
     let Some(wasi_lib_dir) =
@@ -600,8 +612,9 @@ pub fn discover_wasm_sysroot(
         .find(|p| fs_probe.is_file(p));
     let crt1_reactor_obj =
         Some(wasi_lib_dir.join("crt1-reactor.o")).filter(|p| fs_probe.is_file(p));
-    let clang_builtins_archive = locate_clang_builtins(&wasi_lib_dir, env_lookup, fs_probe)
-        .or_else(|| locate_clang_builtins(&rt_dir, env_lookup, fs_probe));
+    let clang_builtins_archive =
+        locate_clang_builtins(target_kind, &wasi_lib_dir, env_lookup, fs_probe)
+            .or_else(|| locate_clang_builtins(target_kind, &rt_dir, env_lookup, fs_probe));
 
     Ok(DiscoveredWasmSysroot {
         runtime_archive,
@@ -632,6 +645,7 @@ fn collect_wasm_rt_search_roots(
         rt_roots.push(exp.to_path_buf());
         rt_roots.push(exp.join("lib").join("coblang").join(triple));
         rt_roots.push(exp.join("lib"));
+        return rt_roots;
     }
     for var in [
         "COBLANG_WASM_RT_LIB_DIR",
@@ -756,23 +770,115 @@ fn locate_wasi_libc_dir(
     None
 }
 
-/// Locates optional `libclang_rt.builtins-wasm32.a` adjacent to `base_dir` or inside `WASI_SDK_PATH`.
+/// Builds a [`DiscoveredWasmSysroot`] for `wasm32-unknown-unknown` or `wasm64-unknown-unknown`,
+/// attaching optional staged freestanding `libc.a` and `crt1-*.o` artifacts when present.
 ///
 /// # Arguments
 ///
+/// * `target_kind` - Freestanding [`WasmTargetTripleKind`].
+/// * `rt_dir` - Directory where `runtime_archive` was located.
+/// * `runtime_archive` - Resolved `libcoblang_rt.a` (or `libcoblang_rt_lto.a`) path.
+/// * `explicit_sysroot` - Optional `--wasm-sysroot` path.
+/// * `env_lookup` - Environment variable reader callback.
+/// * `fs_probe` - Filesystem probe implementation.
+fn build_freestanding_sysroot(
+    target_kind: WasmTargetTripleKind,
+    rt_dir: &Path,
+    runtime_archive: PathBuf,
+    explicit_sysroot: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    fs_probe: &dyn WasmFsProbe,
+) -> DiscoveredWasmSysroot {
+    let fs_lib_dir =
+        locate_freestanding_libc_dir(target_kind, rt_dir, explicit_sysroot, env_lookup, fs_probe);
+    let crt1_command_obj = fs_lib_dir.as_ref().and_then(|dir| {
+        ["crt1-command.o", "crt1.o"]
+            .into_iter()
+            .map(|n| dir.join(n))
+            .find(|p| fs_probe.is_file(p))
+    });
+    let crt1_reactor_obj = fs_lib_dir
+        .as_ref()
+        .map(|dir| dir.join("crt1-reactor.o"))
+        .filter(|p| fs_probe.is_file(p));
+    let builtins = fs_lib_dir
+        .as_ref()
+        .and_then(|dir| locate_clang_builtins(target_kind, dir, env_lookup, fs_probe))
+        .or_else(|| locate_clang_builtins(target_kind, rt_dir, env_lookup, fs_probe));
+    DiscoveredWasmSysroot {
+        runtime_archive,
+        wasi_lib_dir: fs_lib_dir,
+        wasi_emulated_libs: Vec::new(),
+        crt1_command_obj,
+        crt1_reactor_obj,
+        clang_builtins_archive: builtins,
+    }
+}
+
+/// Searches candidate staged sysroot directories for a freestanding `wasm32-unknown-unknown` or
+/// `wasm64-unknown-unknown` `libc.a` archive without consulting `WASI_SDK_PATH`.
+///
+/// # Arguments
+///
+/// * `target_kind` - Freestanding [`WasmTargetTripleKind`].
+/// * `rt_dir` - Directory where `libcoblang_rt.a` was located.
+/// * `explicit_sysroot` - Optional `--wasm-sysroot` path.
+/// * `env_lookup` - Environment variable reader callback.
+/// * `fs_probe` - Filesystem probe implementation.
+fn locate_freestanding_libc_dir(
+    target_kind: WasmTargetTripleKind,
+    rt_dir: &Path,
+    explicit_sysroot: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    fs_probe: &dyn WasmFsProbe,
+) -> Option<PathBuf> {
+    let triple = target_kind.canonical_triple_str();
+    let mut bases: Vec<PathBuf> = vec![rt_dir.join("sysroot"), rt_dir.to_path_buf()];
+    if let Some(exp) = explicit_sysroot {
+        bases.push(exp.join("lib").join("coblang").join(triple).join("sysroot"));
+        bases.push(exp.join("sysroot"));
+        bases.push(exp.to_path_buf());
+    } else if let Some(val) = env_lookup("COBLANG_WASM_SYSROOT").filter(|v| !v.trim().is_empty()) {
+        let p = PathBuf::from(val.trim());
+        bases.push(p.join("lib").join("coblang").join(triple).join("sysroot"));
+        bases.push(p.join("sysroot"));
+        bases.push(p);
+    }
+    for base in bases {
+        let triple_cand = base.join("lib").join(triple);
+        if fs_probe.is_file(&triple_cand.join("libc.a")) {
+            return Some(triple_cand);
+        }
+    }
+    None
+}
+
+/// Locates optional `libclang_rt.builtins-wasm{32,64}.a` adjacent to `base_dir` or (for 32-bit targets) inside `WASI_SDK_PATH`.
+///
+/// # Arguments
+///
+/// * `target_kind` - Target [`WasmTargetTripleKind`] determining 32-bit vs 64-bit archive naming.
 /// * `base_dir` - Sysroot library directory to check first.
 /// * `env_lookup` - Environment variable reader callback.
 /// * `fs_probe` - Filesystem probe implementation.
 fn locate_clang_builtins(
+    target_kind: WasmTargetTripleKind,
     base_dir: &Path,
     env_lookup: &dyn Fn(&str) -> Option<String>,
     fs_probe: &dyn WasmFsProbe,
 ) -> Option<PathBuf> {
-    let direct = base_dir.join("libclang_rt.builtins-wasm32.a");
+    let builtins_name = if target_kind.is_memory64() {
+        "libclang_rt.builtins-wasm64.a"
+    } else {
+        "libclang_rt.builtins-wasm32.a"
+    };
+    let direct = base_dir.join(builtins_name);
     if fs_probe.is_file(&direct) {
         return Some(direct);
     }
-    if let Some(sdk) = env_lookup("WASI_SDK_PATH").filter(|v| !v.trim().is_empty()) {
+    if !target_kind.is_memory64()
+        && let Some(sdk) = env_lookup("WASI_SDK_PATH").filter(|v| !v.trim().is_empty())
+    {
         let clang_root = Path::new(sdk.trim()).join("lib").join("clang");
         for ver in fs_probe.list_dir_names(&clang_root) {
             for sub in ["wasi", "wasip1", "wasm32-unknown-wasip1"] {
@@ -780,7 +886,7 @@ fn locate_clang_builtins(
                     .join(&ver)
                     .join("lib")
                     .join(sub)
-                    .join("libclang_rt.builtins-wasm32.a");
+                    .join(builtins_name);
                 if fs_probe.is_file(&cand) {
                     return Some(cand);
                 }
@@ -800,7 +906,7 @@ fn locate_clang_builtins(
 ///
 /// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker.path` fails or exits non-zero.
 pub fn invoke_wasm_linker(spec: &WasmLinkerSpec) -> Result<()> {
-    let _ = std::fs::remove_file(&spec.output_path);
+    let _ignored = std::fs::remove_file(&spec.output_path);
     let args = spec.build_args();
     let linker_disp = spec.linker.path.display().to_string();
     let output = Command::new(&spec.linker.path)

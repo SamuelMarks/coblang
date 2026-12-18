@@ -105,7 +105,7 @@ impl VirtualFileRegistry {
         if end > buf.len() {
             buf.resize(end, 0);
         }
-        let _ = buf.get_mut(start..end).map(|dst| dst.copy_from_slice(data));
+        let _ignored = buf.get_mut(start..end).map(|dst| dst.copy_from_slice(data));
         VFILE_OK
     }
 

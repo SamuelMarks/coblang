@@ -197,12 +197,12 @@ pub fn prevalidate_compiler_conf(
             .filter(|&&k| !ctx.defined_keys.contains(k))
             .collect();
         if !missing.is_empty() {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "configuration error:{LF}{clean_rel}: missing definitions:{LF}"
             );
             for k in missing {
-                let _ = write!(stderr, "{TAB}no definition of '{k}'{LF}");
+                let _ignored = write!(stderr, "{TAB}no definition of '{k}'{LF}");
             }
             return false;
         }
@@ -411,7 +411,7 @@ fn scan_compiler_conf_tree(
         return true;
     }
     if ctx.active_set.contains(target) {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "configuration error:{LF}{target}: recursive inclusion{LF}"
         );
@@ -453,7 +453,7 @@ fn parse_compiler_conf_lines(
             continue;
         }
         if uncommented == "include" || uncommented == "includeif" {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "configuration error:{LF}{file_label}:{line_no}: invalid configuration tag '{uncommented}'{LF}"
             );
@@ -462,7 +462,7 @@ fn parse_compiler_conf_lines(
         if let Some((is_opt, inc_target)) = split_include_directive(uncommented) {
             ctx.stack.push((String::from(file_label), line_no));
             let ok = scan_compiler_conf_tree(inc_target, is_opt, ctx, stderr);
-            let _ = ctx.stack.pop();
+            let _ignored = ctx.stack.pop();
             if !ok {
                 return false;
             }
@@ -503,7 +503,7 @@ fn split_include_directive(line: &str) -> Option<(bool, &str)> {
 /// * `stack` - Active inclusion backtrace stack.
 /// * `stderr` - Diagnostic error stream.
 fn emit_conf_missing(missing: &str, stack: &[(String, usize)], stderr: &mut dyn Write) {
-    let _ = write!(
+    let _ignored = write!(
         stderr,
         "configuration error:{LF}{missing}: No such file or directory{LF}"
     );
@@ -518,7 +518,7 @@ fn emit_conf_missing(missing: &str, stack: &[(String, usize)], stderr: &mut dyn 
 /// * `stderr` - Diagnostic error stream.
 fn emit_include_backtrace(stack: &[(String, usize)], stderr: &mut dyn Write) {
     for (caller, line_no) in stack.iter().rev() {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "{caller}:{line_no}: configuration file was included here{LF}"
         );
@@ -620,7 +620,7 @@ pub fn evaluate_runtime_config_for_os(
         && !cfg_dir_str.is_empty()
         && !cwd.join(cfg_dir_str).is_dir()
     {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "libcob: warning: '{cfg_dir_str}' is not a directory, defaulting COB_CONFIG_DIR{LF}"
         );
@@ -639,15 +639,18 @@ pub fn evaluate_runtime_config_for_os(
         }
     }
 
-    let (active_cfg_name, must_exist) = if let Some(exp) = explicit_cfg {
-        (strip_return_path_wrapper(exp), true)
-    } else if let Some(rt_env) = env_map.get("COB_RUNTIME_CONFIG")
-        && !rt_env.is_empty()
-    {
-        (strip_return_path_wrapper(rt_env), false)
-    } else {
-        (String::from("runtime.cfg"), false)
-    };
+    let (active_cfg_name, must_exist) = explicit_cfg.map_or_else(
+        || {
+            if let Some(rt_env) = env_map.get("COB_RUNTIME_CONFIG")
+                && !rt_env.is_empty()
+            {
+                (strip_return_path_wrapper(rt_env), false)
+            } else {
+                (String::from("runtime.cfg"), false)
+            }
+        },
+        |exp| (strip_return_path_wrapper(exp), true),
+    );
 
     let path_list_sep = if host_os == coblang_common::TargetOsFamily::Windows {
         ';'
@@ -671,9 +674,9 @@ pub fn evaluate_runtime_config_for_os(
         return None;
     }
     if !load_ctx.diag_errors.is_empty() {
-        let _ = write!(stderr, "configuration error:{LF}");
+        let _ignored = write!(stderr, "configuration error:{LF}");
         for err_line in &load_ctx.diag_errors {
-            let _ = write!(stderr, "{err_line}{LF}");
+            let _ignored = write!(stderr, "{err_line}{LF}");
         }
         return None;
     }
@@ -740,7 +743,7 @@ fn load_runtime_cfg_recursive(
     stderr: &mut dyn Write,
 ) -> bool {
     if ctx.active_set.contains(target) {
-        let _ = write!(
+        let _ignored = write!(
             stderr,
             "configuration error:{LF}{target}: recursive inclusion{LF}"
         );
@@ -765,7 +768,7 @@ fn load_runtime_cfg_recursive(
             continue;
         }
         if uncommented == "include" || uncommented == "includeif" {
-            let _ = write!(
+            let _ignored = write!(
                 stderr,
                 "configuration error:{LF}{target}:{line_no}: '{uncommented}' without a value!{LF}"
             );
@@ -775,7 +778,7 @@ fn load_runtime_cfg_recursive(
         if let Some((is_opt, inc_name)) = split_include_directive(uncommented) {
             ctx.stack.push((String::from(target), line_no));
             let sub_ok = load_runtime_cfg_recursive(inc_name, is_opt, ctx, stderr);
-            let _ = ctx.stack.pop();
+            let _ignored = ctx.stack.pop();
             if !sub_ok {
                 ctx.active_set.remove(target);
                 return false;
@@ -975,16 +978,24 @@ pub fn parse_runtime_bool(val: &str) -> Option<bool> {
 #[must_use]
 fn parse_byte_size_spec(val: &str) -> Option<u64> {
     let trimmed = val.trim();
-    let (digits, mult) = if let Some(d) = trimmed.strip_suffix(['K', 'k']) {
-        (d, 1024_u64)
-    } else if let Some(d) = trimmed.strip_suffix(['M', 'm']) {
-        (d, 1024_u64 * 1024)
-    } else if let Some(d) = trimmed.strip_suffix(['G', 'g']) {
-        (d, 1024_u64 * 1024 * 1024)
-    } else {
-        (trimmed, 1_u64)
-    };
-    digits.trim().parse::<u64>().ok()?.checked_mul(mult)
+    let (digits, mult) = trimmed.strip_suffix(['K', 'k']).map_or_else(
+        || {
+            trimmed.strip_suffix(['M', 'm']).map_or_else(
+                || {
+                    trimmed
+                        .strip_suffix(['G', 'g'])
+                        .map_or((trimmed, 1_u64), |d| (d, 1024_u64 * 1024 * 1024))
+                },
+                |d| (d, 1024_u64 * 1024),
+            )
+        },
+        |d| (d, 1024_u64),
+    );
+    digits
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
 }
 
 /// Expands `${VAR}`, `${VAR:-default}`, and `${VAR:default}` placeholders against `env_map`.
@@ -1022,7 +1033,7 @@ pub fn expand_runtime_env_template(template: &str, env_map: &BTreeMap<String, St
         }
     }
     out.push_str(rest);
-    let _ = BS;
+    _ = BS;
     out
 }
 
@@ -1039,13 +1050,13 @@ pub fn write_runtime_conf_report(cfg: &EvaluatedRuntimeConfig, stdout: &mut dyn 
     } else {
         format!("(set by {})", cfg.physical_cancel.1)
     };
-    let _ = write!(stdout, "GnuCOBOL / coblang runtime configuration{LF}");
-    let _ = write!(stdout, " via  {}{LF}{LF}", cfg.active_config_file);
-    let _ = write!(
+    let _ignored = write!(stdout, "GnuCOBOL / coblang runtime configuration{LF}");
+    let _ignored = write!(stdout, " via  {}{LF}{LF}", cfg.active_config_file);
+    let _ignored = write!(
         stdout,
         " CALL configuration{LF}  : COB_PHYSICAL_CANCEL  (physical_cancel) : {pc_yes_no}  {pc_origin}{LF}"
     );
-    let _ = write!(
+    let _ignored = write!(
         stdout,
         " Screen I/O configuration{LF}  : COB_EXIT_MSG         (exit_msg)        : '{}'  {LF}",
         cfg.exit_msg

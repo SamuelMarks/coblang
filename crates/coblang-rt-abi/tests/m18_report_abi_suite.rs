@@ -56,9 +56,11 @@ fn m18_windows_fatal_exit_worker() {
     // SAFETY: Static byte slices passed to fatal report entrypoints.
     unsafe {
         if std::env::var("M18_FATAL_GEN").as_deref() == Ok("1") {
-            let _ = coblang_rt_report_begin_generate(998, b"R".as_ptr(), 1, 0, b"s:9".as_ptr(), 3);
+            let _ignored =
+                coblang_rt_report_begin_generate(998, b"R".as_ptr(), 1, 0, b"s:9".as_ptr(), 3);
         } else {
-            let _ = coblang_rt_report_begin_terminate(998, b"R".as_ptr(), 1, b"s:9".as_ptr(), 3);
+            let _ignored =
+                coblang_rt_report_begin_terminate(998, b"R".as_ptr(), 1, b"s:9".as_ptr(), 3);
         }
     }
 }
@@ -74,6 +76,10 @@ fn lock_m18() -> MutexGuard<'static, ()> {
 }
 
 /// Builds a 4-digit unsigned zoned decimal [`RuntimeFieldSpec`] byte vector.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
 fn make_zoned4_spec() -> Result<Vec<u8>> {
     Ok(encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc {
@@ -163,7 +169,7 @@ fn drain_default_steps(report_id: u32, line_kind: u32, line_val: u32) {
                 coblang_rt_report_after_hook(report_id, pc, 0);
             }
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(report_id);
+                let _ignored = coblang_rt_report_begin_render_line(report_id);
                 // SAFETY: Static byte literal.
                 unsafe {
                     coblang_rt_report_put_item(report_id, 1, 1, 0, 0, b"X".as_ptr(), 1);
@@ -177,6 +183,10 @@ fn drain_default_steps(report_id: u32, line_kind: u32, line_val: u32) {
 }
 
 /// Verifies unknown-report guards across all M18 C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -225,6 +235,10 @@ fn m18_unknown_report_guards() {
 }
 
 /// Verifies inactive/active lifecycle transitions and forked child `exit(1)` paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -317,6 +331,10 @@ fn m18_lifecycle_transitions_and_fatal_exit() {
 }
 
 /// Verifies forked child `std::process::exit(1)` paths when `suppress_fatal_exit` is disabled.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[cfg_attr(
     unix,
@@ -337,7 +355,7 @@ fn m18_forked_fatal_exit_paths() {
             assert!(pid >= 0);
             if pid == 0 {
                 if is_gen {
-                    let _ = coblang_rt_report_begin_generate(
+                    let _ignored = coblang_rt_report_begin_generate(
                         998,
                         b"R".as_ptr(),
                         1,
@@ -346,7 +364,7 @@ fn m18_forked_fatal_exit_paths() {
                         3,
                     );
                 } else {
-                    let _ = coblang_rt_report_begin_terminate(
+                    let _ignored = coblang_rt_report_begin_terminate(
                         998,
                         b"R".as_ptr(),
                         1,
@@ -357,12 +375,12 @@ fn m18_forked_fatal_exit_paths() {
                 std::process::exit(0);
             }
             let mut st: c_int = 0;
-            let _ = waitpid(pid, &raw mut st, 0);
+            let _ignored = waitpid(pid, &raw mut st, 0);
         }
     }
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
-        let _ = c_int::default();
+        let _ignored = c_int::default();
         for flag in ["1", "0"] {
             let st = std::process::Command::new(&exe)
                 .env("M18_FATAL_GEN", flag)
@@ -408,7 +426,7 @@ fn run_report10_initial_generate(z4_spec: &[u8]) {
             }
             REPORT_STEP_RUN_HOOK => coblang_rt_report_after_hook(10, pc, 0),
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(10);
+                let _ignored = coblang_rt_report_begin_render_line(10);
                 // SAFETY: Static slices.
                 unsafe {
                     coblang_rt_report_put_item(10, 1, 2, 1 | 4, 1, b"AB ".as_ptr(), 3);
@@ -418,7 +436,7 @@ fn run_report10_initial_generate(z4_spec: &[u8]) {
                     coblang_rt_report_put_item(10, 2, 1, 3, 0, b" L0123456789".as_ptr(), 12);
                     coblang_rt_report_put_item(10, 2, 1, 0, 0, b"".as_ptr(), 0);
                 }
-                let _ = coblang_rt_report_begin_render_line(10);
+                let _ignored = coblang_rt_report_begin_render_line(10);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(10, 1, 1, 0, 0, b"SAME".as_ptr(), 4);
@@ -451,6 +469,14 @@ fn run_report10_initial_generate(z4_spec: &[u8]) {
 
 /// Verifies full paged lifecycle (`RH` `NEXT PAGE`, `PH`, `CH`, `DE`, `CF`, `PF`, `RF`), control breaks,
 /// rolling & `UPON` `SUM`s, `AFTER NEW`, `GROUP INDICATE`, and alignments.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -523,12 +549,14 @@ fn m18_paged_report_breaks_sums_and_alignments() -> Result<()> {
 
     // SAFETY: Stack pointers.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(10, b"R10".as_ptr(), 3, 3, b"s:12".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(10, b"R10".as_ptr(), 3, 3, b"s:12".as_ptr(), 4);
     }
     drain_default_steps(10, 1, 9);
     // SAFETY: Stack pointers.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(10, b"R10".as_ptr(), 3, 3, b"s:13".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(10, b"R10".as_ptr(), 3, 3, b"s:13".as_ptr(), 4);
     }
     drain_default_steps(10, 2, 2);
 
@@ -538,20 +566,26 @@ fn m18_paged_report_breaks_sums_and_alignments() -> Result<()> {
     unsafe {
         coblang_rt_report_snapshot_control(10, 1, dept.as_mut_ptr(), 2);
         coblang_rt_report_snapshot_control(10, 2, emp.as_mut_ptr(), 2);
-        let _ = coblang_rt_report_begin_generate(10, b"R10".as_ptr(), 3, -1, b"s:14".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(10, b"R10".as_ptr(), 3, -1, b"s:14".as_ptr(), 4);
         coblang_rt_report_add_sum_ascii(10, 0, -1, b"5".as_ptr(), 1);
     }
     drain_default_steps(10, 2, 1);
 
     // SAFETY: Stack pointers.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(10, b"R10".as_ptr(), 3, b"s:15".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(10, b"R10".as_ptr(), 3, b"s:15".as_ptr(), 4);
     }
     drain_default_steps(10, 2, 1);
     Ok(())
 }
 
 /// Exercises unpaged reports, empty collected specs with hooks, `PRINT-SWITCH` suppression, and unpaged `NEXT GROUP` modes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -588,7 +622,8 @@ fn m18_unpaged_next_group_and_suppress_edges() {
         cfg_group(20, 4, "DE2", 3, 0, (3, 0), 0);
         cfg_group(20, 5, "RF", 6, 0, (0, 0), 0);
         assert_eq!(coblang_rt_report_initiate(20, b"s:20".as_ptr(), 4), 0);
-        let _ = coblang_rt_report_begin_generate(20, b"R20".as_ptr(), 3, 2, b"s:21".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(20, b"R20".as_ptr(), 3, 2, b"s:21".as_ptr(), 4);
     }
 
     let mut g_idx = 0_i32;
@@ -600,7 +635,7 @@ fn m18_unpaged_next_group_and_suppress_edges() {
         match step {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(20, 1);
+                let _ignored = coblang_rt_report_submit_gate(20, 1);
                 if g_idx != 0 {
                     coblang_rt_report_collect_line_spec(20, 2, 3);
                 }
@@ -612,8 +647,8 @@ fn m18_unpaged_next_group_and_suppress_edges() {
                 unsafe {
                     coblang_rt_report_put_item(20, 1, 1, 0, 0, b"NO_LINE".as_ptr(), 7);
                 }
-                let _ = coblang_rt_report_begin_render_line(20);
-                let _ = coblang_rt_report_begin_render_line(20);
+                let _ignored = coblang_rt_report_begin_render_line(20);
+                let _ignored = coblang_rt_report_begin_render_line(20);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(20, 1, 1, 0, 0, b"OK".as_ptr(), 2);
@@ -627,7 +662,7 @@ fn m18_unpaged_next_group_and_suppress_edges() {
     for (d_id, gate) in [(3, 1), (4, 1), (4, 0)] {
         // SAFETY: Static slice.
         unsafe {
-            let _ =
+            let _ignored =
                 coblang_rt_report_begin_generate(20, b"R20".as_ptr(), 3, d_id, b"s:22".as_ptr(), 4);
         }
         if gate == 0 {
@@ -637,7 +672,7 @@ fn m18_unpaged_next_group_and_suppress_edges() {
                 coblang_rt_report_next_step(20, &raw mut gi, ptr::null_mut(), ptr::null_mut())
             } != REPORT_STEP_DONE
             {
-                let _ = coblang_rt_report_submit_gate(20, 0);
+                let _ignored = coblang_rt_report_submit_gate(20, 0);
             }
         } else {
             drain_default_steps(20, 3, 20);
@@ -645,7 +680,8 @@ fn m18_unpaged_next_group_and_suppress_edges() {
     }
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(20, b"R20".as_ptr(), 3, b"s:23".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(20, b"R20".as_ptr(), 3, b"s:23".as_ptr(), 4);
     }
     drain_default_steps(20, 2, 1);
 }
@@ -682,18 +718,21 @@ fn m18_paged_without_headers_and_rf_overflow() {
         );
         cfg_group(21, 0, "DE", 3, 0, (2, 1), 0);
         cfg_group(21, 1, "RF", 6, 0, (0, 0), 0);
-        let _ = coblang_rt_report_initiate(21, b"s:24".as_ptr(), 4);
-        let _ = coblang_rt_report_begin_generate(21, b"R21".as_ptr(), 3, 0, b"s:25".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(21, b"s:24".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(21, b"R21".as_ptr(), 3, 0, b"s:25".as_ptr(), 4);
     }
     drain_default_steps(21, 1, 4);
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(21, b"R21".as_ptr(), 3, 0, b"s:26".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(21, b"R21".as_ptr(), 3, 0, b"s:26".as_ptr(), 4);
     }
     drain_default_steps(21, 3, 3);
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(21, b"R21".as_ptr(), 3, b"s:27".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(21, b"R21".as_ptr(), 3, b"s:27".as_ptr(), 4);
     }
     drain_default_steps(21, 2, 4);
 }
@@ -729,7 +768,7 @@ fn m18_empty_group_report_guards() {
             0,
             0,
         );
-        let _ = coblang_rt_report_initiate(30, b"s:30".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(30, b"s:30".as_ptr(), 4);
         coblang_rt_report_finish_collect(30);
         coblang_rt_report_finish_render_group(30);
         coblang_rt_report_after_hook(30, -1, 1);
@@ -737,6 +776,14 @@ fn m18_empty_group_report_guards() {
 }
 
 /// Exercises null output pointers and `SUM` overflow edge branches on Report 31.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -774,7 +821,7 @@ fn m18_null_out_pointers_and_sum_overflow_edges() -> Result<()> {
         coblang_rt_report_config_sum_link(31, 0, 1, ptr::null(), 0);
         coblang_rt_report_config_sum(31, 1, 1, 1);
         coblang_rt_report_config_sum_link(31, 1, -1, b"DTL".as_ptr(), 3);
-        let _ = coblang_rt_report_initiate(31, b"s:31".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(31, b"s:31".as_ptr(), 4);
     }
 
     let mut c2 = *b"AB";
@@ -797,7 +844,8 @@ fn m18_null_out_pointers_and_sum_overflow_edges() -> Result<()> {
 
         coblang_rt_report_snapshot_control(31, 0, c2.as_mut_ptr(), 2);
         coblang_rt_report_snapshot_control(31, 1, sub_c.as_mut_ptr(), 1);
-        let _ = coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, 0, b"s:32".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, 0, b"s:32".as_ptr(), 4);
     }
     // Drive all 4 callback steps with NULL `out_group_idx`!
     loop {
@@ -807,13 +855,13 @@ fn m18_null_out_pointers_and_sum_overflow_edges() -> Result<()> {
         };
         match step {
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(31, 1);
+                let _ignored = coblang_rt_report_submit_gate(31, 1);
                 coblang_rt_report_collect_line_spec(31, 2, 2);
                 coblang_rt_report_finish_collect(31);
             }
             REPORT_STEP_RUN_HOOK => coblang_rt_report_after_hook(31, 1, 0),
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(31);
+                let _ignored = coblang_rt_report_begin_render_line(31);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(31, 1, 1, 0, 1, b"GI".as_ptr(), 2);
@@ -851,7 +899,8 @@ fn m18_null_out_pointers_and_sum_overflow_edges() -> Result<()> {
 fn run_report31_followup_generates_and_breaks(sub_c: &mut [u8; 1], c3: &mut [u8; 3]) {
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, 0, b"s:33".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, 0, b"s:33".as_ptr(), 4);
     }
     let mut gi = 0;
     loop {
@@ -861,7 +910,7 @@ fn run_report31_followup_generates_and_breaks(sub_c: &mut [u8; 1], c3: &mut [u8;
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(31, 1);
+                let _ignored = coblang_rt_report_submit_gate(31, 1);
                 coblang_rt_report_collect_line_spec(31, 2, 1);
                 coblang_rt_report_finish_collect(31);
             }
@@ -872,7 +921,8 @@ fn run_report31_followup_generates_and_breaks(sub_c: &mut [u8; 1], c3: &mut [u8;
     }
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, 0, b"s:34".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, 0, b"s:34".as_ptr(), 4);
     }
     loop {
         // SAFETY: Stack pointer.
@@ -881,13 +931,13 @@ fn run_report31_followup_generates_and_breaks(sub_c: &mut [u8; 1], c3: &mut [u8;
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(31, 1);
+                let _ignored = coblang_rt_report_submit_gate(31, 1);
                 coblang_rt_report_collect_line_spec(31, 2, 1);
                 coblang_rt_report_finish_collect(31);
             }
             REPORT_STEP_RUN_HOOK => coblang_rt_report_after_hook(31, 1, 0),
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(31);
+                let _ignored = coblang_rt_report_begin_render_line(31);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(31, 1, 1, 0, 1, b"SUP".as_ptr(), 3);
@@ -902,23 +952,27 @@ fn run_report31_followup_generates_and_breaks(sub_c: &mut [u8; 1], c3: &mut [u8;
     // SAFETY: Stack pointer.
     unsafe {
         coblang_rt_report_snapshot_control(31, 1, sub_c.as_mut_ptr(), 1);
-        let _ = coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, -1, b"s:35a".as_ptr(), 5);
+        let _ignored =
+            coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, -1, b"s:35a".as_ptr(), 5);
     }
     drain_default_steps(31, 2, 1);
     // SAFETY: Stack pointer.
     unsafe {
         coblang_rt_report_snapshot_control(31, 0, c3.as_mut_ptr(), 3);
-        let _ = coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, -1, b"s:35".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(31, b"R31".as_ptr(), 3, -1, b"s:35".as_ptr(), 4);
     }
     drain_default_steps(31, 2, 1);
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(31, b"R31".as_ptr(), 3, b"s:36".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(31, b"R31".as_ptr(), 3, b"s:36".as_ptr(), 4);
     }
     drain_default_steps(31, 2, 1);
 }
 
 /// Exercises paged `RH` (`NextPage` no-hook & failed `Absolute`), `PF` twice on a page, `emitted_line_on_page == page_limit`,
+///
 /// `CF` multi-level `Relative` vs `Absolute`, `OnNextPage`/`Absolute` impossible specs, and `RF` on empty fresh page.
 #[test]
 #[expect(unsafe_code, reason = "Tests M18 C-ABI paged corner cases.")]
@@ -959,7 +1013,7 @@ fn m18_paged_rh_pf_cf_and_impossible_line_specs() {
         cfg_group(32, 7, "PF", 5, 0, (0, 0), 0);
         cfg_group(32, 8, "RF", 6, 0, (0, 0), 0);
         coblang_rt_report_config_sum(32, 0, 1, 1);
-        let _ = coblang_rt_report_initiate(32, b"s:40".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(32, b"s:40".as_ptr(), 4);
     }
     let mut c0 = *b"A";
     let mut c1 = *b"1";
@@ -968,7 +1022,8 @@ fn m18_paged_rh_pf_cf_and_impossible_line_specs() {
     unsafe {
         coblang_rt_report_snapshot_control(32, 0, c0.as_mut_ptr(), 1);
         coblang_rt_report_snapshot_control(32, 1, c1.as_mut_ptr(), 1);
-        let _ = coblang_rt_report_begin_generate(32, b"R32".as_ptr(), 3, 2, b"s:41".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(32, b"R32".as_ptr(), 3, 2, b"s:41".as_ptr(), 4);
     }
     let mut gi = 0;
     loop {
@@ -978,7 +1033,7 @@ fn m18_paged_rh_pf_cf_and_impossible_line_specs() {
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(32, 1);
+                let _ignored = coblang_rt_report_submit_gate(32, 1);
                 if gi == 1 {
                     coblang_rt_report_collect_line_spec(32, 1, 1);
                 } else {
@@ -987,7 +1042,7 @@ fn m18_paged_rh_pf_cf_and_impossible_line_specs() {
                 coblang_rt_report_finish_collect(32);
             }
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(32);
+                let _ignored = coblang_rt_report_begin_render_line(32);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(32, 1, 1, 0, 0, b"Z".as_ptr(), 1);
@@ -1015,7 +1070,7 @@ fn finish_report32_breaks_and_terminate(c0: &mut [u8; 1], c1: &mut [u8; 1]) {
     for (d_id, lk, lv) in [(4, 2, 1), (3, 2, 1), (2, 1, 99)] {
         // SAFETY: Static slice.
         unsafe {
-            let _ =
+            let _ignored =
                 coblang_rt_report_begin_generate(32, b"R32".as_ptr(), 3, d_id, b"s:42".as_ptr(), 4);
         }
         drain_default_steps(32, lk, lv);
@@ -1026,13 +1081,15 @@ fn finish_report32_breaks_and_terminate(c0: &mut [u8; 1], c1: &mut [u8; 1]) {
     unsafe {
         coblang_rt_report_snapshot_control(32, 0, c0.as_mut_ptr(), 1);
         coblang_rt_report_snapshot_control(32, 1, c1.as_mut_ptr(), 1);
-        let _ = coblang_rt_report_begin_generate(32, b"R32".as_ptr(), 3, -1, b"s:43".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(32, b"R32".as_ptr(), 3, -1, b"s:43".as_ptr(), 4);
     }
     drain_default_steps(32, 2, 1);
 
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(32, b"R32".as_ptr(), 3, b"s:44".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(32, b"R32".as_ptr(), 3, b"s:44".as_ptr(), 4);
     }
     loop {
         // SAFETY: Stack pointer.
@@ -1041,7 +1098,7 @@ fn finish_report32_breaks_and_terminate(c0: &mut [u8; 1], c1: &mut [u8; 1]) {
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(32, 1);
+                let _ignored = coblang_rt_report_submit_gate(32, 1);
                 if gi == 7 {
                     coblang_rt_report_collect_line_spec(32, 1, 6);
                 } else if gi == 8 {
@@ -1053,7 +1110,7 @@ fn finish_report32_breaks_and_terminate(c0: &mut [u8; 1], c1: &mut [u8; 1]) {
                 coblang_rt_report_finish_collect(32);
             }
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(32);
+                let _ignored = coblang_rt_report_begin_render_line(32);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(32, 1, 1, 0, 0, b"Z".as_ptr(), 1);
@@ -1066,6 +1123,7 @@ fn finish_report32_breaks_and_terminate(c0: &mut [u8; 1], c1: &mut [u8; 1]) {
 }
 
 /// Covers remaining pagination/alignment/unpaged edge branches (`emitted_line_on_page == 0` fresh-page/overflow/terminate,
+///
 /// two `PF` groups on one page, unpaged `RH` `NextPage` & `DE` `Absolute <= lc`, empty specs no-hook, and col overwrite).
 #[test]
 #[expect(unsafe_code, reason = "Tests remaining M18 C-ABI edge branches.")]
@@ -1098,8 +1156,9 @@ fn m18_final_branch_edges() {
         cfg_group(40, 2, "PF1", 5, 0, (0, 0), 0);
         cfg_group(40, 3, "PF2", 5, 0, (0, 0), 0);
         cfg_group(40, 4, "RF", 6, 0, (0, 0), 0);
-        let _ = coblang_rt_report_initiate(40, b"s:50".as_ptr(), 4);
-        let _ = coblang_rt_report_begin_generate(40, b"R40".as_ptr(), 3, 1, b"s:51".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(40, b"s:50".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(40, b"R40".as_ptr(), 3, 1, b"s:51".as_ptr(), 4);
     }
     let mut gi = 0;
     loop {
@@ -1109,7 +1168,7 @@ fn m18_final_branch_edges() {
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(40, 1);
+                let _ignored = coblang_rt_report_submit_gate(40, 1);
                 if gi == 0 {
                     coblang_rt_report_collect_line_spec(40, 2, 1);
                 }
@@ -1121,7 +1180,8 @@ fn m18_final_branch_edges() {
     }
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(40, b"R40".as_ptr(), 3, 1, b"s:52".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(40, b"R40".as_ptr(), 3, 1, b"s:52".as_ptr(), 4);
     }
     let mut first_try = true;
     loop {
@@ -1131,7 +1191,7 @@ fn m18_final_branch_edges() {
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(40, 1);
+                let _ignored = coblang_rt_report_submit_gate(40, 1);
                 if gi == 1 && first_try {
                     first_try = false;
                     coblang_rt_report_collect_line_spec(40, 1, 5);
@@ -1141,7 +1201,7 @@ fn m18_final_branch_edges() {
                 coblang_rt_report_finish_collect(40);
             }
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(40);
+                let _ignored = coblang_rt_report_begin_render_line(40);
                 // SAFETY: Static slices.
                 unsafe {
                     coblang_rt_report_put_item(40, 1, 5, 0, 0, b"XY".as_ptr(), 2);
@@ -1154,12 +1214,14 @@ fn m18_final_branch_edges() {
     }
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(40, b"R40".as_ptr(), 3, 1, b"s:52b".as_ptr(), 5);
+        let _ignored =
+            coblang_rt_report_begin_generate(40, b"R40".as_ptr(), 3, 1, b"s:52b".as_ptr(), 5);
     }
     drain_default_steps(40, 2, 0);
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(40, b"R40".as_ptr(), 3, b"s:53".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(40, b"R40".as_ptr(), 3, b"s:53".as_ptr(), 4);
     }
     drain_default_steps(40, 2, 1);
 }
@@ -1199,18 +1261,20 @@ fn m18_empty_page_rf_edges() {
         cfg_group(41, 1, "RF1", 6, 0, (0, 0), 0);
         cfg_group(41, 2, "RF2", 6, 0, (0, 0), 0);
         cfg_group(41, 3, "RF3", 6, 0, (0, 0), 0);
-        let _ = coblang_rt_report_initiate(41, b"s:54".as_ptr(), 4);
-        let _ = coblang_rt_report_begin_generate(41, b"R41".as_ptr(), 3, 0, b"s:55".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(41, b"s:54".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(41, b"R41".as_ptr(), 3, 0, b"s:55".as_ptr(), 4);
     }
     // SAFETY: Stack pointer.
     while unsafe { coblang_rt_report_next_step(41, &raw mut gi, ptr::null_mut(), ptr::null_mut()) }
         != REPORT_STEP_DONE
     {
-        let _ = coblang_rt_report_submit_gate(41, 0);
+        let _ignored = coblang_rt_report_submit_gate(41, 0);
     }
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_terminate(41, b"R41".as_ptr(), 3, b"s:56".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_terminate(41, b"R41".as_ptr(), 3, b"s:56".as_ptr(), 4);
     }
     loop {
         // SAFETY: Stack pointer.
@@ -1219,7 +1283,7 @@ fn m18_empty_page_rf_edges() {
         } {
             REPORT_STEP_DONE => break,
             REPORT_STEP_CHECK_GATE => {
-                let _ = coblang_rt_report_submit_gate(41, 1);
+                let _ignored = coblang_rt_report_submit_gate(41, 1);
                 if gi == 1 {
                     coblang_rt_report_collect_line_spec(41, 1, 99);
                 } else if gi == 3 {
@@ -1231,7 +1295,7 @@ fn m18_empty_page_rf_edges() {
                 coblang_rt_report_finish_collect(41);
             }
             REPORT_STEP_RENDER_GROUP => {
-                let _ = coblang_rt_report_begin_render_line(41);
+                let _ignored = coblang_rt_report_begin_render_line(41);
                 // SAFETY: Static slice.
                 unsafe {
                     coblang_rt_report_put_item(41, 1, 1, 0, 0, b"R".as_ptr(), 1);
@@ -1276,8 +1340,9 @@ fn m18_next_group_paged_and_unpaged_edges() {
         cfg_group(43, 0, "RH1", 0, 0, (0, 0), 0);
         cfg_group(43, 1, "RH2", 0, 0, (0, 0), 0);
         cfg_group(43, 2, "DENP", 3, 0, (3, 0), 0);
-        let _ = coblang_rt_report_initiate(43, b"s:60".as_ptr(), 4);
-        let _ = coblang_rt_report_begin_generate(43, b"R43".as_ptr(), 3, 2, b"s:61".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(43, b"s:60".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(43, b"R43".as_ptr(), 3, 2, b"s:61".as_ptr(), 4);
     }
     drain_default_steps(43, 2, 1);
 
@@ -1305,13 +1370,15 @@ fn m18_next_group_paged_and_unpaged_edges() {
         cfg_group(42, 2, "RH2", 0, 0, (3, 0), 0);
         cfg_group(42, 3, "DE1", 3, 0, (1, 25), 0);
         cfg_group(42, 4, "DE2", 3, 0, (1, 1), 0);
-        let _ = coblang_rt_report_initiate(42, b"s:57".as_ptr(), 4);
-        let _ = coblang_rt_report_begin_generate(42, b"R42".as_ptr(), 3, 3, b"s:58".as_ptr(), 4);
+        let _ignored = coblang_rt_report_initiate(42, b"s:57".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(42, b"R42".as_ptr(), 3, 3, b"s:58".as_ptr(), 4);
     }
     drain_default_steps(42, 2, 2);
     // SAFETY: Static slice.
     unsafe {
-        let _ = coblang_rt_report_begin_generate(42, b"R42".as_ptr(), 3, 4, b"s:59".as_ptr(), 4);
+        let _ignored =
+            coblang_rt_report_begin_generate(42, b"R42".as_ptr(), 3, 4, b"s:59".as_ptr(), 4);
     }
     drain_default_steps(42, 2, 1);
 }

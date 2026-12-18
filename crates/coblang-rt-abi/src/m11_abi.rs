@@ -2,7 +2,7 @@
 //! null-dereference checks, `SET prog-ptr TO ENTRY`, `cob_malloc`, and `cob_free`).
 
 use std::ffi::c_void;
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering};
 
 use coblang_rt_core::{field_ops::evaluate_based_pointer, with_global_runtime};
@@ -44,16 +44,28 @@ pub fn poll_armed_x91_bad_char_fstat() {
     )]
     // SAFETY: `lseek(fd, 0, SEEK_CUR)` never mutates `fd`; `pending_addr` is a registered 2-byte `FILE STATUS` buffer.
     unsafe {
+        #[cfg(windows)]
         unsafe extern "C" {
             /// Queries or repositions open file descriptor `fd` (`_lseeki64` on Windows UCRT).
             ///
             /// # Arguments
             ///
-            /// * `fd` - Open POSIX/UCRT file descriptor.
-            /// * `offset` - Byte offset relative to `whence`.
+            /// * `fd` - Open UCRT file descriptor.
+            /// * `offset` - 64-bit byte offset relative to `whence`.
             /// * `whence` - `SEEK_SET` (`0`), `SEEK_CUR` (`1`), or `SEEK_END` (`2`).
-            #[cfg_attr(windows, link_name = "_lseeki64")]
+            #[link_name = "_lseeki64"]
             fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        }
+        #[cfg(not(windows))]
+        unsafe extern "C" {
+            /// Queries or repositions open POSIX file descriptor `fd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `fd` - Open POSIX file descriptor.
+            /// * `offset` - `off_t` byte offset relative to `whence`.
+            /// * `whence` - `SEEK_SET` (`0`), `SEEK_CUR` (`1`), or `SEEK_END` (`2`).
+            fn lseek(fd: i32, offset: isize, whence: i32) -> isize;
         }
         #[cfg(windows)]
         let cur_off = if fd <= -2 {
@@ -62,7 +74,7 @@ pub fn poll_armed_x91_bad_char_fstat() {
             crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| lseek(fd, 0, 1))
         };
         #[cfg(not(windows))]
-        let cur_off = lseek(fd, 0, 1);
+        let cur_off = lseek(fd, 0, 1) as i64;
         if cur_off > init_off || cur_off < 0 {
             PENDING_X91_FSTAT_ADDR.store(0, Ordering::SeqCst);
             let dst = core::slice::from_raw_parts_mut(pending_addr as *mut u8, 2);
@@ -296,7 +308,38 @@ pub extern "C" fn cob_malloc(size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cob_free(ptr: *mut c_void) {
     // SAFETY: Forwarded directly from caller's `cob_free` preconditions.
-    let _ = unsafe { coblang_rt_free(ptr.cast::<u8>()) };
+    let _ignored = unsafe { coblang_rt_free(ptr.cast::<u8>()) };
+}
+
+/// Returns `true` when `ptr` is null or exceeds WebAssembly linear memory bounds.
+///
+/// # Arguments
+///
+/// * `ptr` - Candidate `BASED`/`LINKAGE` address.
+#[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+#[inline]
+fn is_null_or_wasm_oob(ptr: *const u8) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ptr.is_null()
+            || (ptr as usize) >= core::arch::wasm32::memory_size::<0>().saturating_mul(65_536)
+    }
+    #[cfg(target_arch = "wasm64")]
+    {
+        ptr.is_null()
+            || (ptr as usize) >= core::arch::wasm64::memory_size::<0>().saturating_mul(65_536)
+    }
+}
+
+/// Returns `true` when `ptr` is null on native targets.
+///
+/// # Arguments
+///
+/// * `ptr` - Candidate `BASED`/`LINKAGE` address.
+#[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+#[inline]
+const fn is_null_or_wasm_oob(ptr: *const u8) -> bool {
+    ptr.is_null()
 }
 
 /// Validates that a `BASED` or `LINKAGE` base pointer `ptr` is non-null before dereference (`EC-DATA-PTR-NULL`).
@@ -331,7 +374,7 @@ pub unsafe extern "C" fn coblang_rt_check_based(
     item_ptr: *const u8,
     item_len: usize,
 ) -> i32 {
-    if !ptr.is_null() {
+    if !is_null_or_wasm_oob(ptr) {
         let pending_addr = PENDING_X91_FSTAT_ADDR.load(Ordering::Relaxed);
         if pending_addr != 0 && (ptr as usize) == pending_addr {
             poll_armed_x91_bad_char_fstat();
@@ -357,9 +400,15 @@ pub unsafe extern "C" fn coblang_rt_check_based(
     };
     let formatted_loc = String::from_utf8_lossy(loc_b).into_owned();
     crate::cob_lifecycle_abi::record_signal_stmt_location(&formatted_loc);
-    let _ = io::stdout().flush();
+    let _ignored = crate::cob_lifecycle_abi::HostStdoutWriter.flush();
 
-    if std::env::var_os("COB_SIGNAL_REGIME").is_some() {
+    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+    if !ptr.is_null() {
+        crate::cob_lifecycle_abi::cob_sig_handler(11);
+        return 1;
+    }
+
+    if crate::rt_pal::rt_env_is_set("COB_SIGNAL_REGIME") {
         #[cfg(any(unix, windows))]
         #[expect(
             unsafe_code,
@@ -375,31 +424,42 @@ pub unsafe extern "C" fn coblang_rt_check_based(
                 fn raise(sig: i32) -> i32;
             }
             // SAFETY: `raise(SIGSEGV)` delivers signal `11` to the current thread.
-            let _ = unsafe { raise(11) };
+            let _ignored = unsafe { raise(11) };
         }
         #[cfg(target_family = "wasm")]
         {
-            crate::cob_lifecycle_abi::cob_sig_handler(11);
+            let _ignored = crate::cob_gcobol_posix_abi::wasi_c_compat::raise(11);
+        }
+        if crate::cob_lifecycle_abi::has_pending_wasm_exception_jump() {
+            return 1;
         }
     }
 
     let owner_name = String::from_utf8_lossy(root_b);
     let item_str = String::from_utf8_lossy(item_b);
-    let _ = evaluate_based_pointer(0, &formatted_loc, &owner_name, &item_str, &mut io::stderr());
+    let mut stderr_w = crate::cob_lifecycle_abi::HostStderrWriter;
+    let _ignored = evaluate_based_pointer(0, &formatted_loc, &owner_name, &item_str, &mut stderr_w);
     crate::fileio_abi::implicit_close_open_files_with_warning(&formatted_loc);
-    let reason = if let Some(lk_root) = owner_name.strip_prefix("L:") {
-        if item_str.is_empty() || item_str == lk_root {
-            format!("LINKAGE item '{lk_root}' not passed by caller")
-        } else {
-            format!("LINKAGE item '{lk_root}' (accessed by '{item_str}') not passed by caller")
-        }
-    } else if item_str.is_empty() || item_str == owner_name.as_ref() {
-        format!("BASED/LINKAGE item '{owner_name}' has NULL address")
-    } else {
-        format!("BASED/LINKAGE item '{owner_name}' (accessed by '{item_str}') has NULL address")
-    };
+    let reason = owner_name.strip_prefix("L:").map_or_else(
+        || {
+            if item_str.is_empty() || item_str == owner_name.as_ref() {
+                format!("BASED/LINKAGE item '{owner_name}' has NULL address")
+            } else {
+                format!(
+                    "BASED/LINKAGE item '{owner_name}' (accessed by '{item_str}') has NULL address"
+                )
+            }
+        },
+        |lk_root| {
+            if item_str.is_empty() || item_str == lk_root {
+                format!("LINKAGE item '{lk_root}' not passed by caller")
+            } else {
+                format!("LINKAGE item '{lk_root}' (accessed by '{item_str}') not passed by caller")
+            }
+        },
+    );
     crate::m13_abi::emit_runtime_abort_dump(&reason);
-    let _ = io::stderr().flush();
+    let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
     with_global_runtime(|rt| {
         rt.record_exception("EC-DATA-PTR-NULL");
         rt.set_return_code(1);
@@ -446,17 +506,19 @@ pub unsafe extern "C" fn coblang_rt_resolve_entry(
     }
     crate::cob_lifecycle_abi::ensure_env_preloads_loaded();
     let caller_opt = crate::cob_lifecycle_abi::current_m12_module_id();
-    let env_val = std::env::var("COB_LIBRARY_PATH").ok();
-    if let Ok(entry) = coblang_dynload::resolve_dynamic_module_for_caller(
+    let env_val = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
+    coblang_dynload::resolve_dynamic_module_for_caller(
         trimmed,
         caller_opt.as_deref(),
         env_val.as_deref(),
-    ) {
-        entry.c_callable_fn_ptr()
-    } else {
-        with_global_runtime(|rt| rt.record_exception("EC-PROGRAM-NOT-FOUND"));
-        core::ptr::null()
-    }
+    )
+    .map_or_else(
+        |_| {
+            with_global_runtime(|rt| rt.record_exception("EC-PROGRAM-NOT-FOUND"));
+            core::ptr::null()
+        },
+        coblang_dynload::ResolvedEntrySymbol::c_callable_fn_ptr,
+    )
 }
 
 /// Resolves or creates a run-unit shared `IS EXTERNAL` storage segment identified by `(name_ptr, name_len)`.
@@ -510,17 +572,19 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
     }) else {
         return core::ptr::null_mut();
     };
-    let (name, explicit_loc) = if let Some(tab_idx) = raw_name.iter().position(|&b| b == b'\t') {
-        (
-            raw_name.get(..tab_idx).unwrap_or(raw_name),
-            raw_name
-                .get(tab_idx + 1..)
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .filter(|s| !s.is_empty()),
-        )
-    } else {
-        (raw_name, None)
-    };
+    let (name, explicit_loc) =
+        raw_name
+            .iter()
+            .position(|&b| b == b'\t')
+            .map_or((raw_name, None), |tab_idx| {
+                (
+                    raw_name.get(..tab_idx).unwrap_or(raw_name),
+                    raw_name
+                        .get(tab_idx + 1..)
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .filter(|s| !s.is_empty()),
+                )
+            });
     if name.eq_ignore_ascii_case(b"errno") {
         return crate::cob_builtins_abi::hosted_cobol_errno_ptr();
     }
@@ -537,22 +601,22 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
                 .or_else(crate::cob_lifecycle_abi::current_runtime_file_line)
                 .map_or_else(String::new, |l| format!("{l}: "));
             if existing_size < alloc_len {
-                let _ = writeln!(
-                    io::stderr(),
+                let _ignored = writeln!(
+                    crate::cob_lifecycle_abi::HostStderrWriter,
                     "libcob: {loc_prefix}error: EXTERNAL item '{label}' previously allocated with size {existing_size}, requested size is {alloc_len}"
                 );
-                let _ = io::stderr().flush();
+                let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
                 if crate::cob_lifecycle_abi::should_exit_on_unhandled_call_error() {
                     crate::exit_process_flushing_coverage(1);
                 }
                 return core::ptr::null_mut();
             }
-            if std::env::var_os("COB_DISABLE_WARNINGS").is_none() {
-                let _ = writeln!(
-                    io::stderr(),
+            if !crate::rt_pal::rt_env_is_set("COB_DISABLE_WARNINGS") {
+                let _ignored = writeln!(
+                    crate::cob_lifecycle_abi::HostStderrWriter,
                     "libcob: {loc_prefix}warning: EXTERNAL item '{label}' previously allocated with size {existing_size}, requested size is {alloc_len}"
                 );
-                let _ = io::stderr().flush();
+                let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
             }
         }
         return existing_addr as *mut u8;
@@ -568,4 +632,281 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
             .record_external(name.to_vec(), ptr as usize, alloc_len);
     });
     ptr
+}
+
+/// Reallocates an ISO-2014 `OCCURS DYNAMIC` heap buffer from `old_cap` to `new_cap` elements of `elem_len` bytes.
+///
+/// Preserves `min(old_cap, new_cap)` prefix elements and initializes newly grown elements from `proto` (or `' '`).
+///
+/// # Arguments
+///
+/// * `old_ptr` - Previous heap buffer pointer (may be null).
+/// * `old_cap` - Previous active element count.
+/// * `new_cap` - Target active element count (`>= 0`).
+/// * `elem_len` - Single-element byte length (`>= 1`).
+/// * `proto` - Prototype 1-element initializer slice (empty when default space-fill applies).
+///
+/// # Safety
+///
+/// When `!old_ptr.is_null()`, `old_ptr` must have been allocated by [`coblang_rt_alloc`] with at least `old_cap * elem_len` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited heap buffer growth/shrink helper for ISO-2014 `OCCURS DYNAMIC` tables."
+)]
+unsafe fn dyntbl_realloc_elements(
+    old_ptr: *mut u8,
+    old_cap: usize,
+    new_cap: usize,
+    elem_len: usize,
+    proto: &[u8],
+) -> *mut u8 {
+    if new_cap == 0 {
+        if !old_ptr.is_null() {
+            // SAFETY: Forwarded from caller precondition on `old_ptr`.
+            let _ignored = unsafe { coblang_rt_free(old_ptr) };
+        }
+        return core::ptr::null_mut();
+    }
+    let new_bytes = new_cap.saturating_mul(elem_len).max(1);
+    let new_bytes_i64 = i64::try_from(new_bytes).unwrap_or(i64::MAX);
+    let new_ptr = coblang_rt_alloc(new_bytes_i64, i32::from(b' '));
+    if new_ptr.is_null() {
+        return old_ptr;
+    }
+    // SAFETY: `new_ptr` owns `new_bytes` writable bytes.
+    let dst_all = unsafe { core::slice::from_raw_parts_mut(new_ptr, new_bytes) };
+    let copy_elems = old_cap.min(new_cap);
+    let copy_bytes = copy_elems.saturating_mul(elem_len);
+    if !old_ptr.is_null() && copy_bytes > 0 {
+        // SAFETY: `old_ptr` owns `old_cap * elem_len >= copy_bytes` readable bytes.
+        let src_old = unsafe { core::slice::from_raw_parts(old_ptr, copy_bytes) };
+        for (dst_byte, &src_byte) in dst_all.iter_mut().zip(src_old) {
+            *dst_byte = src_byte;
+        }
+    }
+    if !proto.is_empty() && new_cap > copy_elems {
+        for cell in dst_all.chunks_mut(elem_len).skip(copy_elems) {
+            for (d, &s) in cell.iter_mut().zip(proto.iter()) {
+                *d = s;
+            }
+        }
+    }
+    if !old_ptr.is_null() {
+        // SAFETY: `old_ptr` is no longer referenced after copying its prefix into `new_ptr`.
+        let _ignored = unsafe { coblang_rt_free(old_ptr) };
+    }
+    new_ptr
+}
+
+/// Manages ISO/IEC 1989:2014 `OCCURS DYNAMIC` heap-backed table descriptors (`init`, `read`, `write` auto-expand,
+/// `SET cap TO n`, `SET tbl UP/DOWN BY n`, `FREE tbl`, and whole-table `MOVE`/`READ INTO` resizing).
+///
+/// # Arguments
+///
+/// * `op_and_elem` - Packed `((elem_len as i64) << 8) | (op_code & 0xFF)` (`op_code`: `0` init, `1` read, `2` write, `3` set, `4` step, `5` free, `6` whole-write).
+/// * `handle_slot` - Pointer to the table's 8-byte `*mut u8` heap pointer slot.
+/// * `cap_slot` - Pointer to the table's 8-byte native `i64` capacity data item.
+/// * `arg_val` - 1-based subscript (`op 1..2`), target capacity (`op 3`), signed delta (`op 4`), or source byte length (`op 6`).
+/// * `bounds_packed` - Packed `((max_to as i64) << 32) | (min_from as i64 & 0xFFFF_FFFF)` (`max_to == 0` means unbounded).
+/// * `proto_ptr` - Optional 1-element `INITIALIZED` prototype byte slice pointer (null when `proto_len == 0`).
+/// * `proto_len` - Byte length of `proto_ptr`.
+///
+/// # Safety
+///
+/// `handle_slot` must reference a valid `*mut u8` slot, `cap_slot` must reference 8 writable bytes, and
+/// non-empty `(proto_ptr, proto_len)` must reference `proto_len` readable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited ISO-2014 `OCCURS DYNAMIC` table lifecycle and subscript C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_dyntbl_control(
+    op_and_elem: i64,
+    handle_slot: *mut *mut u8,
+    cap_slot: *mut u8,
+    arg_val: i64,
+    bounds_packed: i64,
+    proto_ptr: *const u8,
+    proto_len: i64,
+) -> *mut u8 {
+    use coblang_rt_core::exceptions::ExceptionCode;
+
+    if handle_slot.is_null() || cap_slot.is_null() {
+        return core::ptr::null_mut();
+    }
+    let plen = usize::try_from(proto_len.max(0)).unwrap_or(0);
+    // SAFETY: Forwarded from caller preconditions.
+    let proto = unsafe { read_raw_slice(proto_ptr, plen, "coblang_rt_dyntbl_control", "proto") }
+        .unwrap_or(&[]);
+    let op = (op_and_elem & 0xFF) as i32;
+    let elem_len = usize::try_from(op_and_elem >> 8).unwrap_or(1).max(1);
+    let min_from = bounds_packed & 0xFFFF_FFFF;
+    let max_to = (bounds_packed >> 32) & 0xFFFF_FFFF;
+    // SAFETY: `handle_slot` and 8-byte `cap_slot` are valid per caller contract.
+    let mut cur_ptr = unsafe { *handle_slot };
+    // SAFETY: `cap_slot` references an 8-byte `i64` storage item.
+    let cur_cap_i64 = unsafe { core::ptr::read_unaligned(cap_slot.cast::<i64>()) }.max(0);
+    let cur_cap = usize::try_from(cur_cap_i64).unwrap_or(0);
+    let raise_ec = |ec: ExceptionCode| {
+        // SAFETY: Null/0 location & statement pointers are explicitly accepted by `coblang_rt_m13_raise`.
+        let _ignored = unsafe {
+            crate::m13_abi::coblang_rt_m13_raise(
+                i32::from(ec.to_abi_id()),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+            )
+        };
+    };
+
+    match op {
+        0 | 5 => {
+            let target = usize::try_from(min_from.max(0)).unwrap_or(0);
+            // SAFETY: `cur_ptr` is owned by `handle_slot` (`old_cap = 0` discards old contents on init/free).
+            cur_ptr = unsafe { dyntbl_realloc_elements(cur_ptr, 0, target, elem_len, proto) };
+            // SAFETY: Caller guarantees writable slots.
+            unsafe {
+                *handle_slot = cur_ptr;
+                core::ptr::write_unaligned(cap_slot.cast::<i64>(), min_from.max(0));
+            }
+            cur_ptr
+        }
+        1 => {
+            if arg_val < 1 || arg_val > cur_cap_i64 || cur_ptr.is_null() {
+                raise_ec(ExceptionCode::EcBoundSubscript);
+                return coblang_rt_alloc(i64::try_from(elem_len).unwrap_or(1), i32::from(b' '));
+            }
+            let off = usize::try_from(arg_val - 1)
+                .unwrap_or(0)
+                .saturating_mul(elem_len);
+            // SAFETY: `1 <= arg_val <= cur_cap` guarantees `off + elem_len <= cur_cap * elem_len`.
+            unsafe { cur_ptr.add(off) }
+        }
+        2 => {
+            if arg_val < 1 {
+                raise_ec(ExceptionCode::EcBoundSubscript);
+                return coblang_rt_alloc(i64::try_from(elem_len).unwrap_or(1), i32::from(b' '));
+            }
+            if max_to > 0 && arg_val > max_to {
+                raise_ec(ExceptionCode::EcBoundTableLimit);
+                return coblang_rt_alloc(i64::try_from(elem_len).unwrap_or(1), i32::from(b' '));
+            }
+            if arg_val > cur_cap_i64 {
+                let target = usize::try_from(arg_val).unwrap_or(cur_cap);
+                // SAFETY: `cur_ptr` owns `cur_cap * elem_len` tracked bytes.
+                cur_ptr =
+                    unsafe { dyntbl_realloc_elements(cur_ptr, cur_cap, target, elem_len, proto) };
+                // SAFETY: Caller guarantees writable slots.
+                unsafe {
+                    *handle_slot = cur_ptr;
+                    core::ptr::write_unaligned(cap_slot.cast::<i64>(), arg_val);
+                }
+            }
+            let off = usize::try_from(arg_val - 1)
+                .unwrap_or(0)
+                .saturating_mul(elem_len);
+            // SAFETY: `cur_ptr` has at least `arg_val * elem_len` bytes.
+            unsafe { cur_ptr.add(off) }
+        }
+        _ => {
+            // SAFETY: Forwarded from `coblang_rt_dyntbl_control` caller preconditions.
+            unsafe {
+                dyntbl_apply_explicit_or_whole_resize(
+                    (op, elem_len, arg_val),
+                    (handle_slot, cap_slot),
+                    (cur_ptr, cur_cap, cur_cap_i64),
+                    (min_from, max_to),
+                    proto,
+                )
+            }
+        }
+    }
+}
+
+/// Applies explicit `SET` resize (`op 3 | 4`) or whole-table write resize (`op 6`) on a dynamic-capacity table.
+///
+/// # Arguments
+///
+/// * `op_meta` - `(op, elem_len, arg_val)` tuple.
+/// * `slots` - `(handle_slot, cap_slot)` writable descriptor pointers.
+/// * `cur_state` - `(cur_ptr, cur_cap, cur_cap_i64)` active table buffer state.
+/// * `bounds` - `(min_from, max_to)` capacity limits.
+/// * `proto` - Prototype 1-element initializer slice.
+///
+/// # Safety
+///
+/// `handle_slot`, `cap_slot`, and `cur_ptr` must satisfy [`coblang_rt_dyntbl_control`]'s preconditions.
+#[expect(
+    unsafe_code,
+    reason = "Audited helper for ISO-2014 `OCCURS DYNAMIC` `SET` and whole-table resize operations."
+)]
+unsafe fn dyntbl_apply_explicit_or_whole_resize(
+    op_meta: (i32, usize, i64),
+    slots: (*mut *mut u8, *mut u8),
+    cur_state: (*mut u8, usize, i64),
+    bounds: (i64, i64),
+    proto: &[u8],
+) -> *mut u8 {
+    use coblang_rt_core::exceptions::ExceptionCode;
+
+    let (op, elem_len, arg_val) = op_meta;
+    let (handle_slot, cap_slot) = slots;
+    let (mut cur_ptr, cur_cap, cur_cap_i64) = cur_state;
+    let (min_from, max_to) = bounds;
+    let raise_limit = || {
+        // SAFETY: Null/0 location & statement pointers are accepted by `coblang_rt_m13_raise`.
+        let _ignored = unsafe {
+            crate::m13_abi::coblang_rt_m13_raise(
+                i32::from(ExceptionCode::EcBoundTableLimit.to_abi_id()),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+            )
+        };
+    };
+    if matches!(op, 3 | 4) {
+        let new_cap_i64 = if op == 4 {
+            cur_cap_i64.saturating_add(arg_val)
+        } else {
+            arg_val
+        };
+        if new_cap_i64 < min_from || (max_to > 0 && new_cap_i64 > max_to) {
+            raise_limit();
+            return cur_ptr;
+        }
+        let target = usize::try_from(new_cap_i64).unwrap_or(0);
+        // SAFETY: `cur_ptr` owns `cur_cap * elem_len` tracked bytes.
+        cur_ptr = unsafe { dyntbl_realloc_elements(cur_ptr, cur_cap, target, elem_len, proto) };
+        // SAFETY: Caller guarantees writable slots.
+        unsafe {
+            *handle_slot = cur_ptr;
+            core::ptr::write_unaligned(cap_slot.cast::<i64>(), new_cap_i64);
+        }
+        return cur_ptr;
+    }
+    let elem_i64 = i64::try_from(elem_len).unwrap_or(1);
+    let mut needed = if arg_val <= 0 {
+        min_from
+    } else {
+        ((arg_val + elem_i64 - 1) / elem_i64).max(min_from)
+    };
+    if max_to > 0 && needed > max_to {
+        raise_limit();
+        needed = max_to;
+    }
+    let target = usize::try_from(needed).unwrap_or(0);
+    // SAFETY: `cur_ptr` owns `cur_cap * elem_len` tracked bytes.
+    cur_ptr = unsafe { dyntbl_realloc_elements(cur_ptr, 0, target, elem_len, proto) };
+    // SAFETY: Caller guarantees writable slots.
+    unsafe {
+        *handle_slot = cur_ptr;
+        core::ptr::write_unaligned(cap_slot.cast::<i64>(), needed);
+    }
+    if cur_ptr.is_null() {
+        coblang_rt_alloc(i64::try_from(elem_len).unwrap_or(1), i32::from(b' '))
+    } else {
+        cur_ptr
+    }
 }

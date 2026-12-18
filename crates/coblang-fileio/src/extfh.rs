@@ -1,10 +1,10 @@
-//! Clean-room `EXTFH` File Control Description (`FCD2` 100/124-byte & `FCD3` 216-byte) codecs,
+//! Clean-room `EXTFH` File Control Description (`FCD2` 100/124-byte & `FCD3` 180/216-byte) codecs,
 //! KDB (`KEY-DEF`) key-definition block encoder/decoder, 2-byte operation codes, I/O trace
 //! formatting, and embedded public copybooks.
 
 use core::fmt::Write as _;
 
-use coblang_common::{CoblangError, FileStatusCode, Result};
+use coblang_common::{CoblangError, FileStatusCode, PointerByteWidth, Result};
 
 use crate::types::{
     AccessMode, CloseDisposition, FileOptionality, FileOrganization, OpenMode, StartRelation,
@@ -22,8 +22,61 @@ pub const FCD2_BYTE_LEN: usize = 100;
 /// Byte length of a legacy `FCD2` COBOL block with 64-bit `USAGE POINTER` fields (`124` bytes).
 pub const FCD2_64_BYTE_LEN: usize = 124;
 
-/// Byte length of a 64-bit `FCD3` block (`216` bytes).
+/// Byte length of a 32-bit `FCD3` block (`144` fixed bytes + `9 * 4`-byte pointers = `180` bytes).
+pub const FCD3_32_BYTE_LEN: usize = 180;
+
+/// Byte length of a 64-bit `FCD3` block (`144` fixed bytes + `9 * 8`-byte pointers = `216` bytes).
 pub const FCD3_BYTE_LEN: usize = 216;
+
+/// Returns the canonical `FCD3` byte length (`180` or `216`) for `ptr_width`.
+///
+/// # Arguments
+///
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+#[must_use]
+pub const fn active_target_fcd3_byte_len(ptr_width: PointerByteWidth) -> usize {
+    match ptr_width {
+        PointerByteWidth::Bytes4 => FCD3_32_BYTE_LEN,
+        PointerByteWidth::Bytes8 => FCD3_BYTE_LEN,
+    }
+}
+
+/// Returns the byte offset of the `slot_idx`-th trailing `FCD3` pointer slot (`144 + slot_idx * ptr_width`).
+///
+/// # Arguments
+///
+/// * `slot_idx` - 0-based `FCD3` pointer slot index (`0 = handle`, `1 = record`, `2 = filename`, `4 = kdb`, `5 = col_seq`).
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+#[must_use]
+pub const fn fcd3_pointer_slot_offset(slot_idx: usize, ptr_width: PointerByteWidth) -> usize {
+    144 + slot_idx * (ptr_width.as_u8() as usize)
+}
+
+/// Writes `addr` as a native-endian 4-byte (`Bytes4`) or 8-byte (`Bytes8`) pointer into `FCD3` slot `slot_idx`.
+///
+/// # Arguments
+///
+/// * `fcd_buf` - Mutable `FCD3` byte buffer (`>= 180` bytes for `Bytes4`, `>= 216` bytes for `Bytes8`).
+/// * `slot_idx` - 0-based trailing `FCD3` pointer slot index (`0..9`).
+/// * `addr` - Pointer address value.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+pub fn write_fcd3_pointer_slot(
+    fcd_buf: &mut [u8],
+    slot_idx: usize,
+    addr: u64,
+    ptr_width: PointerByteWidth,
+) {
+    let off = fcd3_pointer_slot_offset(slot_idx, ptr_width);
+    match ptr_width {
+        PointerByteWidth::Bytes4 => {
+            let p32 = u32::try_from(addr).unwrap_or(u32::MAX);
+            write_slice(fcd_buf, off, &p32.to_ne_bytes());
+        }
+        PointerByteWidth::Bytes8 => {
+            write_slice(fcd_buf, off, &addr.to_ne_bytes());
+        }
+    }
+}
 
 /// `fcd-open-mode` flag bit indicating the connector is currently closed (`0x80`).
 pub const FCD_OPEN_CLOSED: u8 = 0x80;
@@ -159,6 +212,10 @@ impl ExtfhOp {
 /// # Arguments
 ///
 /// * `sub` - Low byte of `[0xFA, sub]`.
+///
+/// # Errors
+///
+/// Returns `CoblangError::InvalidDomainValue` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_fa_subopcode(sub: u8) -> Result<ExtfhOp> {
     match sub {
         0x00 | 0x04 | 0x08 => Ok(ExtfhOp::Open(OpenMode::Input)),
@@ -266,7 +323,7 @@ impl DecodedFcd {
         }
     }
 
-    /// Returns the minimum byte size required in memory for an FCD of `version` (`100` or `216`).
+    /// Returns the minimum byte size required in memory for an FCD of `version` under the host pointer width.
     ///
     /// # Arguments
     ///
@@ -276,13 +333,44 @@ impl DecodedFcd {
     ///
     /// Returns [`CoblangError::InvalidDomainValue`] if `header.len() < 6`.
     pub fn required_byte_len(header: &[u8]) -> Result<usize> {
+        Self::required_byte_len_for_pointer_width(header, PointerByteWidth::default())
+    }
+
+    /// Returns the minimum byte size required in memory for an FCD of `version` under `ptr_width`.
+    ///
+    /// # Arguments
+    ///
+    /// * `header` - Leading FCD header slice (`>= 6` bytes) used to inspect version and declared length.
+    /// * `ptr_width` - Target pointer byte width (`Bytes4` -> `100`/`180` default, `Bytes8` -> `124`/`216` default).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `header.len() < 6`.
+    pub fn required_byte_len_for_pointer_width(
+        header: &[u8],
+        ptr_width: PointerByteWidth,
+    ) -> Result<usize> {
         let ver = Self::detect_version(header)?;
         let declared = usize::from(read_be_u16(header, 2));
         Ok(match ver {
-            FcdVersion::Fcd3 => declared.max(FCD3_BYTE_LEN),
+            FcdVersion::Fcd3 => {
+                let default_len = active_target_fcd3_byte_len(ptr_width);
+                if declared == FCD3_32_BYTE_LEN {
+                    FCD3_32_BYTE_LEN
+                } else if declared == 0 {
+                    default_len
+                } else {
+                    declared.max(default_len)
+                }
+            }
             FcdVersion::Fcd2 => {
-                if declared >= FCD2_64_BYTE_LEN || declared == 0 {
-                    FCD2_64_BYTE_LEN
+                if declared >= FCD2_64_BYTE_LEN {
+                    declared
+                } else if declared == 0 {
+                    match ptr_width {
+                        PointerByteWidth::Bytes4 => FCD2_BYTE_LEN,
+                        PointerByteWidth::Bytes8 => FCD2_64_BYTE_LEN,
+                    }
                 } else {
                     declared.max(FCD2_BYTE_LEN)
                 }
@@ -290,11 +378,11 @@ impl DecodedFcd {
         })
     }
 
-    /// Decodes a complete `FCD2` (`>= 100` bytes) or `FCD3` (`>= 216` bytes) byte slice.
+    /// Decodes a complete `FCD2` (`>= 100` bytes) or `FCD3` (`>= 180` bytes) byte slice.
     ///
     /// # Arguments
     ///
-    /// * `raw` - Raw FCD byte slice (`100` or `124` bytes for `FCD2`, `216` bytes for `FCD3`).
+    /// * `raw` - Raw FCD byte slice (`100` or `124` bytes for `FCD2`, `180` or `216` bytes for `FCD3`).
     ///
     /// # Errors
     ///
@@ -311,7 +399,7 @@ impl DecodedFcd {
     ///
     /// # Arguments
     ///
-    /// * `raw` - Mutable FCD byte buffer (`>= 100` bytes for `FCD2`, `>= 216` bytes for `FCD3`).
+    /// * `raw` - Mutable FCD byte buffer (`>= 100` bytes for `FCD2`, `>= 180` bytes for `FCD3`).
     ///
     /// # Errors
     ///
@@ -319,7 +407,7 @@ impl DecodedFcd {
     pub fn write_back(&self, raw: &mut [u8]) -> Result<()> {
         let min_len = match self.version {
             FcdVersion::Fcd2 => FCD2_BYTE_LEN,
-            FcdVersion::Fcd3 => FCD3_BYTE_LEN,
+            FcdVersion::Fcd3 => FCD3_32_BYTE_LEN,
         };
         if raw.len() < min_len {
             return Err(CoblangError::InvalidDomainValue {
@@ -338,15 +426,21 @@ impl DecodedFcd {
             None => FCD_OPEN_CLOSED,
         };
         write_slice(raw, 7, &[open_byte]);
+        let declared = usize::from(read_be_u16(raw, 2));
         match self.version {
             FcdVersion::Fcd3 => {
                 write_slice(raw, 88, &self.current_rec_len.to_be_bytes());
                 write_slice(raw, 92, &self.min_rec_len.to_be_bytes());
                 write_slice(raw, 96, &self.max_rec_len.to_be_bytes());
                 write_slice(raw, 136, &self.relative_key.to_be_bytes());
-                write_slice(raw, 144, &self.handle_addr.to_ne_bytes());
+                if raw.len() >= FCD3_BYTE_LEN && declared != FCD3_32_BYTE_LEN {
+                    write_slice(raw, 144, &self.handle_addr.to_ne_bytes());
+                } else {
+                    let h32 = u32::try_from(self.handle_addr).unwrap_or(u32::MAX);
+                    write_slice(raw, 144, &h32.to_ne_bytes());
+                }
             }
-            FcdVersion::Fcd2 if raw.len() >= FCD2_64_BYTE_LEN => {
+            FcdVersion::Fcd2 if raw.len() >= FCD2_64_BYTE_LEN && declared != FCD2_BYTE_LEN => {
                 let cur16 = u16::try_from(self.current_rec_len).unwrap_or(u16::MAX);
                 let min16 = u16::try_from(self.min_rec_len).unwrap_or(u16::MAX);
                 let max16 = u16::try_from(self.max_rec_len).unwrap_or(u16::MAX);
@@ -361,28 +455,34 @@ impl DecodedFcd {
                 let cur16 = u16::try_from(self.current_rec_len).unwrap_or(u16::MAX);
                 let min16 = u16::try_from(self.min_rec_len).unwrap_or(u16::MAX);
                 let max16 = u16::try_from(self.max_rec_len).unwrap_or(u16::MAX);
-                write_slice(raw, 28, &self.handle_addr.to_ne_bytes());
-                write_slice(raw, 38, &cur16.to_be_bytes());
-                write_slice(raw, 40, &min16.to_be_bytes());
-                write_slice(raw, 44, &max16.to_be_bytes());
-                write_slice(raw, 78, &self.relative_key.to_be_bytes());
+                let rel32 = u32::try_from(self.relative_key).unwrap_or(u32::MAX);
+                let h32 = u32::try_from(self.handle_addr).unwrap_or(u32::MAX);
+                write_slice(raw, 28, &h32.to_ne_bytes());
+                write_slice(raw, 38, &max16.to_be_bytes());
+                write_slice(raw, 43, &rel32.to_be_bytes());
+                write_slice(raw, 48, &cur16.to_be_bytes());
+                write_slice(raw, 50, &min16.to_be_bytes());
             }
         }
         Ok(())
     }
 }
 
-/// Decodes a 216-byte 64-bit `FCD3` slice into [`DecodedFcd`].
+/// Decodes a `180`-byte 32-bit or `216`-byte 64-bit `FCD3` slice into [`DecodedFcd`].
 ///
 /// # Arguments
 ///
-/// * `raw` - Raw byte slice (`>= 216` bytes).
+/// * `raw` - Raw byte slice (`>= 180` bytes).
+///
+/// # Errors
+///
+/// Returns `CoblangError::InvalidDomainValue` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_fcd3(raw: &[u8]) -> Result<DecodedFcd> {
-    if raw.len() < FCD3_BYTE_LEN {
+    if raw.len() < FCD3_32_BYTE_LEN {
         return Err(CoblangError::InvalidDomainValue {
             domain_type: "FCD3",
             value: format!("len={}", raw.len()),
-            reason: format!("FCD3 requires at least {FCD3_BYTE_LEN} bytes"),
+            reason: format!("FCD3 requires at least {FCD3_32_BYTE_LEN} bytes"),
         });
     }
     let status = [
@@ -401,6 +501,25 @@ fn decode_fcd3(raw: &[u8]) -> Result<DecodedFcd> {
         FileOptionality::Required
     };
     let external_name = (other_flags & FCD_OTHER_EXTERNAL_NAME) != 0;
+    let declared = usize::from(read_be_u16(raw, 2));
+    let (handle_addr, record_addr, filename_addr, key_def_addr, col_seq_addr) =
+        if raw.len() >= FCD3_BYTE_LEN && declared != FCD3_32_BYTE_LEN {
+            (
+                read_ne_u64(raw, 144),
+                read_ne_u64(raw, 152),
+                read_ne_u64(raw, 160),
+                read_ne_u64(raw, 176),
+                read_ne_u64(raw, 184),
+            )
+        } else {
+            (
+                u64::from(read_ne_u32(raw, 144)),
+                u64::from(read_ne_u32(raw, 148)),
+                u64::from(read_ne_u32(raw, 152)),
+                u64::from(read_ne_u32(raw, 160)),
+                u64::from(read_ne_u32(raw, 164)),
+            )
+        };
     Ok(DecodedFcd {
         version: FcdVersion::Fcd3,
         status,
@@ -418,19 +537,23 @@ fn decode_fcd3(raw: &[u8]) -> Result<DecodedFcd> {
         min_rec_len: read_be_u32(raw, 92),
         max_rec_len: read_be_u32(raw, 96),
         relative_key: read_be_u64(raw, 136),
-        handle_addr: read_ne_u64(raw, 144),
-        record_addr: read_ne_u64(raw, 152),
-        filename_addr: read_ne_u64(raw, 160),
-        key_def_addr: read_ne_u64(raw, 176),
-        col_seq_addr: read_ne_u64(raw, 184),
+        handle_addr,
+        record_addr,
+        filename_addr,
+        key_def_addr,
+        col_seq_addr,
     })
 }
 
-/// Decodes a `124`-byte 64-bit COBOL `FCD2` or `100`-byte compact `FCD2` slice into [`DecodedFcd`].
+/// Decodes a `124`-byte 64-bit COBOL `FCD2` or `100`-byte 32-bit `FCD2` slice into [`DecodedFcd`].
 ///
 /// # Arguments
 ///
 /// * `raw` - Raw byte slice (`>= 100` bytes).
+///
+/// # Errors
+///
+/// Returns `CoblangError::InvalidDomainValue` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_fcd2(raw: &[u8]) -> Result<DecodedFcd> {
     if raw.len() < FCD2_BYTE_LEN {
         return Err(CoblangError::InvalidDomainValue {
@@ -446,7 +569,8 @@ fn decode_fcd2(raw: &[u8]) -> Result<DecodedFcd> {
     let org = decode_fcd_org(raw.get(5).copied().unwrap_or(1));
     let access = decode_fcd_access(raw.get(6).copied().unwrap_or(0));
     let open_mode = decode_fcd_open(raw.get(7).copied().unwrap_or(FCD_OPEN_CLOSED));
-    if raw.len() >= FCD2_64_BYTE_LEN {
+    let declared = usize::from(read_be_u16(raw, 2));
+    if raw.len() >= FCD2_64_BYTE_LEN && declared != FCD2_BYTE_LEN {
         let other = raw.get(25).copied().unwrap_or(0);
         let flags2 = raw.get(115).copied().unwrap_or(0);
         let optionality = if (other & FCD_OTHER_OPTIONAL) != 0 || (flags2 & 0x20) != 0 {
@@ -480,15 +604,15 @@ fn decode_fcd2(raw: &[u8]) -> Result<DecodedFcd> {
             col_seq_addr: read_ne_u64(raw, 84),
         });
     }
-    let other = raw.get(14).copied().unwrap_or(0);
-    let flags2 = raw.get(36).copied().unwrap_or(0);
+    let other = raw.get(25).copied().unwrap_or(0);
+    let flags2 = raw.get(91).copied().unwrap_or(0);
     let optionality = if (other & FCD_OTHER_OPTIONAL) != 0 || (flags2 & 0x20) != 0 {
         FileOptionality::Optional
     } else {
         FileOptionality::Required
     };
     let external_name = (other & FCD_OTHER_EXTERNAL_NAME) != 0;
-    let is_fixed = raw.get(17).copied().unwrap_or(0) == 0;
+    let is_fixed = raw.get(47).copied().unwrap_or(0) == 0;
     Ok(DecodedFcd {
         version: FcdVersion::Fcd2,
         status,
@@ -498,19 +622,19 @@ fn decode_fcd2(raw: &[u8]) -> Result<DecodedFcd> {
         is_fixed,
         optionality,
         external_name,
-        key_id: read_be_u16(raw, 22),
+        key_id: read_be_u16(raw, 52),
         line_count: 0,
-        effective_key_len: read_be_u16(raw, 26),
-        filename_len: read_be_u16(raw, 10),
-        current_rec_len: u32::from(read_be_u16(raw, 38)),
-        min_rec_len: u32::from(read_be_u16(raw, 40)),
-        max_rec_len: u32::from(read_be_u16(raw, 44)),
-        relative_key: read_be_u64(raw, 78),
-        handle_addr: read_ne_u64(raw, 28),
-        record_addr: read_ne_u64(raw, 46),
-        filename_addr: read_ne_u64(raw, 54),
-        key_def_addr: read_ne_u64(raw, 62),
-        col_seq_addr: read_ne_u64(raw, 70),
+        effective_key_len: read_be_u16(raw, 54),
+        filename_len: read_be_u16(raw, 11),
+        current_rec_len: u32::from(read_be_u16(raw, 48)),
+        min_rec_len: u32::from(read_be_u16(raw, 50)),
+        max_rec_len: u32::from(read_be_u16(raw, 38)),
+        relative_key: u64::from(read_be_u32(raw, 43)),
+        handle_addr: u64::from(read_ne_u32(raw, 28)),
+        record_addr: u64::from(read_ne_u32(raw, 56)),
+        filename_addr: u64::from(read_ne_u32(raw, 60)),
+        key_def_addr: u64::from(read_ne_u32(raw, 64)),
+        col_seq_addr: u64::from(read_ne_u32(raw, 68)),
     })
 }
 
@@ -745,14 +869,14 @@ pub fn format_io_trace_entry(ev: &IoTraceEvent<'_>) -> String {
     let mut out = String::new();
     match ev.open_target {
         Some(target) => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 "            {} {} -> '{target}' Status: {s0}{s1}",
                 ev.op_label, ev.file_name
             );
         }
         None => {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 "            {} {} Status: {s0}{s1}",
                 ev.op_label, ev.file_name
@@ -769,7 +893,7 @@ pub fn format_io_trace_entry(ev: &IoTraceEvent<'_>) -> String {
         }
         IoTraceKeyInfo::RelativeSlot { slot, digits } => {
             let width = usize::from((*digits).max(5));
-            let _ = writeln!(out, "        Record# :  {slot:0width$}");
+            let _ignored = writeln!(out, "        Record# :  {slot:0width$}");
         }
     }
     out
@@ -790,10 +914,10 @@ fn append_trace_record_dump(out: &mut String, rec: &[u8]) {
         for (chunk_idx, chunk) in rec.chunks(80).enumerate() {
             let text = String::from_utf8_lossy(chunk);
             if chunk_idx == 0 {
-                let _ = writeln!(out, "         Record : '{text}'");
+                let _ignored = writeln!(out, "         Record : '{text}'");
             } else {
                 let off = chunk_idx.saturating_mul(80);
-                let _ = writeln!(out, "{off:>17}:'    {text}'");
+                let _ignored = writeln!(out, "{off:>17}:'    {text}'");
             }
         }
     } else {
@@ -825,13 +949,13 @@ fn append_trace_record_dump(out: &mut String, rec: &[u8]) {
                 out.push_str("  _\n");
             }
             let one_based = chunk_idx.saturating_mul(32).saturating_add(1);
-            let _ = write!(out, "{one_based:>15} x ");
+            let _ignored = write!(out, "{one_based:>15} x ");
             for (g_idx, grp) in chunk.chunks(4).enumerate() {
                 if g_idx > 0 {
                     out.push(' ');
                 }
                 for &b in grp {
-                    let _ = write!(out, "{b:02X}");
+                    let _ignored = write!(out, "{b:02X}");
                 }
             }
             if has_more {
@@ -856,9 +980,9 @@ fn append_trace_key_line(out: &mut String, raw: &[u8], is_numeric: bool) {
     } else if !raw.is_empty() && raw.iter().all(|&b| b == 0xFF) {
         out.push_str("            Key : ALL HIGH-VALUES\n");
     } else if is_numeric && raw.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
-        let _ = writeln!(out, "            Key :  {}", String::from_utf8_lossy(raw));
+        let _ignored = writeln!(out, "            Key :  {}", String::from_utf8_lossy(raw));
     } else {
-        let _ = writeln!(out, "            Key : '{}'", String::from_utf8_lossy(raw));
+        let _ignored = writeln!(out, "            Key : '{}'", String::from_utf8_lossy(raw));
     }
 }
 
@@ -966,6 +1090,21 @@ fn read_be_u64(buf: &[u8], offset: usize) -> u64 {
         *d = s;
     }
     u64::from_be_bytes(arr)
+}
+
+/// Reads a native-endian 32-bit pointer word at `offset` (`0` if out of bounds).
+///
+/// # Arguments
+///
+/// * `buf` - Source byte slice.
+/// * `offset` - Starting byte offset.
+#[must_use]
+fn read_ne_u32(buf: &[u8], offset: usize) -> u32 {
+    let mut arr = [0_u8; 4];
+    for (d, &s) in arr.iter_mut().zip(buf.iter().skip(offset)) {
+        *d = s;
+    }
+    u32::from_ne_bytes(arr)
 }
 
 /// Reads a native-endian 64-bit pointer word at `offset` (`0` if out of bounds).

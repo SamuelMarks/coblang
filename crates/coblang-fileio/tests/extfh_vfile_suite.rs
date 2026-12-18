@@ -5,11 +5,12 @@
 use coblang_common::{FileStatusKind, Result};
 use coblang_fileio::{
     AccessMode, CloseDisposition, DecodedFcd, ExtfhOp, FCD_OPEN_CLOSED, FCD_OTHER_EXTERNAL_NAME,
-    FCD_OTHER_OPTIONAL, FCD2_64_BYTE_LEN, FCD2_BYTE_LEN, FCD3_BYTE_LEN, FcdVersion,
-    FileOptionality, FileOrganization, IoTraceEvent, IoTraceKeyInfo, KdbComponent, KdbKeyEntry,
-    MAX_VFILE_BYTES, MAX_VFILE_HEAPS, OpenMode, StartRelation, VFILE_HEAP_OUT_OF_BOUNDS,
-    VFILE_MAX_HEAPS_EXCEEDED, VFILE_OK, VFILE_OUT_OF_DATA_RANGE, VirtualFileRegistry, XFHFCD_CPY,
-    XFHFCD3_CPY, encode_kdb_block, format_io_trace_entry, parse_kdb_block,
+    FCD_OTHER_OPTIONAL, FCD2_64_BYTE_LEN, FCD2_BYTE_LEN, FCD3_32_BYTE_LEN, FCD3_BYTE_LEN,
+    FcdVersion, FileOptionality, FileOrganization, IoTraceEvent, IoTraceKeyInfo, KdbComponent,
+    KdbKeyEntry, MAX_VFILE_BYTES, MAX_VFILE_HEAPS, OpenMode, StartRelation,
+    VFILE_HEAP_OUT_OF_BOUNDS, VFILE_MAX_HEAPS_EXCEEDED, VFILE_OK, VFILE_OUT_OF_DATA_RANGE,
+    VirtualFileRegistry, XFHFCD_CPY, XFHFCD3_CPY, active_target_fcd3_byte_len, encode_kdb_block,
+    fcd3_pointer_slot_offset, format_io_trace_entry, parse_kdb_block, write_fcd3_pointer_slot,
 };
 
 /// Sets byte `val` at `idx` in `buf`.
@@ -39,6 +40,10 @@ fn put_be16(buf: &mut [u8], idx: usize, val: u16) {
 }
 
 /// Verifies `VirtualFileRegistry` open, write, read, close, exhaustion, and boundary errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn virtual_file_registry_lifecycle_bounds_and_exhaustion() {
     let mut reg = VirtualFileRegistry::default();
@@ -98,6 +103,14 @@ fn virtual_file_registry_lifecycle_bounds_and_exhaustion() {
 }
 
 /// Verifies `ExtfhOp::decode` and `trace_label` across standard, special, and unknown opcodes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn extfh_op_decode_and_trace_labels_cover_all_arms() -> Result<()> {
     let canonical: &[(ExtfhOp, &str)] = &[
@@ -146,9 +159,106 @@ fn extfh_op_decode_and_trace_labels_cover_all_arms() -> Result<()> {
     Ok(())
 }
 
-/// Verifies `DecodedFcd` (`FCD2` 100-byte, `FCD2` 124-byte, and `FCD3` 216-byte) decode & write-back.
+/// Verifies `180`-byte 32-bit `FCD3` pointer slot helpers, required lengths, decode, and write-back.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn fcd3_32bit_180_byte_pointer_slots_roundtrip() -> Result<()> {
+    use coblang_common::PointerByteWidth;
+    assert_eq!(
+        active_target_fcd3_byte_len(PointerByteWidth::Bytes4),
+        FCD3_32_BYTE_LEN
+    );
+    assert_eq!(
+        active_target_fcd3_byte_len(PointerByteWidth::Bytes8),
+        FCD3_BYTE_LEN
+    );
+    assert_eq!(fcd3_pointer_slot_offset(2, PointerByteWidth::Bytes4), 152);
+    assert_eq!(fcd3_pointer_slot_offset(2, PointerByteWidth::Bytes8), 160);
+    assert_eq!(
+        DecodedFcd::required_byte_len_for_pointer_width(&[0_u8; 6], PointerByteWidth::Bytes4)?,
+        FCD2_BYTE_LEN
+    );
+    assert_eq!(
+        DecodedFcd::required_byte_len_for_pointer_width(&[0_u8; 6], PointerByteWidth::Bytes8)?,
+        FCD2_64_BYTE_LEN
+    );
+
+    let mut hdr_180 = [0_u8; 6];
+    put_be16(&mut hdr_180, 2, 180);
+    put_u8(&mut hdr_180, 4, 1);
+    assert_eq!(
+        DecodedFcd::required_byte_len_for_pointer_width(&hdr_180, PointerByteWidth::Bytes8)?,
+        FCD3_32_BYTE_LEN
+    );
+    let mut raw3_180 = [0_u8; FCD3_32_BYTE_LEN];
+    put_be16(&mut raw3_180, 2, 180);
+    put_u8(&mut raw3_180, 4, 1);
+    write_fcd3_pointer_slot(&mut raw3_180, 1, 0x1122_3344, PointerByteWidth::Bytes4);
+    write_fcd3_pointer_slot(&mut raw3_180, 2, 0x5566_7788, PointerByteWidth::Bytes4);
+    let mut d3_180 = DecodedFcd::decode(&raw3_180)?;
+    assert_eq!(d3_180.version, FcdVersion::Fcd3);
+    assert_eq!(d3_180.record_addr, 0x1122_3344);
+    assert_eq!(d3_180.filename_addr, 0x5566_7788);
+    d3_180.handle_addr = 0x5846_0001;
+    d3_180.write_back(&mut raw3_180)?;
+    assert_eq!(DecodedFcd::decode(&raw3_180)?.handle_addr, 0x5846_0001);
+
+    let mut raw3_216 = [0_u8; FCD3_BYTE_LEN];
+    put_be16(&mut raw3_216, 2, 216);
+    put_u8(&mut raw3_216, 4, 1);
+    write_fcd3_pointer_slot(
+        &mut raw3_216,
+        2,
+        0x0102_0304_0506_0708,
+        PointerByteWidth::Bytes8,
+    );
+    assert_eq!(
+        DecodedFcd::decode(&raw3_216)?.filename_addr,
+        0x0102_0304_0506_0708
+    );
+
+    let mut raw3_216_as_180 = [0_u8; FCD3_BYTE_LEN];
+    put_be16(&mut raw3_216_as_180, 2, 180);
+    put_u8(&mut raw3_216_as_180, 4, 1);
+    let mut d3_ov = DecodedFcd::decode(&raw3_216_as_180)?;
+    d3_ov.handle_addr = 0x5846_0002;
+    d3_ov.write_back(&mut raw3_216_as_180)?;
+    assert_eq!(
+        DecodedFcd::decode(&raw3_216_as_180)?.handle_addr,
+        0x5846_0002
+    );
+
+    let mut raw2_124_as_100 = [0_u8; FCD2_64_BYTE_LEN];
+    put_be16(&mut raw2_124_as_100, 2, 100);
+    let mut d2_ov = DecodedFcd::decode(&raw2_124_as_100)?;
+    d2_ov.handle_addr = 0x5846_0003;
+    d2_ov.write_back(&mut raw2_124_as_100)?;
+    assert_eq!(
+        DecodedFcd::decode(&raw2_124_as_100)?.handle_addr,
+        0x5846_0003
+    );
+    Ok(())
+}
+
+/// Verifies `DecodedFcd` (`FCD2` 100-byte, `FCD2` 124-byte, and `FCD3` 180/216-byte) decode & write-back.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fcd2_and_fcd3_decode_and_writeback_roundtrip() -> Result<()> {
+    use coblang_common::PointerByteWidth;
     assert!(DecodedFcd::required_byte_len(&[]).is_err());
     assert_eq!(DecodedFcd::required_byte_len(&[0_u8; 6])?, FCD2_64_BYTE_LEN);
     let mut hdr_100 = [0_u8; 6];
@@ -158,7 +268,14 @@ fn fcd2_and_fcd3_decode_and_writeback_roundtrip() -> Result<()> {
 
     let mut bad_fcd3 = [0_u8; 150];
     put_u8(&mut bad_fcd3, 4, 1);
-    assert_eq!(DecodedFcd::required_byte_len(&bad_fcd3)?, FCD3_BYTE_LEN);
+    assert_eq!(
+        DecodedFcd::required_byte_len_for_pointer_width(&bad_fcd3, PointerByteWidth::Bytes4)?,
+        FCD3_32_BYTE_LEN
+    );
+    assert_eq!(
+        DecodedFcd::required_byte_len_for_pointer_width(&bad_fcd3, PointerByteWidth::Bytes8)?,
+        FCD3_BYTE_LEN
+    );
     assert!(DecodedFcd::decode(&bad_fcd3).is_err());
 
     let mut hdr_216 = [0_u8; 6];
@@ -235,6 +352,14 @@ fn fcd2_and_fcd3_decode_and_writeback_roundtrip() -> Result<()> {
 }
 
 /// Verifies `DecodedFcd` `FCD2` (`100`-byte compact and `124`-byte 64-bit) decode and write-back.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fcd2_decode_and_writeback_roundtrip() -> Result<()> {
     assert_eq!(
@@ -242,23 +367,37 @@ fn fcd2_decode_and_writeback_roundtrip() -> Result<()> {
         FileOptionality::Required
     );
     let mut raw2_100 = [0_u8; FCD2_BYTE_LEN];
+    put_be16(&mut raw2_100, 2, 100);
     put_u8(
         &mut raw2_100,
-        14,
+        25,
         FCD_OTHER_OPTIONAL | FCD_OTHER_EXTERNAL_NAME,
     );
-    put_u8(&mut raw2_100, 17, 1);
+    put_u8(&mut raw2_100, 33, 0x7A);
+    put_u8(&mut raw2_100, 47, 1);
     let mut d100 = DecodedFcd::decode(&raw2_100)?;
     assert_eq!(d100.version, FcdVersion::Fcd2);
     assert_eq!(d100.optionality, FileOptionality::Optional);
     assert!(d100.external_name && !d100.is_fixed);
     d100.open_mode = Some(OpenMode::Output);
     d100.status = *b"02";
+    d100.handle_addr = 0x5846_0001;
+    d100.current_rec_len = 25;
+    d100.min_rec_len = 10;
+    d100.max_rec_len = 50;
+    d100.relative_key = 7;
     d100.write_back(&mut raw2_100)?;
     assert_eq!(raw2_100.get(0..2), Some(&b"02"[..]));
+    assert_eq!(raw2_100.get(33).copied(), Some(0x7A));
+    let d100_rt = DecodedFcd::decode(&raw2_100)?;
+    assert_eq!(d100_rt.handle_addr, 0x5846_0001);
+    assert_eq!(d100_rt.current_rec_len, 25);
+    assert_eq!(d100_rt.min_rec_len, 10);
+    assert_eq!(d100_rt.max_rec_len, 50);
+    assert_eq!(d100_rt.relative_key, 7);
 
     let mut fcd2_opt_flag = [0_u8; FCD2_BYTE_LEN];
-    put_u8(&mut fcd2_opt_flag, 36, 0x20);
+    put_u8(&mut fcd2_opt_flag, 91, 0x20);
     assert_eq!(
         DecodedFcd::decode(&fcd2_opt_flag)?.optionality,
         FileOptionality::Optional
@@ -305,6 +444,14 @@ fn fcd2_decode_and_writeback_roundtrip() -> Result<()> {
 }
 
 /// Verifies `encode_kdb_block`, `parse_kdb_block`, and `format_io_trace_entry` across all cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn kdb_codec_and_io_trace_formatting_cover_all_branches() -> Result<()> {
     assert!(parse_kdb_block(&[0_u8; 8]).is_err());
@@ -376,7 +523,7 @@ fn kdb_codec_and_io_trace_formatting_cover_all_branches() -> Result<()> {
     assert_eq!(parsed, entries);
 
     put_be16(&mut kdb_buf, 0, 398);
-    let _ = encode_kdb_block(&entries, &mut kdb_buf)?;
+    let _ignored = encode_kdb_block(&entries, &mut kdb_buf)?;
     let got_len2 = u16::from_be_bytes([
         kdb_buf.first().copied().unwrap_or(0),
         kdb_buf.get(1).copied().unwrap_or(0),
@@ -386,6 +533,14 @@ fn kdb_codec_and_io_trace_formatting_cover_all_branches() -> Result<()> {
 }
 
 /// Verifies compact single-component KDB layouts (`comp_count == 0`) and space-filled `0x20` KDB blocks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_kdb_block` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_compact_and_space_filled_kdb() -> Result<()> {
     let mut compact_kdb = [0_u8; 64];
     put_be16(&mut compact_kdb, 6, 1);
@@ -427,6 +582,10 @@ fn assert_compact_and_space_filled_kdb() -> Result<()> {
 }
 
 /// Verifies `format_io_trace_entry` across printable, binary-hex, key, and relative-slot modes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn io_trace_formatting_all_record_and_key_modes() {
     let st00 = FileStatusKind::Success00.code();

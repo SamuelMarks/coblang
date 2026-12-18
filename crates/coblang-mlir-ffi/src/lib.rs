@@ -10,7 +10,9 @@
 pub mod context;
 /// Safe `arith`, `cf`, `func`, `llvm`, and `scf` dialect builders.
 pub mod dialect;
-/// Safe lifetime-branded MLIR IR types (`Location`, `Module`, `Block`, `Region`, `Operation`, `Type`, `Attribute`, `Value`).
+/// Safe lifetime-branded MLIR IR types (`Location`, `Module`, `Block`, `Region`, `Operation`, `Type`, `Attribute`,
+///
+/// `Value`).
 pub mod ir;
 /// Audited `#[repr(C)]` LLVM 20/23 C-API types, enums, and `extern "C"` declarations.
 pub mod llvm_c;

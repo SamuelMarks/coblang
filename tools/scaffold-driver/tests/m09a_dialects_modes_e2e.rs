@@ -19,6 +19,10 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 /// # Arguments
 ///
 /// * `tag` - Disambiguating label for the temporary directory name.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
     let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -71,6 +75,14 @@ fn invoke_driver(flavor: DriverFlavor, raw_args: &[&str], cwd: &Path) -> (u8, St
 /// # Arguments
 ///
 /// * `bin_path` - Path to the compiled native binary.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `output` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn run_native_bin(bin_path: &Path) -> Result<String> {
     let rt_dir = find_rt_lib_dir();
     let mut cmd = Command::new(bin_path);
@@ -96,6 +108,14 @@ fn run_native_bin(bin_path: &Path) -> Result<String> {
 }
 
 /// Verifies all 17 `Dialect` profiles (including all 10 COBOL standards) and CLI flag aliases compile and execute end-to-end.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section3_all_11_dialects_compile_and_execute_e2e() -> Result<()> {
     let src = "
@@ -106,6 +126,19 @@ WORKING-STORAGE SECTION.
 01 WS-A PIC 9(4) VALUE 1200.
 01 WS-B PIC 9(4) VALUE 34.
 01 WS-C PIC 9(4) VALUE 0.
+PROCEDURE DIVISION.
+    ADD WS-A WS-B GIVING WS-C.
+    DISPLAY WS-C.
+    STOP RUN.
+";
+    let src_60 = "\
+IDENTIFICATION DIVISION.
+PROGRAM-ID. DIALTEST.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-A SIZE IS 4 DIGITS CLASS IS NUMERIC VALUE 1200.
+01 WS-B SIZE IS 4 DIGITS CLASS IS NUMERIC VALUE 34.
+01 WS-C SIZE IS 4 DIGITS CLASS IS NUMERIC VALUE 0.
 PROCEDURE DIVISION.
     ADD WS-A WS-B GIVING WS-C.
     DISPLAY WS-C.
@@ -148,24 +181,38 @@ PROCEDURE DIVISION.
 
     let dir = make_tmp_dir("dialects")?;
     fs::write(dir.join("prog.cob"), src)?;
+    fs::write(dir.join("prog60.cob"), src_60)?;
 
     for (tag, flags) in dialect_cases {
         let bin_name = format!("prog_{tag}.bin");
+        let src_file = if matches!(*tag, "cobol60" | "cobol_60") {
+            "prog60.cob"
+        } else {
+            "prog.cob"
+        };
         let mut args = vec!["-x", "-free"];
         args.extend_from_slice(flags);
-        args.extend_from_slice(&["prog.cob", "-o", &bin_name]);
+        args.extend_from_slice(&[src_file, "-o", &bin_name]);
         let (rc, _out, err) = invoke_driver(DriverFlavor::Coblang, &args, &dir);
         assert_eq!(rc, 0, "dialect `{tag}` failed: {err}");
         let stdout = run_native_bin(&dir.join(&bin_name))?;
         assert_eq!(stdout.trim(), "1234", "unexpected output for `{tag}`");
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `PreprocessOnly` (`-E`), `SyntaxOnly` (`-fsyntax-only`), `EmitLlvmIr` (`-emit-llvm` & `--emit-mlir`),
 /// `EmitAssembly` (`-S`), and `CompileObject` (`-c` + object linking).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section3_preprocess_syntax_ir_asm_and_object_modes_e2e() -> Result<()> {
     let dir = make_tmp_dir("modes_front")?;
@@ -260,11 +307,19 @@ PROCEDURE DIVISION.
         "MODE-PASS"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `CompileModule` (`-m` and `-shared` via `cobcrun`) and `BuildExecutable` (`-x` and `gcobol` default).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section3_module_and_executable_modes_e2e() -> Result<()> {
     let dir = make_tmp_dir("modes_back")?;
@@ -343,11 +398,19 @@ PROCEDURE DIVISION.
         "MODE-PASS"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies all 5 `OptimizationLevel`s (`-O0`, `-O1`/`-O`, `-O2`, `-O3`/`-Ofast`, `-Os`/`-Oz`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section3_all_5_optimization_levels_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -396,12 +459,21 @@ PROCEDURE DIVISION.
         }
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies era-authentic fixed-format programs compile and execute natively across historical standards
+///
 /// (`COBOL-60`, `COBOL-61`, `COBOL-61 Extended`, `COBOL-65`, `COBOL-68`, `COBOL-74`, `COBOL-85`, `COBOL-2002`, `COBOL-2014`, `COBOL-2023`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn section3_all_10_cobol_standards_historical_features_e2e() -> Result<()> {
     let dir = make_tmp_dir("era10")?;
@@ -412,11 +484,11 @@ fn section3_all_10_cobol_standards_historical_features_e2e() -> Result<()> {
 000300 AUTHOR. CODASYL-1960.
 000400 DATA DIVISION.
 000500 WORKING-STORAGE SECTION.
-000600 01 WS-A PIC 99 VALUE 25.
-000700 01 WS-B PIC 99 VALUE 10.
-000800 01 WS-TXT PIC X(4) VALUE 'A1A2'.
+000600 01 WS-A SIZE IS 2 DIGITS CLASS IS NUMERIC VALUE 25.
+000700 01 WS-B SIZE IS 2 DIGITS CLASS IS NUMERIC VALUE 10.
+000800 01 WS-TXT SIZE IS 4 CHARACTERS CLASS IS ALPHANUMERIC VALUE 'A1A2'.
 000900 CONSTANT SECTION.
-001000 01 K-TAG PIC X(3) VALUE 'C60'.
+001000 01 K-TAG SIZE IS 3 CHARACTERS CLASS IS ALPHANUMERIC VALUE 'C60'.
 001100 PROCEDURE DIVISION.
 001200 P-COMMENT.
 001300     NOTE THIS WHOLE PARAGRAPH IS IGNORED BY COBOL-60.
@@ -481,6 +553,6 @@ fn section3_all_10_cobol_standards_historical_features_e2e() -> Result<()> {
         assert_eq!(run_native_bin(&dir.join(&bin))?.trim(), "FOUND:K2");
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

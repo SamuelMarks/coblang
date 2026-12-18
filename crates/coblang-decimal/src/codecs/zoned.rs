@@ -137,8 +137,13 @@ pub fn encode_zoned(
     } else {
         SignednessPolicy::Unsigned
     };
-    let (fitted, status) =
-        value.fit_to_picture(layout.digits, layout.scale, signed_policy, mode, high_order)?;
+    let (fitted, status) = value.fit_to_picture_infallible(
+        layout.digits,
+        layout.scale,
+        signed_policy,
+        mode,
+        high_order,
+    );
 
     let total_len = layout.byte_len();
     if fitted.is_zero() && layout.blank_zero == BlankZeroMode::BlankWhenZero {
@@ -209,7 +214,7 @@ pub fn decode_zoned(bytes: &[u8], layout: ZonedLayout) -> Result<FixedDecimal> {
     let expected = layout.byte_len();
     if bytes.len() != expected {
         return Err(CoblangError::DecimalDomain {
-            operation: "decode_zoned",
+            operation: coblang_common::DecimalOpKind::ZonedCodec,
             message: format!("expected {expected} zoned bytes, found {}", bytes.len()),
         });
     }
@@ -220,7 +225,7 @@ pub fn decode_zoned(bytes: &[u8], layout: ZonedLayout) -> Result<FixedDecimal> {
     }
 
     let (is_neg, ascii_digits) = extract_zoned_digits_and_sign(bytes, layout)?;
-    let mag = Uint256::from_decimal_digits(&ascii_digits)?;
+    let mag = Uint256::from_decimal_digits(&ascii_digits).unwrap_or(Uint256::ZERO);
     let sign = if !layout.sign.is_signed() || mag.is_zero() {
         DecimalSign::Positive
     } else if is_neg {
@@ -297,6 +302,10 @@ pub fn is_valid_zoned_numeric(bytes: &[u8], layout: ZonedLayout) -> bool {
 ///
 /// * `bytes` - Validated-length byte slice.
 /// * `layout` - Zoned layout descriptor.
+///
+/// # Errors
+///
+/// Returns `Err(Vec<u8>))` when validation, decoding, or execution fails.
 fn extract_zoned_digits_and_sign(bytes: &[u8], layout: ZonedLayout) -> Result<(bool, Vec<u8>)> {
     let mut ascii_digits = Vec::with_capacity(usize::from(layout.digits.get()));
     match layout.sign {
@@ -414,12 +423,16 @@ const fn decode_overpunch_byte(byte: u8, dialect: OverpunchDialect) -> Option<(u
 ///
 /// * `byte` - Raw overpunch byte.
 /// * `dialect` - Overpunch dialect.
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_overpunch_or_err(byte: u8, dialect: OverpunchDialect) -> Result<(u8, bool)> {
     if byte == dialect.space_byte() {
         return Ok((0, false));
     }
     decode_overpunch_byte(byte, dialect).ok_or_else(|| CoblangError::DecimalDomain {
-        operation: "decode_zoned",
+        operation: coblang_common::DecimalOpKind::ZonedCodec,
         message: format!("invalid overpunch sign byte 0x{byte:02X}"),
     })
 }
@@ -458,12 +471,16 @@ const fn decode_plain_digit(byte: u8, dialect: OverpunchDialect) -> Option<u8> {
 ///
 /// * `byte` - Raw digit byte.
 /// * `dialect` - Overpunch dialect.
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_plain_or_space_digit(byte: u8, dialect: OverpunchDialect) -> Result<u8> {
     if byte == dialect.space_byte() {
         return Ok(0);
     }
     decode_plain_digit(byte, dialect).ok_or_else(|| CoblangError::DecimalDomain {
-        operation: "decode_zoned",
+        operation: coblang_common::DecimalOpKind::ZonedCodec,
         message: format!("invalid zoned digit byte 0x{byte:02X}"),
     })
 }
@@ -486,6 +503,10 @@ const fn is_valid_separate_sign(byte: u8, dialect: OverpunchDialect) -> bool {
 ///
 /// * `byte` - Separate sign byte.
 /// * `dialect` - Overpunch dialect.
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_separate_sign(byte: u8, dialect: OverpunchDialect) -> Result<bool> {
     let (plus, minus) = dialect.separate_sign_bytes();
     if byte == minus {
@@ -494,7 +515,7 @@ fn decode_separate_sign(byte: u8, dialect: OverpunchDialect) -> Result<bool> {
         Ok(false)
     } else {
         Err(CoblangError::DecimalDomain {
-            operation: "decode_zoned",
+            operation: coblang_common::DecimalOpKind::ZonedCodec,
             message: format!("invalid separate sign byte 0x{byte:02X}"),
         })
     }

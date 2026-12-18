@@ -43,6 +43,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Free-format COBOL source text.
 /// * `dcfg` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Returns `Err(SourceMap, SymbolInterner))` when validation, decoding, or execution fails.
 fn compile_to_hir(
     src: &str,
     dcfg: &DialectConfig,
@@ -78,6 +82,10 @@ fn compile_to_hir(
 /// * `hir` - Resolved HIR module.
 /// * `sm` - Populated [`SourceMap`].
 /// * `interner` - Populated [`SymbolInterner`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_hir_to_cobol_mlir`, `lower_cobol_to_llvm_mlir` or a downstream fallible operation fails.
 fn lower_hir_all_the_way(
     hir: &ResolvedHirModule,
     sm: &SourceMap,
@@ -103,6 +111,14 @@ fn ebcdic_fmt() -> HirProgramFormatting {
 }
 
 /// Exercises `lower_m17` pure helper functions across `Ascii` and `Ebcdic` modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_unit_helpers_and_figuratives() -> Result<()> {
     let nat_ty = HirType::National {
@@ -182,7 +198,7 @@ fn m17_unit_helpers_and_figuratives() -> Result<()> {
                 HirFigurative::All(vec![b'X']),
                 HirFigurative::All(vec![b'X', b'Y']),
             ] {
-                let _ = figurative_single_byte_m17(&fig, fmt, uni);
+                let _ignored = figurative_single_byte_m17(&fig, fmt, uni);
             }
         }
     }
@@ -190,6 +206,14 @@ fn m17_unit_helpers_and_figuratives() -> Result<()> {
 }
 
 /// Exercises `const_to_display_bytes_m17` across all `HirConstValue` variants in `Ascii` and `Ebcdic`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_const_to_display_bytes_all_variants() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -221,6 +245,14 @@ fn m17_const_to_display_bytes_all_variants() -> Result<()> {
 }
 
 /// Exercises `const_to_decimal_ascii_m17` across all valid and invalid `HirConstValue` arms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_const_to_decimal_ascii_all_variants() -> Result<()> {
     let sm = SourceMap::new();
@@ -327,6 +359,14 @@ PROCEDURE DIVISION.
 "#;
 
 /// Compiles M17 `NATIONAL`, `UTF-8`, and `-finternal-ebcdic` programs all the way to LLVM-dialect IR.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_e2e_national_utf8_and_ebcdic_to_llvm() -> Result<()> {
     let asc = DialectConfig::for_dialect(Dialect::Gnu);
@@ -434,6 +474,14 @@ P-MAIN.
 "#;
 
 /// Compiles comprehensive M18 Report Writer programs (ASCII & EBCDIC) all the way to LLVM-dialect IR.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_e2e_report_writer_all_roles_and_clauses_to_llvm() -> Result<()> {
     let asc = DialectConfig::for_dialect(Dialect::Gnu);
@@ -528,6 +576,14 @@ PROCEDURE DIVISION.
 "#;
 
 /// Compiles comprehensive M19 `SCREEN SECTION` & ad-hoc TUI programs all the way to LLVM-dialect IR.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m19_e2e_screen_section_accept_display_and_set_attr_to_llvm() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -750,6 +806,14 @@ fn inject_m18_synthetic_fallbacks(hir: &mut ResolvedHirModule, ok_span: SourceSp
 }
 
 /// Exercises synthetic HIR defensive fallbacks in `lower_m18` and `lower_m19`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_m19_synthetic_hir_defensive_fallbacks() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

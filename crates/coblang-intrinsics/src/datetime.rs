@@ -226,6 +226,23 @@ pub fn dt_when_compiled(compiled_at: ClockSnapshot) -> Result<[u8; 21]> {
     Ok(format_21_byte_timestamp(&compiled_at))
 }
 
+/// Computes exact nanosecond-scale (`9`) seconds past midnight for an already-validated [`ClockSnapshot`].
+///
+/// # Arguments
+///
+/// * `clock` - Pre-validated [`ClockSnapshot`].
+#[must_use]
+fn seconds_past_midnight_unchecked(clock: ClockSnapshot) -> FixedDecimal {
+    let whole_secs =
+        u64::from(clock.hour) * 3_600 + u64::from(clock.minute) * 60 + u64::from(clock.second);
+    let total_nanos = whole_secs * 1_000_000_000 + u64::from(clock.nanosecond);
+    FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::from_u64(total_nanos), DecimalSign::Positive),
+        9,
+    )
+    .unwrap_or(FixedDecimal::ZERO)
+}
+
 /// Evaluates `FUNCTION SECONDS-PAST-MIDNIGHT` (`0 <= s < 86401`, nanosecond scale `9`).
 ///
 /// # Arguments
@@ -237,14 +254,7 @@ pub fn dt_when_compiled(compiled_at: ClockSnapshot) -> Result<[u8; 21]> {
 /// Returns `EC-ARGUMENT-FUNCTION` if `clock` contains out-of-bounds time fields.
 pub fn dt_seconds_past_midnight(clock: ClockSnapshot) -> Result<FixedDecimal> {
     validate_clock_snapshot(&clock, "SECONDS-PAST-MIDNIGHT")?;
-    let whole_secs =
-        u64::from(clock.hour) * 3_600 + u64::from(clock.minute) * 60 + u64::from(clock.second);
-    let total_nanos = whole_secs * 1_000_000_000 + u64::from(clock.nanosecond);
-    Ok(FixedDecimal::try_new(
-        SignedInt256::from_parts(Uint256::from_u64(total_nanos), DecimalSign::Positive),
-        9,
-    )
-    .unwrap_or(FixedDecimal::ZERO))
+    Ok(seconds_past_midnight_unchecked(clock))
 }
 
 /// Evaluates `FUNCTION SECONDS-PAST-MIDNIGHT` honoring an optional `COB_CURRENT_DATE` / `GCOBOL_CURRENT_DATE` override.
@@ -472,7 +482,7 @@ pub fn dt_day_to_yyyyddd(
 ///
 /// Returns `EC-ARGUMENT-FUNCTION` if `lilian` or `seconds` is out of bounds.
 pub fn dt_combined_datetime(lilian: i64, seconds: &FixedDecimal) -> Result<FixedDecimal> {
-    let _ = validate_lilian("COMBINED-DATETIME", lilian)?;
+    let _ignored = validate_lilian("COMBINED-DATETIME", lilian)?;
     validate_seconds_range("COMBINED-DATETIME", seconds)?;
     let shifted_scale = seconds.scale().saturating_add(5);
     if shifted_scale > FixedDecimal::MAX_INTERMEDIATE_SCALE {
@@ -515,7 +525,7 @@ pub fn dt_formatted_current_date(
         effective.month,
         effective.day,
     ));
-    let secs = dt_seconds_past_midnight(effective)?;
+    let secs = seconds_past_midnight_unchecked(effective);
     let offset_min = match effective.offset {
         UtcOffsetSpec::Unknown => 0,
         UtcOffsetSpec::Minutes(m) => i32::from(m),
@@ -688,7 +698,7 @@ pub fn dt_formatted_datetime(
             "format must be a combined ISO <date>T<time> pattern",
         ));
     };
-    let _ = validate_lilian("FORMATTED-DATETIME", lilian)?;
+    let _ignored = validate_lilian("FORMATTED-DATETIME", lilian)?;
     validate_seconds_range("FORMATTED-DATETIME", seconds)?;
     let (adj_lilian, adj_secs, eff_off) = adjust_for_timezone(
         "FORMATTED-DATETIME",
@@ -732,7 +742,7 @@ pub fn dt_formatted_datetime_iso2023(
             "format must be a combined ISO <date>T<time> pattern",
         ));
     };
-    let _ = validate_lilian("FORMATTED-DATETIME", lilian)?;
+    let _ignored = validate_lilian("FORMATTED-DATETIME", lilian)?;
     validate_seconds_range("FORMATTED-DATETIME", seconds)?;
     let eff_input = if tp.tz == IsoTzPattern::UtcZ
         && system_offset_minutes.or(offset_minutes).unwrap_or(0) != 0
@@ -1200,6 +1210,10 @@ fn iso_week_date_from_lilian(lilian: u32) -> (u16, u8, u8) {
 ///
 /// * `fn_name` - Intrinsic name for diagnostics.
 /// * `lilian` - Candidate Lilian integer.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn validate_lilian(fn_name: &'static str, lilian: i64) -> Result<u32> {
     if !(MIN_LILIAN_DAY..=MAX_LILIAN_DAY).contains(&lilian) {
         return Err(ec_argument_function(
@@ -1217,6 +1231,10 @@ fn validate_lilian(fn_name: &'static str, lilian: i64) -> Result<u32> {
 ///
 /// * `fn_name` - Intrinsic name for diagnostics.
 /// * `seconds` - Candidate seconds past midnight.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn validate_seconds_range(fn_name: &'static str, seconds: &FixedDecimal) -> Result<()> {
     let max_sec = FixedDecimal::from_i64(SECONDS_PER_DAY);
     if seconds.is_negative() || seconds.cmp_numeric(&max_sec).is_ge() {
@@ -1237,6 +1255,10 @@ fn validate_seconds_range(fn_name: &'static str, seconds: &FixedDecimal) -> Resu
 /// * `yy` - 2-digit year (`0..=99`).
 /// * `window_offset` - Optional offset added to `execution_year` (defaults to `50`).
 /// * `execution_year` - 4-digit reference year (`1601..=9999`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn resolve_sliding_year(
     fn_name: &'static str,
     yy: i64,
@@ -1281,6 +1303,10 @@ fn resolve_sliding_year(
 ///
 /// * `snap` - Candidate snapshot.
 /// * `fn_name` - Calling intrinsic name.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn validate_clock_snapshot(snap: &ClockSnapshot, fn_name: &'static str) -> Result<()> {
     let ymd = i64::from(snap.year) * 10_000 + i64::from(snap.month) * 100 + i64::from(snap.day);
     if dt_test_date_yyyymmdd(ymd) != 0
@@ -1347,6 +1373,10 @@ fn format_21_byte_timestamp(snap: &ClockSnapshot) -> [u8; 21] {
 ///
 /// * `base` - Live/base [`ClockSnapshot`].
 /// * `override_str` - Optional `COB_CURRENT_DATE` value.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn apply_cob_current_date(
     base: ClockSnapshot,
     override_str: Option<&str>,
@@ -1434,6 +1464,10 @@ fn apply_cob_current_date(
 ///
 /// * `fn_name` - Calling intrinsic name.
 /// * `fmt` - Candidate format pattern string.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn parse_iso_format(fn_name: &'static str, fmt: &str) -> Result<IsoFormatSpec> {
     let trimmed = fmt.trim_end_matches(' ');
     if let Some(dp) = parse_iso_date_pattern(trimmed) {
@@ -1530,6 +1564,10 @@ fn parse_iso_time_pattern(pat: &str) -> Option<IsoTimePattern> {
 /// * `seconds` - Local seconds past midnight (`0 <= seconds < 86,400`).
 /// * `offset_minutes` - Optional explicit offset in minutes (`-1439..=+1439`).
 /// * `system_offset_minutes` - Optional UTC conversion offset when `tz == UtcZ`.
+///
+/// # Errors
+///
+/// Returns `Err(FixedDecimal, i32))` when validation, decoding, or execution fails.
 fn adjust_for_timezone(
     fn_name: &'static str,
     tz: IsoTzPattern,
@@ -1730,7 +1768,7 @@ fn render_iso_time(tp: IsoTimePattern, seconds: &FixedDecimal, offset_minutes: i
     if let Some((sep, width)) = tp.fraction {
         out.push(char::from(sep));
         let w = usize::from(width);
-        let _ = write!(out, "{frac_val:0w$}");
+        let _ignored = write!(out, "{frac_val:0w$}");
     }
     match tp.tz {
         IsoTzPattern::Local => {}
@@ -1742,10 +1780,10 @@ fn render_iso_time(tp: IsoTimePattern, seconds: &FixedDecimal, offset_minutes: i
             let om = mag % 60;
             match tp.style {
                 IsoDelimiterStyle::Basic => {
-                    let _ = write!(out, "{sign}{oh:02}{om:02}");
+                    let _ignored = write!(out, "{sign}{oh:02}{om:02}");
                 }
                 IsoDelimiterStyle::Extended => {
-                    let _ = write!(out, "{sign}{oh:02}:{om:02}");
+                    let _ignored = write!(out, "{sign}{oh:02}:{om:02}");
                 }
             }
         }
@@ -2141,6 +2179,10 @@ fn parse_validated_iso_time_seconds(tp: IsoTimePattern, time_bytes: &[u8]) -> Fi
 ///
 /// * `fn_name` - Calling intrinsic name.
 /// * `locale` - Optional locale parameter.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn normalize_locale_tag(fn_name: &'static str, locale: Option<&str>) -> Result<String> {
     let Some(raw) = locale else {
         return Ok(String::from("iso"));

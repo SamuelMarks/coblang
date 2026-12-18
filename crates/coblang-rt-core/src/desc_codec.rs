@@ -87,6 +87,10 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Reads one byte or returns [`CoblangError::PictureCodec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_u8(&mut self) -> Result<u8> {
         let b = *self
             .buf
@@ -100,6 +104,10 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Reads a little-endian `u16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_u16(&mut self) -> Result<u16> {
         let &[lo, hi] = self
             .buf
@@ -114,6 +122,10 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Reads a little-endian `i16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_i16(&mut self) -> Result<i16> {
         let &[lo, hi] = self
             .buf
@@ -128,6 +140,10 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Reads a little-endian `u32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_u32(&mut self) -> Result<u32> {
         let &[b0, b1, b2, b3] = self
             .buf
@@ -142,6 +158,10 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Reads a UTF-32 scalar `char`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_char(&mut self) -> Result<char> {
         let raw = self.read_u32()?;
         char::from_u32(raw).ok_or_else(|| CoblangError::PictureCodec {
@@ -155,6 +175,10 @@ impl<'a> ByteReader<'a> {
     /// # Arguments
     ///
     /// * `len` - Number of bytes to consume.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.saturating_add(len);
         let slice = self
@@ -467,6 +491,10 @@ fn write_field_spec_with_collation_into(
 /// # Arguments
 ///
 /// * `rdr` - Active [`ByteReader`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn read_field_spec_from(rdr: &mut ByteReader<'_>) -> Result<RuntimeFieldSpec> {
     read_field_spec_with_collation_from(rdr).map(|(spec, _, _)| spec)
 }
@@ -476,6 +504,10 @@ fn read_field_spec_from(rdr: &mut ByteReader<'_>) -> Result<RuntimeFieldSpec> {
 /// # Arguments
 ///
 /// * `rdr` - Active [`ByteReader`].
+///
+/// # Errors
+///
+/// Returns `Err(u8, u8))` when validation, decoding, or execution fails.
 fn read_field_spec_with_collation_from(
     rdr: &mut ByteReader<'_>,
 ) -> Result<(RuntimeFieldSpec, u8, u8)> {
@@ -663,16 +695,23 @@ fn write_hir_type(out: &mut Vec<u8>, ty: &HirType) {
             out.push(15);
             out.extend_from_slice(&byte_len.to_le_bytes());
         }
+        HirType::Utf8Chars {
+            max_chars,
+            byte_len,
+        } => {
+            out.push(18);
+            out.extend_from_slice(&max_chars.to_le_bytes());
+            out.extend_from_slice(&byte_len.to_le_bytes());
+        }
         HirType::Bit { bit_len } => {
             out.push(16);
             out.extend_from_slice(&bit_len.to_le_bytes());
         }
         HirType::ObjectRef { class_sym } => {
             out.push(17);
-            let (present, raw) = match class_sym {
-                Some(s) => (1_u8, s.as_u32()),
-                None => (0_u8, 0_u32),
-            };
+            let (present, raw) = class_sym
+                .as_ref()
+                .map_or((0_u8, 0_u32), |s| (1_u8, s.as_u32()));
             out.push(present);
             out.extend_from_slice(&raw.to_le_bytes());
         }
@@ -786,6 +825,10 @@ fn write_numeric_hir_type(out: &mut Vec<u8>, ty: &HirType) {
 /// # Arguments
 ///
 /// * `rdr` - Active [`ByteReader`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn read_hir_type(rdr: &mut ByteReader<'_>) -> Result<HirType> {
     let tag = rdr.read_u8()?;
     match tag {
@@ -838,6 +881,10 @@ fn read_hir_type(rdr: &mut ByteReader<'_>) -> Result<HirType> {
                 },
             })
         }
+        18 => Ok(HirType::Utf8Chars {
+            max_chars: rdr.read_u32()?,
+            byte_len: rdr.read_u32()?,
+        }),
         other => Err(CoblangError::PictureCodec {
             picture: String::from("<runtime-desc>"),
             message: format!("unknown HIR type tag {other} in runtime descriptor"),
@@ -851,6 +898,10 @@ fn read_hir_type(rdr: &mut ByteReader<'_>) -> Result<HirType> {
 ///
 /// * `tag` - Verified numeric type tag (`3..=8`).
 /// * `rdr` - Active [`ByteReader`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_u8`, `read_i16` or a downstream fallible operation fails.
 fn read_numeric_hir_type(tag: u8, rdr: &mut ByteReader<'_>) -> Result<HirType> {
     match tag {
         3 => {
@@ -1000,6 +1051,10 @@ fn write_edit_ops(out: &mut Vec<u8>, ops: &[PicEditOp]) {
 /// # Arguments
 ///
 /// * `rdr` - Active [`ByteReader`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn read_edit_ops(rdr: &mut ByteReader<'_>) -> Result<Vec<PicEditOp>> {
     let n = usize::from(rdr.read_u16()?);
     let mut ops = Vec::with_capacity(n.min(256));
@@ -1242,7 +1297,7 @@ impl<T> QuadBucket<T> {
     /// # Arguments
     ///
     /// * `bits` - Selector bits (`0..=3` in low 2 bits).
-    fn select_mut(&mut self, bits: u64) -> &mut T {
+    const fn select_mut(&mut self, bits: u64) -> &mut T {
         match bits & 3 {
             0 => &mut self.0,
             1 => &mut self.1,
@@ -1365,7 +1420,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Verifies `DefaultByteUnvalued`, `DefaultByteForNonData`, truncated errors, `PicEditOp::Utf8Slot`, and collation extremes.

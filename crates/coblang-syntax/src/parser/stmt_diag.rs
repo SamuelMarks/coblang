@@ -73,7 +73,7 @@ pub(crate) enum InspectBoundsSeen {
 
 impl InspectBoundsSeen {
     /// Records `BEFORE` and returns `true` if a `BEFORE` phrase was already seen.
-    pub(crate) fn mark_before(&mut self) -> bool {
+    pub(crate) const fn mark_before(&mut self) -> bool {
         match *self {
             Self::Neither => {
                 *self = Self::BeforeOnly;
@@ -88,7 +88,7 @@ impl InspectBoundsSeen {
     }
 
     /// Records `AFTER` and returns `true` if an `AFTER` phrase was already seen.
-    pub(crate) fn mark_after(&mut self) -> bool {
+    pub(crate) const fn mark_after(&mut self) -> bool {
         match *self {
             Self::Neither => {
                 *self = Self::AfterOnly;
@@ -184,7 +184,7 @@ impl Parser<'_> {
             self.advance();
         }
         self.advance();
-        let _ = self.consume_word("LINKAGE");
+        let _ignored = self.consume_word("LINKAGE");
 
         if self.dialect.base_dialect == Dialect::Cobol85 {
             self.sink.emit(Diagnostic::error(
@@ -222,7 +222,7 @@ impl Parser<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get("next-sentence-phrase")
+            .get(&coblang_diag::FeatureRuleKey::NextSentencePhrase)
             .copied()
             .unwrap_or(FeatureDisposition::Archaic);
         match disp {
@@ -271,7 +271,11 @@ impl Parser<'_> {
     ///
     /// * `span` - Diagnostic span (`END-EVALUATE` or next `WHEN`).
     pub(crate) fn emit_missing_when_statement(&mut self, span: SourceSpan) {
-        let disp = self.dialect.feature_rules.get("missing-statement").copied();
+        let disp = self
+            .dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::MissingStatement)
+            .copied();
         let is_warn = match disp {
             Some(
                 FeatureDisposition::Warning
@@ -304,7 +308,12 @@ impl Parser<'_> {
         span: SourceSpan,
         construct: &'static str,
     ) {
-        let Some(disp) = self.dialect.feature_rules.get("missing-statement").copied() else {
+        let Some(disp) = self
+            .dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::MissingStatement)
+            .copied()
+        else {
             return;
         };
         let msg = format!("{construct} without imperative statement used");
@@ -333,8 +342,13 @@ impl Parser<'_> {
     /// * `rule_key` - Configuration feature key (e.g. `"sort-statement"`, `"examine-statement"`).
     /// * `label` - Human-readable construct label.
     /// * `span` - Source span of the construct.
-    pub(crate) fn check_era_feature(&mut self, rule_key: &str, label: &str, span: SourceSpan) {
-        let Some(disp) = self.dialect.feature_rules.get(rule_key).copied() else {
+    pub(crate) fn check_era_feature(
+        &mut self,
+        rule_key: coblang_diag::FeatureRuleKey,
+        label: &str,
+        span: SourceSpan,
+    ) {
+        let Some(disp) = self.dialect.feature_rules.get(&rule_key).copied() else {
             return;
         };
         let std_lbl = self.dialect.base_dialect.display_label();
@@ -368,7 +382,7 @@ impl Parser<'_> {
     pub(crate) fn consume_scope_terminator(&mut self, kw: &str) -> bool {
         let sp = self.current_span();
         if self.consume_word(kw) {
-            self.check_era_feature("scope-terminators", kw, sp);
+            self.check_era_feature(coblang_diag::FeatureRuleKey::ScopeTerminators, kw, sp);
             true
         } else {
             false
@@ -380,7 +394,7 @@ impl Parser<'_> {
     pub(crate) fn is_note_verb_enabled(&self) -> bool {
         self.dialect
             .feature_rules
-            .get("note-statement")
+            .get(&coblang_diag::FeatureRuleKey::NoteStatement)
             .copied()
             .is_some_and(|d| d != FeatureDisposition::Ignore)
     }
@@ -395,7 +409,11 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_examine_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
-        self.check_era_feature("examine-statement", "EXAMINE", start);
+        self.check_era_feature(
+            coblang_diag::FeatureRuleKey::ExamineStatement,
+            "EXAMINE",
+            start,
+        );
         self.advance();
         let target = self.parse_data_ref()?;
         let mut operations = Vec::new();
@@ -435,7 +453,7 @@ impl Parser<'_> {
                 bounds: bounds.clone(),
             });
             if self.consume_word("REPLACING") {
-                let _ = self.consume_word("BY");
+                let _ignored = self.consume_word("BY");
                 let by = self.parse_examine_single_char_operand()?;
                 operations.push(InspectOperation::Replacing {
                     qualifier: qual,
@@ -447,7 +465,7 @@ impl Parser<'_> {
         } else if self.consume_word("REPLACING") {
             let (qual, until_first) = self.parse_examine_mode();
             let pat = self.parse_examine_single_char_operand()?;
-            let _ = self.consume_word("BY");
+            let _ignored = self.consume_word("BY");
             let by = self.parse_examine_single_char_operand()?;
             let (pat_opt, bounds) = if until_first {
                 (
@@ -497,14 +515,14 @@ impl Parser<'_> {
     /// Consumes `ALL`, `LEADING`, `FIRST`, or `UNTIL FIRST` in `EXAMINE`, returning `(qualifier, is_until_first)`.
     fn parse_examine_mode(&mut self) -> (InspectQualifier, bool) {
         if self.consume_word("UNTIL") {
-            let _ = self.consume_word("FIRST");
+            let _ignored = self.consume_word("FIRST");
             (InspectQualifier::Characters, true)
         } else if self.consume_word("LEADING") {
             (InspectQualifier::Leading, false)
         } else if self.consume_word("FIRST") {
             (InspectQualifier::First, false)
         } else {
-            let _ = self.consume_word("ALL");
+            let _ignored = self.consume_word("ALL");
             (InspectQualifier::All, false)
         }
     }
@@ -578,7 +596,7 @@ impl Parser<'_> {
             while !self.at_eof() && self.peek().kind != TokenKind::RParen {
                 self.advance();
             }
-            let _ = self.exit_paren();
+            let _ignored = self.exit_paren();
         }
         Ok(Expr::Data(DataRef {
             modifier: DataRefModifier::Plain,
@@ -665,8 +683,11 @@ impl Parser<'_> {
         proc_order: &BTreeMap<SymbolId, usize>,
         section_set: &BTreeMap<SymbolId, usize>,
     ) {
-        let exit_check =
-            self.dialect.feature_rules.get("section-exit-check") == Some(&FeatureDisposition::Ok);
+        let exit_check = self
+            .dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::SectionExitCheck)
+            == Some(&FeatureDisposition::Ok);
         for st in stmts {
             match st {
                 Stmt::PerformOutofLine {

@@ -189,7 +189,7 @@ impl LineReadBuffer {
     /// # Arguments
     ///
     /// * `offset` - Repositioned physical byte offset in the stream.
-    pub fn reset_at_offset(&mut self, offset: u64) {
+    pub const fn reset_at_offset(&mut self, offset: u64) {
         self.cursor = 0;
         self.filled = 0;
         self.buf_start_offset = offset;
@@ -200,6 +200,10 @@ impl LineReadBuffer {
     /// # Arguments
     ///
     /// * `stream` - Source [`RandomAccessStream`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_bytes` or a downstream fallible operation fails.
     fn refill(&mut self, stream: &mut dyn RandomAccessStream) -> coblang_common::Result<usize> {
         if self.slab.is_empty() {
             self.slab = vec![0_u8; self.capacity.get()].into_boxed_slice();
@@ -217,6 +221,10 @@ impl LineReadBuffer {
     /// # Arguments
     ///
     /// * `stream` - Source [`RandomAccessStream`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `refill` or a downstream fallible operation fails.
     fn peek_or_refill_byte(
         &mut self,
         stream: &mut dyn RandomAccessStream,
@@ -234,6 +242,10 @@ impl LineReadBuffer {
     /// * `stream` - Source [`RandomAccessStream`].
     /// * `null_policy` - Active `COB_LS_NULLS` unescaping policy.
     /// * `out` - Reusable scratch buffer cleared and populated with decoded line bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(LineDecodeError)` when validation, decoding, or execution fails.
     fn read_logical_line_buffered(
         &mut self,
         stream: &mut dyn RandomAccessStream,
@@ -422,7 +434,7 @@ impl LineSequentialFileEngine {
             ..
         }) = &mut self.session
         {
-            let _ = stream.seek_pos(SeekFrom::Start(offset));
+            let _ignored = stream.seek_pos(SeekFrom::Start(offset));
             read_buf.reset_at_offset(offset);
         }
     }
@@ -512,7 +524,7 @@ impl LineSequentialFileEngine {
     /// * `null_escapes` - Control-byte NUL escape policy.
     /// * `split_policy` - Long-line splitting policy.
     /// * `tab_policy` - 8-column tab handling policy.
-    pub fn set_runtime_policies(
+    pub const fn set_runtime_policies(
         &mut self,
         trailing_spaces: TrailingSpacePolicy,
         null_escapes: NullEscapePolicy,
@@ -530,7 +542,7 @@ impl LineSequentialFileEngine {
     /// # Arguments
     ///
     /// * `validation` - Control-character validation policy.
-    pub fn set_control_validation(&mut self, validation: ControlCharValidationPolicy) {
+    pub const fn set_control_validation(&mut self, validation: ControlCharValidationPolicy) {
         self.config.control_validation = validation;
     }
 
@@ -545,7 +557,7 @@ impl LineSequentialFileEngine {
                         padding_byte,
                     } => {
                         let mut buf = vec![padding_byte; record_len.get()];
-                        let _ = buf
+                        let _ignored = buf
                             .get_mut(..copy_len)
                             .zip(self.scratch_line.get(..copy_len))
                             .map(|(dst, src)| dst.copy_from_slice(src));
@@ -557,7 +569,7 @@ impl LineSequentialFileEngine {
                         let target_min = min_len.get().min(max_len.get());
                         let out_len = copy_len.max(target_min);
                         let mut buf = vec![b' '; out_len];
-                        let _ = buf
+                        let _ignored = buf
                             .get_mut(..copy_len)
                             .zip(self.scratch_line.get(..copy_len))
                             .map(|(dst, src)| dst.copy_from_slice(src));
@@ -595,11 +607,11 @@ impl LineSequentialFileEngine {
                     RecordLayout::Varying { .. } => b' ',
                 };
                 let n = copy_len.min(caller_buf.len());
-                let _ = caller_buf
+                let _ignored = caller_buf
                     .get_mut(..n)
                     .zip(self.scratch_line.get(..n))
                     .map(|(dst, src)| dst.copy_from_slice(src));
-                let _ = caller_buf.get_mut(n..).map(|tail| tail.fill(pad));
+                let _ignored = caller_buf.get_mut(n..).map(|tail| tail.fill(pad));
                 LineReadIntoOutcome {
                     status,
                     split_warning_06,
@@ -610,6 +622,10 @@ impl LineSequentialFileEngine {
     }
 
     /// Decodes the next logical line into `self.scratch_line` and commits state-machine status transitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(usize, bool), FileStatusCode)` when validation, decoding, or execution fails.
     fn decode_and_commit_next_line(
         &mut self,
     ) -> Result<(FileStatusCode, usize, bool), FileStatusCode> {
@@ -824,7 +840,7 @@ impl LineSequentialFileEngine {
     }
 
     /// Rejects `REWRITE` on `LINE SEQUENTIAL` with `"49"` when `ForbidIo37` is active.
-    pub fn rewrite_unsupported(&mut self) -> FileStatusCode {
+    pub const fn rewrite_unsupported(&mut self) -> FileStatusCode {
         self.state
             .record_status(FileStatusKind::RewriteDeleteWrongOpenMode49)
     }
@@ -859,10 +875,9 @@ impl LineSequentialFileEngine {
             ..
         } = session.handle
         {
-            let slab_res = match write_buf.as_mut() {
-                Some(wb) => wb.flush_to(stream.as_mut()),
-                None => Ok(()),
-            };
+            let slab_res = write_buf
+                .as_mut()
+                .map_or(Ok(()), |wb| wb.flush_to(stream.as_mut()));
             slab_res.and_then(|()| stream.flush_bytes()).err()
         } else {
             None
@@ -887,10 +902,9 @@ impl LineSequentialFileEngine {
             ..
         }) = self.session.as_mut()
         {
-            let slab_res = match write_buf.as_mut() {
-                Some(wb) => wb.flush_to(stream.as_mut()),
-                None => Ok(()),
-            };
+            let slab_res = write_buf
+                .as_mut()
+                .map_or(Ok(()), |wb| wb.flush_to(stream.as_mut()));
             if let Err(err) = slab_res.and_then(|()| stream.flush_bytes()) {
                 let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
                 return self.state.record_status(kind);
@@ -919,7 +933,7 @@ impl LineSequentialFileEngine {
                 .record_status(FileStatusKind::Success00)
                 .as_bytes(),
             Err(CoblangError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self
+                let _ignored = self
                     .state
                     .record_status(FileStatusKind::SuccessOptionalFile05);
                 policy.missing_status_bytes()
@@ -1112,6 +1126,10 @@ fn expand_tabs_8col_in_place(line: &mut Vec<u8>, policy: TabHandlingPolicy) {
 /// * `terminator` - Configured [`LineTerminator`].
 /// * `stream` - Destination [`RandomAccessStream`].
 /// * `write_buf` - Optional [`SlabWriteBuffer`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn encode_simple_line_into(
     clamped: &[u8],
     trailing_spaces: TrailingSpacePolicy,

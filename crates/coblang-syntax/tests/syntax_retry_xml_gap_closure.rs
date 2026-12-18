@@ -46,7 +46,7 @@ fn parse_cobol(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<
         &mut sink,
     )?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -58,7 +58,7 @@ fn parse_cobol(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<
 #[test]
 fn cover_find_string_xml_schema_and_hex_special_names_atom() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_cobol(
+    let _ignored = parse_cobol(
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. SYN-XML1.\n\
          ENVIRONMENT DIVISION.\n\
@@ -76,7 +76,7 @@ fn cover_find_string_xml_schema_and_hex_special_names_atom() -> Result<()> {
         &dialect,
     )?;
 
-    let _ = parse_cobol(
+    let _ignored = parse_cobol(
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. SYN-XML2.\n\
          ENVIRONMENT DIVISION.\n\
@@ -89,7 +89,7 @@ fn cover_find_string_xml_schema_and_hex_special_names_atom() -> Result<()> {
         &dialect,
     )?;
 
-    let _ = parse_cobol(
+    let _ignored = parse_cobol(
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. SYN-XML3.\n\
          ENVIRONMENT DIVISION.\n\
@@ -113,7 +113,7 @@ fn cover_find_string_xml_schema_and_hex_special_names_atom() -> Result<()> {
 #[test]
 fn cover_file_io_retry_and_lock_modifier_branches() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = parse_cobol(
+    let _ignored = parse_cobol(
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. SYN-RETRY.\n\
          ENVIRONMENT DIVISION.\n\

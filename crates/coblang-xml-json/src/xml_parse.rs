@@ -328,7 +328,7 @@ impl XmlParseSession {
     ///
     /// # Arguments
     /// * `byte_len` - Number of UTF-8 bytes to advance.
-    fn advance(&mut self, byte_len: usize) {
+    const fn advance(&mut self, byte_len: usize) {
         self.pos = self.pos.saturating_add(byte_len);
     }
 
@@ -855,6 +855,10 @@ impl XmlParseSession {
     /// # Arguments
     /// * `qname` - Raw XML `QName` (`"prefix:local"` or `"local"`).
     /// * `kind` - Whether resolving an element (uses default `xmlns`) or attribute (does not).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String, String), ())` when validation, decoding, or execution fails.
     fn resolve_qname(
         &self,
         qname: &str,
@@ -1044,6 +1048,10 @@ const fn is_xml_ws_byte(byte: u8) -> bool {
 ///
 /// # Arguments
 /// * `body` - Raw interior text between `<?xml` and `?>`.
+///
+/// # Errors
+///
+/// Returns `Err(())` when validation, decoding, or execution fails.
 fn parse_pseudo_attributes(body: &str) -> core::result::Result<Vec<(String, String)>, ()> {
     let mut rest = body;
     let mut out = Vec::new();
@@ -1089,6 +1097,10 @@ fn parse_pseudo_attributes(body: &str) -> core::result::Result<Vec<(String, Stri
 /// # Arguments
 /// * `raw` - Raw text slice from content or attribute literal.
 /// * `ws_mode` - Attribute whitespace normalization vs element text preservation.
+///
+/// # Errors
+///
+/// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
 fn decode_xml_references(
     raw: &str,
     ws_mode: AttrWhitespace,
@@ -1133,6 +1145,10 @@ fn decode_xml_references(
 ///
 /// # Arguments
 /// * `ref_body` - Reference token between `&` and `;` (e.g. `"lt"`, `"#65"`, `"#x1F600"`).
+///
+/// # Errors
+///
+/// Returns `Err(XmlCode)` when validation, decoding, or execution fails.
 fn resolve_entity_or_char_ref(ref_body: &str) -> core::result::Result<char, XmlCode> {
     let resolved = match ref_body {
         "amp" => Some('&'),
@@ -1140,20 +1156,21 @@ fn resolve_entity_or_char_ref(ref_body: &str) -> core::result::Result<char, XmlC
         "gt" => Some('>'),
         "quot" => Some(CH_DQUOTE),
         "apos" => Some(CH_SQUOTE),
-        _ => {
-            if let Some(hex_str) = ref_body
-                .strip_prefix("#x")
-                .or_else(|| ref_body.strip_prefix("#X"))
-            {
-                u32::from_str_radix(hex_str, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-            } else if let Some(dec_str) = ref_body.strip_prefix('#') {
-                dec_str.parse::<u32>().ok().and_then(char::from_u32)
-            } else {
-                None
-            }
-        }
+        _ => ref_body
+            .strip_prefix("#x")
+            .or_else(|| ref_body.strip_prefix("#X"))
+            .map_or_else(
+                || {
+                    ref_body
+                        .strip_prefix('#')
+                        .and_then(|dec_str| dec_str.parse::<u32>().ok().and_then(char::from_u32))
+                },
+                |hex_str| {
+                    u32::from_str_radix(hex_str, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                },
+            ),
     };
     let ch = resolved.ok_or(XmlCode::INVALID_ENTITY_OR_CHAR_REF)?;
     if !is_valid_xml_char(ch) {

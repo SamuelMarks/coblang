@@ -1,6 +1,10 @@
 //! Audited POSIX `dlopen`/`dlsym` and Win32 `LoadLibraryExW`/`GetProcAddress` dynamic COBOL module loader, PTY, and process-tree sandbox.
 
-/// Audited cross-platform subprocess tree isolation (`process_group` on Unix, Win32 `JobObject` on Windows).
+/// Pure-safe target linker directive planner for `coblang-dynload/build.rs`.
+pub mod build_directives;
+/// Audited cross-platform subprocess tree isolation (`process_group` on Unix,
+///
+/// Win32 `JobObject` on Windows).
 pub mod process_sandbox;
 /// Audited in-binary and shared-library dynamic `CALL` / `CANCEL` module registry.
 pub mod registry;
@@ -36,6 +40,151 @@ pub enum SymbolVisibilityScope {
     Local,
     /// Export symbols into the global process namespace (`COB_LOAD_GLOBAL=true`).
     Global,
+}
+
+/// Pluggable filesystem probe callbacks used by `coblang-dynload` so freestanding WebAssembly
+///
+/// targets (`wasm32-unknown-unknown` & `wasm64-unknown-unknown`) where `std::fs` is stubbed can
+/// inspect preopened host directories, `.wasm` magic headers, and `$PWD` via `rt_pal`.
+#[derive(Debug, Clone, Copy)]
+pub struct DynloadFsProbe {
+    /// Returns `true` when `path` exists and refers to a regular file.
+    pub is_file: fn(&Path) -> bool,
+    /// Returns `true` when `path` exists and refers to a directory.
+    pub is_dir: fn(&Path) -> bool,
+    /// Lists direct child paths inside directory `dir`.
+    pub read_dir: fn(&Path) -> Option<Vec<PathBuf>>,
+    /// Reads the leading 4 magic bytes of regular file `path`.
+    pub read_prefix4: fn(&Path) -> Option<[u8; 4]>,
+    /// Returns the active working directory for `$PWD` expansion in `COB_PRE_LOAD`.
+    pub current_dir: fn() -> PathBuf,
+}
+
+impl DynloadFsProbe {
+    /// Returns the default [`std::fs`] / [`mod@std::env`] probe implementation.
+    #[must_use]
+    pub const fn std_fs() -> Self {
+        Self {
+            is_file: default_probe_is_file,
+            is_dir: default_probe_is_dir,
+            read_dir: default_probe_read_dir,
+            read_prefix4: default_probe_read_prefix4,
+            current_dir: default_probe_current_dir,
+        }
+    }
+}
+
+/// Default [`DynloadFsProbe::is_file`] implementation backed by [`Path::is_file`].
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+fn default_probe_is_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Default [`DynloadFsProbe::is_dir`] implementation backed by [`Path::is_dir`].
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+fn default_probe_is_dir(path: &Path) -> bool {
+    path.is_dir()
+}
+
+/// Default [`DynloadFsProbe::read_dir`] implementation backed by [`std::fs::read_dir`].
+///
+/// # Arguments
+///
+/// * `dir` - Directory path to enumerate.
+fn default_probe_read_dir(dir: &Path) -> Option<Vec<PathBuf>> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    Some(rd.flatten().map(|e| e.path()).collect())
+}
+
+/// Default [`DynloadFsProbe::read_prefix4`] implementation backed by [`std::fs::File::open`].
+///
+/// # Arguments
+///
+/// * `path` - Candidate file path.
+fn default_probe_read_prefix4(path: &Path) -> Option<[u8; 4]> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0_u8; 4];
+    f.read_exact(&mut hdr).ok()?;
+    Some(hdr)
+}
+
+/// Default [`DynloadFsProbe::current_dir`] implementation backed by [`std::env::current_dir`].
+fn default_probe_current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_default()
+}
+
+/// Returns the process-wide [`DynloadFsProbe`] mutex slot.
+fn dynload_fs_probe_slot() -> &'static Mutex<DynloadFsProbe> {
+    /// Lazily initialized dynamic-loader filesystem probe table.
+    static SLOT: OnceLock<Mutex<DynloadFsProbe>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(DynloadFsProbe::std_fs()))
+}
+
+/// Installs a custom [`DynloadFsProbe`] (or resets to [`DynloadFsProbe::std_fs`] when `None`).
+///
+/// # Arguments
+///
+/// * `probe` - Custom filesystem probe table, or `None` to restore [`DynloadFsProbe::std_fs`].
+pub fn register_dynload_fs_probe(probe: Option<DynloadFsProbe>) {
+    let mut guard = dynload_fs_probe_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = probe.unwrap_or_else(DynloadFsProbe::std_fs);
+}
+
+/// Snapshots the active [`DynloadFsProbe`] table.
+fn active_dynload_fs_probe() -> DynloadFsProbe {
+    *dynload_fs_probe_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Queries [`DynloadFsProbe::is_file`] on `path`.
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+pub(crate) fn dynload_is_file(path: &Path) -> bool {
+    (active_dynload_fs_probe().is_file)(path)
+}
+
+/// Queries [`DynloadFsProbe::is_dir`] on `path`.
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+pub(crate) fn dynload_is_dir(path: &Path) -> bool {
+    (active_dynload_fs_probe().is_dir)(path)
+}
+
+/// Queries [`DynloadFsProbe::read_dir`] on `dir`.
+///
+/// # Arguments
+///
+/// * `dir` - Directory path to enumerate.
+pub(crate) fn dynload_read_dir(dir: &Path) -> Option<Vec<PathBuf>> {
+    (active_dynload_fs_probe().read_dir)(dir)
+}
+
+/// Queries [`DynloadFsProbe::read_prefix4`] on `path`.
+///
+/// # Arguments
+///
+/// * `path` - Candidate file path.
+pub(crate) fn dynload_read_prefix4(path: &Path) -> Option<[u8; 4]> {
+    (active_dynload_fs_probe().read_prefix4)(path)
+}
+
+/// Queries [`DynloadFsProbe::current_dir`].
+pub(crate) fn dynload_current_dir() -> PathBuf {
+    (active_dynload_fs_probe().current_dir)()
 }
 
 /// Tracks dynamic-module visibility (`RTLD_LOCAL` vs `RTLD_GLOBAL` parity) for loaded module base addresses.
@@ -77,12 +226,12 @@ impl ModuleVisibilityTracker {
     ) {
         match scope {
             SymbolVisibilityScope::Global => {
-                let _ = self.local_only.remove(&addr);
-                let _ = self.promoted_global.insert(addr);
+                let _ignored = self.local_only.remove(&addr);
+                let _ignored = self.promoted_global.insert(addr);
             }
             SymbolVisibilityScope::Local => {
                 if !was_already_loaded && !self.promoted_global.contains(&addr) {
-                    let _ = self.local_only.insert(addr);
+                    let _ignored = self.local_only.insert(addr);
                 }
             }
         }
@@ -96,8 +245,8 @@ impl ModuleVisibilityTracker {
     /// * `still_loaded` - `true` if `addr` remains mapped in the process (non-zero OS refcount).
     pub fn record_close(&mut self, addr: usize, still_loaded: bool) {
         if !still_loaded {
-            let _ = self.local_only.remove(&addr);
-            let _ = self.promoted_global.remove(&addr);
+            let _ignored = self.local_only.remove(&addr);
+            let _ignored = self.promoted_global.remove(&addr);
         }
     }
 
@@ -132,7 +281,7 @@ fn enumerate_process_hmodules() -> Vec<NonNull<c_void>> {
         let mut mods: [*mut c_void; 256] = [core::ptr::null_mut(); 256];
         let mut needed: u32 = 0;
         let cap_bytes = u32::try_from(size_of_val(&mods)).unwrap_or(0);
-        let _ = win32_dl::K32EnumProcessModules(
+        let _ignored = win32_dl::K32EnumProcessModules(
             win32_dl::GetCurrentProcess(),
             mods.as_mut_ptr(),
             cap_bytes,
@@ -383,7 +532,7 @@ fn encode_prefixed_cobol_symbol(prefix: &str, trimmed: &str) -> String {
         if upper.is_ascii_alphanumeric() {
             out.push(char::from(upper));
         } else {
-            let _ = write!(out, "_{byte:02X}_");
+            let _ignored = write!(out, "_{byte:02X}_");
         }
     }
     out
@@ -425,7 +574,7 @@ pub fn mangle_program_symbol(raw_name: &str, style: SymbolMangleStyle) -> String
 /// Every argument slot in `argv_words` is an explicit 64-bit word (`u64`) on both 32-bit (`wasm32`)
 /// and 64-bit (`x86_64`, `aarch64`, `wasm64`) targets so 64-bit `BY VALUE` scalars and pointers
 /// share an unambiguous 8-byte stride.
-pub type CobolThunkFn = extern "C" fn(i32, *const u64) -> i64;
+pub type CobolThunkFn = unsafe extern "C" fn(i32, *const u64) -> i64;
 
 /// Host-provided dynamic module resolver callback hook for WebAssembly or embedded hosts.
 pub type WasmHostModuleLoaderFn = fn(&str) -> Option<ResolvedEntrySymbol>;
@@ -505,6 +654,7 @@ unsafe impl Sync for LoadedModuleHandle {}
 impl Drop for LoadedModuleHandle {
     /// Releases the underlying dynamic library handle (`dlclose` on Unix, `FreeLibrary` on Windows).
     fn drop(&mut self) {
+        #[cfg(any(unix, windows))]
         if self.owns_os_handle {
             #[cfg(unix)]
             #[expect(
@@ -513,7 +663,7 @@ impl Drop for LoadedModuleHandle {
             )]
             // SAFETY: `self.raw` was returned by a successful `dlopen` call and is closed once in `Drop`.
             unsafe {
-                let _ = dlclose(self.raw.as_ptr());
+                let _ignored = dlclose(self.raw.as_ptr());
             }
             #[cfg(windows)]
             {
@@ -524,7 +674,7 @@ impl Drop for LoadedModuleHandle {
                 )]
                 // SAFETY: `self.raw` was returned by `LoadLibraryExW` or `GetModuleHandleExW` (incremented refcount) and released once here.
                 unsafe {
-                    let _ = win32_dl::FreeLibrary(self.raw.as_ptr());
+                    let _ignored = win32_dl::FreeLibrary(self.raw.as_ptr());
                 }
                 let still_loaded = enumerate_process_hmodules().contains(&self.raw);
                 windows_visibility_tracker()
@@ -533,23 +683,39 @@ impl Drop for LoadedModuleHandle {
                     .record_close(addr, still_loaded);
             }
         }
+        #[cfg(target_family = "wasm")]
+        {
+            _ = (self.raw, self.owns_os_handle);
+        }
     }
 }
 
 /// Direct C-ABI 0-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn0 = extern "C" fn() -> isize;
 /// Direct C-ABI 1-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn1 = extern "C" fn(usize) -> isize;
 /// Direct C-ABI 2-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn2 = extern "C" fn(usize, usize) -> isize;
 /// Direct C-ABI 3-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn3 = extern "C" fn(usize, usize, usize) -> isize;
 /// Direct C-ABI 4-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn4 = extern "C" fn(usize, usize, usize, usize) -> isize;
 /// Direct C-ABI 5-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn5 = extern "C" fn(usize, usize, usize, usize, usize) -> isize;
 /// Direct C-ABI 6-arg companion function signature.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
 type RawCFn6 = extern "C" fn(usize, usize, usize, usize, usize, usize) -> isize;
+/// Direct C-ABI 9-arg companion signature on `powerpc64le` (`ELFv2`) forcing allocation of the
+/// 64-byte Parameter Save Area (`[r1 + 32 .. r1 + 96]`) required by variadic C callees.
+#[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+type RawCFnPpc64LeSaveArea =
+    extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> isize;
 
 /// Typed COBOL or C module entrypoint resolved from an in-binary registration, shared object, or main binary.
 #[derive(Debug, Clone, Copy)]
@@ -568,6 +734,61 @@ pub struct ResolvedEntrySymbol {
     is_nonrec_initial: bool,
     /// `true` when the target declares `PROCEDURE DIVISION CHAINING` (cannot be invoked via `CALL`).
     has_chaining: bool,
+}
+
+/// Bitmask of program-level ABI metadata flags (`IS INITIAL` non-recursive and `CHAINING`) on a [`ResolvedEntrySymbol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntryProgramFlags(u8);
+
+impl EntryProgramFlags {
+    /// Default program flags (neither non-recursive `INITIAL` nor `CHAINING`).
+    pub const NONE: Self = Self(0);
+    /// Target is a non-recursive `IS INITIAL` COBOL program (`EC-PROGRAM-RECURSIVE-CALL`).
+    pub const NONREC_INITIAL: Self = Self(1);
+    /// Target declares `PROCEDURE DIVISION CHAINING` (cannot be invoked via `CALL`).
+    pub const CHAINING: Self = Self(2);
+
+    /// Decodes the low two ABI registration flag bits (`bit 0 = NONREC_INITIAL`, `bit 1 = CHAINING`).
+    ///
+    /// # Arguments
+    ///
+    /// * `flags_bits` - Raw TU registration flag byte.
+    #[must_use]
+    pub const fn from_abi_bits(flags_bits: u8) -> Self {
+        Self(flags_bits & 0x03)
+    }
+
+    /// Conditionally sets [`Self::NONREC_INITIAL`] when `present` is `true`.
+    ///
+    /// # Arguments
+    ///
+    /// * `present` - Whether the `__coblang_nonrec_init_*` marker symbol is present.
+    #[must_use]
+    pub const fn with_nonrec_initial_if(self, present: bool) -> Self {
+        if present { Self(self.0 | 1) } else { self }
+    }
+
+    /// Conditionally sets [`Self::CHAINING`] when `present` is `true`.
+    ///
+    /// # Arguments
+    ///
+    /// * `present` - Whether the `__coblang_chaining_*` marker symbol is present.
+    #[must_use]
+    pub const fn with_chaining_if(self, present: bool) -> Self {
+        if present { Self(self.0 | 2) } else { self }
+    }
+
+    /// Returns `true` when [`Self::NONREC_INITIAL`] is set.
+    #[must_use]
+    pub const fn is_nonrec_initial(self) -> bool {
+        (self.0 & 1) != 0
+    }
+
+    /// Returns `true` when [`Self::CHAINING`] is set.
+    #[must_use]
+    pub const fn has_chaining(self) -> bool {
+        (self.0 & 2) != 0
+    }
 }
 
 impl ResolvedEntrySymbol {
@@ -638,16 +859,15 @@ impl ResolvedEntrySymbol {
         }
     }
 
-    /// Attaches `is_nonrec_initial` and `has_chaining` metadata flags to `self`.
+    /// Attaches [`EntryProgramFlags`] (`NONREC_INITIAL` / `CHAINING`) metadata to `self`.
     ///
     /// # Arguments
     ///
-    /// * `is_nonrec_initial` - `true` for non-recursive `IS INITIAL` programs.
-    /// * `has_chaining` - `true` for programs declaring `PROCEDURE DIVISION CHAINING`.
+    /// * `flags` - Strongly-typed [`EntryProgramFlags`] bitmask.
     #[must_use]
-    pub const fn with_program_flags(mut self, is_nonrec_initial: bool, has_chaining: bool) -> Self {
-        self.is_nonrec_initial = is_nonrec_initial;
-        self.has_chaining = has_chaining;
+    pub const fn with_program_flags(mut self, flags: EntryProgramFlags) -> Self {
+        self.is_nonrec_initial = flags.is_nonrec_initial();
+        self.has_chaining = flags.has_chaining();
         self
     }
 
@@ -707,14 +927,20 @@ impl ResolvedEntrySymbol {
 
     /// Invokes the resolved COBOL module entrypoint with zero arguments and returns its `i32` status.
     #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Zero-argument `(0, null)` invocation of audited `CobolThunkFn`."
+    )]
     pub fn call(self) -> i32 {
-        if let Some(thunk_fn) = self.thunk {
-            let ret = thunk_fn(0, core::ptr::null());
-            let [b0, b1, b2, b3, ..] = ret.to_le_bytes();
-            i32::from_le_bytes([b0, b1, b2, b3])
-        } else {
-            (self.func)()
-        }
+        self.thunk.map_or_else(
+            || (self.func)(),
+            |thunk_fn| {
+                // SAFETY: `param_count == 0` with null `param_words` satisfies `CobolThunkFn` zero-arg contract.
+                let ret = unsafe { thunk_fn(0, core::ptr::null()) };
+                let [b0, b1, b2, b3, ..] = ret.to_le_bytes();
+                i32::from_le_bytes([b0, b1, b2, b3])
+            },
+        )
     }
 
     /// Invokes a COBOL program (whose parameters are already on `ActiveModuleFrame`) or a companion
@@ -816,7 +1042,9 @@ impl ResolvedEntrySymbol {
     pub unsafe fn call_with_u64_args(self, args: &[u64]) -> Result<i64> {
         if let Some(thunk_fn) = self.thunk {
             let word_count = i32::try_from(args.len()).unwrap_or(i32::MAX);
-            return Ok(thunk_fn(word_count, args.as_ptr()));
+            // SAFETY: `args` is a live `u64` slice spanning `word_count` readable words, and caller
+            // upholds `self.thunk`'s C-ABI argument invariants.
+            return Ok(unsafe { thunk_fn(word_count, args.as_ptr()) });
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -824,65 +1052,18 @@ impl ResolvedEntrySymbol {
         )]
         let narrow: Vec<usize> = args.iter().map(|&w| w as usize).collect();
         let code = self.func as *const ();
-        let ret: isize = match narrow.as_slice() {
-            [] => {
-                // SAFETY: Caller guarantees 0-arg C-ABI compatibility.
-                let f: RawCFn0 = unsafe { core::mem::transmute(code) };
-                f()
-            }
-            &[a0] => {
-                // SAFETY: Caller guarantees 1-arg C-ABI compatibility.
-                let f: RawCFn1 = unsafe { core::mem::transmute(code) };
-                f(a0)
-            }
-            &[a0, a1] => {
-                // SAFETY: Caller guarantees 2-arg C-ABI compatibility.
-                let f: RawCFn2 = unsafe { core::mem::transmute(code) };
-                f(a0, a1)
-            }
-            &[a0, a1, a2] => {
-                // SAFETY: Caller guarantees 3-arg C-ABI compatibility.
-                let f: RawCFn3 = unsafe { core::mem::transmute(code) };
-                f(a0, a1, a2)
-            }
-            &[a0, a1, a2, a3] => {
-                // SAFETY: Caller guarantees 4-arg C-ABI compatibility.
-                let f: RawCFn4 = unsafe { core::mem::transmute(code) };
-                f(a0, a1, a2, a3)
-            }
-            &[a0, a1, a2, a3, a4] => {
-                // SAFETY: Caller guarantees 5-arg C-ABI compatibility.
-                let f: RawCFn5 = unsafe { core::mem::transmute(code) };
-                f(a0, a1, a2, a3, a4)
-            }
-            &[a0, a1, a2, a3, a4, a5] => {
-                // SAFETY: Caller guarantees 6-arg C-ABI compatibility.
-                let f: RawCFn6 = unsafe { core::mem::transmute(code) };
-                f(a0, a1, a2, a3, a4, a5)
-            }
-            _ => {
-                return Err(CoblangError::DynamicModuleLoad {
-                    module_name: String::from("<c-companion>"),
-                    searched_paths: String::new(),
-                    message: format!(
-                        "direct C target call with {} arguments exceeds 6-arg companion limit",
-                        args.len()
-                    ),
-                });
-            }
-        };
+        // SAFETY: Caller guarantees C-ABI compatibility for `code` across `0..=6` word/pointer args.
+        let ret = unsafe { dispatch_unthunked_c_companion(code, &narrow, args.len()) }?;
         Ok(ret as i64)
     }
 
     /// Executes the module's optional `CANCEL` state-reset hook, returning `true` when present.
     #[must_use]
     pub fn reset_state(self) -> bool {
-        if let Some(hook) = self.cancel_hook {
+        self.cancel_hook.is_some_and(|hook| {
             hook();
             true
-        } else {
-            false
-        }
+        })
     }
 
     /// Returns `true` if this entrypoint carries an arity-generic [`CobolThunkFn`].
@@ -913,12 +1094,134 @@ impl ResolvedEntrySymbol {
     /// suitable for direct invocation from C (`cob_resolve`, `SET prog-ptr TO ENTRY`).
     #[must_use]
     pub fn c_callable_fn_ptr(self) -> *const u8 {
-        if let Some(alias_addr) = self.c_alias_ptr {
-            core::ptr::with_exposed_provenance(alias_addr)
-        } else {
-            self.as_fn_ptr()
-        }
+        self.c_alias_ptr
+            .map_or_else(|| self.as_fn_ptr(), core::ptr::with_exposed_provenance)
     }
+}
+
+/// Dispatches an unthunked companion C entrypoint across `0..=6` `usize` arguments on `powerpc64le`.
+///
+/// Invokes a 9-word `ELFv2` prototype so the caller allocates the 64-byte Parameter Save Area
+/// (`[r1 + 32 .. r1 + 96]`) required by variadic C callees (`int fn(void *p1, ...)`).
+///
+/// # Arguments
+///
+/// * `code` - Raw function pointer to the companion C symbol.
+/// * `narrow` - Machine-word argument slice (`0..=6` elements).
+/// * `raw_len` - Original `u64` argument count for error reporting when `> 6`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DynamicModuleLoad`] when `narrow.len() > 6`.
+///
+/// # Safety
+///
+/// `code` must reference a C-ABI function compatible with `narrow.len()` word/pointer parameters.
+#[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+#[expect(
+    unsafe_code,
+    reason = "Audited PowerPC64 ELFv2 companion C dispatch with Parameter Save Area allocation."
+)]
+unsafe fn dispatch_unthunked_c_companion(
+    code: *const (),
+    narrow: &[usize],
+    raw_len: usize,
+) -> Result<isize> {
+    if narrow.len() > 6 {
+        return Err(CoblangError::DynamicModuleLoad {
+            module_name: String::from("<c-companion>"),
+            searched_paths: String::new(),
+            message: format!(
+                "direct C target call with {raw_len} arguments exceeds 6-arg companion limit"
+            ),
+        });
+    }
+    let a0 = narrow.first().copied().unwrap_or(0);
+    let a1 = narrow.get(1).copied().unwrap_or(0);
+    let a2 = narrow.get(2).copied().unwrap_or(0);
+    let a3 = narrow.get(3).copied().unwrap_or(0);
+    let a4 = narrow.get(4).copied().unwrap_or(0);
+    let a5 = narrow.get(5).copied().unwrap_or(0);
+    // SAFETY: Under PowerPC64 ELFv2 ABI Section 2.2.2.2, invoking `RawCFnPpc64LeSaveArea` passes
+    // `a0..a5` in `r3..r8` (`r12 = code`) and allocates a 72-byte (>= 64-byte) Parameter Save Area
+    // at `[r1 + 32 .. r1 + 104]` so variadic C prologues spill `r3..r10` without corrupting locals.
+    let f: RawCFnPpc64LeSaveArea = unsafe { core::mem::transmute(code) };
+    Ok(f(a0, a1, a2, a3, a4, a5, 0, 0, 0))
+}
+
+/// Dispatches an unthunked companion C entrypoint across `0..=6` `usize` arguments using exact-arity
+/// C-ABI function signatures.
+///
+/// # Arguments
+///
+/// * `code` - Raw function pointer to the companion C symbol.
+/// * `narrow` - Machine-word argument slice (`0..=6` elements).
+/// * `raw_len` - Original `u64` argument count for error reporting when `> 6`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DynamicModuleLoad`] when `narrow.len() > 6`.
+///
+/// # Safety
+///
+/// `code` must reference a C-ABI function compatible with `narrow.len()` word/pointer parameters.
+#[cfg(not(all(target_arch = "powerpc64", target_endian = "little")))]
+#[expect(
+    unsafe_code,
+    reason = "Audited C-ABI companion arity dispatch across `0..=6` word/pointer arguments."
+)]
+unsafe fn dispatch_unthunked_c_companion(
+    code: *const (),
+    narrow: &[usize],
+    raw_len: usize,
+) -> Result<isize> {
+    let ret: isize = match narrow {
+        [] => {
+            // SAFETY: Caller guarantees 0-arg C-ABI compatibility.
+            let f: RawCFn0 = unsafe { core::mem::transmute(code) };
+            f()
+        }
+        &[a0] => {
+            // SAFETY: Caller guarantees 1-arg C-ABI compatibility.
+            let f: RawCFn1 = unsafe { core::mem::transmute(code) };
+            f(a0)
+        }
+        &[a0, a1] => {
+            // SAFETY: Caller guarantees 2-arg C-ABI compatibility.
+            let f: RawCFn2 = unsafe { core::mem::transmute(code) };
+            f(a0, a1)
+        }
+        &[a0, a1, a2] => {
+            // SAFETY: Caller guarantees 3-arg C-ABI compatibility.
+            let f: RawCFn3 = unsafe { core::mem::transmute(code) };
+            f(a0, a1, a2)
+        }
+        &[a0, a1, a2, a3] => {
+            // SAFETY: Caller guarantees 4-arg C-ABI compatibility.
+            let f: RawCFn4 = unsafe { core::mem::transmute(code) };
+            f(a0, a1, a2, a3)
+        }
+        &[a0, a1, a2, a3, a4] => {
+            // SAFETY: Caller guarantees 5-arg C-ABI compatibility.
+            let f: RawCFn5 = unsafe { core::mem::transmute(code) };
+            f(a0, a1, a2, a3, a4)
+        }
+        &[a0, a1, a2, a3, a4, a5] => {
+            // SAFETY: Caller guarantees 6-arg C-ABI compatibility.
+            let f: RawCFn6 = unsafe { core::mem::transmute(code) };
+            f(a0, a1, a2, a3, a4, a5)
+        }
+        _ => {
+            return Err(CoblangError::DynamicModuleLoad {
+                module_name: String::from("<c-companion>"),
+                searched_paths: String::new(),
+                message: format!(
+                    "direct C target call with {raw_len} arguments exceeds 6-arg companion limit"
+                ),
+            });
+        }
+    };
+    Ok(ret)
 }
 
 /// Formats a raw `dlerror()` pointer (`null` or NUL-terminated C string) into an owned message.
@@ -1015,7 +1318,7 @@ fn dlsym_mangled_ptr(raw_handle: NonNull<c_void>, mangled: &str) -> Option<NonNu
     )]
     // SAFETY: `raw_handle` is a valid open `dlopen` handle and `c_bytes` ends with a trailing `0` byte.
     unsafe {
-        let _ = dlerror();
+        let _ignored = dlerror();
         NonNull::new(dlsym(
             raw_handle.as_ptr(),
             c_bytes.as_ptr().cast::<c_char>(),
@@ -1035,7 +1338,7 @@ fn dlsym_mangled_ptr(raw_handle: NonNull<c_void>, mangled: &str) -> Option<NonNu
     }
     #[cfg(target_family = "wasm")]
     {
-        let _ = (raw_handle, c_bytes);
+        _ = (raw_handle, c_bytes);
         None
     }
 }
@@ -1134,7 +1437,10 @@ fn lookup_cobol_canonical_in_raw_handle(
             ResolvedTargetKind::CobolProgram,
         )
     };
-    Some(entry.with_program_flags(is_nonrec_initial, has_chaining))
+    let prog_flags = EntryProgramFlags::NONE
+        .with_nonrec_initial_if(is_nonrec_initial)
+        .with_chaining_if(has_chaining);
+    Some(entry.with_program_flags(prog_flags))
 }
 
 /// Resolves canonical or C-fallback entry symbol (plus optional COBOL thunk, `CANCEL` hook, and
@@ -1242,6 +1548,27 @@ pub fn lookup_static_tu_entry(module_name: &str) -> Option<ResolvedEntrySymbol> 
         .copied()
 }
 
+/// Looks up a statically compiled COBOL `PROGRAM-ID` or `ENTRY` point by raw function or C-alias pointer address.
+///
+/// # Arguments
+///
+/// * `code_addr` - Candidate function or C-alias pointer address.
+#[must_use]
+pub fn lookup_static_tu_code_ptr(code_addr: usize) -> Option<(ResolvedEntrySymbol, String)> {
+    if code_addr == 0 {
+        return None;
+    }
+    static_tu_entry_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(_, sym)| {
+            sym.as_fn_ptr().expose_provenance() == code_addr
+                || sym.c_alias_addr() == Some(code_addr)
+        })
+        .map(|(name, &sym)| (sym, name.clone()))
+}
+
 /// Searches the current process image (`dlopen(NULL)` on Unix, `.exe` + `K32EnumProcessModules` on Windows, or `@llvm.global_ctors` static TU table on WebAssembly) for `module_name`.
 ///
 /// # Arguments
@@ -1262,23 +1589,23 @@ pub fn resolve_in_current_process(
     }
     #[cfg(unix)]
     {
-        let flags = if module_name.contains('\0') {
-            -1
-        } else {
-            RTLD_OPEN_FLAGS
-        };
+        if module_name.contains('\0') {
+            return None;
+        }
         #[expect(
             unsafe_code,
-            reason = "Audited `dlopen(NULL, flags)` query against current process image."
+            reason = "Audited `dlopen(NULL, RTLD_OPEN_FLAGS)` query against current process image."
         )]
         // SAFETY: Passing null filename to `dlopen` is standard POSIX behavior returning the global process handle.
-        let raw = unsafe { NonNull::new(dlopen(core::ptr::null(), flags)) }?;
-        let handle = LoadedModuleHandle {
-            raw,
-            owns_os_handle: true,
-        };
-        let entry = lookup_symbol_in_raw_handle(handle.raw, module_name)?;
-        Some((handle, entry))
+        let raw_opt = unsafe { NonNull::new(dlopen(core::ptr::null(), RTLD_OPEN_FLAGS)) };
+        raw_opt.and_then(|raw| {
+            let handle = LoadedModuleHandle {
+                raw,
+                owns_os_handle: true,
+            };
+            let entry = lookup_symbol_in_raw_handle(handle.raw, module_name)?;
+            Some((handle, entry))
+        })
     }
     #[cfg(windows)]
     {
@@ -1298,7 +1625,7 @@ pub fn resolve_in_current_process(
                 )]
                 // SAFETY: `raw` is a live `HMODULE` base address enumerated in the current process.
                 unsafe {
-                    let _ = win32_dl::GetModuleHandleExW(
+                    let _ignored = win32_dl::GetModuleHandleExW(
                         win32_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                         raw.as_ptr().cast::<u16>(),
                         &raw mut pinned,
@@ -1435,6 +1762,7 @@ pub fn resolve_and_load_module(
 }
 
 /// Resolves and loads `module_name` solely from external shared objects in `search_dirs`, skipping
+///
 /// `resolve_in_current_process` (used when an in-binary nested program with the same name is
 /// hidden by ISO COBOL containment visibility rules).
 ///
@@ -1472,14 +1800,9 @@ enum SiblingScanPolicy {
 /// * `path` - Candidate filesystem path.
 #[must_use]
 fn is_macho_or_elf_file(path: &Path) -> bool {
-    use std::io::Read as _;
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Some(magic) = dynload_read_prefix4(path) else {
         return false;
     };
-    let mut magic = [0_u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
     matches!(
         magic,
         [0x7F, b'E', b'L', b'F']
@@ -1542,24 +1865,21 @@ fn resolve_and_load_module_impl(
     let mut searched = Vec::new();
     let mut last_err: Option<CoblangError> = None;
 
-    let owned_parent_dirs: Vec<PathBuf>;
-    let dirs_to_scan: &[PathBuf] = if let Some(parent) = explicit_parent {
+    let owned_parent_dirs: Option<Vec<PathBuf>> = explicit_parent.map(|parent| {
         if parent.is_absolute() {
-            owned_parent_dirs = vec![parent.to_path_buf()];
+            vec![parent.to_path_buf()]
         } else {
             let mut v = Vec::with_capacity(search_dirs.len() + 1);
             v.push(parent.to_path_buf());
             for d in search_dirs {
                 v.push(d.join(parent));
             }
-            owned_parent_dirs = v;
+            v
         }
-        &owned_parent_dirs
-    } else {
-        search_dirs
-    };
+    });
+    let dirs_to_scan: &[PathBuf] = owned_parent_dirs.as_deref().unwrap_or(search_dirs);
 
-    if req_path.extension().is_some() && req_path.is_file() {
+    if req_path.extension().is_some() && dynload_is_file(req_path) {
         searched.push(req_path.display().to_string());
         match load_module_from_file(req_path, symbol_stem) {
             Ok(pair) => return Ok(pair),
@@ -1571,7 +1891,7 @@ fn resolve_and_load_module_impl(
         for fname in &filenames {
             let candidate = dir.join(fname);
             searched.push(candidate.display().to_string());
-            if candidate.is_file() {
+            if dynload_is_file(&candidate) {
                 match load_module_from_file(&candidate, symbol_stem) {
                     Ok(pair) => return Ok(pair),
                     Err(err) => last_err = Some(err),
@@ -1618,6 +1938,7 @@ fn resolve_and_load_module_impl(
 }
 
 /// Scans `.so`/`.dylib` files in `dirs` for a multi-unit DSO exporting primary COBOL program
+///
 /// `symbol_stem` (identified by `@__coblang_primary_<canon>` or `@__cobol_cancel_pending_<canon>`)
 /// or a companion C routine (`ResolvedTargetKind::CompanionC`, e.g. `0035_call_by_value_to_c`).
 ///
@@ -1634,11 +1955,10 @@ fn scan_sibling_dsos_for_primary_program(
     let primary_marker = format!("__coblang_primary_{canon}");
     let cancel_marker = format!("__cobol_cancel_pending_{canon}");
     for dir in dirs {
-        let Ok(rd) = std::fs::read_dir(dir) else {
+        let Some(entries) = dynload_read_dir(dir) else {
             continue;
         };
-        for dent in rd.flatten() {
-            let p = dent.path();
+        for p in entries {
             let is_dso = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("so")
                     || ext.eq_ignore_ascii_case("dylib")
@@ -1681,6 +2001,19 @@ impl LoadedModuleHandle {
     pub fn lookup_cobol_entry(&self, entry_name: &str) -> Option<ResolvedEntrySymbol> {
         lookup_cobol_canonical_in_raw_handle(self.raw, entry_name)
     }
+
+    /// Looks up a raw NUL-terminated C symbol `sym_cstr` inside this module handle.
+    ///
+    /// # Arguments
+    ///
+    /// * `sym_cstr` - NUL-terminated C symbol literal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::DynamicModuleLoad`] if `sym_cstr` is absent from this handle.
+    pub fn lookup_raw_c_symbol(&self, sym_cstr: &CStr) -> Result<NonNull<c_void>> {
+        lookup_raw_symbol(self, sym_cstr)
+    }
 }
 
 /// Opens `lib_path` with explicit [`SymbolVisibilityScope`] (`RTLD_LOCAL` vs `RTLD_GLOBAL`).
@@ -1721,7 +2054,7 @@ fn open_shared_object_named(
     #[cfg(unix)]
     {
         let c_path =
-            CString::new(path_str.clone()).map_err(|_| CoblangError::DynamicModuleLoad {
+            CString::new(path_str.clone()).map_err(|_err| CoblangError::DynamicModuleLoad {
                 module_name: String::from(diag_module_name),
                 searched_paths: path_str.clone(),
                 message: String::from("library path contains interior NUL byte"),
@@ -1737,7 +2070,7 @@ fn open_shared_object_named(
         )]
         // SAFETY: `c_path` is a valid NUL-terminated path string.
         let raw_opt = unsafe {
-            let _ = dlerror();
+            let _ignored = dlerror();
             NonNull::new(dlopen(c_path.as_ptr(), flags))
         };
 
@@ -1805,8 +2138,8 @@ fn open_shared_object_named(
     }
     #[cfg(target_family = "wasm")]
     {
-        let _ = scope;
-        let message = if lib_path.is_file() {
+        _ = scope;
+        let message = if dynload_is_file(lib_path) {
             format!("entry symbol for `{diag_module_name}` not found in shared object")
         } else {
             last_dlerror_message()
@@ -1854,7 +2187,7 @@ fn expand_preload_placeholders(raw_spec: &str) -> String {
         .replace("${COB_MODULE_EXT}", host_ext)
         .replace("$COB_MODULE_EXT", host_ext);
     if out.contains("$PWD") || out.contains("${PWD}") {
-        let cwd_buf = std::env::current_dir().unwrap_or_default();
+        let cwd_buf = dynload_current_dir();
         let cwd_s = cwd_buf.to_string_lossy();
         out = out
             .replace("${PWD}", cwd_s.as_ref())
@@ -1883,7 +2216,7 @@ pub fn preload_module_with_scope(
     let expanded = expand_preload_placeholders(spec.trim());
     let trimmed = expanded.as_str();
     let direct = Path::new(trimmed);
-    if direct.is_file() {
+    if dynload_is_file(direct) {
         return open_shared_object_with_scope(direct, scope);
     }
     let (parent_opt, stem) = match direct.parent() {
@@ -1915,7 +2248,7 @@ pub fn preload_module_with_scope(
         for fname in &filenames {
             let cand = dir.join(fname);
             searched.push(cand.display().to_string());
-            if cand.is_file() {
+            if dynload_is_file(&cand) {
                 return open_shared_object_with_scope(&cand, scope);
             }
         }
@@ -1960,7 +2293,7 @@ fn lookup_raw_symbol(handle: &LoadedModuleHandle, sym_cstr: &CStr) -> Result<Non
     )]
     // SAFETY: `handle.raw` is a valid open `dlopen` handle and `sym_cstr` is NUL-terminated.
     let raw_opt = unsafe {
-        let _ = dlerror();
+        let _ignored = dlerror();
         NonNull::new(dlsym(handle.raw.as_ptr(), sym_cstr.as_ptr()))
     };
     #[cfg(windows)]
@@ -1977,7 +2310,7 @@ fn lookup_raw_symbol(handle: &LoadedModuleHandle, sym_cstr: &CStr) -> Result<Non
     };
     #[cfg(target_family = "wasm")]
     let raw_opt: Option<NonNull<c_void>> = {
-        let _ = handle;
+        _ = handle;
         None
     };
     raw_opt.ok_or_else(|| CoblangError::DynamicModuleLoad {
@@ -2032,8 +2365,8 @@ type CobTidyFn = extern "C" fn();
 /// Returns [`CoblangError::DynamicModuleLoad`] if `libcoblang_rt` or the target module cannot be resolved.
 pub fn execute_cobcrun_session(spec: &CobcrunExecSpec<'_>) -> Result<(u8, Vec<String>)> {
     let rt_handle = preload_module_by_name("coblang_rt", &[spec.runtime_lib_dir.to_path_buf()])?;
-    let init_sym = lookup_raw_symbol(&rt_handle, c"cob_init")?;
-    let tidy_sym = lookup_raw_symbol(&rt_handle, c"cob_tidy")?;
+    let init_sym = rt_handle.lookup_raw_c_symbol(c"cob_init")?;
+    let tidy_sym = rt_handle.lookup_raw_c_symbol(c"cob_tidy")?;
 
     #[expect(
         unsafe_code,
@@ -2071,6 +2404,114 @@ pub fn execute_cobcrun_session(spec: &CobcrunExecSpec<'_>) -> Result<(u8, Vec<St
     drop(kept_handles);
     let [exit_byte, _, _, _] = rc.to_le_bytes();
     Ok((exit_byte, failed_preloads))
+}
+
+/// Decoded positional argument envelope for [`run_target_cobcrun_session_cli`].
+struct ParsedSessionCli<'a> {
+    /// Directory containing `libcoblang_rt.{dylib,so}`.
+    rt_dir: &'a str,
+    /// User-facing module/program name rendered in missing-module diagnostics.
+    display_target: &'a str,
+    /// Path-resolved module or program target passed to [`execute_cobcrun_session`].
+    exec_target: &'a str,
+    /// Preload module stems or paths.
+    preloads: &'a [String],
+    /// Raw module search directory strings.
+    raw_search_dirs: &'a [String],
+    /// Trailing COBOL guest arguments.
+    trailing_args: &'a [String],
+}
+
+/// Serializes `spec` and `display_target` into the count-delimited CLI vector consumed by [`run_target_cobcrun_session_cli`].
+///
+/// # Arguments
+///
+/// * `spec` - [`CobcrunExecSpec`] describing the runtime directory, preloads, search dirs, target, and trailing args.
+/// * `display_target` - Original target string rendered in `"libcob: error: module '<name>' not found"`.
+#[must_use]
+pub fn encode_target_cobcrun_session_args(
+    spec: &CobcrunExecSpec<'_>,
+    display_target: &str,
+) -> Vec<String> {
+    let mut out =
+        Vec::with_capacity(5 + spec.preloads.len() + spec.search_dirs.len() + spec.args.len());
+    out.push(spec.runtime_lib_dir.display().to_string());
+    out.push(String::from(display_target));
+    out.push(String::from(spec.target));
+    out.push(spec.preloads.len().to_string());
+    out.extend(spec.preloads.iter().cloned());
+    out.push(spec.search_dirs.len().to_string());
+    out.extend(spec.search_dirs.iter().map(|d| d.display().to_string()));
+    out.extend(spec.args.iter().cloned());
+    out
+}
+
+/// Parses count-delimited positional arguments encoded by [`encode_target_cobcrun_session_args`].
+///
+/// # Arguments
+///
+/// * `args` - Raw command-line arguments excluding `argv[0]`.
+#[must_use]
+fn parse_session_cli_args(args: &[String]) -> Option<ParsedSessionCli<'_>> {
+    let ([rt_dir, display_target, exec_target, preload_cnt_str], after_hdr) =
+        args.split_first_chunk::<4>()?;
+    let num_preloads = preload_cnt_str.parse::<usize>().ok()?;
+    let (preloads, after_pre) = after_hdr.split_at_checked(num_preloads)?;
+    let (search_dir_cnt_str, after_search_cnt) = after_pre.split_first()?;
+    let num_search = search_dir_cnt_str.parse::<usize>().ok()?;
+    let (raw_search_dirs, trailing_args) = after_search_cnt.split_at_checked(num_search)?;
+    Some(ParsedSessionCli {
+        rt_dir,
+        display_target,
+        exec_target,
+        preloads,
+        raw_search_dirs,
+        trailing_args,
+    })
+}
+
+/// Executes a serialized [`CobcrunExecSpec`] inside a target-ISA guest helper process, writing
+/// standard `libcob` preload warnings and missing-module diagnostics to `stderr`.
+///
+/// # Arguments
+///
+/// * `args` - Count-delimited CLI arguments produced by [`encode_target_cobcrun_session_args`].
+/// * `stderr` - Error stream receiving `libcob` preload warnings or load errors.
+#[must_use]
+pub fn run_target_cobcrun_session_cli(args: &[String], stderr: &mut dyn std::io::Write) -> u8 {
+    let Some(parsed) = parse_session_cli_args(args) else {
+        let _ignored = writeln!(
+            stderr,
+            "libcob: error: invalid target_cobcrun_session arguments"
+        );
+        return 1;
+    };
+    let search_dirs: Vec<PathBuf> = parsed.raw_search_dirs.iter().map(PathBuf::from).collect();
+    let spec = CobcrunExecSpec {
+        runtime_lib_dir: Path::new(parsed.rt_dir),
+        preloads: parsed.preloads,
+        search_dirs: &search_dirs,
+        target: parsed.exec_target,
+        args: parsed.trailing_args,
+    };
+    if let Ok((code, failed_preloads)) = execute_cobcrun_session(&spec) {
+        for fp in failed_preloads {
+            let _ignored = writeln!(stderr, "libcob: warning: preloading of '{fp}' failed");
+        }
+        code
+    } else {
+        for fp in parsed.preloads {
+            if preload_module_by_name(fp, &search_dirs).is_err() {
+                let _ignored = writeln!(stderr, "libcob: warning: preloading of '{fp}' failed");
+            }
+        }
+        let _ignored = writeln!(
+            stderr,
+            "libcob: error: module '{}' not found",
+            parsed.display_target
+        );
+        1
+    }
 }
 
 /// Resolves `(ResolvedEntrySymbol, effective_argv0, remaining_args)` for `spec`, supporting both
@@ -2368,7 +2809,7 @@ impl PtyBackend for PosixPtyBackend {
         #[expect(unsafe_code, reason = "Audited `close` on unowned setup fd.")]
         // SAFETY: Closing raw fd on setup failure (or invalid `-1` no-op in tests).
         unsafe {
-            let _ = close(fd);
+            let _ignored = close(fd);
         }
     }
 
@@ -2386,15 +2827,16 @@ impl PtyBackend for PosixPtyBackend {
         )]
         // SAFETY: `ws` and `term` are valid aligned stack structs.
         unsafe {
-            let _ = ioctl(slave_fd, PTY_TIOCSWINSZ, core::ptr::from_ref(ws));
+            let _ignored = fcntl(slave_fd, 2, 1);
+            let _ignored = ioctl(slave_fd, PTY_TIOCSWINSZ, core::ptr::from_ref(ws));
             if tcgetattr(slave_fd, &raw mut term) == 0 {
                 cfmakeraw(&raw mut term);
-                let _ = tcsetattr(slave_fd, 0, &raw const term);
+                let _ignored = tcsetattr(slave_fd, 0, &raw const term);
             }
         }
     }
 
-    /// Sets `O_NONBLOCK` on `master_fd` via `fcntl(F_GETFL / F_SETFL)`.
+    /// Sets `FD_CLOEXEC` and `O_NONBLOCK` on `master_fd` via `fcntl`.
     ///
     /// # Arguments
     ///
@@ -2403,9 +2845,10 @@ impl PtyBackend for PosixPtyBackend {
         #[expect(unsafe_code, reason = "Audited `fcntl` nonblocking flag update.")]
         // SAFETY: `fcntl` operates on integer file descriptor and flags.
         unsafe {
+            let _ignored = fcntl(master_fd, 2, 1);
             let flags = fcntl(master_fd, 3);
             if flags >= 0 {
-                let _ = fcntl(master_fd, 4, flags | PTY_NONBLOCK_FLAG);
+                let _ignored = fcntl(master_fd, 4, flags | PTY_NONBLOCK_FLAG);
             }
         }
     }
@@ -2835,6 +3278,10 @@ mod pty_tests {
 
     #[cfg(unix)]
     /// Exercises real POSIX PTY allocation and all mock/invalid-fd branches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn open_raw_pty_pair_and_all_failure_branches() {
         assert!(open_raw_pty_pair(0, 80, "pty_zero_rows").is_err());
@@ -2982,13 +3429,13 @@ mod pty_tests {
 
         let reg_path = std::env::temp_dir().join(format!("coblang-peek-{}", std::process::id()));
         let miss_path = reg_path.with_extension("missing");
-        let _ = std::fs::write(&reg_path, b"not_a_pipe");
+        let _ignored = std::fs::write(&reg_path, b"not_a_pipe");
         for p in [&miss_path, &reg_path] {
             if let Ok(reg_file) = std::fs::File::open(p) {
                 assert_eq!(win32_pipe_available_bytes(&reg_file), 0);
             }
         }
-        let _ = std::fs::remove_file(&reg_path);
+        let _ignored = std::fs::remove_file(&reg_path);
 
         assert_eq!(format_win32_error_slice(126, &[]), "Win32 error 126");
         assert_eq!(
@@ -3025,43 +3472,154 @@ mod pty_tests {
     }
 
     /// Verifies `is_macho_or_elf_file` across missing, short, text, ELF, and Mach-O headers (`0148`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn macho_or_elf_extensionless_binary_probe() {
         let dir = std::env::temp_dir().join(format!("coblang-binprobe-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let _ignored = std::fs::create_dir_all(&dir);
         assert!(!is_macho_or_elf_file(&dir.join("missing")));
         let short_p = dir.join("short");
-        let _ = std::fs::write(&short_p, b"xy");
+        let _ignored = std::fs::write(&short_p, b"xy");
         assert!(!is_macho_or_elf_file(&short_p));
         let txt_p = dir.join("text");
-        let _ = std::fs::write(&txt_p, b"IDENTIFICATION");
+        let _ignored = std::fs::write(&txt_p, b"IDENTIFICATION");
         assert!(!is_macho_or_elf_file(&txt_p));
         let elf_p = dir.join("ELFBIN");
-        let _ = std::fs::write(&elf_p, [0x7F, b'E', b'L', b'F', 0, 0]);
+        let _ignored = std::fs::write(&elf_p, [0x7F, b'E', b'L', b'F', 0, 0]);
         assert!(is_macho_or_elf_file(&elf_p));
         let macho_p = dir.join("machobin");
-        let _ = std::fs::write(&macho_p, [0xCF, 0xFA, 0xED, 0xFE, 0, 0]);
+        let _ignored = std::fs::write(&macho_p, [0xCF, 0xFA, 0xED, 0xFE, 0, 0]);
         assert!(is_macho_or_elf_file(&macho_p));
         assert!(resolve_and_load_module("ELFBIN", std::slice::from_ref(&dir)).is_err());
         assert!(resolve_and_load_module("MACHObin", std::slice::from_ref(&dir)).is_err());
         let mz_p = dir.join("pebin");
-        let _ = std::fs::write(&mz_p, [b'M', b'Z', 0x90, 0x00]);
+        let _ignored = std::fs::write(&mz_p, [b'M', b'Z', 0x90, 0x00]);
         assert!(is_macho_or_elf_file(&mz_p));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ignored = std::fs::remove_dir_all(&dir);
     }
 
-    /// Covers empty-key guard on [`register_static_tu_entry`] and round-trip [`lookup_static_tu_entry`].
+    /// Covers [`register_static_tu_entry`], [`lookup_static_tu_entry`], and [`lookup_static_tu_code_ptr`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn static_tu_entry_registration_and_lookup_coverage() {
         /// Sample static TU entrypoint returning `17`.
         extern "C" fn sample_tu_fn() -> i32 {
             17
         }
+        /// Second sample static TU entrypoint returning `23`.
+        extern "C" fn sample_tu_alias_fn() -> i32 {
+            23
+        }
         let sym = ResolvedEntrySymbol::from_cobol_in_binary(sample_tu_fn, None, None);
+        let sym_alias =
+            ResolvedEntrySymbol::from_cobol_in_binary(sample_tu_alias_fn, Some(0xCAFE_1234), None);
         register_static_tu_entry("   ", sym);
         assert!(lookup_static_tu_entry("   ").is_none());
+        assert!(lookup_static_tu_code_ptr(0).is_none());
+        register_static_tu_entry("WASM_STATIC_TU_ALIAS", sym_alias);
         register_static_tu_entry("WASM_STATIC_TU_PROG", sym);
         let found = lookup_static_tu_entry(" wasm_static_tu_prog ");
         assert_eq!(found.map(ResolvedEntrySymbol::call), Some(17));
+        assert_eq!(
+            lookup_static_tu_entry("WASM_STATIC_TU_ALIAS").map(ResolvedEntrySymbol::call),
+            Some(23)
+        );
+        let fn_addr = sym.as_fn_ptr().expose_provenance();
+        assert_eq!(
+            lookup_static_tu_code_ptr(fn_addr).map(|(_, n)| n),
+            Some(String::from("WASM_STATIC_TU_PROG"))
+        );
+        assert_eq!(
+            lookup_static_tu_code_ptr(0xCAFE_1234).map(|(_, n)| n),
+            Some(String::from("WASM_STATIC_TU_ALIAS"))
+        );
+        assert!(lookup_static_tu_code_ptr(0xDEAD_9999).is_none());
+    }
+
+    /// Exercises custom [`DynloadFsProbe`] registration and reset to [`DynloadFsProbe::std_fs`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
+    #[test]
+    fn custom_dynload_fs_probe_registration_and_reset() {
+        /// Synthetic `is_file` probe returning `true` only for `"virtual.wasm"`.
+        ///
+        /// # Arguments
+        ///
+        /// * `p` - Candidate path.
+        fn fake_is_file(p: &Path) -> bool {
+            p == Path::new("virtual.wasm")
+        }
+        /// Synthetic `is_dir` probe returning `true` only for `"vdir"`.
+        ///
+        /// # Arguments
+        ///
+        /// * `p` - Candidate path.
+        fn fake_is_dir(p: &Path) -> bool {
+            p == Path::new("vdir")
+        }
+        /// Synthetic `read_dir` probe returning `"vdir"` for `"."`.
+        ///
+        /// # Arguments
+        ///
+        /// * `p` - Directory path.
+        fn fake_read_dir(p: &Path) -> Option<Vec<PathBuf>> {
+            (p == Path::new(".")).then(|| vec![PathBuf::from("vdir")])
+        }
+        /// Synthetic `read_prefix4` probe returning `\0asm` for `"vdir/sub.wasm"` and `"virtual.wasm"`.
+        ///
+        /// # Arguments
+        ///
+        /// * `p` - File path.
+        fn fake_prefix4(p: &Path) -> Option<[u8; 4]> {
+            (p == Path::new("vdir/sub.wasm") || p == Path::new("virtual.wasm")).then_some(*b"\0asm")
+        }
+        /// Synthetic `current_dir` probe returning `"/virtual_pwd"`.
+        fn fake_cwd() -> PathBuf {
+            PathBuf::from("/virtual_pwd")
+        }
+
+        register_dynload_fs_probe(Some(DynloadFsProbe {
+            is_file: fake_is_file,
+            is_dir: fake_is_dir,
+            read_dir: fake_read_dir,
+            read_prefix4: fake_prefix4,
+            current_dir: fake_cwd,
+        }));
+        assert!(dynload_is_file(Path::new("virtual.wasm")));
+        assert!(!dynload_is_file(Path::new("other.wasm")));
+        assert!(dynload_is_dir(Path::new("vdir")));
+        assert_eq!(
+            dynload_read_dir(Path::new(".")),
+            Some(vec![PathBuf::from("vdir")])
+        );
+        assert_eq!(dynload_read_dir(Path::new("missing")), None);
+        assert_eq!(
+            dynload_read_prefix4(Path::new("virtual.wasm")),
+            Some(*b"\0asm")
+        );
+        assert_eq!(
+            dynload_read_prefix4(Path::new("vdir/sub.wasm")),
+            Some(*b"\0asm")
+        );
+        assert_eq!(dynload_read_prefix4(Path::new("other.wasm")), None);
+        assert_eq!(dynload_current_dir(), PathBuf::from("/virtual_pwd"));
+        assert!(is_macho_or_elf_file(Path::new("virtual.wasm")));
+        assert_eq!(
+            expand_preload_placeholders("$PWD/mod"),
+            String::from("/virtual_pwd/mod")
+        );
+
+        register_dynload_fs_probe(None);
+        assert!(!dynload_is_file(Path::new(
+            "/definitely/missing/virtual.wasm"
+        )));
     }
 }

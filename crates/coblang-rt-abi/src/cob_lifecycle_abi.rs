@@ -3,11 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use coblang_common::DigitCount;
@@ -71,10 +75,10 @@ static UNCONSUMED_C_CALLEE_CP: AtomicI32 = AtomicI32::new(-1);
 static SIGNAL_EXIT_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Async-signal-safe re-entrancy guard preventing recursive dump attempts if a nested signal fires.
 static IN_FATAL_SIG_DUMP: AtomicBool = AtomicBool::new(false);
-/// Async-signal-safe `sigjmp_buf` address when `cob_call_with_exception_check` is active.
-static ACTIVE_JMP_ENV: AtomicUsize = AtomicUsize::new(0);
-/// Async-signal-safe `siglongjmp` bridge callback address when `cob_call_with_exception_check` is active.
-static ACTIVE_JMP_FN: AtomicUsize = AtomicUsize::new(0);
+/// Async-signal-safe `sigjmp_buf` pointer when `cob_call_with_exception_check` is active.
+static ACTIVE_JMP_ENV: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// Async-signal-safe `siglongjmp` bridge callback pointer when `cob_call_with_exception_check` is active.
+static ACTIVE_JMP_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Async-signal-safe most recent signal number caught by [`cob_sig_handler`].
 static LAST_CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// Async-signal-safe byte length of [`LAST_SIGNAL_LOC_BYTES`].
@@ -82,7 +86,20 @@ static LAST_SIGNAL_LOC_LEN: AtomicUsize = AtomicUsize::new(0);
 /// Async-signal-safe `<file>:<line>` location buffer read by [`cob_sig_handler`].
 static LAST_SIGNAL_LOC_BYTES: [AtomicU8; 128] = [const { AtomicU8::new(0) }; 128];
 
-#[allow(unexpected_cfgs)]
+/// Nesting depth of active WebAssembly `cob_call_with_exception_check` guards (`0` when inactive).
+static WASM_EXCEPTION_CHECK_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// Pending WebAssembly non-local exception-check jump status (`0` = none, `1` = `STOP RUN`, `2` = fatal error, `4` = signal).
+static WASM_PENDING_JMP_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// Returns `true` when an active WebAssembly `cob_call_with_exception_check` frame has intercepted a non-local exit or signal.
+#[must_use]
+pub fn has_pending_wasm_exception_jump() -> bool {
+    WASM_PENDING_JMP_CODE.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(target_family = "wasm")]
+use crate::cob_gcobol_posix_abi::wasi_c_compat::signal;
+
 #[cfg(any(unix, windows))]
 #[expect(
     unsafe_code,
@@ -164,7 +181,6 @@ unsafe extern "C" {
     /// * `status` - Process exit status code.
     fn _exit(status: c_int) -> !;
     /// Flushes LLVM coverage counters before raw `_exit` when compiled under `cargo llvm-cov`.
-    #[allow(unexpected_cfgs)]
     #[cfg(coverage)]
     fn __llvm_profile_write_file() -> c_int;
 }
@@ -377,6 +393,13 @@ pub struct CobInspectAbiSession {
 pub enum OpenByteStreamFile {
     /// Underlying OS [`File`] handle.
     OsFile(File),
+    /// Virtual or delegated host-FS byte-stream entry on freestanding WebAssembly / `MemoryVfs`.
+    VfsFile {
+        /// Normalized virtual or delegated file path.
+        path: std::path::PathBuf,
+        /// Whether write operations are permitted on this handle (`access_mode` `2` or `3`).
+        writable: bool,
+    },
     /// Portable POSIX pseudo-character device (`false` = `/dev/null` / `NUL`; `true` = `/dev/zero`).
     VirtualDevice {
         /// When `true` (`/dev/zero`), reads fill the buffer with `0x00` and return `0`;
@@ -428,11 +451,14 @@ pub struct CAbiRuntimeState {
     /// Saved original file descriptors `[stdin, stdout, stderr]` (`-1` when not redirected).
     pub saved_stdio_fds: [c_int; 3],
     /// WASI redirected Rust [`File`] streams `[stdin, stdout, stderr]` for `COB_STD*_FILE`.
-    #[cfg(target_family = "wasm")]
+    #[cfg(target_os = "wasi")]
     pub wasm_stdio_rust_files: [Option<File>; 3],
     /// WASI redirected C `FILE *` pointers `[stdin, stdout, stderr]` for `cob_set_runtime_option`.
     #[cfg(target_family = "wasm")]
     pub wasm_stdio_c_files: [usize; 3],
+    /// Freestanding WASI Preview 1 file descriptors `[stdin, stdout, stderr]` (`-1` when not redirected).
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    pub wasm_stdio_pal_fds: [i32; 3],
     /// Saved prior signal handlers `[(signum, old_handler)]` installed by runtime init.
     pub saved_sig_handlers: Vec<(c_int, usize)>,
     /// Registered `CBL_EXIT_PROC` `(function_addr, priority)` pairs (invoked LIFO on run-unit exit).
@@ -463,6 +489,8 @@ pub struct CAbiRuntimeState {
     pub last_raw_ret64: u64,
     /// Heap address of fallback `Box<CobModule>` returned by [`cob_current_module_ptr`] when synthesized.
     pub fallback_module_addr: usize,
+    /// Most recent `libcob:` fatal diagnostic captured in-memory during `cob_call_with_exception_check`.
+    pub wasm_teed_diag: Option<String>,
 }
 
 /// Live data-item descriptor registered at COBOL program entry for `cob_get_field_value` / `cob_put_field_value`.
@@ -491,10 +519,14 @@ pub struct LiveSymbolEntry {
 impl Default for CAbiRuntimeState {
     /// Creates a fresh [`CAbiRuntimeState`] with process exit enabled and handle counters at `1`.
     fn default() -> Self {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        let stop_exit = crate::rt_pal::has_host_filesystem();
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        let stop_exit = true;
         Self {
             module_stack: Vec::new(),
             last_unresolved_call: String::new(),
-            stop_run_exit_enabled: !cfg!(all(target_family = "wasm", target_os = "unknown")),
+            stop_run_exit_enabled: stop_exit,
             byte_files: BTreeMap::new(),
             next_file_handle: 1,
             string_session: CobStringAbiSession::default(),
@@ -507,10 +539,12 @@ impl Default for CAbiRuntimeState {
             last_exit_code: 0,
             last_error_cstr: CString::default(),
             saved_stdio_fds: [-1; 3],
-            #[cfg(target_family = "wasm")]
+            #[cfg(target_os = "wasi")]
             wasm_stdio_rust_files: [None, None, None],
             #[cfg(target_family = "wasm")]
             wasm_stdio_c_files: [0; 3],
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            wasm_stdio_pal_fds: [-1; 3],
             saved_sig_handlers: Vec::new(),
             exit_procs: Vec::new(),
             active_exit_proc: None,
@@ -526,6 +560,7 @@ impl Default for CAbiRuntimeState {
             last_cobol_return: None,
             last_raw_ret64: 0,
             fallback_module_addr: Box::into_raw(Box::new(empty_cob_module())) as usize,
+            wasm_teed_diag: None,
         }
     }
 }
@@ -615,7 +650,7 @@ impl CAbiRuntimeState {
 
     /// Resets transient C-ABI frame, staging, signal, and redirected stdio handles (`cob_init` / `cob_tidy`).
     pub fn reset(&mut self) {
-        let _ = RUN_UNIT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        let _ignored = RUN_UNIT_EPOCH.fetch_add(1, Ordering::AcqRel);
         self.restore_redirected_stdio();
         self.restore_signal_handlers();
         self.module_stack.clear();
@@ -652,7 +687,7 @@ impl CAbiRuntimeState {
     /// Redirects `stderr` (`fd 2`) when imported shell redirection tokens (`2><file>` or `2> <file>`)
     /// appear at the tail of process `argv`.
     pub fn apply_argv_stderr_redirection_if_present(&mut self) {
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = crate::rt_pal::rt_args();
         self.apply_argv_stderr_redirection_from_args(&args);
     }
 
@@ -668,23 +703,60 @@ impl CAbiRuntimeState {
             (args.len() >= 3 && args.get(args.len() - 2).map(String::as_str) == Some("2>"))
                 .then_some(last_arg)
         });
-        if let Some(err_path) = raw_target.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(f) = OpenOptions::new()
+        if let Some(err_path) = raw_target.map(str::trim).filter(|s| !s.is_empty()) {
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            if let Ok(fd) =
+                crate::wasi_pal::wasi_open_path(std::path::Path::new(err_path), 1 | 8, 0)
+            {
+                self.redirect_std_fd_from_pal_fd(2, fd);
+            }
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            if let Ok(f) = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(err_path)
-        {
-            self.redirect_std_fd_from_file(2, f);
+            {
+                self.redirect_std_fd_from_file(2, f);
+            }
         }
     }
 
-    /// Redirects standard descriptor `target_fd` (`0..=2`) onto owned [`File`] `f` across Unix and Windows UCRT.
+    /// Redirects standard descriptor `target_fd` (`0..=2`) onto an opened freestanding WASI descriptor `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_fd` - Target standard descriptor (`0`, `1`, or `2`).
+    /// * `fd` - Newly opened WASI file descriptor (`>= 3`).
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    fn redirect_std_fd_from_pal_fd(&mut self, target_fd: c_int, fd: i32) {
+        let [p0, p1, p2] = &mut self.wasm_stdio_pal_fds;
+        let slot = match target_fd {
+            0 => p0,
+            1 => p1,
+            _ => p2,
+        };
+        if *slot >= 3 {
+            crate::wasi_pal::wasi_close_fd(*slot);
+        }
+        *slot = fd;
+        let [c0, c1, c2] = &mut self.wasm_stdio_c_files;
+        let c_slot = match target_fd {
+            0 => c0,
+            1 => c1,
+            _ => c2,
+        };
+        *c_slot = 0;
+        self.redirect_std_fd(target_fd, target_fd);
+    }
+
+    /// Redirects standard descriptor `target_fd` (`0..=2`) onto owned [`File`] `f` across Unix, Windows UCRT, and WASI.
     ///
     /// # Arguments
     ///
     /// * `target_fd` - Target standard descriptor (`0`, `1`, or `2`).
     /// * `f` - Newly opened [`File`] whose descriptor should replace `target_fd`.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     fn redirect_std_fd_from_file(&mut self, target_fd: c_int, f: File) {
         #[cfg(unix)]
         {
@@ -702,19 +774,25 @@ impl CAbiRuntimeState {
             crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| unsafe {
                 let crt_fd = _open_osfhandle(f.into_raw_handle() as isize, 0);
                 self.redirect_std_fd(target_fd, crt_fd);
-                let _ = close(crt_fd);
+                let _ignored = close(crt_fd);
             });
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(target_os = "wasi")]
         {
-            if let Ok(idx) = usize::try_from(target_fd)
-                && let Some(slot) = self.wasm_stdio_rust_files.get_mut(idx)
-            {
-                *slot = Some(f);
-                if let Some(c_slot) = self.wasm_stdio_c_files.get_mut(idx) {
-                    *c_slot = 0;
-                }
-            }
+            let [r0, r1, r2] = &mut self.wasm_stdio_rust_files;
+            let slot = match target_fd {
+                0 => r0,
+                1 => r1,
+                _ => r2,
+            };
+            *slot = Some(f);
+            let [c0, c1, c2] = &mut self.wasm_stdio_c_files;
+            let c_slot = match target_fd {
+                0 => c0,
+                1 => c1,
+                _ => c2,
+            };
+            *c_slot = 0;
             self.redirect_std_fd(target_fd, target_fd);
         }
     }
@@ -723,8 +801,8 @@ impl CAbiRuntimeState {
     /// or `COB_STD*_FILE`.
     pub fn restore_redirected_stdio(&mut self) {
         self.applied_stdio_env = [None, None, None];
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
+        let _ignored = crate::rt_pal::rt_stdout().flush();
+        let _ignored = crate::rt_pal::rt_stderr().flush();
         #[cfg(any(unix, windows))]
         #[expect(
             unsafe_code,
@@ -732,11 +810,11 @@ impl CAbiRuntimeState {
         )]
         // SAFETY: `fflush(NULL)` flushes C streams; saved fds `>= 0` were created by `dup`.
         unsafe {
-            let _ = fflush(core::ptr::null_mut());
+            let _ignored = fflush(core::ptr::null_mut());
             for (target_fd, saved_slot) in (0_i32..3).zip(self.saved_stdio_fds.iter_mut()) {
                 if *saved_slot >= 0 {
-                    let _ = dup2(*saved_slot, target_fd);
-                    let _ = close(*saved_slot);
+                    let _ignored = dup2(*saved_slot, target_fd);
+                    let _ignored = close(*saved_slot);
                     *saved_slot = -1;
                 }
             }
@@ -744,8 +822,18 @@ impl CAbiRuntimeState {
         #[cfg(target_family = "wasm")]
         {
             self.saved_stdio_fds = [-1; 3];
-            self.wasm_stdio_rust_files = [None, None, None];
+            #[cfg(target_os = "wasi")]
+            {
+                self.wasm_stdio_rust_files = [None, None, None];
+            }
             self.wasm_stdio_c_files = [0; 3];
+            #[cfg(target_os = "unknown")]
+            for slot in &mut self.wasm_stdio_pal_fds {
+                if *slot >= 3 {
+                    crate::wasi_pal::wasi_close_fd(*slot);
+                }
+                *slot = -1;
+            }
         }
     }
 
@@ -765,8 +853,8 @@ impl CAbiRuntimeState {
         if src_fd < 0 {
             return;
         }
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
+        let _ignored = crate::rt_pal::rt_stdout().flush();
+        let _ignored = crate::rt_pal::rt_stderr().flush();
         #[cfg(any(unix, windows))]
         #[expect(
             unsafe_code,
@@ -776,19 +864,19 @@ impl CAbiRuntimeState {
         unsafe {
             #[cfg(windows)]
             crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
-                let _ = fflush(core::ptr::null_mut());
+                let _ignored = fflush(core::ptr::null_mut());
                 if *saved_slot < 0 {
                     *saved_slot = dup(target_fd);
                 }
-                let _ = dup2(src_fd, target_fd);
+                let _ignored = dup2(src_fd, target_fd);
             });
             #[cfg(unix)]
             {
-                let _ = fflush(core::ptr::null_mut());
+                let _ignored = fflush(core::ptr::null_mut());
                 if *saved_slot < 0 {
                     *saved_slot = dup(target_fd);
                 }
-                let _ = dup2(src_fd, target_fd);
+                let _ignored = dup2(src_fd, target_fd);
             }
         }
         #[cfg(target_family = "wasm")]
@@ -802,7 +890,7 @@ impl CAbiRuntimeState {
     /// Applies `COB_STDIN_FILE`, `COB_STDOUT_FILE`, and `COB_STDERR_FILE` redirections when newly set or changed.
     pub fn apply_env_stdio_redirections(&mut self) {
         let lookup_var = |key: &str| -> Option<String> {
-            with_global_runtime(|rt| rt.lookup_env(key)).or_else(|| std::env::var(key).ok())
+            with_global_runtime(|rt| rt.lookup_env(key)).or_else(|| crate::rt_pal::rt_env_var(key))
         };
         if let Some(in_raw) = lookup_var("COB_STDIN_FILE") {
             let trimmed = in_raw.trim().to_owned();
@@ -810,13 +898,21 @@ impl CAbiRuntimeState {
                 let [s0, ..] = &self.applied_stdio_env;
                 s0.clone()
             };
-            if !trimmed.is_empty()
-                && cur_in.as_deref() != Some(trimmed.as_str())
-                && let Ok(f) = File::open(&trimmed)
-            {
-                let [s0, ..] = &mut self.applied_stdio_env;
-                *s0 = Some(trimmed);
-                self.redirect_std_fd_from_file(0, f);
+            if !trimmed.is_empty() && cur_in.as_deref() != Some(trimmed.as_str()) {
+                #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+                if let Ok(fd) =
+                    crate::wasi_pal::wasi_open_path(std::path::Path::new(&trimmed), 0, 0)
+                {
+                    let [s0, ..] = &mut self.applied_stdio_env;
+                    *s0 = Some(trimmed);
+                    self.redirect_std_fd_from_pal_fd(0, fd);
+                }
+                #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+                if let Ok(f) = File::open(&trimmed) {
+                    let [s0, ..] = &mut self.applied_stdio_env;
+                    *s0 = Some(trimmed);
+                    self.redirect_std_fd_from_file(0, f);
+                }
             }
         }
         for (fd_no, is_err, env_key) in
@@ -831,26 +927,50 @@ impl CAbiRuntimeState {
                 if spec.is_empty() || cur_val.as_deref() == Some(spec.as_str()) {
                     continue;
                 }
-                let file_res = if let Some(append_path) = spec.strip_prefix('+') {
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(append_path)
-                } else {
-                    OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(&spec)
-                };
-                if let Ok(f) = file_res {
-                    let [_, s1, s2] = &mut self.applied_stdio_env;
-                    if is_err {
-                        *s2 = Some(spec);
-                    } else {
-                        *s1 = Some(spec);
+                #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+                {
+                    let open_res = spec.strip_prefix('+').map_or_else(
+                        || crate::wasi_pal::wasi_open_path(std::path::Path::new(&spec), 1 | 8, 0),
+                        |append_path| {
+                            crate::wasi_pal::wasi_open_path(std::path::Path::new(append_path), 1, 1)
+                        },
+                    );
+                    if let Ok(fd) = open_res {
+                        let [_, s1, s2] = &mut self.applied_stdio_env;
+                        if is_err {
+                            *s2 = Some(spec);
+                        } else {
+                            *s1 = Some(spec);
+                        }
+                        self.redirect_std_fd_from_pal_fd(fd_no, fd);
                     }
-                    self.redirect_std_fd_from_file(fd_no, f);
+                }
+                #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+                {
+                    let file_res = spec.strip_prefix('+').map_or_else(
+                        || {
+                            OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .open(&spec)
+                        },
+                        |append_path| {
+                            OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(append_path)
+                        },
+                    );
+                    if let Ok(f) = file_res {
+                        let [_, s1, s2] = &mut self.applied_stdio_env;
+                        if is_err {
+                            *s2 = Some(spec);
+                        } else {
+                            *s1 = Some(spec);
+                        }
+                        self.redirect_std_fd_from_file(fd_no, f);
+                    }
                 }
             }
         }
@@ -862,7 +982,7 @@ impl CAbiRuntimeState {
     ///
     /// * `include_sigsegv` - `true` to manage `SIGSEGV` (`cob_init_c_abi` or explicit `COB_SIGNAL_REGIME`).
     pub fn install_signal_regime_handlers(&mut self, include_sigsegv: bool) {
-        let regime = std::env::var("COB_SIGNAL_REGIME").ok();
+        let regime = crate::rt_pal::rt_env_var("COB_SIGNAL_REGIME");
         let mode = match regime.as_deref().map(str::trim) {
             Some("2") => return,
             Some("1") => 1_u8,
@@ -887,7 +1007,7 @@ impl CAbiRuntimeState {
         #[cfg(any(unix, windows))]
         #[expect(
             unsafe_code,
-            reason = "Installs and inspects process signal handler via POSIX `signal`."
+            reason = "Installs and inspects process signal handler via POSIX/UCRT `signal`."
         )]
         // SAFETY: `handler_addr` is the valid `extern "C" fn(c_int)` `cob_sig_handler`.
         unsafe {
@@ -902,7 +1022,7 @@ impl CAbiRuntimeState {
                 return;
             }
             if mode == 1 && prev != 0 && prev != handler_addr {
-                let _ = signal(signum, prev);
+                let _ignored = signal(signum, prev);
                 return;
             }
             if prev != handler_addr {
@@ -911,7 +1031,21 @@ impl CAbiRuntimeState {
         }
         #[cfg(target_family = "wasm")]
         {
-            let _ = (signum, handler_addr, mode);
+            let err_ptr =
+                (crate::cob_gcobol_posix_abi::wasi_c_compat::__SIG_ERR as *const ()).cast_mut();
+            let handler_ptr = core::ptr::with_exposed_provenance_mut::<()>(handler_addr);
+            let prev = signal(signum, handler_ptr);
+            if core::ptr::eq(prev, err_ptr) {
+                return;
+            }
+            if mode == 1 && !prev.is_null() && !core::ptr::eq(prev, handler_ptr) {
+                let _ignored = signal(signum, prev);
+                return;
+            }
+            if !core::ptr::eq(prev, handler_ptr) {
+                self.saved_sig_handlers
+                    .push((signum, prev.expose_provenance()));
+            }
         }
     }
 
@@ -925,12 +1059,14 @@ impl CAbiRuntimeState {
         // SAFETY: Every `(sig, prev)` pair came from a prior `signal(sig, ...)` call.
         unsafe {
             for (sig, prev) in self.saved_sig_handlers.drain(..).rev() {
-                let _ = signal(sig, prev);
+                let _ignored = signal(sig, prev);
             }
         }
         #[cfg(target_family = "wasm")]
         {
-            self.saved_sig_handlers.clear();
+            for (sig, prev) in self.saved_sig_handlers.drain(..).rev() {
+                let _ignored = signal(sig, core::ptr::with_exposed_provenance_mut::<()>(prev));
+            }
         }
     }
 }
@@ -1017,7 +1153,7 @@ impl CAbiThreadState {
     /// # Arguments
     ///
     /// * `rt` - Locked [`CAbiRuntimeState`] guard.
-    fn swap_with_runtime(&mut self, rt: &mut CAbiRuntimeState) {
+    const fn swap_with_runtime(&mut self, rt: &mut CAbiRuntimeState) {
         core::mem::swap(&mut self.module_stack, &mut rt.module_stack);
         core::mem::swap(&mut self.last_unresolved_call, &mut rt.last_unresolved_call);
         core::mem::swap(&mut self.string_session, &mut rt.string_session);
@@ -1247,10 +1383,10 @@ pub fn should_exit_on_unhandled_call_error() -> bool {
 pub fn ensure_env_preloads_loaded() {
     let already = with_c_abi_state(CAbiRuntimeState::mark_preloads_applied);
     if !already {
-        let preload = std::env::var("COB_PRE_LOAD").ok();
-        let lib_path = std::env::var("COB_LIBRARY_PATH").ok();
+        let preload = crate::rt_pal::rt_env_var("COB_PRE_LOAD");
+        let lib_path = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
         if preload.is_some() {
-            let _ = apply_env_preloads(
+            let _ignored = apply_env_preloads(
                 preload.as_deref(),
                 lib_path.as_deref(),
                 SymbolVisibilityScope::Global,
@@ -1292,7 +1428,7 @@ pub extern "C" fn cob_current_module_ptr() -> *mut CobModule {
     unsafe_code,
     reason = "Exported clean-room `libcob_version` C-ABI symbol."
 )]
-pub extern "C" fn libcob_version() -> *const c_char {
+pub const extern "C" fn libcob_version() -> *const c_char {
     c"4.0.0".as_ptr()
 }
 
@@ -1357,8 +1493,9 @@ pub unsafe extern "C" fn cob_check_version(
         ver_s,
         patchlev
     );
-    let _ = writeln!(io::stderr(), "libcob: error: {msg}");
-    let _ = io::stderr().flush();
+    let _ignored = writeln!(HostStderrWriter, "libcob: error: {msg}");
+    let _ignored = HostStderrWriter.flush();
+    crate::field_abi::reset_display_upon_streams();
     let should_exit = with_c_abi_state(|st| {
         st.last_exit_code = 1;
         st.last_error_cstr = CString::new(msg).unwrap_or_default();
@@ -1433,17 +1570,19 @@ pub unsafe extern "C" fn cob_init_c_abi(arg_count: i32, arg_values: *const *mut 
     reason = "Exported clean-room `cob_tidy_c_abi` C-ABI symbol."
 )]
 pub extern "C" fn cob_tidy_c_abi() -> i32 {
+    crate::field_abi::reset_display_upon_streams();
     let had_m13_prof = with_global_runtime(|rt| rt.exceptions().profiler().can_emit_csv());
     crate::m13_abi::flush_prof_on_run_unit_exit();
     if !had_m13_prof
-        && std::env::var_os("COB_IS_RUNNING_IN_TESTMODE").is_none()
-        && let Ok(en) = std::env::var("COB_PROF_ENABLE")
+        && !crate::rt_pal::rt_env_is_set("COB_IS_RUNNING_IN_TESTMODE")
+        && let Some(en) = crate::rt_pal::rt_env_var("COB_PROF_ENABLE")
         && !matches!(
             en.trim().to_ascii_uppercase().as_str(),
             "" | "0" | "N" | "NO" | "FALSE" | "OFF"
         )
     {
-        let raw_file = std::env::var("COB_PROF_FILE").unwrap_or_else(|_| String::from("prof.csv"));
+        let raw_file =
+            crate::rt_pal::rt_env_var("COB_PROF_FILE").unwrap_or_else(|| String::from("prof.csv"));
         let trimmed = raw_file.trim();
         let out_path = if trimmed.is_empty() {
             String::from("prof.csv")
@@ -1455,9 +1594,14 @@ pub extern "C" fn cob_tidy_c_abi() -> i32 {
         } else {
             format!("{trimmed}.csv")
         };
-        if std::fs::write(&out_path, "module,name,source,line,kind,calls,ticks\n").is_ok() {
-            let _ = writeln!(io::stderr(), "File {out_path} generated");
-            let _ = io::stderr().flush();
+        if crate::rt_pal::rt_fs_write(
+            std::path::Path::new(&out_path),
+            b"module,name,source,line,kind,calls,ticks\n",
+        )
+        .is_ok()
+        {
+            let _ignored = writeln!(HostStderrWriter, "File {out_path} generated");
+            let _ignored = HostStderrWriter.flush();
         }
     }
     cob_tidy();
@@ -1469,7 +1613,6 @@ pub extern "C" fn cob_tidy_c_abi() -> i32 {
 /// # Arguments
 ///
 /// * `signum` - Delivered POSIX signal number.
-#[allow(unexpected_cfgs)]
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
@@ -1511,9 +1654,9 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
     // SAFETY: `buf[..pos]` is stack-resident and fd `2` is standard error.
     unsafe {
         #[cfg(unix)]
-        let _ = write(2, buf.as_ptr().cast::<c_void>(), pos);
+        let _ignored = write(2, buf.as_ptr().cast::<c_void>(), pos);
         #[cfg(windows)]
-        let _ = _write(
+        let _ignored = _write(
             2,
             buf.as_ptr().cast::<c_void>(),
             core::ffi::c_uint::try_from(pos).unwrap_or(0),
@@ -1521,19 +1664,22 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
     }
     #[cfg(target_family = "wasm")]
     {
-        if let Some(slice) = buf.get(..pos) {
-            let _ = io::stderr().write_all(slice);
-        }
+        let _ignored = HostStderrWriter.write_all(buf.get(..pos).unwrap_or(&buf));
     }
 
-    let jmp_env = ACTIVE_JMP_ENV.swap(0, Ordering::SeqCst);
+    let jmp_env = ACTIVE_JMP_ENV.swap(core::ptr::null_mut(), Ordering::SeqCst);
     let jmp_fn = ACTIVE_JMP_FN.load(Ordering::SeqCst);
-    if signum != POSIX_SIGPIPE && jmp_env != 0 && jmp_fn != 0 {
+    if signum != POSIX_SIGPIPE && !jmp_env.is_null() && !jmp_fn.is_null() {
         // SAFETY: `jmp_env` and `jmp_fn` were registered by an active `cob_call_with_exception_check` frame.
         unsafe {
-            let bridge: SiglongjmpBridgeFn = core::mem::transmute(jmp_fn);
-            bridge(jmp_env as *mut c_void, 4);
+            let bridge: SiglongjmpBridgeFn =
+                core::mem::transmute::<*mut (), SiglongjmpBridgeFn>(jmp_fn);
+            bridge(jmp_env, 4);
         }
+        return;
+    }
+    if signum != POSIX_SIGPIPE && WASM_EXCEPTION_CHECK_DEPTH.load(Ordering::SeqCst) > 0 {
+        WASM_PENDING_JMP_CODE.store(4, Ordering::SeqCst);
         return;
     }
 
@@ -1541,27 +1687,17 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
         let code = if signum == POSIX_SIGPIPE {
             0
         } else {
-            if !IN_FATAL_SIG_DUMP.swap(true, Ordering::SeqCst) {
-                let mut loc_vec = Vec::with_capacity(loc_len);
-                for slot in LAST_SIGNAL_LOC_BYTES.iter().take(loc_len) {
-                    loc_vec.push(slot.load(Ordering::Relaxed));
-                }
-                let loc_s = String::from_utf8_lossy(&loc_vec);
-                crate::fileio_abi::implicit_close_open_files_with_warning(&loc_s);
-                crate::m13_abi::emit_runtime_abort_dump("signal SIGSEGV");
-                let _ = io::stderr().flush();
-                IN_FATAL_SIG_DUMP.store(false, Ordering::SeqCst);
-            }
+            let mut realign_anchor = SignalStackRealignAnchor([0_u8; 32]);
+            emit_fatal_signal_dump_realigned(&mut realign_anchor, loc_len);
             signum
         };
         #[cfg(any(unix, windows))]
         // SAFETY: `_exit` terminates immediately with POSIX signal status (`11` for `SIGSEGV`, `0` for `SIGPIPE`);
         // under `cfg(coverage)`, flush instrumentation counters first so `_exit` records `.profraw` hits.
         unsafe {
-            #[allow(unexpected_cfgs)]
             #[cfg(coverage)]
             {
-                let _ = __llvm_profile_write_file();
+                let _ignored = __llvm_profile_write_file();
             }
             _exit(code);
         }
@@ -1569,6 +1705,35 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
         {
             crate::exit_process_flushing_coverage(code);
         }
+    }
+}
+
+/// 32-byte-aligned stack anchor forcing LLVM `X86FrameLowering` to emit dynamic stack realignment
+/// (`and $-32, %esp`) on 32-bit `i686` Linux signal trampolines before SSE2 dump formatting runs.
+#[repr(align(32))]
+struct SignalStackRealignAnchor([u8; 32]);
+
+/// Runs fatal `SIGSEGV` file cleanup and `-fdump` generation after [`SignalStackRealignAnchor`]
+/// has aligned the caller's signal frame to at least a 16-byte boundary.
+///
+/// # Arguments
+///
+/// * `anchor` - 32-byte-aligned caller stack slot anchoring frame realignment.
+/// * `loc_len` - Active byte length of `LAST_SIGNAL_LOC_BYTES`.
+#[inline(never)]
+fn emit_fatal_signal_dump_realigned(anchor: &mut SignalStackRealignAnchor, loc_len: usize) {
+    anchor.0[0] = 1;
+    core::hint::black_box(&*anchor);
+    if !IN_FATAL_SIG_DUMP.swap(true, Ordering::SeqCst) {
+        let mut loc_vec = Vec::with_capacity(loc_len);
+        for slot in LAST_SIGNAL_LOC_BYTES.iter().take(loc_len) {
+            loc_vec.push(slot.load(Ordering::Relaxed));
+        }
+        let loc_s = String::from_utf8_lossy(&loc_vec);
+        crate::fileio_abi::implicit_close_open_files_with_warning(&loc_s);
+        crate::m13_abi::emit_runtime_abort_dump("signal SIGSEGV");
+        let _ignored = HostStderrWriter.flush();
+        IN_FATAL_SIG_DUMP.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1611,7 +1776,7 @@ pub unsafe extern "C" fn cob_set_runtime_option(opt: i32, value: *mut c_void) {
             {
                 // SAFETY: Caller guarantees non-null `value` is a valid C `FILE *`.
                 let src_fd = unsafe {
-                    let _ = fflush(value);
+                    let _ignored = fflush(value);
                     fileno(value)
                 };
                 with_c_abi_state(|st| st.redirect_std_fd(target_fd, src_fd));
@@ -1619,12 +1784,34 @@ pub unsafe extern "C" fn cob_set_runtime_option(opt: i32, value: *mut c_void) {
             #[cfg(target_family = "wasm")]
             {
                 with_c_abi_state(|st| {
-                    if let Ok(idx) = usize::try_from(target_fd) {
-                        if let Some(c_slot) = st.wasm_stdio_c_files.get_mut(idx) {
-                            *c_slot = value as usize;
-                        }
-                        if let Some(r_slot) = st.wasm_stdio_rust_files.get_mut(idx) {
-                            *r_slot = None;
+                    let [c0, c1, c2] = &mut st.wasm_stdio_c_files;
+                    let c_slot = match target_fd {
+                        0 => c0,
+                        1 => c1,
+                        _ => c2,
+                    };
+                    *c_slot = value as usize;
+                    #[cfg(target_os = "wasi")]
+                    {
+                        let [r0, r1, r2] = &mut st.wasm_stdio_rust_files;
+                        let r_slot = match target_fd {
+                            0 => r0,
+                            1 => r1,
+                            _ => r2,
+                        };
+                        *r_slot = None;
+                    }
+                    #[cfg(target_os = "unknown")]
+                    {
+                        let [p0, p1, p2] = &mut st.wasm_stdio_pal_fds;
+                        let p_slot = match target_fd {
+                            0 => p0,
+                            1 => p1,
+                            _ => p2,
+                        };
+                        if *p_slot >= 3 {
+                            crate::wasi_pal::wasi_close_fd(*p_slot);
+                            *p_slot = -1;
                         }
                     }
                     st.redirect_std_fd(target_fd, target_fd);
@@ -1636,12 +1823,19 @@ pub unsafe extern "C" fn cob_set_runtime_option(opt: i32, value: *mut c_void) {
 }
 
 /// Returns `true` on WebAssembly when `COB_PRE_LOAD` is active so unresolved symbols report entry-point missing.
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "Reads runtime `COB_PRE_LOAD` environment on WebAssembly targets."
+    )
+)]
 #[must_use]
 fn wasm_has_preload_override() -> bool {
     #[cfg(target_family = "wasm")]
     {
         with_global_runtime(|rt| rt.lookup_env("COB_PRE_LOAD"))
-            .or_else(|| std::env::var("COB_PRE_LOAD").ok())
+            .or_else(|| crate::rt_pal::rt_env_var("COB_PRE_LOAD"))
             .is_some_and(|v| !v.trim().is_empty())
     }
     #[cfg(not(target_family = "wasm"))]
@@ -1689,16 +1883,18 @@ unsafe extern "C" {
     fn fgetc(stream: *mut c_void) -> c_int;
 }
 
-/// Reads one line from a WASI redirected `stdin` stream (`COB_STDIN_FILE` or `COB_SET_RUNTIME_STDIN_FILE`)
+/// Reads one line from a WebAssembly redirected `stdin` stream (`COB_STDIN_FILE` or `COB_SET_RUNTIME_STDIN_FILE`)
 /// when active, or returns `None` when standard console input is not redirected.
-#[cfg(target_os = "wasi")]
+#[cfg(target_family = "wasm")]
 #[must_use]
 pub fn try_read_wasi_redirected_stdin_line() -> Option<Vec<u8>> {
+    #[cfg(target_os = "wasi")]
     use std::io::Read as _;
     with_c_abi_state(|st| {
-        let c_fp = st.wasm_stdio_c_files.first().copied().unwrap_or(0);
+        let [c_fp, _, _] = st.wasm_stdio_c_files;
         if c_fp != 0 {
             let mut out = Vec::new();
+            #[cfg(target_os = "wasi")]
             loop {
                 #[expect(
                     unsafe_code,
@@ -1715,9 +1911,52 @@ pub fn try_read_wasi_redirected_stdin_line() -> Option<Vec<u8>> {
                     break;
                 }
             }
+            #[cfg(target_os = "unknown")]
+            {
+                #[expect(
+                    unsafe_code,
+                    reason = "Reads bytes from caller-registered `FreestandingCFile *`."
+                )]
+                // SAFETY: `c_fp` is a `FreestandingCFile *` registered via `cob_set_runtime_option`.
+                let fd = unsafe { (*(c_fp as *mut crate::wasi_pal::FreestandingCFile)).fd };
+                let mut byte = [0_u8; 1];
+                loop {
+                    #[expect(
+                        unsafe_code,
+                        reason = "Reads 1 byte from freestanding C stream descriptor."
+                    )]
+                    // SAFETY: `byte` is a 1-byte stack buffer.
+                    let n = unsafe {
+                        crate::wasi_pal::coblang_rt_freestanding_read(fd, byte.as_mut_ptr(), 1)
+                    };
+                    if n != 1 {
+                        break;
+                    }
+                    out.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+            }
             return Some(out);
         }
-        if let Some(Some(file)) = st.wasm_stdio_rust_files.get_mut(0) {
+        #[cfg(target_os = "unknown")]
+        {
+            let [pal_fd, _, _] = st.wasm_stdio_pal_fds;
+            if pal_fd >= 3 {
+                let mut out = Vec::new();
+                let mut byte = [0_u8; 1];
+                while crate::wasi_pal::wasi_fd_read(pal_fd, &mut byte).ok() == Some(1) {
+                    out.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                return Some(out);
+            }
+        }
+        #[cfg(target_os = "wasi")]
+        if let [Some(file), _, _] = &mut st.wasm_stdio_rust_files {
             let mut out = Vec::new();
             let mut byte = [0_u8; 1];
             while file.read(&mut byte).ok() == Some(1) {
@@ -1732,8 +1971,8 @@ pub fn try_read_wasi_redirected_stdin_line() -> Option<Vec<u8>> {
     })
 }
 
-/// Standard output writer routing through `io::stdout()` on native platforms and honoring
-/// `cob_set_runtime_option` / `COB_STDOUT_FILE` on `wasm32-wasip1`.
+/// Standard output writer routing through `rt_stdout()` and honoring
+/// `cob_set_runtime_option` / `COB_STDOUT_FILE` on WebAssembly targets.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostStdoutWriter;
 
@@ -1748,23 +1987,49 @@ impl Write for HostStdoutWriter {
     ///
     /// Propagates underlying stream write errors.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(target_family = "wasm")]
         {
             let handled = with_c_abi_state(|st| {
-                let c_fp = st.wasm_stdio_c_files.get(1).copied().unwrap_or(0);
+                let [_, c_fp, _] = st.wasm_stdio_c_files;
                 if c_fp != 0 {
+                    #[cfg(target_os = "wasi")]
                     #[expect(
                         unsafe_code,
                         reason = "Writes `buf` to caller-registered `wasi-libc` `FILE *`."
                     )]
                     // SAFETY: `c_fp` is an open `FILE *` registered via `cob_set_runtime_option`.
                     unsafe {
-                        let _ = fwrite(buf.as_ptr().cast(), 1, buf.len(), c_fp as *mut c_void);
-                        let _ = fflush(c_fp as *mut c_void);
+                        let _ignored =
+                            fwrite(buf.as_ptr().cast(), 1, buf.len(), c_fp as *mut c_void);
+                        let _ignored = fflush(c_fp as *mut c_void);
+                    }
+                    #[cfg(target_os = "unknown")]
+                    #[expect(
+                        unsafe_code,
+                        reason = "Writes `buf` to caller-registered `FreestandingCFile *`."
+                    )]
+                    // SAFETY: `c_fp` is an open `FreestandingCFile *` registered via `cob_set_runtime_option`.
+                    unsafe {
+                        let fd = (*(c_fp as *mut crate::wasi_pal::FreestandingCFile)).fd;
+                        let _ignored = crate::wasi_pal::coblang_rt_freestanding_write(
+                            fd,
+                            buf.as_ptr(),
+                            buf.len(),
+                        );
                     }
                     return Some(Ok(buf.len()));
                 }
-                if let Some(Some(f)) = st.wasm_stdio_rust_files.get_mut(1) {
+                #[cfg(target_os = "unknown")]
+                {
+                    let [_, pal_fd, _] = st.wasm_stdio_pal_fds;
+                    if pal_fd >= 3 {
+                        return Some(
+                            crate::wasi_pal::wasi_fd_write_all(pal_fd, buf).map(|()| buf.len()),
+                        );
+                    }
+                }
+                #[cfg(target_os = "wasi")]
+                if let [_, Some(f), _] = &mut st.wasm_stdio_rust_files {
                     return Some(f.write(buf));
                 }
                 None
@@ -1773,7 +2038,19 @@ impl Write for HostStdoutWriter {
                 return res;
             }
         }
-        io::stdout().write(buf)
+        let res = crate::rt_pal::rt_stdout().write(buf);
+        #[cfg(any(windows, target_family = "wasm"))]
+        if let Err(err) = &res
+            && (err.kind() == io::ErrorKind::BrokenPipe
+                || matches!(err.raw_os_error(), Some(29 | 32 | 64 | 109 | 232)))
+            && crate::rt_pal::rt_env_var("COB_SIGNAL_REGIME")
+                .as_deref()
+                .map(str::trim)
+                != Some("2")
+        {
+            cob_sig_handler(POSIX_SIGPIPE);
+        }
+        res
     }
 
     /// Flushes standard output (or active WASI redirected `stdout`).
@@ -1782,22 +2059,32 @@ impl Write for HostStdoutWriter {
     ///
     /// Propagates underlying stream flush errors.
     fn flush(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(target_family = "wasm")]
         {
             let handled = with_c_abi_state(|st| {
-                let c_fp = st.wasm_stdio_c_files.get(1).copied().unwrap_or(0);
+                let [_, c_fp, _] = st.wasm_stdio_c_files;
                 if c_fp != 0 {
+                    #[cfg(target_os = "wasi")]
                     #[expect(
                         unsafe_code,
                         reason = "Flushes caller-registered `wasi-libc` `FILE *`."
                     )]
                     // SAFETY: `c_fp` is an open `FILE *` registered via `cob_set_runtime_option`.
                     unsafe {
-                        let _ = fflush(c_fp as *mut c_void);
+                        let _ignored = fflush(c_fp as *mut c_void);
                     }
                     return Some(Ok(()));
                 }
-                if let Some(Some(f)) = st.wasm_stdio_rust_files.get_mut(1) {
+                #[cfg(target_os = "unknown")]
+                {
+                    let [_, pal_fd, _] = st.wasm_stdio_pal_fds;
+                    if pal_fd >= 3 {
+                        let _ignored = crate::wasi_pal::wasi_fd_sync(pal_fd);
+                        return Some(Ok(()));
+                    }
+                }
+                #[cfg(target_os = "wasi")]
+                if let [_, Some(f), _] = &mut st.wasm_stdio_rust_files {
                     return Some(f.flush());
                 }
                 None
@@ -1806,12 +2093,24 @@ impl Write for HostStdoutWriter {
                 return res;
             }
         }
-        io::stdout().flush()
+        let res = crate::rt_pal::rt_stdout().flush();
+        #[cfg(windows)]
+        if let Err(err) = &res
+            && (err.kind() == io::ErrorKind::BrokenPipe
+                || matches!(err.raw_os_error(), Some(29 | 32 | 64 | 109 | 232)))
+            && crate::rt_pal::rt_env_var("COB_SIGNAL_REGIME")
+                .as_deref()
+                .map(str::trim)
+                != Some("2")
+        {
+            cob_sig_handler(POSIX_SIGPIPE);
+        }
+        res
     }
 }
 
-/// Standard error writer routing through `io::stderr()` on native platforms and honoring
-/// `cob_set_runtime_option` / `COB_STDERR_FILE` on `wasm32-wasip1`.
+/// Standard error writer routing through `rt_stderr()` and honoring
+/// `cob_set_runtime_option` / `COB_STDERR_FILE` on WebAssembly targets.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostStderrWriter;
 
@@ -1826,23 +2125,49 @@ impl Write for HostStderrWriter {
     ///
     /// Propagates underlying stream write errors.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(target_family = "wasm")]
         {
             let handled = with_c_abi_state(|st| {
-                let c_fp = st.wasm_stdio_c_files.get(2).copied().unwrap_or(0);
+                let [_, _, c_fp] = st.wasm_stdio_c_files;
                 if c_fp != 0 {
+                    #[cfg(target_os = "wasi")]
                     #[expect(
                         unsafe_code,
                         reason = "Writes `buf` to caller-registered `wasi-libc` `FILE *`."
                     )]
                     // SAFETY: `c_fp` is an open `FILE *` registered via `cob_set_runtime_option`.
                     unsafe {
-                        let _ = fwrite(buf.as_ptr().cast(), 1, buf.len(), c_fp as *mut c_void);
-                        let _ = fflush(c_fp as *mut c_void);
+                        let _ignored =
+                            fwrite(buf.as_ptr().cast(), 1, buf.len(), c_fp as *mut c_void);
+                        let _ignored = fflush(c_fp as *mut c_void);
+                    }
+                    #[cfg(target_os = "unknown")]
+                    #[expect(
+                        unsafe_code,
+                        reason = "Writes `buf` to caller-registered `FreestandingCFile *`."
+                    )]
+                    // SAFETY: `c_fp` is an open `FreestandingCFile *` registered via `cob_set_runtime_option`.
+                    unsafe {
+                        let fd = (*(c_fp as *mut crate::wasi_pal::FreestandingCFile)).fd;
+                        let _ignored = crate::wasi_pal::coblang_rt_freestanding_write(
+                            fd,
+                            buf.as_ptr(),
+                            buf.len(),
+                        );
                     }
                     return Some(Ok(buf.len()));
                 }
-                if let Some(Some(f)) = st.wasm_stdio_rust_files.get_mut(2) {
+                #[cfg(target_os = "unknown")]
+                {
+                    let [_, _, pal_fd] = st.wasm_stdio_pal_fds;
+                    if pal_fd >= 3 {
+                        return Some(
+                            crate::wasi_pal::wasi_fd_write_all(pal_fd, buf).map(|()| buf.len()),
+                        );
+                    }
+                }
+                #[cfg(target_os = "wasi")]
+                if let [_, _, Some(f)] = &mut st.wasm_stdio_rust_files {
                     return Some(f.write(buf));
                 }
                 None
@@ -1851,7 +2176,7 @@ impl Write for HostStderrWriter {
                 return res;
             }
         }
-        io::stderr().write(buf)
+        crate::rt_pal::rt_stderr().write(buf)
     }
 
     /// Flushes standard error (or active WASI redirected `stderr`).
@@ -1860,22 +2185,32 @@ impl Write for HostStderrWriter {
     ///
     /// Propagates underlying stream flush errors.
     fn flush(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(target_family = "wasm")]
         {
             let handled = with_c_abi_state(|st| {
-                let c_fp = st.wasm_stdio_c_files.get(2).copied().unwrap_or(0);
+                let [_, _, c_fp] = st.wasm_stdio_c_files;
                 if c_fp != 0 {
+                    #[cfg(target_os = "wasi")]
                     #[expect(
                         unsafe_code,
                         reason = "Flushes caller-registered `wasi-libc` `FILE *`."
                     )]
                     // SAFETY: `c_fp` is an open `FILE *` registered via `cob_set_runtime_option`.
                     unsafe {
-                        let _ = fflush(c_fp as *mut c_void);
+                        let _ignored = fflush(c_fp as *mut c_void);
                     }
                     return Some(Ok(()));
                 }
-                if let Some(Some(f)) = st.wasm_stdio_rust_files.get_mut(2) {
+                #[cfg(target_os = "unknown")]
+                {
+                    let [_, _, pal_fd] = st.wasm_stdio_pal_fds;
+                    if pal_fd >= 3 {
+                        let _ignored = crate::wasi_pal::wasi_fd_sync(pal_fd);
+                        return Some(Ok(()));
+                    }
+                }
+                #[cfg(target_os = "wasi")]
+                if let [_, _, Some(f)] = &mut st.wasm_stdio_rust_files {
                     return Some(f.flush());
                 }
                 None
@@ -1884,7 +2219,7 @@ impl Write for HostStderrWriter {
                 return res;
             }
         }
-        io::stderr().flush()
+        crate::rt_pal::rt_stderr().flush()
     }
 }
 
@@ -1909,9 +2244,8 @@ pub unsafe extern "C" fn cob_getenv(name: *const c_void) -> *mut c_char {
     if trimmed.is_empty() {
         return core::ptr::null_mut();
     }
-    let val = if let Some(v) = std::env::var(trimmed)
-        .ok()
-        .or_else(|| with_global_runtime(|rt| rt.lookup_env(trimmed)))
+    let val = if let Some(v) = with_global_runtime(|rt| rt.lookup_env(trimmed))
+        .or_else(|| crate::rt_pal::rt_env_var(trimmed))
     {
         v
     } else if trimmed.eq_ignore_ascii_case("COB_UNIX_LF") {
@@ -1954,10 +2288,7 @@ pub unsafe extern "C" fn cob_unsetenv(name: *const c_void) -> i32 {
     if trimmed.is_empty() || trimmed.contains('=') {
         return -1;
     }
-    // SAFETY: Single-threaded COBOL run-unit environment mutation requested via C-ABI `cob_unsetenv`.
-    unsafe {
-        std::env::remove_var(trimmed);
-    }
+    crate::rt_pal::rt_unset_env(trimmed);
     crate::fileio_abi::bump_fileio_env_epoch();
     0
 }
@@ -2002,11 +2333,12 @@ pub unsafe extern "C" fn cob_runtime_hint_msg(msg: *const c_char) {
     }
     // SAFETY: Validated non-null `msg`.
     let text = unsafe { c_str_or_empty(msg) };
-    let _ = writeln!(io::stderr(), "note: {text}");
-    let _ = io::stderr().flush();
+    let _ignored = writeln!(HostStderrWriter, "note: {text}");
+    let _ignored = HostStderrWriter.flush();
 }
 
 /// Returns the singleton stderr-tee mutex used during `cob_call_with_exception_check`.
+#[cfg(any(unix, windows))]
 fn exception_check_tee_slot() -> &'static Mutex<(c_int, Option<std::thread::JoinHandle<String>>)> {
     /// Active stderr tee state (`(saved_stderr_fd, join_handle)`).
     static EXCEPTION_CHECK_TEE: OnceLock<Mutex<(c_int, Option<std::thread::JoinHandle<String>>)>> =
@@ -2025,7 +2357,7 @@ pub fn open_stderr_tee_pipe_with(
     target_fd: c_int,
     pipe_fn: fn() -> io::Result<(io::PipeReader, io::PipeWriter)>,
 ) -> Option<(io::PipeReader, c_int)> {
-    let _ = io::stderr().flush();
+    let _ignored = HostStderrWriter.flush();
     #[cfg(any(unix, windows))]
     #[expect(
         unsafe_code,
@@ -2033,7 +2365,7 @@ pub fn open_stderr_tee_pipe_with(
     )]
     // SAFETY: `fflush(NULL)`, `dup`, `dup2`, and `close` operate on integer file descriptors.
     unsafe {
-        let _ = fflush(core::ptr::null_mut());
+        let _ignored = fflush(core::ptr::null_mut());
         #[cfg(windows)]
         let saved =
             crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| dup(target_fd));
@@ -2043,27 +2375,27 @@ pub fn open_stderr_tee_pipe_with(
             return None;
         }
         let Ok((reader, writer)) = pipe_fn() else {
-            let _ = close(saved);
+            let _ignored = close(saved);
             return None;
         };
         #[cfg(unix)]
         {
-            let _ = dup2(writer.as_raw_fd(), target_fd);
+            let _ignored = dup2(writer.as_raw_fd(), target_fd);
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::IntoRawHandle as _;
             crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
                 let w_fd = _open_osfhandle(writer.into_raw_handle() as isize, 0);
-                let _ = dup2(w_fd, target_fd);
-                let _ = close(w_fd);
+                let _ignored = dup2(w_fd, target_fd);
+                let _ignored = close(w_fd);
             });
         }
         Some((reader, saved))
     }
     #[cfg(target_family = "wasm")]
     {
-        let _ = (target_fd, pipe_fn);
+        _ = (target_fd, pipe_fn);
         None
     }
 }
@@ -2076,57 +2408,59 @@ pub fn open_stderr_tee_pipe_with(
 pub fn start_exception_check_stderr_tee_with(
     pipe_fn: fn() -> io::Result<(io::PipeReader, io::PipeWriter)>,
 ) {
-    let _ = stop_exception_check_stderr_tee();
-    let Some((mut reader, saved_fd)) = open_stderr_tee_pipe_with(2, pipe_fn) else {
-        return;
-    };
-    let handle = std::thread::spawn(move || {
-        use std::io::Read as _;
-        let mut captured = Vec::new();
-        let mut chunk = [0_u8; 512];
-        loop {
-            let n = reader.read(&mut chunk).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let slice = chunk.get(..n).unwrap_or(&[]);
-            captured.extend_from_slice(slice);
-            #[cfg(any(unix, windows))]
-            #[expect(unsafe_code, reason = "Forwards teed stderr bytes to saved real fd 2.")]
-            // SAFETY: `saved_fd` remains open until after `handle.join()` completes.
-            unsafe {
-                #[cfg(unix)]
-                let _ = write(saved_fd, slice.as_ptr().cast::<c_void>(), slice.len());
-                #[cfg(windows)]
-                let _ = _write(
-                    saved_fd,
-                    slice.as_ptr().cast::<c_void>(),
-                    core::ffi::c_uint::try_from(slice.len()).unwrap_or(0),
-                );
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = saved_fd;
-        }
-        let text = String::from_utf8_lossy(&captured);
-        let mut last_diag = String::new();
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("libcob: ") {
-                let normalized = if let Some(err_rest) = rest.strip_prefix("error: ") {
-                    err_rest.to_owned()
-                } else {
-                    rest.replacen(": error: ", ": ", 1)
-                };
-                if !normalized.is_empty() {
-                    last_diag = normalized;
+    let _ignored = stop_exception_check_stderr_tee();
+    #[cfg(target_family = "wasm")]
+    {
+        _ = pipe_fn;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let Some((mut reader, saved_fd)) = open_stderr_tee_pipe_with(2, pipe_fn) else {
+            return;
+        };
+        let handle = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut captured = Vec::new();
+            let mut chunk = [0_u8; 512];
+            loop {
+                let n = reader.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let slice = chunk.get(..n).unwrap_or(&[]);
+                captured.extend_from_slice(slice);
+                #[expect(unsafe_code, reason = "Forwards teed stderr bytes to saved real fd 2.")]
+                // SAFETY: `saved_fd` remains open until after `handle.join()` completes.
+                unsafe {
+                    #[cfg(unix)]
+                    let _ignored = write(saved_fd, slice.as_ptr().cast::<c_void>(), slice.len());
+                    #[cfg(windows)]
+                    let _ignored = _write(
+                        saved_fd,
+                        slice.as_ptr().cast::<c_void>(),
+                        core::ffi::c_uint::try_from(slice.len()).unwrap_or(0),
+                    );
                 }
             }
-        }
-        last_diag
-    });
-    let mut guard = exception_check_tee_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = (saved_fd, Some(handle));
+            let text = String::from_utf8_lossy(&captured);
+            let mut last_diag = String::new();
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("libcob: ") {
+                    let normalized = rest
+                        .strip_prefix("error: ")
+                        .map_or_else(|| rest.replacen(": error: ", ": ", 1), ToOwned::to_owned);
+                    if !normalized.is_empty() {
+                        last_diag = normalized;
+                    }
+                }
+            }
+            last_diag
+        });
+        let mut guard = exception_check_tee_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = (saved_fd, Some(handle));
+    }
 }
 
 /// Installs a temporary stderr tee pipe while `cob_call_with_exception_check` is active.
@@ -2135,43 +2469,84 @@ fn start_exception_check_stderr_tee() {
 }
 
 /// Restores `fd 2` and joins the active stderr tee thread, returning any captured `libcob:` error line.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "Unix and Windows `dup2` + thread-join teardown prevents `const fn`."
+    )
+)]
 fn stop_exception_check_stderr_tee() -> Option<String> {
-    let (saved_fd, handle_opt) = {
-        let mut g = exception_check_tee_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let s = g.0;
-        g.0 = -1;
-        (s, g.1.take())
-    };
-    if saved_fd >= 0 {
-        let _ = io::stderr().flush();
-        #[cfg(any(unix, windows))]
-        #[expect(
-            unsafe_code,
-            reason = "Restores original fd 2, closing the tee pipe write end."
-        )]
-        // SAFETY: `saved_fd` was duplicated from fd 2 in `start_exception_check_stderr_tee`.
-        unsafe {
-            let _ = fflush(core::ptr::null_mut());
-            let _ = dup2(saved_fd, 2);
+    #[cfg(target_family = "wasm")]
+    {
+        None
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let (saved_fd, handle_opt) = {
+            let mut g = exception_check_tee_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let s = g.0;
+            g.0 = -1;
+            (s, g.1.take())
+        };
+        if saved_fd >= 0 {
+            let _ignored = HostStderrWriter.flush();
+            #[expect(
+                unsafe_code,
+                reason = "Restores original fd 2, closing the tee pipe write end."
+            )]
+            // SAFETY: `saved_fd` was duplicated from fd 2 in `start_exception_check_stderr_tee`.
+            unsafe {
+                let _ignored = fflush(core::ptr::null_mut());
+                let _ignored = dup2(saved_fd, 2);
+            }
+        }
+        let joined = handle_opt
+            .and_then(|h| h.join().ok())
+            .filter(|s| !s.is_empty());
+        if saved_fd >= 0 {
+            #[expect(
+                unsafe_code,
+                reason = "Closes saved duplicate fd after tee thread finishes."
+            )]
+            // SAFETY: `saved_fd` is no longer used by the joined tee thread.
+            unsafe {
+                let _ignored = close(saved_fd);
+            }
+        }
+        joined
+    }
+}
+
+/// Records normalized `libcob:` fatal error lines in `wasm_teed_diag` when `cob_call_with_exception_check` is active.
+///
+/// # Arguments
+///
+/// * `text` - Raw `stderr` diagnostic text emitted by a runtime bound or numeric check.
+pub fn record_exception_check_diag_text(text: &str) {
+    if WASM_EXCEPTION_CHECK_DEPTH.load(Ordering::SeqCst) == 0
+        && ACTIVE_JMP_ENV.load(Ordering::SeqCst).is_null()
+    {
+        return;
+    }
+    let mut last_diag = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("libcob: ") {
+            let normalized = rest
+                .strip_prefix("error: ")
+                .map_or_else(|| rest.replacen(": error: ", ": ", 1), ToOwned::to_owned);
+            if !normalized.is_empty() {
+                last_diag = normalized;
+            }
         }
     }
-    let joined = handle_opt
-        .and_then(|h| h.join().ok())
-        .filter(|s| !s.is_empty());
-    if saved_fd >= 0 {
-        #[cfg(any(unix, windows))]
-        #[expect(
-            unsafe_code,
-            reason = "Closes saved duplicate fd after tee thread finishes."
-        )]
-        // SAFETY: `saved_fd` is no longer used by the joined tee thread.
-        unsafe {
-            let _ = close(saved_fd);
-        }
+    if !last_diag.is_empty() {
+        with_c_abi_state(|st| {
+            st.wasm_teed_diag = Some(last_diag);
+        });
     }
-    joined
 }
 
 /// Arms `cob_call_with_exception_check` non-local jump state before invoking [`cob_call_checked_inner`].
@@ -2194,10 +2569,24 @@ pub unsafe extern "C" fn cob_enter_exception_check(
     jmp_fn: Option<SiglongjmpBridgeFn>,
 ) {
     LAST_CAUGHT_SIGNAL.store(0, Ordering::SeqCst);
-    ACTIVE_JMP_ENV.store(jmp_env as usize, Ordering::SeqCst);
-    ACTIVE_JMP_FN.store(jmp_fn.map_or(0, |f| f as usize), Ordering::SeqCst);
+    WASM_PENDING_JMP_CODE.store(0, Ordering::SeqCst);
+    ACTIVE_JMP_ENV.store(jmp_env, Ordering::SeqCst);
+    ACTIVE_JMP_FN.store(
+        jmp_fn.map_or(core::ptr::null_mut(), |f| (f as *const ()).cast_mut()),
+        Ordering::SeqCst,
+    );
+    with_c_abi_state(|st| {
+        st.wasm_teed_diag = None;
+    });
     with_global_runtime(|rt| rt.exceptions_mut().clear_last_exception());
+    #[cfg(target_family = "wasm")]
+    let use_polling_guard = true;
+    #[cfg(not(target_family = "wasm"))]
+    let use_polling_guard = crate::wasm_host_abi::is_memory_vfs_mode_active();
     if !jmp_env.is_null() && jmp_fn.is_some() {
+        start_exception_check_stderr_tee();
+    } else if use_polling_guard {
+        let _ignored = WASM_EXCEPTION_CHECK_DEPTH.fetch_add(1, Ordering::SeqCst);
         start_exception_check_stderr_tee();
     }
 }
@@ -2227,29 +2616,34 @@ pub unsafe extern "C" fn cob_call_checked_inner(
     let mod_name = unsafe { c_str_or_empty(name) };
     let trimmed = mod_name.trim().to_owned();
     ensure_env_preloads_loaded();
-    let env_lib = std::env::var("COB_LIBRARY_PATH").ok();
+    let env_lib = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
     if let Err(err) = resolve_dynamic_module_for_caller(&trimmed, None, env_lib.as_deref()) {
         let short_msg = if is_unresolved_entry_point_for_target(&err) {
             format!("entry point '{trimmed}' not found")
         } else {
             format!("module '{trimmed}' not found")
         };
-        let _ = writeln!(io::stderr(), "libcob: error: {short_msg}");
-        let _ = io::stderr().flush();
+        let _ignored = writeln!(HostStderrWriter, "libcob: error: {short_msg}");
+        let _ignored = HostStderrWriter.flush();
         with_c_abi_state(|st| {
             st.last_unresolved_call = trimmed;
             st.last_exit_code = -1;
             st.last_error_cstr = CString::new(short_msg).unwrap_or_default();
         });
-        ACTIVE_JMP_ENV.store(0, Ordering::SeqCst);
-        let _ = stop_exception_check_stderr_tee();
+        ACTIVE_JMP_ENV.store(core::ptr::null_mut(), Ordering::SeqCst);
+        if WASM_EXCEPTION_CHECK_DEPTH.load(Ordering::SeqCst) > 0 {
+            let _ignored = WASM_EXCEPTION_CHECK_DEPTH.fetch_sub(1, Ordering::SeqCst);
+        }
+        let _ignored = stop_exception_check_stderr_tee();
         return -1;
     }
     // SAFETY: Forwarded from caller preconditions.
     let rc = unsafe { cob_call(name, arg_count, arg_ptrs) };
-    with_c_abi_state(|st| {
-        st.last_exit_code = rc;
-    });
+    if !has_pending_wasm_exception_jump() {
+        with_c_abi_state(|st| {
+            st.last_exit_code = rc;
+        });
+    }
     0
 }
 
@@ -2264,9 +2658,16 @@ pub unsafe extern "C" fn cob_call_checked_inner(
     reason = "Exported clean-room `cob_finish_exception_check` C-ABI symbol."
 )]
 pub extern "C" fn cob_finish_exception_check(call_rc: i32) -> i32 {
-    ACTIVE_JMP_ENV.store(0, Ordering::SeqCst);
-    ACTIVE_JMP_FN.store(0, Ordering::SeqCst);
-    let _ = stop_exception_check_stderr_tee();
+    if WASM_EXCEPTION_CHECK_DEPTH.load(Ordering::SeqCst) > 0 {
+        let _ignored = WASM_EXCEPTION_CHECK_DEPTH.fetch_sub(1, Ordering::SeqCst);
+    }
+    let wasm_jmp = WASM_PENDING_JMP_CODE.swap(0, Ordering::SeqCst);
+    if wasm_jmp != 0 {
+        return cob_leave_exception_check(wasm_jmp);
+    }
+    ACTIVE_JMP_ENV.store(core::ptr::null_mut(), Ordering::SeqCst);
+    ACTIVE_JMP_FN.store(core::ptr::null_mut(), Ordering::SeqCst);
+    let _ignored = stop_exception_check_stderr_tee();
     call_rc
 }
 
@@ -2281,15 +2682,16 @@ pub extern "C" fn cob_finish_exception_check(call_rc: i32) -> i32 {
     reason = "Exported clean-room `cob_leave_exception_check` C-ABI symbol."
 )]
 pub extern "C" fn cob_leave_exception_check(jmp_code: i32) -> i32 {
-    ACTIVE_JMP_ENV.store(0, Ordering::SeqCst);
-    ACTIVE_JMP_FN.store(0, Ordering::SeqCst);
+    ACTIVE_JMP_ENV.store(core::ptr::null_mut(), Ordering::SeqCst);
+    ACTIVE_JMP_FN.store(core::ptr::null_mut(), Ordering::SeqCst);
     let teed_diag = stop_exception_check_stderr_tee();
     while with_global_runtime(|rt| rt.call_depth()) > 0 {
         coblang_rt_leave_call();
     }
     with_c_abi_state(|st| {
         st.module_stack.clear();
-        if let Some(d) = teed_diag
+        let in_mem_diag = st.wasm_teed_diag.take();
+        if let Some(d) = teed_diag.or(in_mem_diag)
             && jmp_code == 2
         {
             st.last_error_cstr = CString::new(d).unwrap_or_default();
@@ -2321,9 +2723,13 @@ pub extern "C" fn cob_leave_exception_check(jmp_code: i32) -> i32 {
 ///
 /// * `explicit_status` - Optional explicit `STOP RUN` status overriding `RETURN-CODE`.
 pub fn try_intercept_stop_run_or_fatal(explicit_status: Option<i32>) {
-    let jmp_env = ACTIVE_JMP_ENV.swap(0, Ordering::SeqCst);
+    let jmp_env = ACTIVE_JMP_ENV.swap(core::ptr::null_mut(), Ordering::SeqCst);
     let jmp_fn = ACTIVE_JMP_FN.load(Ordering::SeqCst);
-    if jmp_env == 0 || jmp_fn == 0 {
+    let wasm_guarded = WASM_EXCEPTION_CHECK_DEPTH.load(Ordering::SeqCst) > 0;
+    if (jmp_env.is_null() || jmp_fn.is_null()) && !wasm_guarded {
+        return;
+    }
+    if wasm_guarded && has_pending_wasm_exception_jump() {
         return;
     }
     let fatal_opt = with_global_runtime(|rt| {
@@ -2354,14 +2760,19 @@ pub fn try_intercept_stop_run_or_fatal(explicit_status: Option<i32>) {
         });
         1
     };
+    if wasm_guarded && (jmp_env.is_null() || jmp_fn.is_null()) {
+        WASM_PENDING_JMP_CODE.store(jmp_code, Ordering::SeqCst);
+        return;
+    }
     #[expect(
         unsafe_code,
         reason = "Invokes registered `siglongjmp` bridge after releasing all Rust mutex guards."
     )]
     // SAFETY: All Rust mutexes are unlocked; `jmp_env` and `jmp_fn` belong to the active C caller frame.
     unsafe {
-        let bridge: SiglongjmpBridgeFn = core::mem::transmute(jmp_fn);
-        bridge(jmp_env as *mut c_void, jmp_code);
+        let bridge: SiglongjmpBridgeFn =
+            core::mem::transmute::<*mut (), SiglongjmpBridgeFn>(jmp_fn);
+        bridge(jmp_env, jmp_code);
     }
 }
 
@@ -2453,7 +2864,7 @@ mod win32_fiber_exception {
             // SAFETY: Temporarily swapping to `SIG_DFL` (`0`) and restoring `prev` on the current fiber is single-thread atomic.
             unsafe {
                 let prev = super::signal(signum, 0);
-                let _ = super::signal(signum, prev);
+                let _ignored = super::signal(signum, prev);
                 prev
             }
         })
@@ -2501,6 +2912,10 @@ mod win32_fiber_exception {
     /// # Arguments
     ///
     /// * `param` - Pointer to the caller's [`WinExceptionFiberCtx`].
+    ///
+    /// # Safety
+    ///
+    /// `param` must point to a live [`WinExceptionFiberCtx`] on `caller_fiber` with a valid `caller_fiber` Win32 fiber handle and [`super::cob_call_checked_inner`] arguments.
     #[expect(
         unsafe_code,
         reason = "Audited `LPFIBER_START_ROUTINE` callback propagating UCRT FLS signal dispositions, invoking `cob_call_checked_inner`, and returning via `SwitchToFiber`."
@@ -2510,9 +2925,9 @@ mod win32_fiber_exception {
         // SAFETY: `ctx_ptr` points to the live stack-allocated `WinExceptionFiberCtx` on `caller_fiber`; raw field reads avoid `&mut` aliasing across non-local jumps.
         unsafe {
             crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
-                let _ = super::signal(WIN32_UCRT_SIGILL, (*ctx_ptr).caller_sigill);
-                let _ = super::signal(WIN32_UCRT_SIGFPE, (*ctx_ptr).caller_sigfpe);
-                let _ = super::signal(super::POSIX_SIGSEGV, (*ctx_ptr).caller_sigsegv);
+                let _ignored = super::signal(WIN32_UCRT_SIGILL, (*ctx_ptr).caller_sigill);
+                let _ignored = super::signal(WIN32_UCRT_SIGFPE, (*ctx_ptr).caller_sigfpe);
+                let _ignored = super::signal(super::POSIX_SIGSEGV, (*ctx_ptr).caller_sigsegv);
             });
             let rc =
                 super::cob_call_checked_inner((*ctx_ptr).name, (*ctx_ptr).argc, (*ctx_ptr).argv);
@@ -2528,6 +2943,10 @@ mod win32_fiber_exception {
     ///
     /// * `env_ptr` - Pointer to the active [`WinExceptionFiberCtx`].
     /// * `code` - Non-zero jump status (`1` = `STOP RUN`, `2` = fatal exception, `4` = signal).
+    ///
+    /// # Safety
+    ///
+    /// `env_ptr` must point to the active [`WinExceptionFiberCtx`], and all runtime mutexes held on the worker fiber must be unlocked prior to switching back to `caller_fiber`.
     #[expect(
         unsafe_code,
         reason = "Audited non-unwinding fiber switch back to `caller_fiber` after all runtime mutexes are unlocked."
@@ -2606,7 +3025,7 @@ pub unsafe extern "C" fn cob_call_with_exception_check_win32(
         win32_fiber_exception::set_active_worker_fiber_addr(prev_worker_addr);
         win32_fiber_exception::DeleteFiber(worker);
         if converted_thread {
-            let _ = win32_fiber_exception::ConvertFiberToThread();
+            let _ignored = win32_fiber_exception::ConvertFiberToThread();
         }
     }
     let out_rc = if ctx.jmp_code != 0 {
@@ -2664,10 +3083,10 @@ fn invoke_zero_arg_code_ptr(code_addr: usize) {
             reason = "Invokes zero-arg registered exit procedure `ResolvedEntrySymbol`."
         )]
         // SAFETY: Registered zero-arg exit procedure entrypoint.
-        let _ = unsafe { entry.call_cobol_or_c(&[]) };
+        let _ignored = unsafe { entry.call_cobol_or_c(&[]) };
         coblang_rt_leave_call();
         with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
+            let _ignored = st.module_stack.pop();
         });
         return;
     }
@@ -2680,7 +3099,7 @@ fn invoke_zero_arg_code_ptr(code_addr: usize) {
         if let Some(entry) = coblang_dynload::ResolvedEntrySymbol::from_raw_code_ptr(
             core::ptr::with_exposed_provenance(code_addr),
         ) {
-            let _ = entry.call();
+            let _ignored = entry.call();
         }
     }
 }
@@ -2728,7 +3147,7 @@ pub fn run_registered_error_procs(short_msg: &str) -> bool {
             let res = unsafe { entry.call_cobol_or_c(&[msg_ptr]) };
             coblang_rt_leave_call();
             with_c_abi_state(|st| {
-                let _ = st.module_stack.pop();
+                let _ignored = st.module_stack.pop();
             });
             let rc = res.map_or(1, |v| {
                 let [b0, b1, b2, b3, ..] = v.to_le_bytes();
@@ -2762,7 +3181,11 @@ pub fn run_registered_error_procs(short_msg: &str) -> bool {
 pub extern "C" fn cob_stop_run(status: i32) {
     with_global_runtime(|rt| rt.set_return_code(status));
     try_intercept_stop_run_or_fatal(Some(status));
+    if has_pending_wasm_exception_jump() {
+        return;
+    }
     let code = coblang_rt_prepare_stop_run(status);
+    crate::field_abi::reset_display_upon_streams();
     let should_exit = with_c_abi_state(|st| {
         let flag = st.stop_run_exit_enabled;
         st.reset();
@@ -2892,7 +3315,7 @@ pub unsafe extern "C" fn cob_module_enter(
     reason = "Exported clean-room `cob_module_leave` C-ABI symbol."
 )]
 pub unsafe extern "C" fn cob_module_leave(module: *mut CobModule) {
-    let _ = module;
+    _ = module;
     with_c_abi_state(|st| {
         if let Some(popped) = st.module_stack.pop() {
             cob_call_params.store(popped.prev_call_params, Ordering::SeqCst);
@@ -2974,13 +3397,14 @@ pub unsafe extern "C" fn cob_resolve(name: *const c_char) -> *mut c_void {
     // SAFETY: Validated non-null `name`.
     let mod_name = unsafe { c_str_or_empty(name) };
     let trimmed = mod_name.trim();
-    let env_lib = std::env::var("COB_LIBRARY_PATH").ok();
-    if let Ok(entry) = resolve_dynamic_module_for_caller(trimmed, None, env_lib.as_deref()) {
-        entry.c_callable_fn_ptr().cast_mut().cast::<c_void>()
-    } else {
-        with_c_abi_state(|st| trimmed.clone_into(&mut st.last_unresolved_call));
-        core::ptr::null_mut()
-    }
+    let env_lib = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
+    resolve_dynamic_module_for_caller(trimmed, None, env_lib.as_deref()).map_or_else(
+        |_| {
+            with_c_abi_state(|st| trimmed.clone_into(&mut st.last_unresolved_call));
+            core::ptr::null_mut()
+        },
+        |entry| entry.c_callable_fn_ptr().cast_mut().cast::<c_void>(),
+    )
 }
 
 /// Writes the diagnostic for the last failed [`cob_resolve`] / [`cob_call`] to `err_stream` and returns `-1`.
@@ -3004,8 +3428,8 @@ fn cob_call_error_to_dyn_writer(err_stream: &mut dyn Write) -> i32 {
     } else {
         missing.as_str()
     };
-    let _ = writeln!(err_stream, "libcob: error: module '{label}' not found");
-    let _ = err_stream.flush();
+    let _ignored = writeln!(err_stream, "libcob: error: module '{label}' not found");
+    let _ignored = err_stream.flush();
     with_global_runtime(|rt| {
         rt.exceptions_mut()
             .raise_code(ExceptionCode::EcProgramNotFound);
@@ -3020,7 +3444,7 @@ fn cob_call_error_to_dyn_writer(err_stream: &mut dyn Write) -> i32 {
     reason = "Exported clean-room `cob_call_error` C-ABI symbol."
 )]
 pub extern "C" fn cob_call_error() -> i32 {
-    let mut stderr = io::stderr();
+    let mut stderr = HostStderrWriter;
     cob_call_error_to_writer(&mut stderr)
 }
 
@@ -3028,7 +3452,7 @@ pub extern "C" fn cob_call_error() -> i32 {
 #[must_use]
 fn is_physical_cancel_enabled() -> bool {
     let raw = with_global_runtime(|rt| rt.lookup_env("COB_PHYSICAL_CANCEL"))
-        .or_else(|| std::env::var("COB_PHYSICAL_CANCEL").ok());
+        .or_else(|| crate::rt_pal::rt_env_var("COB_PHYSICAL_CANCEL"));
     raw.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_uppercase().as_str(),
@@ -3091,7 +3515,7 @@ pub unsafe extern "C" fn cob_call_field(
     arg_count: i32,
     arg_ptrs: *const *mut c_void,
 ) -> i32 {
-    let _ = call_handle;
+    _ = call_handle;
     // SAFETY: Validated inside `extract_field_module_cstr`.
     let Some(cname) = (unsafe { extract_field_module_cstr(f) }) else {
         return -1;
@@ -3151,7 +3575,7 @@ pub extern "C" fn cob_get_switch(index: i32) -> i32 {
 )]
 pub extern "C" fn cob_set_switch(index: i32, status: i32) {
     if let Ok(idx_u32) = u32::try_from(index) {
-        let _ = crate::field_abi::coblang_rt_set_switch(idx_u32, status);
+        let _ignored = crate::field_abi::coblang_rt_set_switch(idx_u32, status);
     }
 }
 
@@ -3177,7 +3601,7 @@ pub unsafe extern "C" fn cob_cancel(name: *const c_char) {
     let mod_name = unsafe { c_str_or_empty(name) };
     with_c_abi_state(|st| st.unresolved_cache.clear());
     let phys = is_physical_cancel_enabled();
-    let _ = coblang_dynload::with_module_registry(|reg| {
+    let _ignored = coblang_dynload::with_module_registry(|reg| {
         reg.cancel_module_with_policy(mod_name.trim(), phys)
     });
 }
@@ -3232,7 +3656,7 @@ pub unsafe extern "C" fn cob_call(
         return builtin_rc;
     }
 
-    let env_lib = std::env::var("COB_LIBRARY_PATH").ok();
+    let env_lib = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
     let Ok(entry) = resolve_dynamic_module_for_caller(trimmed, None, env_lib.as_deref()) else {
         with_c_abi_state(|st| trimmed.clone_into(&mut st.last_unresolved_call));
         with_global_runtime(|rt| {
@@ -3316,7 +3740,7 @@ pub unsafe extern "C" fn cob_call_c_host(
     // SAFETY: Validated non-null `name`.
     let mod_name = unsafe { c_str_or_empty(name) };
     let trimmed = mod_name.trim().to_owned();
-    let env_lib = std::env::var("COB_LIBRARY_PATH").ok();
+    let env_lib = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
     if crate::cob_builtins_abi::try_dispatch_builtin_c_abi(&trimmed, &[]).is_none()
         && let Err(err) = resolve_dynamic_module_for_caller(&trimmed, None, env_lib.as_deref())
     {
@@ -3327,10 +3751,11 @@ pub unsafe extern "C" fn cob_call_c_host(
         };
         let suppressed = run_registered_error_procs(&short_msg);
         if !suppressed {
-            let _ = writeln!(io::stderr(), "libcob: error: {short_msg}");
-            let _ = io::stderr().flush();
+            let _ignored = writeln!(HostStderrWriter, "libcob: error: {short_msg}");
+            let _ignored = HostStderrWriter.flush();
         }
         run_registered_exit_procs_once();
+        crate::field_abi::reset_display_upon_streams();
         let should_exit = with_c_abi_state(|st| {
             st.last_unresolved_call = trimmed;
             st.last_exit_code = 1;
@@ -3383,7 +3808,7 @@ pub unsafe extern "C" fn cob_call_entry_vec(
     UNCONSUMED_C_CALLEE_CP.store(-1, Ordering::SeqCst);
 
     if let Some((entry, label)) = lookup_registered_code_ptr(code_addr)
-        && entry.c_alias_addr() != Some(code_addr)
+        && (cfg!(target_family = "wasm") || entry.c_alias_addr() != Some(code_addr))
     {
         let sizes = vec![0; words.len()];
         with_c_abi_state(|st| {
@@ -3400,7 +3825,7 @@ pub unsafe extern "C" fn cob_call_entry_vec(
         let res = unsafe { entry.call_cobol_or_c(&words) };
         coblang_rt_leave_call();
         with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
+            let _ignored = st.module_stack.pop();
         });
         cob_call_params.store(prev_cp, Ordering::SeqCst);
         return res.map_or(-1, |v| {
@@ -3619,7 +4044,7 @@ unsafe fn apply_returning_packet_writeback(payload: *mut u64) -> *mut u8 {
             }
         } else {
             // SAFETY: Validated `src_bytes`, `src_spec`, `dp[..dl]`, and `dsp[..dsl]`.
-            let _ = unsafe {
+            let _ignored = unsafe {
                 crate::field_abi::coblang_rt_move_desc(
                     RuntimeMoveSourceKind::Field.to_abi_code(),
                     src_bytes.as_ptr(),
@@ -3654,7 +4079,7 @@ unsafe fn apply_returning_packet_writeback(payload: *mut u64) -> *mut u8 {
         let rc_ne = i32::from_le_bytes([b0, b1, b2, b3]).to_ne_bytes();
         let s32_spec = native_s32_spec_bytes();
         // SAFETY: Validated 4-byte `rc_ne` source and `dp[..dl]` destination.
-        let _ = unsafe {
+        let _ignored = unsafe {
             crate::field_abi::coblang_rt_move_desc(
                 RuntimeMoveSourceKind::Field.to_abi_code(),
                 rc_ne.as_ptr(),
@@ -3968,11 +4393,11 @@ fn resolve_active_any_numeric_param(param_idx: usize) -> (usize, usize) {
         let r_ptr = boxed.as_ptr() as usize;
         let buf_idx = f.owned_by_val_bufs.len();
         f.owned_by_val_bufs.push(boxed);
-        let _ = f
+        let _ignored = f
             .param_ptrs
             .get_mut(param_idx)
             .map(|p_slot| *p_slot = r_ptr);
-        let _ = f
+        let _ignored = f
             .param_sizes
             .get_mut(param_idx)
             .map(|s_slot| *s_slot = r_len);
@@ -4021,7 +4446,7 @@ fn sync_any_numeric_writebacks(frame: &ActiveModuleFrame) {
         )]
         // SAFETY: `p[..s]` is caller-supplied writable `BY REFERENCE` storage and `cstr` is NUL-terminated.
         unsafe {
-            let _ = cob_put_field_str(&raw const fld, cstr.as_ptr());
+            let _ignored = cob_put_field_str(&raw const fld, cstr.as_ptr());
         }
     }
 }
@@ -4076,7 +4501,7 @@ pub unsafe extern "C" fn coblang_rt_get_call_param(param_idx: u64, out_size: *mu
                 let mut s = f.param_sizes.get(idx_usize).copied().unwrap_or(0);
                 if want_c_strlen && p == 0 && s == 0 && idx_usize < f.param_ptrs.len() {
                     s = 1;
-                    let _ = f.param_sizes.get_mut(idx_usize).map(|sz_mut| *sz_mut = 1);
+                    let _ignored = f.param_sizes.get_mut(idx_usize).map(|sz_mut| *sz_mut = 1);
                 }
                 (p, s)
             },
@@ -4103,13 +4528,18 @@ pub unsafe extern "C" fn coblang_rt_get_call_param(param_idx: u64, out_size: *mu
 )]
 pub extern "C" fn coblang_rt_current_narg() -> i32 {
     with_c_abi_state(|st| {
-        if let Some(top) = st.module_stack.last() {
-            i32::try_from(top.param_ptrs.len()).unwrap_or(0)
-        } else if st.is_c_host_active() {
-            cob_call_params.load(Ordering::SeqCst)
-        } else {
-            with_global_runtime(|rt| i32::try_from(rt.args().len().saturating_sub(1)).unwrap_or(0))
-        }
+        st.module_stack.last().map_or_else(
+            || {
+                if st.is_c_host_active() {
+                    cob_call_params.load(Ordering::SeqCst)
+                } else {
+                    with_global_runtime(|rt| {
+                        i32::try_from(rt.args().len().saturating_sub(1)).unwrap_or(0)
+                    })
+                }
+            },
+            |top| i32::try_from(top.param_ptrs.len()).unwrap_or(0),
+        )
     })
 }
 
@@ -4120,7 +4550,7 @@ pub extern "C" fn coblang_rt_current_narg() -> i32 {
 /// * `id` - Zero-argument [`IntrinsicId`] (`ModuleId`, `ModuleCallerId`, or `ModuleSource`).
 #[must_use]
 fn eval_m12_zero_arg_trimmed(id: IntrinsicId) -> Option<String> {
-    let _ = crate::m12_abi::coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
+    let _ignored = crate::m12_abi::coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
     let mut out_ptr: *const u8 = core::ptr::NonNull::<u8>::dangling().as_ptr();
     let mut out_len: i64 = 0;
     #[expect(
@@ -4129,7 +4559,8 @@ fn eval_m12_zero_arg_trimmed(id: IntrinsicId) -> Option<String> {
     )]
     // SAFETY: `out_ptr` starts as a valid dangling pointer for `n == 0` and receives an arena slice when `out_len > 0`.
     unsafe {
-        let _ = crate::m12_abi::coblang_rt_m12_eval_bytes(&raw mut out_ptr, &raw mut out_len);
+        let _ignored =
+            crate::m12_abi::coblang_rt_m12_eval_bytes(&raw mut out_ptr, &raw mut out_len);
         let n = usize::try_from(out_len).unwrap_or(0);
         let s = String::from_utf8_lossy(core::slice::from_raw_parts(out_ptr, n))
             .trim()
@@ -4188,8 +4619,9 @@ pub fn current_runtime_file_line() -> Option<String> {
     read_last_signal_stmt_location()
 }
 
-/// Copies 1-based CLI argument `idx1_based` into `buf[..cap]` (`PROCEDURE DIVISION CHAINING`),
-/// returning the copied byte count, `-1` when argument `idx1_based` was not supplied, or exiting
+/// Copies 1-based CLI argument `idx1_based` into `buf[..cap]` (`PROCEDURE DIVISION CHAINING`).
+///
+/// Returns the copied byte count, `-1` when argument `idx1_based` was not supplied, or exits
 /// with status `1` if a `CHAINING` program was invoked via `CALL`.
 ///
 /// # Arguments
@@ -4216,17 +4648,17 @@ pub unsafe extern "C" fn coblang_rt_copy_cli_arg(
     if called_as_subprogram {
         let loc_opt = current_runtime_file_line();
         if let Some(loc) = loc_opt {
-            let _ = writeln!(
-                io::stderr(),
+            let _ignored = writeln!(
+                HostStderrWriter,
                 "libcob: {loc}: error: CALL of program with CHAINING clause"
             );
         } else {
-            let _ = writeln!(
-                io::stderr(),
+            let _ignored = writeln!(
+                HostStderrWriter,
                 "libcob: error: CALL of program with CHAINING clause"
             );
         }
-        let _ = io::stderr().flush();
+        let _ignored = HostStderrWriter.flush();
         if should_exit_on_unhandled_call_error() {
             crate::exit_process_flushing_coverage(1);
         }
@@ -4294,17 +4726,17 @@ fn report_unhandled_fatal_ec(ec: ExceptionCode) {
     let loc_opt = current_runtime_file_line();
     let ec_name = ec.cobol_name();
     if let Some(loc) = loc_opt {
-        let _ = writeln!(
-            io::stderr(),
+        let _ignored = writeln!(
+            HostStderrWriter,
             "libcob: {loc}: error: unhandled fatal exception code: {ec_name}"
         );
     } else {
-        let _ = writeln!(
-            io::stderr(),
+        let _ignored = writeln!(
+            HostStderrWriter,
             "libcob: error: unhandled fatal exception code: {ec_name}"
         );
     }
-    let _ = io::stderr().flush();
+    let _ignored = HostStderrWriter.flush();
     try_intercept_stop_run_or_fatal(Some(1));
     run_registered_exit_procs_once();
     if should_exit_on_unhandled_call_error() {
@@ -4345,7 +4777,7 @@ pub unsafe extern "C" fn coblang_rt_cancel_by_slice(name_ptr: *const u8, name_le
     }
     with_c_abi_state(|st| st.unresolved_cache.clear());
     let phys = is_physical_cancel_enabled();
-    let _ =
+    let _ignored =
         coblang_dynload::with_module_registry(|reg| reg.cancel_module_with_policy(&trimmed, phys));
 }
 
@@ -4429,6 +4861,37 @@ fn decode_by_value_copy_c_word(p: usize, sz: usize, attr: ScalarParamAttr) -> u6
         })
 }
 
+/// Returns `true` when a `BY VALUE` binary integer parameter (`sz <= 8`) must align to the low-order
+/// `sz` bytes of `pw.to_be_bytes()` (`be != 0` or native big-endian target).
+///
+/// # Arguments
+///
+/// * `be` - Explicit `COB_FLAG_BINARY_SWAP` bit (`0` or `1`).
+/// * `target_is_be` - `true` when compiled for a big-endian target architecture.
+#[doc(hidden)]
+#[must_use]
+pub const fn binary_by_val_uses_be_tail(be: u8, target_is_be: bool) -> bool {
+    be != 0 || target_is_be
+}
+
+/// Computes the effective big-endian binary flag for built-in subroutine dispatch (`be != 0`, or
+/// native big-endian `COB_TYPE_NUMERIC_BINARY` on big-endian targets).
+///
+/// # Arguments
+///
+/// * `be` - Explicit `COB_FLAG_BINARY_SWAP` bit (`0` or `1`).
+/// * `effective_type` - Resolved `COB_TYPE_*` field classification.
+/// * `target_is_be` - `true` when compiled for a big-endian target architecture.
+#[doc(hidden)]
+#[must_use]
+pub const fn effective_builtin_be_flag(be: u8, effective_type: u8, target_is_be: bool) -> u8 {
+    if be != 0 || (target_is_be && effective_type == COB_TYPE_NUMERIC_BINARY) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Decodes a single explicit-attribute `(pw, mw)` parameter word pair for [`unpack_call_meta`].
 ///
 /// # Arguments
@@ -4490,7 +4953,11 @@ fn push_explicit_meta_arg(pw: u64, mw: u64, out: &mut DecodedCallArgs) {
             let buf_len = sz.max(8);
             let mut b = vec![0_u8; buf_len].into_boxed_slice();
             let ne_bytes = pw.to_ne_bytes();
-            if effective_type == COB_TYPE_NUMERIC_BINARY && be != 0 && sz > 0 && sz <= 8 {
+            if effective_type == COB_TYPE_NUMERIC_BINARY
+                && binary_by_val_uses_be_tail(be, cfg!(target_endian = "big"))
+                && sz > 0
+                && sz <= 8
+            {
                 let be_full = pw.to_be_bytes();
                 let start = 8_usize.saturating_sub(sz);
                 for (d, &s) in b.iter_mut().zip(be_full.get(start..).unwrap_or(&[]).iter()) {
@@ -4519,7 +4986,11 @@ fn push_explicit_meta_arg(pw: u64, mw: u64, out: &mut DecodedCallArgs) {
         out.scalar_by_val.push(None);
     }
     out.sizes.push(sz);
-    out.be_flags.push(be);
+    out.be_flags.push(effective_builtin_be_flag(
+        be,
+        effective_type,
+        cfg!(target_endian = "big"),
+    ));
     out.attrs.push(attr);
     out.constants.push(const_kind);
 }
@@ -4593,6 +5064,57 @@ unsafe fn unpack_call_meta(argc: usize, packed_meta: *const u64) -> DecodedCallA
     out
 }
 
+/// Whether the caller of [`coblang_rt_call_invoke`] attached an inline `ON EXCEPTION` handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallExceptionClause {
+    /// No inline `ON EXCEPTION` handler (`!has_on_exception`).
+    Absent,
+    /// Inline `ON EXCEPTION` handler is present.
+    Present,
+}
+
+impl CallExceptionClause {
+    /// Classifies `flags & 1 != 0` into [`CallExceptionClause`].
+    ///
+    /// # Arguments
+    ///
+    /// * `has_clause` - `true` when `ON EXCEPTION` is present.
+    #[must_use]
+    const fn from_bool(has_clause: bool) -> Self {
+        if has_clause {
+            Self::Present
+        } else {
+            Self::Absent
+        }
+    }
+
+    /// Returns `true` when [`Self::Present`].
+    #[must_use]
+    const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
+/// Records whether [`push_or_update_caller_frame`] pushed a temporary synthetic caller frame onto `module_stack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallerFramePushState {
+    /// Existing top-of-stack caller frame was updated in place (or caller name was empty).
+    UpdatedExisting,
+    /// A synthetic root caller frame was pushed and must be popped when the call completes.
+    PushedSyntheticRoot,
+}
+
+impl CallerFramePushState {
+    /// Pops the synthetic caller frame from `module_stack` when [`Self::PushedSyntheticRoot`].
+    fn pop_if_pushed(self) {
+        if matches!(self, Self::PushedSyntheticRoot) {
+            with_c_abi_state(|st| {
+                let _ignored = st.module_stack.pop();
+            });
+        }
+    }
+}
+
 /// Handles an unresolved `CALL` target in [`coblang_rt_call_invoke`], raising `EC-PROGRAM-NOT-FOUND`
 /// and exiting when unhandled in an initialized run unit.
 ///
@@ -4600,23 +5122,19 @@ unsafe fn unpack_call_meta(argc: usize, packed_meta: *const u64) -> DecodedCallA
 ///
 /// * `missing` - Unresolved target name.
 /// * `is_entry_missing` - `true` when a DSO existed without the requested `ENTRY` symbol.
-/// * `has_on_exception` - Whether caller supplied `ON EXCEPTION`.
-/// * `pushed_caller` - Whether a synthetic caller frame was pushed onto `module_stack`.
+/// * `on_exception` - Whether caller supplied `ON EXCEPTION`.
+/// * `caller_push` - Whether a synthetic caller frame was pushed onto `module_stack`.
 /// * `call_site` - `(caller_name, site_file, site_line, site_proc)` call-site metadata.
 fn handle_unresolved_call_invoke(
     missing: &str,
     is_entry_missing: bool,
-    has_on_exception: bool,
-    pushed_caller: bool,
+    on_exception: CallExceptionClause,
+    caller_push: CallerFramePushState,
     call_site: (&str, &str, u32, &str),
 ) -> i32 {
     let (caller_name, site_file, site_line, site_proc) = call_site;
     with_c_abi_state(|st| missing.clone_into(&mut st.last_unresolved_call));
-    if pushed_caller {
-        with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
-        });
-    }
+    caller_push.pop_if_pushed();
     crate::m13_abi::note_runtime_exception(ExceptionCode::EcProgramNotFound, "", "", false);
     let mod_label = if caller_name.is_empty() {
         current_m12_module_id().unwrap_or_default()
@@ -4644,7 +5162,7 @@ fn handle_unresolved_call_invoke(
         }
         on
     });
-    if !has_on_exception && !ec_enabled {
+    if !on_exception.is_present() && !ec_enabled {
         let loc_opt = if site_line > 0 && !site_file.is_empty() {
             Some(format!("{site_file}:{site_line}"))
         } else {
@@ -4655,19 +5173,17 @@ fn handle_unresolved_call_invoke(
         } else {
             format!("module '{missing}' not found")
         };
-        let short_for_proc = if let Some(loc) = &loc_opt {
-            format!("{loc}: {base_msg}")
-        } else {
-            base_msg.clone()
-        };
+        let short_for_proc = loc_opt
+            .as_ref()
+            .map_or_else(|| base_msg.clone(), |loc| format!("{loc}: {base_msg}"));
         let suppressed = run_registered_error_procs(&short_for_proc);
         if !suppressed {
             if let Some(loc) = loc_opt {
-                let _ = writeln!(io::stderr(), "libcob: {loc}: error: {base_msg}");
+                let _ignored = writeln!(HostStderrWriter, "libcob: {loc}: error: {base_msg}");
             } else {
-                let _ = writeln!(io::stderr(), "libcob: error: {base_msg}");
+                let _ignored = writeln!(HostStderrWriter, "libcob: error: {base_msg}");
             }
-            let _ = io::stderr().flush();
+            let _ignored = HostStderrWriter.flush();
             crate::m13_abi::emit_runtime_abort_dump(&base_msg);
         }
         try_intercept_stop_run_or_fatal(Some(1));
@@ -4683,25 +5199,21 @@ fn handle_unresolved_call_invoke(
 ///
 /// # Arguments
 ///
-/// * `pushed_caller` - Whether a synthetic caller frame was pushed onto `module_stack`.
-fn handle_chaining_call_invoke(pushed_caller: bool) -> i32 {
-    if pushed_caller {
-        with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
-        });
-    }
+/// * `caller_push` - Whether a synthetic caller frame was pushed onto `module_stack`.
+fn handle_chaining_call_invoke(caller_push: CallerFramePushState) -> i32 {
+    caller_push.pop_if_pushed();
     if let Some(loc) = current_runtime_file_line() {
-        let _ = writeln!(
-            io::stderr(),
+        let _ignored = writeln!(
+            HostStderrWriter,
             "libcob: {loc}: error: CALL of program with CHAINING clause"
         );
     } else {
-        let _ = writeln!(
-            io::stderr(),
+        let _ignored = writeln!(
+            HostStderrWriter,
             "libcob: error: CALL of program with CHAINING clause"
         );
     }
-    let _ = io::stderr().flush();
+    let _ignored = HostStderrWriter.flush();
     if should_exit_on_unhandled_call_error() {
         crate::exit_process_flushing_coverage(1);
     }
@@ -4740,7 +5252,7 @@ pub unsafe extern "C" fn coblang_rt_call_invoke(
 ) -> i32 {
     ensure_env_preloads_loaded();
     crate::cob_builtins_abi::ensure_all_runtime_builtins_registered();
-    let has_on_exception = (flags & 1) != 0;
+    let on_exception = CallExceptionClause::from_bool((flags & 1) != 0);
     let preserve_rc = (flags & 2) != 0;
     let external_only = (flags & 4) != 0;
     let saved_rc = with_global_runtime(|rt| rt.return_code());
@@ -4755,12 +5267,19 @@ pub unsafe extern "C" fn coblang_rt_call_invoke(
     // SAFETY: Caller guarantees `packed_meta` has `2 * argc` `u64` words when non-null.
     let decoded = unsafe { unpack_call_meta(argc, packed_meta) };
     let root_cli_narg = with_global_runtime(|rt| rt.args().len().saturating_sub(1));
-    let pushed_caller =
+    let caller_push =
         push_or_update_caller_frame(&caller_name, &site_file, site_line, root_cli_narg);
 
     let resolved: Result<(coblang_dynload::ResolvedEntrySymbol, String), (String, bool)> =
         if let Ok(name_len) = usize::try_from(target_len_or_mode) {
             let target_name = decode_and_warn_call_target(target_ptr, name_len);
+            if let Some(v_rc) = crate::fileio_abi::try_dispatch_vfile_from_call_invoke(
+                &target_name,
+                &decoded.c_arg_words,
+            ) {
+                finalize_call_invoke(v_rc, saved_rc, preserve_rc, caller_push, out_rc);
+                return 0;
+            }
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "Built-in `CBL_*` subroutines operate on pointer/machine-word `usize` values."
@@ -4778,7 +5297,7 @@ pub unsafe extern "C" fn coblang_rt_call_invoke(
                     &decoded.constants,
                 )
             } {
-                finalize_call_invoke(b_rc, saved_rc, preserve_rc, pushed_caller, out_rc);
+                finalize_call_invoke(b_rc, saved_rc, preserve_rc, caller_push, out_rc);
                 return 0;
             }
             let caller_opt = (!caller_name.is_empty()).then_some(caller_name.as_str());
@@ -4800,34 +5319,108 @@ pub unsafe extern "C" fn coblang_rt_call_invoke(
             return handle_unresolved_call_invoke(
                 &missing,
                 is_entry_missing,
-                has_on_exception,
-                pushed_caller,
+                on_exception,
+                caller_push,
                 (&caller_name, &site_file, site_line, &site_proc),
             );
         }
     };
     if entry.has_chaining() {
-        return handle_chaining_call_invoke(pushed_caller);
+        return handle_chaining_call_invoke(caller_push);
     }
     if entry.is_nonrec_initial() && is_program_currently_active(&invoked_label) {
-        return reject_recursive_initial_call(has_on_exception, pushed_caller);
+        return reject_recursive_initial_call(on_exception, caller_push);
     }
 
     // SAFETY: Validated `entry` and `decoded` parameter buffers matching target C/COBOL ABI.
-    if let Ok(rc) = unsafe { execute_resolved_call_frame(&entry, invoked_label, decoded) } {
-        finalize_call_invoke(rc, saved_rc, preserve_rc, pushed_caller, out_rc);
-        0
-    } else {
-        if pushed_caller {
-            with_c_abi_state(|st| {
-                let _ = st.module_stack.pop();
+    unsafe { execute_resolved_call_frame(&entry, invoked_label, decoded) }.map_or_else(
+        |_| {
+            caller_push.pop_if_pushed();
+            with_global_runtime(|rt| {
+                rt.exceptions_mut()
+                    .raise_code(ExceptionCode::EcProgramNotFound);
             });
+            -1
+        },
+        |rc| {
+            finalize_call_invoke(rc, saved_rc, preserve_rc, caller_push, out_rc);
+            0
+        },
+    )
+}
+
+/// Resolves an ISO/IEC 1989:2023 `CALL ... ASYNC` target synchronously on the launching thread,
+/// raising `EC-PROGRAM-NOT-FOUND` and returning null if resolution fails.
+///
+/// # Arguments
+///
+/// * `caller_cstr` - Nullable NUL-terminated caller `PROGRAM-ID` string.
+/// * `target_ptr` - Target name byte buffer (when `target_len_or_mode >= 0`) or raw code pointer (`-1`/`-2`).
+/// * `target_len_or_mode` - `>= 0` name byte length, `-1` `PROGRAM-POINTER`, or `-2` static code pointer.
+/// * `flags` - Bit `0`: caller has `ON EXCEPTION`; Bit `2`: external-only resolution.
+///
+/// # Safety
+///
+/// Non-null `caller_cstr` must be NUL-terminated; when `target_len_or_mode >= 0`, `target_ptr` must span `target_len_or_mode` readable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Validates and resolves `CALL ... ASYNC` callee pointers before worker-thread launch."
+)]
+pub(crate) unsafe fn probe_async_call_target(
+    caller_cstr: *const c_char,
+    target_ptr: *const u8,
+    target_len_or_mode: i64,
+    flags: i32,
+) -> *const u8 {
+    ensure_env_preloads_loaded();
+    crate::cob_builtins_abi::ensure_all_runtime_builtins_registered();
+    let on_exception = CallExceptionClause::from_bool((flags & 1) != 0);
+    let external_only = (flags & 4) != 0;
+    // SAFETY: Nullable `caller_cstr` handled by `c_str_or_empty`.
+    let raw_caller = unsafe { c_str_or_empty(caller_cstr) };
+    let (caller_name, site_file, site_line, site_proc) = split_caller_and_loc(&raw_caller);
+    let root_cli_narg = with_global_runtime(|rt| rt.args().len().saturating_sub(1));
+    let caller_push =
+        push_or_update_caller_frame(&caller_name, &site_file, site_line, root_cli_narg);
+
+    let resolved: Result<(coblang_dynload::ResolvedEntrySymbol, String), (String, bool)> =
+        usize::try_from(target_len_or_mode).map_or_else(
+            |_| {
+                if target_ptr.is_null() {
+                    Err((String::new(), false))
+                } else if let Some(pair) =
+                    lookup_registered_code_ptr(target_ptr.expose_provenance())
+                {
+                    Ok(pair)
+                } else {
+                    // SAFETY: Mode `-1`/`-2` supplies a candidate C-ABI code pointer.
+                    unsafe { coblang_dynload::ResolvedEntrySymbol::from_raw_code_ptr(target_ptr) }
+                        .map(|e| (e, String::from("PTR")))
+                        .ok_or_else(|| (String::new(), false))
+                }
+            },
+            |name_len| {
+                let target_name = decode_and_warn_call_target(target_ptr, name_len);
+                let caller_opt = (!caller_name.is_empty()).then_some(caller_name.as_str());
+                resolve_dynamic_cached(target_name, caller_opt, external_only)
+            },
+        );
+
+    match resolved {
+        Ok((entry, _)) => {
+            caller_push.pop_if_pushed();
+            entry.as_fn_ptr()
         }
-        with_global_runtime(|rt| {
-            rt.exceptions_mut()
-                .raise_code(ExceptionCode::EcProgramNotFound);
-        });
-        -1
+        Err((missing, is_entry_missing)) => {
+            let _ignored = handle_unresolved_call_invoke(
+                &missing,
+                is_entry_missing,
+                on_exception,
+                caller_push,
+                (&caller_name, &site_file, site_line, &site_proc),
+            );
+            core::ptr::null()
+        }
     }
 }
 
@@ -4844,7 +5437,7 @@ fn push_or_update_caller_frame(
     site_file: &str,
     site_line: u32,
     root_cli_narg: usize,
-) -> bool {
+) -> CallerFramePushState {
     with_c_abi_state(|st| {
         st.last_cobol_return = None;
         st.last_raw_ret64 = 0;
@@ -4862,7 +5455,7 @@ fn push_or_update_caller_frame(
                 param_sizes: vec![0; synth_n],
                 ..ActiveModuleFrame::default()
             });
-            true
+            CallerFramePushState::PushedSyntheticRoot
         } else {
             if let Some(top) = st.module_stack.last_mut()
                 && site_line > 0
@@ -4870,7 +5463,7 @@ fn push_or_update_caller_frame(
                 site_file.clone_into(&mut top.source_file);
                 top.line = site_line;
             }
-            false
+            CallerFramePushState::UpdatedExisting
         }
     })
 }
@@ -4879,15 +5472,14 @@ fn push_or_update_caller_frame(
 ///
 /// # Arguments
 ///
-/// * `has_on_exception` - Whether caller supplied `ON EXCEPTION`.
-/// * `pushed_caller` - Whether a synthetic caller frame was pushed onto `module_stack`.
-fn reject_recursive_initial_call(has_on_exception: bool, pushed_caller: bool) -> i32 {
-    if pushed_caller {
-        with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
-        });
-    }
-    if has_on_exception {
+/// * `on_exception` - Whether caller supplied `ON EXCEPTION`.
+/// * `caller_push` - Whether a synthetic caller frame was pushed onto `module_stack`.
+fn reject_recursive_initial_call(
+    on_exception: CallExceptionClause,
+    caller_push: CallerFramePushState,
+) -> i32 {
+    caller_push.pop_if_pushed();
+    if on_exception.is_present() {
         with_global_runtime(|rt| {
             rt.exceptions_mut()
                 .raise_code(ExceptionCode::EcProgramRecursiveCall);
@@ -4926,22 +5518,67 @@ fn decode_and_warn_call_target(target_ptr: *const u8, name_len: usize) -> String
     let trimmed = rtrimmed.trim_start_matches(' ');
     if !trimmed.is_empty()
         && rtrimmed.starts_with(' ')
-        && std::env::var_os("COB_DISABLE_WARNINGS").is_none()
+        && !crate::rt_pal::rt_env_is_set("COB_DISABLE_WARNINGS")
     {
         if let Some(loc) = current_runtime_file_line() {
-            let _ = writeln!(
-                io::stderr(),
+            let _ignored = writeln!(
+                HostStderrWriter,
                 "libcob: {loc}: warning: '{rtrimmed}' literal includes leading spaces which are omitted"
             );
         } else {
-            let _ = writeln!(
-                io::stderr(),
+            let _ignored = writeln!(
+                HostStderrWriter,
                 "libcob: warning: '{rtrimmed}' literal includes leading spaces which are omitted"
             );
         }
-        let _ = io::stderr().flush();
+        let _ignored = HostStderrWriter.flush();
     }
     trimmed.to_owned()
+}
+
+/// Expands 64-bit numeric `BY VALUE SIZE 8` companion-C scalar arguments into `(lo32, hi32)` 32-bit
+/// machine-word pairs on native `ILP32` targets (`cdecl` on `i686`, even-aligned `AAPCS` on `arm`).
+///
+/// # Arguments
+///
+/// * `words` - Unpacked 64-bit `c_arg_words`.
+/// * `sizes` - Per-parameter byte widths.
+/// * `constants` - Per-parameter `const_kind` flags (`(kind & 0x03) == 2` designates `BY VALUE`).
+/// * `attrs` - Per-parameter [`ScalarParamAttr`] descriptors.
+#[cfg(all(target_pointer_width = "32", not(target_family = "wasm")))]
+fn expand_ilp32_companion_c_words(
+    words: &[u64],
+    sizes: &[usize],
+    constants: &[u8],
+    attrs: &[ScalarParamAttr],
+) -> Vec<u64> {
+    let mut out = Vec::with_capacity(words.len().saturating_mul(2));
+    for (idx, &w) in words.iter().enumerate() {
+        let is_val8 = (constants.get(idx).copied().unwrap_or(0) & 0x03) == 2
+            && sizes.get(idx).copied().unwrap_or(0) == 8
+            && attrs
+                .get(idx)
+                .is_some_and(|a| is_numeric_cob_type(a.field_type));
+        if is_val8 {
+            #[cfg(target_arch = "arm")]
+            if out.len() % 2 == 1 {
+                out.push(0);
+            }
+            #[cfg(target_endian = "little")]
+            {
+                out.push(w & 0xFFFF_FFFF);
+                out.push(w >> 32);
+            }
+            #[cfg(target_endian = "big")]
+            {
+                out.push(w >> 32);
+                out.push(w & 0xFFFF_FFFF);
+            }
+        } else {
+            out.push(w);
+        }
+    }
+    out
 }
 
 /// Pushes an [`ActiveModuleFrame`], invokes `entry`, pops the frame, and returns the 32-bit return code.
@@ -4970,8 +5607,20 @@ unsafe fn execute_resolved_call_frame(
 ) -> coblang_common::Result<i32> {
     let n_i32 = i32::try_from(decoded.frame_ptrs.len()).unwrap_or(0);
     let prev_cp = cob_call_params.swap(n_i32, Ordering::SeqCst);
-    let c_words = decoded.c_arg_words;
     let is_c_companion = entry.target_kind() == ResolvedTargetKind::CompanionC;
+    #[cfg(all(target_pointer_width = "32", not(target_family = "wasm")))]
+    let c_words = if is_c_companion {
+        expand_ilp32_companion_c_words(
+            &decoded.c_arg_words,
+            &decoded.sizes,
+            &decoded.constants,
+            &decoded.attrs,
+        )
+    } else {
+        decoded.c_arg_words
+    };
+    #[cfg(not(all(target_pointer_width = "32", not(target_family = "wasm"))))]
+    let c_words = decoded.c_arg_words;
     let prev_unconsumed =
         UNCONSUMED_C_CALLEE_CP.swap(if is_c_companion { n_i32 } else { -1 }, Ordering::SeqCst);
     with_c_abi_state(|st| {
@@ -5113,7 +5762,7 @@ fn sync_cob_file_bridge_assigns(param_ptrs: &[usize], param_sizes: &[usize]) {
 /// * `rc` - Raw integer status returned by the callee.
 /// * `saved_rc` - Caller's `RETURN-CODE` prior to invocation.
 /// * `preserve_rc` - When `true`, restores `saved_rc` into `RETURN-CODE` (`CALL ... RETURNING` / UDF).
-/// * `pushed_caller` - Whether a synthetic caller frame was pushed onto `module_stack`.
+/// * `caller_push` - Whether a synthetic caller frame was pushed onto `module_stack`.
 /// * `out_rc` - Optional output pointer receiving `rc`.
 #[expect(
     unsafe_code,
@@ -5123,14 +5772,10 @@ fn finalize_call_invoke(
     rc: i32,
     saved_rc: i32,
     preserve_rc: bool,
-    pushed_caller: bool,
+    caller_push: CallerFramePushState,
     out_rc: *mut i32,
 ) {
-    if pushed_caller {
-        with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
-        });
-    }
+    caller_push.pop_if_pushed();
     if !out_rc.is_null() {
         // SAFETY: Validated non-null `out_rc`.
         unsafe {
@@ -5159,7 +5804,7 @@ fn resolve_dynamic_cached(
     caller_opt: Option<&str>,
     external_only: bool,
 ) -> Result<(coblang_dynload::ResolvedEntrySymbol, String), (String, bool)> {
-    let env_lib = std::env::var("COB_LIBRARY_PATH").ok();
+    let env_lib = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
     if external_only {
         return resolve_dynamic_module_external_only(&target_name, env_lib.as_deref())
             .map(|e| (e, target_name.clone()))
@@ -5185,7 +5830,7 @@ fn resolve_dynamic_cached(
             let entry_missing = is_unresolved_entry_point_for_target(&err);
             if !entry_missing {
                 with_c_abi_state(|st| {
-                    let _ = st.unresolved_cache.insert(cache_key);
+                    let _ignored = st.unresolved_cache.insert(cache_key);
                 });
             }
             (target_name, entry_missing)
@@ -5306,11 +5951,11 @@ fn verify_or_implicitly_init_for_c_entry() {
     let should_abort =
         with_c_abi_state(|st| st.stop_run_exit_enabled && st.module_stack.is_empty());
     if should_abort {
-        let _ = writeln!(
-            io::stderr(),
+        let _ignored = writeln!(
+            HostStderrWriter,
             "libcob: error: cob_init() has not been called"
         );
-        let _ = io::stderr().flush();
+        let _ignored = HostStderrWriter.flush();
         crate::exit_process_flushing_coverage(1);
     }
 }
@@ -5334,7 +5979,7 @@ pub extern "C" fn coblang_rt_pop_call_frame(saved_rc: i32, preserve_rc: i32) -> 
         if let Some(popped) = st.module_stack.pop() {
             cob_call_params.store(popped.prev_call_params, Ordering::SeqCst);
             if popped.pushed_root_caller {
-                let _ = st.module_stack.pop();
+                let _ignored = st.module_stack.pop();
             }
             popped_frame = Some(popped);
         }
@@ -5632,15 +6277,15 @@ pub extern "C" fn cob_get_s64_param(num: i32) -> i64 {
 ///
 /// * `body` - Warning message body following `warning: `.
 fn emit_c_api_runtime_warning(body: &str) {
-    if std::env::var_os("COB_DISABLE_WARNINGS").is_some() {
+    if crate::rt_pal::rt_env_is_set("COB_DISABLE_WARNINGS") {
         return;
     }
     if let Some(loc) = current_runtime_file_line() {
-        let _ = writeln!(io::stderr(), "libcob: {loc}: warning: {body}");
+        let _ignored = writeln!(HostStderrWriter, "libcob: {loc}: warning: {body}");
     } else {
-        let _ = writeln!(io::stderr(), "libcob: warning: {body}");
+        let _ignored = writeln!(HostStderrWriter, "libcob: warning: {body}");
     }
-    let _ = io::stderr().flush();
+    let _ignored = HostStderrWriter.flush();
 }
 
 /// Stores unscaled 64-bit integer `val` into 1-based writable numeric parameter `num` (`cob_put_s64_param`).
@@ -5685,7 +6330,7 @@ pub extern "C" fn cob_put_s64_param(num: i32, val: i64) -> i32 {
         return 0;
     }
     let field_desc = cob_attr_to_move_desc(sz, attr);
-    let _ = store_decimal_to_field(
+    let _ignored = store_decimal_to_field(
         &scaled_val,
         dst,
         &field_desc,
@@ -6020,7 +6665,7 @@ pub unsafe extern "C" fn cob_get_param_field(
     num: i32,
     caller_name: *const c_char,
 ) -> *mut CobField {
-    let _ = caller_name;
+    _ = caller_name;
     let Some((ptr, sz, attr, ck)) = inspect_active_param(num) else {
         return core::ptr::null_mut();
     };
@@ -6382,7 +7027,7 @@ pub unsafe extern "C" fn cob_put_field_str(f: *const CobField, str_ptr: *const c
             return 0;
         }
         let field_desc = cob_attr_to_move_desc(fld.size, attr);
-        let _ = store_decimal_to_field(
+        let _ignored = store_decimal_to_field(
             &parsed_val,
             dst,
             &field_desc,
@@ -6402,7 +7047,7 @@ pub unsafe extern "C" fn cob_put_field_str(f: *const CobField, str_ptr: *const c
     unsafe {
         cob_move(&raw const src_fld, f.cast_mut());
     }
-    let _ = DigitCount::ONE;
+    _ = DigitCount::ONE;
     0
 }
 
@@ -6637,11 +7282,27 @@ fn resolve_live_symbol_root_addr(ent: &LiveSymbolEntry) -> Option<usize> {
     if ent.root_kind == 0 {
         Some(ent.base_addr)
     } else {
+        let ptr_sz = size_of::<usize>();
+        if !ent.base_addr.is_multiple_of(ptr_sz) {
+            return None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if ent.base_addr.saturating_add(ptr_sz)
+            > core::arch::wasm32::memory_size(0).saturating_mul(65_536)
+        {
+            return None;
+        }
+        #[cfg(target_arch = "wasm64")]
+        if ent.base_addr.saturating_add(ptr_sz)
+            > core::arch::wasm64::memory_size(0).saturating_mul(65_536)
+        {
+            return None;
+        }
         #[expect(
             unsafe_code,
-            reason = "Dereferences registered 8-byte `LINKAGE`/`EXTERNAL` pointer slot."
+            reason = "Dereferences aligned, bounds-checked `LINKAGE`/`EXTERNAL` pointer slot."
         )]
-        // SAFETY: `ent.base_addr` points to a compiler-emitted 8-byte pointer global.
+        // SAFETY: `ent.base_addr` points to an aligned compiler-emitted pointer global within linear memory.
         let p = unsafe { *(ent.base_addr as *const usize) };
         (p != 0).then_some(p)
     }
@@ -6769,14 +7430,7 @@ fn resolve_live_symbol_target(
             ent.elem_len
         };
         let (ft, dg, sc, fl) = ent.attr_meta;
-        let mut attr = CobFieldAttr {
-            field_type: ft,
-            digits: dg,
-            scale: sc,
-            flags: fl,
-            pic_ptr: core::ptr::null(),
-        };
-        if let Some(rg) = refmod_group {
+        let attr = if let Some(rg) = refmod_group {
             let (off_s, len_s) = rg.split_once(':').unwrap_or(("", ""));
             let off1 = eval_symbol_subscript_token(off_s, entries)?;
             let off0 = off1 - 1;
@@ -6789,8 +7443,16 @@ fn resolve_live_symbol_target(
             } else {
                 eval_symbol_subscript_token(len_s, entries)?
             };
-            attr = CobFieldAttr::default_alphanumeric();
-        }
+            CobFieldAttr::default_alphanumeric()
+        } else {
+            CobFieldAttr {
+                field_type: ft,
+                digits: dg,
+                scale: sc,
+                flags: fl,
+                pic_ptr: core::ptr::null(),
+            }
+        };
         (len > 0).then_some((addr, len, attr))
     })
 }
@@ -6938,7 +7600,7 @@ pub unsafe extern "C" fn cob_put_field_value(
     buflen: usize,
     buf: *const c_char,
 ) -> i32 {
-    let _ = buflen;
+    _ = buflen;
     if expr.is_null() || buf.is_null() {
         return 1;
     }
@@ -7059,7 +7721,7 @@ fn snapshot_m12_and_c_abi_call_chain() -> Vec<String> {
             break;
         }
         popped.push((src, mod_id));
-        let _ = crate::m12_abi::coblang_rt_m12_leave_module();
+        let _ignored = crate::m12_abi::coblang_rt_m12_leave_module();
     }
     for (src, mod_id) in popped.iter().rev() {
         #[expect(
@@ -7068,7 +7730,7 @@ fn snapshot_m12_and_c_abi_call_chain() -> Vec<String> {
         )]
         // SAFETY: `mod_id` and `src` are valid Rust `String` byte slices.
         unsafe {
-            let _ = crate::m12_abi::coblang_rt_m12_enter_module(
+            let _ignored = crate::m12_abi::coblang_rt_m12_enter_module(
                 mod_id.as_ptr(),
                 mod_id.len(),
                 src.as_ptr(),
@@ -7216,7 +7878,7 @@ pub unsafe extern "C" fn CBL_GET_PROGRAM_INFO(
             0
         }
         1 | 3 => {
-            let _ = with_c_abi_state(|st| st.gpi_handles.remove(&handle_in));
+            let _ignored = with_c_abi_state(|st| st.gpi_handles.remove(&handle_in));
             // SAFETY: Offset `8..16` inside `param_block` is `cblte-gpi-handle`.
             unsafe {
                 core::ptr::write_unaligned(param_block.add(8).cast::<usize>(), 0);
@@ -7242,6 +7904,19 @@ pub fn restore_static_tu_entries() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (name, sym) in guard.iter() {
         coblang_dynload::register_static_tu_entry(name, *sym);
+    }
+}
+
+/// Invokes the `CANCEL` working-storage reset hook on every statically registered COBOL translation unit (`cob_tidy` / `dlmopen`).
+pub fn reset_all_static_tu_entries() {
+    let entries: Vec<coblang_dynload::ResolvedEntrySymbol> = static_tu_entries_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(_, sym)| *sym)
+        .collect();
+    for sym in entries {
+        let _ignored = sym.reset_state();
     }
 }
 
@@ -7291,11 +7966,18 @@ pub unsafe extern "C" fn coblang_rt_register_static_entry(
         return;
     }
     let name = raw_logical.to_owned();
-    let base_sym = match thunk_fn {
-        Some(tf) => coblang_dynload::ResolvedEntrySymbol::from_thunk(ef, tf, cancel_fn),
-        None => coblang_dynload::ResolvedEntrySymbol::from_cobol_in_binary(ef, None, cancel_fn),
+    let base_sym = if (flags_bits & 16) != 0 {
+        let alias_addr = thunk_fn.map(|tf| (tf as *const ()).expose_provenance());
+        coblang_dynload::ResolvedEntrySymbol::from_cobol_in_binary(ef, alias_addr, cancel_fn)
+    } else {
+        thunk_fn.map_or_else(
+            || coblang_dynload::ResolvedEntrySymbol::from_cobol_in_binary(ef, None, cancel_fn),
+            |tf| coblang_dynload::ResolvedEntrySymbol::from_thunk(ef, tf, cancel_fn),
+        )
     };
-    let mut sym = base_sym.with_program_flags((flags_bits & 1) != 0, (flags_bits & 2) != 0);
+    let mut sym = base_sym.with_program_flags(coblang_dynload::EntryProgramFlags::from_abi_bits(
+        flags_bits,
+    ));
     if (flags_bits & 4) != 0 {
         sym = sym.with_target_kind(ResolvedTargetKind::CompanionC);
     }

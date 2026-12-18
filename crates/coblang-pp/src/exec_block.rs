@@ -114,13 +114,13 @@ impl ExecCicsBackend {
 }
 
 /// Trait port abstracting delegation of `EXEC SQL` / `EXEC CICS` blocks to external vendor precompilers.
-pub trait SqlPreprocessorPort: Send + Sync {
+pub trait SqlPreprocessorPort: std::fmt::Debug + Send + Sync {
     /// Invokes external precompiler `program` on `body` and returns replacement COBOL source text.
     ///
     /// # Arguments
     ///
     /// * `program` - External precompiler executable name (`db2`, `procob`, `ecpg`, etc.).
-    /// * `kind` - `"EXEC SQL"` or `"EXEC CICS"`.
+    /// * `kind` - [`coblang_common::ExecStatementKind`] (`Sql` or `Cics`).
     /// * `body` - Raw inner tokens joined from inside `EXEC ... END-EXEC`.
     /// * `location` - Formatted `file:line:col` diagnostic location.
     ///
@@ -130,7 +130,7 @@ pub trait SqlPreprocessorPort: Send + Sync {
     fn preprocess_external(
         &self,
         program: &str,
-        kind: &'static str,
+        kind: coblang_common::ExecStatementKind,
         body: &str,
         location: &str,
     ) -> Result<String>;
@@ -146,7 +146,7 @@ impl SqlPreprocessorPort for NoExternalSqlPreprocessor {
     /// # Arguments
     ///
     /// * `program` - Requested external precompiler binary.
-    /// * `kind` - `"EXEC SQL"` or `"EXEC CICS"`.
+    /// * `kind` - [`coblang_common::ExecStatementKind`] (`Sql` or `Cics`).
     /// * `body` - Raw block text (unused).
     /// * `location` - Formatted source location.
     ///
@@ -156,11 +156,11 @@ impl SqlPreprocessorPort for NoExternalSqlPreprocessor {
     fn preprocess_external(
         &self,
         program: &str,
-        kind: &'static str,
+        kind: coblang_common::ExecStatementKind,
         body: &str,
         location: &str,
     ) -> Result<String> {
-        let _ = body;
+        _ = body;
         Err(CoblangError::ExecPreprocess {
             kind,
             location: String::from(location),
@@ -172,6 +172,7 @@ impl SqlPreprocessorPort for NoExternalSqlPreprocessor {
 }
 
 /// Configuration for [`lower_exec_blocks_in_tokens`].
+#[derive(Debug)]
 pub struct ExecPreprocessConfig<'a> {
     /// Active `EXEC SQL` lowering mode.
     pub sql_backend: &'a ExecSqlBackend,
@@ -236,8 +237,13 @@ pub fn lower_exec_blocks_in_tokens(
             if kind_tok.text.eq_ignore_ascii_case("SQL")
                 && *cfg.sql_backend != ExecSqlBackend::Disabled
             {
-                let (end_idx, end_span, body_slice) =
-                    collect_until_end_exec(tokens, idx, tok.span, "EXEC SQL", source_map)?;
+                let (end_idx, end_span, body_slice) = collect_until_end_exec(
+                    tokens,
+                    idx,
+                    tok.span,
+                    coblang_common::ExecStatementKind::Sql,
+                    source_map,
+                )?;
                 let mut prov_span = merge_block_span(tok.span, end_span);
                 let exp_id = source_map.record_expansion(
                     prov_span.expansion_id,
@@ -259,8 +265,13 @@ pub fn lower_exec_blocks_in_tokens(
             if kind_tok.text.eq_ignore_ascii_case("CICS")
                 && *cfg.cics_backend != ExecCicsBackend::Disabled
             {
-                let (end_idx, end_span, body_slice) =
-                    collect_until_end_exec(tokens, idx, tok.span, "EXEC CICS", source_map)?;
+                let (end_idx, end_span, body_slice) = collect_until_end_exec(
+                    tokens,
+                    idx,
+                    tok.span,
+                    coblang_common::ExecStatementKind::Cics,
+                    source_map,
+                )?;
                 let mut prov_span = merge_block_span(tok.span, end_span);
                 let exp_id = source_map.record_expansion(
                     prov_span.expansion_id,
@@ -286,7 +297,7 @@ pub fn lower_exec_blocks_in_tokens(
 /// * `tokens` - Full preprocessor token slice.
 /// * `exec_idx` - Index of the opening `EXEC` token.
 /// * `open_span` - Span of the opening `EXEC` token.
-/// * `kind` - `"EXEC SQL"` or `"EXEC CICS"`.
+/// * `kind` - [`coblang_common::ExecStatementKind`] (`Sql` or `Cics`).
 /// * `source_map` - [`SourceMap`] used to format `file:line:col` on missing `END-EXEC`.
 ///
 /// # Errors
@@ -296,7 +307,7 @@ fn collect_until_end_exec<'a>(
     tokens: &'a [PpToken],
     exec_idx: usize,
     open_span: SourceSpan,
-    kind: &'static str,
+    kind: coblang_common::ExecStatementKind,
     source_map: &SourceMap,
 ) -> Result<(usize, SourceSpan, &'a [PpToken])> {
     let body_start = exec_idx + 2;
@@ -341,9 +352,12 @@ fn lower_one_sql_block(
     if let ExecSqlBackend::ExternalProgram(prog) = cfg.sql_backend {
         let joined = join_body_text(body);
         let loc_str = format_span_location(prov_span, source_map);
-        let cob_text = cfg
-            .external_port
-            .preprocess_external(prog, "EXEC SQL", &joined, &loc_str)?;
+        let cob_text = cfg.external_port.preprocess_external(
+            prog,
+            coblang_common::ExecStatementKind::Sql,
+            &joined,
+            &loc_str,
+        )?;
         emit_synthetic_cobol_fragment(&cob_text, prov_span, out);
         return Ok(());
     }
@@ -353,7 +367,7 @@ fn lower_one_sql_block(
     };
     let Some(first) = body.first() else {
         return Err(CoblangError::ExecPreprocess {
-            kind: "EXEC SQL",
+            kind: coblang_common::ExecStatementKind::Sql,
             location: format_span_location(prov_span, source_map),
             reason: String::from("empty EXEC SQL block"),
         });
@@ -421,15 +435,18 @@ fn lower_one_cics_block(
     if let ExecCicsBackend::ExternalProgram(prog) = cfg.cics_backend {
         let joined = join_body_text(body);
         let loc_str = format_span_location(prov_span, source_map);
-        let cob_text =
-            cfg.external_port
-                .preprocess_external(prog, "EXEC CICS", &joined, &loc_str)?;
+        let cob_text = cfg.external_port.preprocess_external(
+            prog,
+            coblang_common::ExecStatementKind::Cics,
+            &joined,
+            &loc_str,
+        )?;
         emit_synthetic_cobol_fragment(&cob_text, prov_span, out);
         return Ok(());
     }
     let Some(cmd_tok) = body.first() else {
         return Err(CoblangError::ExecPreprocess {
-            kind: "EXEC CICS",
+            kind: coblang_common::ExecStatementKind::Cics,
             location: format_span_location(prov_span, source_map),
             reason: String::from("empty EXEC CICS command"),
         });
@@ -477,7 +494,7 @@ fn apply_sql_whenever(
         (Some("NOT"), Some("FOUND")) => (2_u8, 3_usize),
         _ => {
             return Err(CoblangError::ExecPreprocess {
-                kind: "EXEC SQL",
+                kind: coblang_common::ExecStatementKind::Sql,
                 location: format_span_location(prov_span, source_map),
                 reason: String::from(
                     "expected `SQLERROR`, `SQLWARNING`, or `NOT FOUND` after `WHENEVER`",
@@ -495,7 +512,7 @@ fn apply_sql_whenever(
         (Some("GOTO" | "GO"), Some(lbl), _) => Some(String::from(lbl)),
         _ => {
             return Err(CoblangError::ExecPreprocess {
-                kind: "EXEC SQL",
+                kind: coblang_common::ExecStatementKind::Sql,
                 location: format_span_location(prov_span, source_map),
                 reason: String::from("expected `CONTINUE` or `GO TO <label>` in `WHENEVER`"),
             });
@@ -517,13 +534,13 @@ fn apply_sql_whenever(
 /// * `whenever` - Active [`SqlWheneverState`].
 fn append_whenever_checks(stmt: &mut String, whenever: &SqlWheneverState) {
     if let Some(lbl) = &whenever.sqlerror {
-        let _ = write!(stmt, " IF SQLCODE < 0 GO TO {lbl} END-IF");
+        let _ignored = write!(stmt, " IF SQLCODE < 0 GO TO {lbl} END-IF");
     }
     if let Some(lbl) = &whenever.not_found {
-        let _ = write!(stmt, " IF SQLCODE = 100 GO TO {lbl} END-IF");
+        let _ignored = write!(stmt, " IF SQLCODE = 100 GO TO {lbl} END-IF");
     }
     if let Some(lbl) = &whenever.sqlwarning {
-        let _ = write!(
+        let _ignored = write!(
             stmt,
             " IF SQLCODE > 0 AND SQLCODE NOT = 100 GO TO {lbl} END-IF"
         );
@@ -545,17 +562,16 @@ pub fn extract_sql_query_and_host_bindings(body: &[PpToken]) -> (String, Vec<Sql
             && let Some(hv) = body.get(idx + 1)
             && hv.kind == PpTokenKind::Word
         {
-            let mut ind_var = None;
-            let mut step = 2_usize;
-            if body
+            let (ind_var, step) = if body
                 .get(idx + 2)
                 .is_some_and(|t| t.kind == PpTokenKind::Colon)
                 && let Some(iv) = body.get(idx + 3)
                 && iv.kind == PpTokenKind::Word
             {
-                ind_var = Some(iv.text.clone());
-                step = 4;
-            }
+                (Some(iv.text.clone()), 4_usize)
+            } else {
+                (None, 2_usize)
+            };
             if !sql.is_empty() && !sql.ends_with('(') {
                 sql.push(' ');
             }
@@ -808,12 +824,13 @@ const fn merge_block_span(start: SourceSpan, end: SourceSpan) -> SourceSpan {
 /// * `source_map` - [`SourceMap`] resolving `span.file_id`.
 #[must_use]
 fn format_span_location(span: SourceSpan, source_map: &SourceMap) -> String {
-    if let Ok(file) = source_map.get_file(span.file_id) {
-        let (line, col) = file
-            .resolve_line_col(span.start)
-            .map_or((1, 1), |(l, c)| (l.get(), c.get()));
-        format!("{}:{line}:{col}", file.path())
-    } else {
-        String::from("<exec>:1:1")
-    }
+    source_map.get_file(span.file_id).map_or_else(
+        |_| String::from("<exec>:1:1"),
+        |file| {
+            let (line, col) = file
+                .resolve_line_col(span.start)
+                .map_or((1, 1), |(l, c)| (l.get(), c.get()));
+            format!("{}:{line}:{col}", file.path())
+        },
+    )
 }

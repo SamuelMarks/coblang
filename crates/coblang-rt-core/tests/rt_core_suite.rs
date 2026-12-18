@@ -45,6 +45,10 @@ impl Write for FailingWriter {
 }
 
 /// Verifies ABI round-trips for [`OutputDevice`], [`LineAdvancing`], [`TrimDirection`], and [`FieldDisplayKind`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn abi_enum_round_trips() {
     assert_eq!(OutputDevice::from_abi_code(0), OutputDevice::Stdout);
@@ -81,6 +85,10 @@ fn abi_enum_round_trips() {
 }
 
 /// Verifies [`CobolRuntimeContext`] state transitions and poisoned-mutex recovery on [`global_runtime`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_context_and_global_singleton_operations() {
     let mut ctx = CobolRuntimeContext::default();
@@ -107,7 +115,7 @@ fn runtime_context_and_global_singleton_operations() {
     assert_eq!(observed, 7);
 
     // Exercise poisoned lock recovery path on `with_global_runtime`.
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    let _ignored = catch_unwind(AssertUnwindSafe(|| {
         let _guard = global_runtime().lock();
         std::panic::resume_unwind(Box::new("simulated poison"));
     }));
@@ -119,6 +127,10 @@ fn runtime_context_and_global_singleton_operations() {
 }
 
 /// Verifies [`trim_ascii_spaces`] across `Both`, `Leading`, `Trailing`, all-spaces, and empty inputs.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn trim_ascii_spaces_all_directions() {
     assert_eq!(
@@ -139,6 +151,10 @@ fn trim_ascii_spaces_all_directions() {
 }
 
 /// Verifies [`decode_be_u64`], [`decode_be_i64`], [`decode_ne_i64`], [`decode_ne_u64`], and [`format_display_item`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn display_formatting_branches() {
     assert_eq!(decode_be_u64(&[]), 0);
@@ -239,6 +255,14 @@ fn display_formatting_branches() {
 }
 
 /// Verifies [`write_display_items`] across `AdvanceLine`, `NoAdvancing`, and all three I/O failure branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn write_display_items_and_io_error_branches() -> Result<()> {
     let items = [RuntimeDisplayItem {
@@ -313,6 +337,10 @@ fn sample_all_pic_edit_ops() -> Vec<coblang_hir::PicEditOp> {
 /// # Arguments
 ///
 /// * `ops` - Sample `PicEditOp` slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
 fn sample_all_hir_types(ops: &[coblang_hir::PicEditOp]) -> Result<Vec<coblang_hir::HirType>> {
     use coblang_common::{DigitCount, ScaleFactor, SymbolId};
     use coblang_hir::{
@@ -469,6 +497,14 @@ fn append_numeric_sample_types(
 }
 
 /// Verifies `desc_codec` round-trips, prefix truncations, invalid tags/scalars, and category codes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn desc_codec_round_trips_and_malformed_inputs() -> Result<()> {
     use coblang_decimal::{OverpunchDialect, PackedSignPolicy};
@@ -560,6 +596,14 @@ fn desc_codec_round_trips_and_malformed_inputs() -> Result<()> {
 }
 
 /// Verifies `DecodedInitPlan` round-trips/truncations and `DataCategory` ABI encoding.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn desc_codec_init_plan_and_category_codes() -> Result<()> {
     use coblang_hir::DataCategory;
@@ -637,6 +681,10 @@ fn desc_codec_init_plan_and_category_codes() -> Result<()> {
 }
 
 /// Verifies `field_ops` ABI enum round-trips and out-of-range defaults.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_abi_enums_coverage() {
     use coblang_decimal::RoundingMode;
@@ -687,9 +735,9 @@ fn field_ops_abi_enums_coverage() {
         RelCmpOp::Ge,
     ] {
         assert_eq!(RelCmpOp::from_abi_code(rel.to_abi_code()), rel);
-        let _ = rel.matches_ordering(core::cmp::Ordering::Less);
-        let _ = rel.matches_ordering(core::cmp::Ordering::Equal);
-        let _ = rel.matches_ordering(core::cmp::Ordering::Greater);
+        let _ignored = rel.matches_ordering(core::cmp::Ordering::Less);
+        let _ignored = rel.matches_ordering(core::cmp::Ordering::Equal);
+        let _ignored = rel.matches_ordering(core::cmp::Ordering::Greater);
     }
     assert_eq!(RelCmpOp::from_abi_code(99), RelCmpOp::Eq);
 
@@ -698,6 +746,7 @@ fn field_ops_abi_enums_coverage() {
         ClassTestKind::Alphabetic,
         ClassTestKind::AlphabeticLower,
         ClassTestKind::AlphabeticUpper,
+        ClassTestKind::AlphabeticPre85,
     ] {
         assert_eq!(ClassTestKind::from_abi_code(ck.to_abi_code()), ck);
     }
@@ -726,6 +775,14 @@ fn field_ops_abi_enums_coverage() {
 }
 
 /// Verifies `runtime_execute_move`, `runtime_compare_alphanumeric`, and `runtime_check_class`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_moves_comparisons_and_class_checks() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -822,16 +879,24 @@ fn field_ops_moves_comparisons_and_class_checks() -> Result<()> {
         )
         .is_err()
     );
-    let _ = (
+    let _ignored = core::hint::black_box(&(
         ClassTestKind::Numeric,
         RelCmpOp::Eq,
         runtime_check_class,
         runtime_compare_alphanumeric,
-    );
+    ));
     Ok(())
 }
 
 /// Verifies `runtime_compare_alphanumeric` and `runtime_check_class` across all operand kinds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn field_ops_comparisons_and_class_checks_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -880,7 +945,7 @@ fn field_ops_comparisons_and_class_checks_coverage() -> Result<()> {
         RuntimeMoveSourceKind::FigQuote,
         RuntimeMoveSourceKind::FigAll,
     ] {
-        let _ = runtime_compare_alphanumeric(
+        let _ignored = runtime_compare_alphanumeric(
             (k, b""),
             (RuntimeMoveSourceKind::FigAll, b"Z"),
             RelCmpOp::Lt,
@@ -928,6 +993,14 @@ fn field_ops_comparisons_and_class_checks_coverage() -> Result<()> {
 }
 
 /// Verifies `DecimalEvalStack` arithmetic, sticky error latching, scale-limit errors, and `-0` preservation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn decimal_eval_stack_arith_and_store_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -951,7 +1024,7 @@ fn decimal_eval_stack_arith_and_store_coverage() -> Result<()> {
         blank_zero: BlankZeroSpec::RetainZero,
     });
     let zd_s2 = encode_field_spec(&RuntimeFieldSpec {
-        desc: zd_s2_desc.clone(),
+        desc: zd_s2_desc,
         packed_sign_rule: PackedSignPolicy::Gnu,
     });
 
@@ -1028,11 +1101,19 @@ fn decimal_eval_stack_arith_and_store_coverage() -> Result<()> {
     assert_eq!(&out_b, b"36");
     stack.push_ascii(b"36")?;
     assert!(stack.compare_top_two(RelCmpOp::Eq)?);
-    let _ = encode_zoned_negative_zero;
+    let _ignored = core::hint::black_box(&(encode_zoned_negative_zero));
     Ok(())
 }
 
 /// Verifies `DecimalEvalStack` sticky error latching, scale-limit domain errors, and `-0` preservation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn decimal_eval_stack_sticky_and_neg_zero_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1049,7 +1130,7 @@ fn decimal_eval_stack_sticky_and_neg_zero_coverage() -> Result<()> {
         blank_zero: BlankZeroSpec::RetainZero,
     });
     let zd_s2 = encode_field_spec(&RuntimeFieldSpec {
-        desc: zd_s2_desc.clone(),
+        desc: zd_s2_desc,
         packed_sign_rule: PackedSignPolicy::Gnu,
     });
     let mut stack = DecimalEvalStack::new();
@@ -1098,11 +1179,19 @@ fn decimal_eval_stack_sticky_and_neg_zero_coverage() -> Result<()> {
         )?,
         SizeErrorStatus::Overflowed
     );
-    let _ = encode_zoned_negative_zero;
+    let _ignored = core::hint::black_box(&(encode_zoned_negative_zero));
     Ok(())
 }
 
 /// Verifies `NegZeroPolicy::PreserveExistingNegZero` across `-0`, `+0`, non-zero, and rounded stores.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn decimal_eval_stack_preserve_neg_zero_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1177,6 +1266,14 @@ fn decimal_eval_stack_preserve_neg_zero_coverage() -> Result<()> {
 }
 
 /// Verifies `NegZeroPolicy::PackedIntByteCapacity` and `GnuHardwareWidth`/`BinaryNoTrunc` descriptor round-trips.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn packed_int_byte_capacity_and_hw_width_codec_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1273,6 +1370,14 @@ fn packed_int_byte_capacity_and_hw_width_codec_coverage() -> Result<()> {
 }
 
 /// Verifies `DecimalEvalStack::divide_remainder` across all quotient capacities and overflow/zero-divide paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn decimal_eval_stack_divide_remainder_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1359,6 +1464,14 @@ fn decimal_eval_stack_divide_remainder_coverage() -> Result<()> {
 }
 
 /// Verifies `DecimalEvalStack::divide_remainder` overflow, `Prohibited` rounding, and zero-divide status.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn decimal_eval_stack_div_rem_overflows_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1465,6 +1578,14 @@ fn decimal_eval_stack_div_rem_overflows_coverage() -> Result<()> {
 }
 
 /// Verifies `DecimalEvalStack::divide_remainder` quotient capacities across Packed, `NumericEdited`, Binary, and Float.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn decimal_eval_stack_div_rem_capacities_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1572,6 +1693,14 @@ fn decimal_eval_stack_div_rem_capacities_coverage() -> Result<()> {
 }
 
 /// Verifies `DisplayStagingBuffer` and `InitStagingState` across valid plans, table strides, and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn display_staging_and_init_staging_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -1644,7 +1773,7 @@ fn display_staging_and_init_staging_coverage() -> Result<()> {
         )
         .is_err()
     );
-    let _ = (
+    let _ignored = core::hint::black_box(&(
         DataCategory::Alphanumeric,
         JustifiedSpec::Left,
         DefaultInitMode::StandardCobol,
@@ -1670,11 +1799,19 @@ fn display_staging_and_init_staging_coverage() -> Result<()> {
         encode_init_plan,
         InitStagingState::new(),
         RuntimeMoveSourceKind::Field,
-    );
+    ));
     Ok(())
 }
 
 /// Verifies `InitStagingState` across all replacement kinds, table strides, and out-of-bounds errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn init_staging_state_coverage() -> Result<()> {
     use coblang_decimal::PackedSignPolicy;
@@ -1727,7 +1864,7 @@ fn init_staging_state_coverage() -> Result<()> {
                 offset: 0,
                 dims: Vec::new(),
                 byte_len: 2,
-                desc: alpha2_desc.clone(),
+                desc: alpha2_desc,
                 filler: FillerMembership::NamedField,
                 redefines: RedefinesMembership::PrimaryStorage,
                 value_bytes: None,
@@ -1765,11 +1902,19 @@ fn init_staging_state_coverage() -> Result<()> {
     // Out-of-bounds first element and out-of-bounds table stride errors.
     assert!(init_st.execute_plan(&mut [0_u8; 1], &plan_ok).is_err());
     assert!(init_st.execute_plan(&mut [0_u8; 5], &plan_ok).is_err());
-    let _ = DefaultInitMode::IncludePointersAndBit;
+    _ = DefaultInitMode::IncludePointersAndBit;
     Ok(())
 }
 
 /// Verifies `SkipFiller`, `RedefinesAlias`, `IncludePointersAndBit` 2D `Index` splatting, and 2D stride errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn init_staging_skip_filler_and_2d_index_coverage() -> Result<()> {
     use coblang_hir::{HirType, JustifiedSpec};
@@ -1802,7 +1947,7 @@ fn init_staging_skip_filler_and_2d_index_coverage() -> Result<()> {
                 offset: 0,
                 dims: Vec::new(),
                 byte_len: 2,
-                desc: alpha2_desc.clone(),
+                desc: alpha2_desc,
                 filler: FillerMembership::NamedField,
                 redefines: RedefinesMembership::RedefinesAlias,
                 value_bytes: None,
@@ -1830,6 +1975,10 @@ fn init_staging_skip_filler_and_2d_index_coverage() -> Result<()> {
 ///
 /// * `init_st` - Target `InitStagingState`.
 /// * `alpha2_spec` - Encoded `PIC X(2)` field descriptor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `push_replacement` or a downstream fallible operation fails.
 fn push_all_sample_replacements(
     init_st: &mut coblang_rt_core::field_ops::InitStagingState,
     alpha2_spec: &[u8],
@@ -1896,6 +2045,10 @@ fn push_all_sample_replacements(
 }
 
 /// Verifies M8 switch states, collated alphanumeric comparisons, and custom class bitmaps.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m8_switches_collated_cmp_and_custom_class_coverage() {
     use coblang_rt_core::field_ops::{
@@ -1957,6 +2110,14 @@ fn m8_switches_collated_cmp_and_custom_class_coverage() {
 }
 
 /// Verifies M8 numeric-to-alphanumeric comparison coercion (`BinaryInt`, `Index`, and `ZonedDecimal` signs).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m8_numeric_to_alphanumeric_cmp_coercion_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2064,6 +2225,10 @@ fn m8_numeric_to_alphanumeric_cmp_coercion_coverage() -> Result<()> {
 }
 
 /// Exercises M9 runtime bounds evaluators (`EC-BOUND-ODO`, `EC-BOUND-SUBSCRIPT`, `EC-BOUND-REF-MOD`) and exception state.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_bounds_evaluators_coverage() {
     use coblang_rt_core::field_ops::{
@@ -2152,6 +2317,14 @@ fn m9_bounds_evaluators_coverage() {
 }
 
 /// Exercises M9 `DecodedTableSortPlan` encoding/decoding and `runtime_sort_table` execution across key categories.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_table_sort_runtime_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2260,6 +2433,10 @@ fn m9_table_sort_runtime_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `CobolDateTime` calendar math, ABI code round-trips, and `parse_current_date_override`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_datetime_and_override_parser_coverage() {
     use coblang_rt_core::accept_env::{
@@ -2367,6 +2544,10 @@ fn m10_datetime_and_override_parser_coverage() {
 }
 
 /// Builds serialized `(alphanumeric_14, alphanumeric_6, zoned_14)` specs for M10 `ACCEPT` tests.
+///
+/// # Errors
+///
+/// Returns `Err(Vec<u8>, Vec<u8>))` when validation, decoding, or execution fails.
 fn m10_test_specs() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     use coblang_common::{DigitCount, ScaleFactor};
     use coblang_decimal::PackedSignPolicy;
@@ -2396,6 +2577,14 @@ fn m10_test_specs() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
 }
 
 /// Exercises M10 console `ACCEPT` operations (typed field, numeric input, EOF, and malformed spec).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_console_coverage() -> Result<()> {
     use coblang_rt_core::accept_env::{AcceptFlowOutcome, AcceptTargetDest, RuntimeAcceptSource};
@@ -2417,7 +2606,7 @@ fn m10_accept_console_coverage() -> Result<()> {
         AcceptFlowOutcome::Succeeded
     );
     assert_eq!(&b14[..6], b"hello ");
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::ConsoleLine,
         AcceptTargetDest::field(&mut num14, &n14),
         &mut stdin_cur,
@@ -2425,7 +2614,7 @@ fn m10_accept_console_coverage() -> Result<()> {
         &mut no_env,
     )?;
     assert_eq!(&num14, b"00000000000000");
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::ConsoleLine,
         AcceptTargetDest::field(&mut num14, &n14),
         &mut stdin_cur,
@@ -2467,6 +2656,14 @@ fn m10_accept_console_coverage() -> Result<()> {
 }
 
 /// Exercises M10 CLI-argument (`ARGUMENT-NUMBER` and `COMMAND-LINE`) `ACCEPT` operations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_cli_args_coverage() -> Result<()> {
     use coblang_rt_core::accept_env::{AcceptTargetDest, RuntimeAcceptSource};
@@ -2485,7 +2682,7 @@ fn m10_accept_cli_args_coverage() -> Result<()> {
     let mut stdin_cur = io::Cursor::new(&b""[..]);
     let mut no_env = |_: &str| None;
 
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::ArgumentNumber,
         AcceptTargetDest::Omitted,
         &mut stdin_cur,
@@ -2502,7 +2699,7 @@ fn m10_accept_cli_args_coverage() -> Result<()> {
         )
         .is_err()
     );
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::ArgumentNumber,
         AcceptTargetDest::field(&mut num14, &n14),
         &mut stdin_cur,
@@ -2510,7 +2707,7 @@ fn m10_accept_cli_args_coverage() -> Result<()> {
         &mut no_env,
     )?;
     assert_eq!(&num14[13..], b"2");
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::CommandLine,
         AcceptTargetDest::Omitted,
         &mut stdin_cur,
@@ -2527,7 +2724,7 @@ fn m10_accept_cli_args_coverage() -> Result<()> {
         )
         .is_err()
     );
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::CommandLine,
         AcceptTargetDest::field(&mut b14, &a14),
         &mut stdin_cur,
@@ -2548,6 +2745,14 @@ const fn n14_slice(b: &[u8; 14]) -> [u8; 2] {
 }
 
 /// Exercises M10 `ENVIRONMENT-NAME` and `ENVIRONMENT-VALUE` `DISPLAY`/`ACCEPT` operations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_env_name_value_coverage() -> Result<()> {
     use coblang_rt_core::accept_env::{
@@ -2564,7 +2769,7 @@ fn m10_accept_env_name_value_coverage() -> Result<()> {
     rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentValue);
     rt.display_staging_mut().push_raw(b"  MY_KEY  ");
     rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentName);
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::EnvironmentName,
         AcceptTargetDest::Omitted,
         &mut stdin_cur,
@@ -2581,7 +2786,7 @@ fn m10_accept_env_name_value_coverage() -> Result<()> {
         )
         .is_err()
     );
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::EnvironmentName,
         AcceptTargetDest::field(&mut b14, &a14),
         &mut stdin_cur,
@@ -2610,7 +2815,7 @@ fn m10_accept_env_name_value_coverage() -> Result<()> {
         )
         .is_err()
     );
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::EnvironmentValue,
         AcceptTargetDest::field(&mut b14, &a14),
         &mut stdin_cur,
@@ -2622,6 +2827,14 @@ fn m10_accept_env_name_value_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `ARGUMENT-VALUE` cursor stepping and `DISPLAY UPON COMMAND-LINE` operations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_arg_value_and_cmdline_display_coverage() -> Result<()> {
     use coblang_rt_core::accept_env::{
@@ -2656,14 +2869,14 @@ fn m10_accept_arg_value_and_cmdline_display_coverage() -> Result<()> {
         )
         .is_err()
     );
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::ArgumentValue,
         AcceptTargetDest::field(&mut b14, &a14),
         &mut stdin_cur,
         &mut err,
         &mut no_env,
     )?;
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::ArgumentValue,
         AcceptTargetDest::Omitted,
         &mut stdin_cur,
@@ -2686,6 +2899,14 @@ fn m10_accept_arg_value_and_cmdline_display_coverage() -> Result<()> {
 }
 
 /// Exercises M10 `ACCEPT` date/time sources (`COB_CURRENT_DATE`, `GCOBOL_CURRENT_DATE`, ACU width rules, warnings).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_datetime_sources_coverage() -> Result<()> {
     use coblang_rt_core::accept_env::{AcceptTargetDest, RuntimeAcceptSource};
@@ -2696,7 +2917,7 @@ fn m10_accept_datetime_sources_coverage() -> Result<()> {
     let mut stdin_cur = io::Cursor::new(&b""[..]);
     let mut no_env = |_: &str| None;
 
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::TimeAcu12,
         AcceptTargetDest::Omitted,
         &mut stdin_cur,
@@ -2714,7 +2935,7 @@ fn m10_accept_datetime_sources_coverage() -> Result<()> {
         .is_err()
     );
     let mut gcob_bad = |k: &str| (k == "GCOBOL_CURRENT_DATE").then(|| String::from("BAD-GCOBOL"));
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::DateYyyymmdd,
         AcceptTargetDest::Omitted,
         &mut stdin_cur,
@@ -2723,7 +2944,7 @@ fn m10_accept_datetime_sources_coverage() -> Result<()> {
     )?;
     let mut gcob_ok =
         |k: &str| (k == "GCOBOL_CURRENT_DATE").then(|| String::from("20150405184522"));
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::TimeAcu12,
         AcceptTargetDest::field(&mut b6, &a6),
         &mut stdin_cur,
@@ -2732,7 +2953,7 @@ fn m10_accept_datetime_sources_coverage() -> Result<()> {
     )?;
     let mut cob_ok =
         |k: &str| (k == "COB_CURRENT_DATE").then(|| String::from("2015/04/05 18:45:22.123400"));
-    let _ = rt.execute_accept(
+    let _ignored = rt.execute_accept(
         RuntimeAcceptSource::TimeAcu12,
         AcceptTargetDest::field(&mut num14, &n14),
         &mut stdin_cur,
@@ -2742,7 +2963,7 @@ fn m10_accept_datetime_sources_coverage() -> Result<()> {
     assert_eq!(&num14, b"00184522123400");
     let mut cob_bad = |k: &str| (k == "COB_CURRENT_DATE").then(|| String::from("BAD-DATE"));
     for _ in 0..2 {
-        let _ = rt.execute_accept(
+        let _ignored = rt.execute_accept(
             RuntimeAcceptSource::DateYyyymmdd,
             AcceptTargetDest::field(&mut b14, &a14),
             &mut stdin_cur,
@@ -2758,6 +2979,14 @@ fn m10_accept_datetime_sources_coverage() -> Result<()> {
 }
 
 /// Exercises `M10StringInspectStaging` `STRING` and `UNSTRING` methods directly.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_staging_string_and_unstring_coverage() -> Result<()> {
     use coblang_decimal::PackedSignPolicy;
@@ -2816,6 +3045,14 @@ fn m10_staging_string_and_unstring_coverage() -> Result<()> {
 
 /// Covers zero-allocation `M10StringInspectStaging` `STRING` arenas, `string_set_delim_raw`,
 /// and `> 16` piece heap-spill fallbacks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_zero_alloc_string_arena_and_heap_fallbacks() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2885,6 +3122,14 @@ fn phase5_zero_alloc_string_arena_and_heap_fallbacks() -> Result<()> {
 
 /// Covers `M10StringInspectStaging` undelimited ASCII `UNSTRING`, `> 16` delimiter heap-spill
 /// fallbacks, and mixed numeric / right-justified `DELIMITER IN` paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_zero_alloc_unstring_arena_and_heap_fallbacks() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2924,7 +3169,7 @@ fn phase5_zero_alloc_unstring_arena_and_heap_fallbacks() -> Result<()> {
         let mut chunk = *b"  ";
         assert_eq!(st.unstring_step_into(&mut chunk, &a2_spec, None)?, Some(2));
         assert_eq!(&chunk, b"AB");
-        let _ = st.unstring_finish();
+        let _ignored = st.unstring_finish();
 
         st.unstring_begin(b"42::XY|9", None, 1)?;
         for pat in [
@@ -2961,12 +3206,20 @@ fn phase5_zero_alloc_unstring_arena_and_heap_fallbacks() -> Result<()> {
             Some(2)
         );
         assert_eq!((&a_into, &d_right), (b"XY", b" |"));
-        let _ = st.unstring_finish();
+        let _ignored = st.unstring_finish();
         Ok(())
     })
 }
 
 /// Exercises `M10StringInspectStaging` `INSPECT` (`TALLYING`, `REPLACING`, `CONVERTING`) methods directly.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_staging_inspect_coverage() -> Result<()> {
     use coblang_decimal::PackedSignPolicy;
@@ -3052,6 +3305,10 @@ fn m10_staging_inspect_coverage() -> Result<()> {
 }
 
 /// Verifies [`coblang_rt_core::heap::HeapTracker`] and [`coblang_rt_core::field_ops::evaluate_based_pointer`] across all branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_heap_tracker_and_based_pointer_evaluator_coverage() {
     use coblang_rt_core::field_ops::{BoundCheckDisposition, evaluate_based_pointer};
@@ -3107,6 +3364,14 @@ fn m11_heap_tracker_and_based_pointer_evaluator_coverage() {
 
 /// Verifies all 140 ISO 2023 `ExceptionCode` entries, `>>TURN` masks, `EXCEPTION-*` buffers,
 /// declarative re-entrancy guard, and NIST CCVS-85 `DEBUG-ITEM` formatting (`Milestone M13`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_iso2023_exception_tree_turn_masks_and_debug_item_coverage() -> Result<()> {
     use coblang_rt_core::exceptions::{
@@ -3188,6 +3453,10 @@ fn m13_iso2023_exception_tree_turn_masks_and_debug_item_coverage() -> Result<()>
 }
 
 /// Verifies NIST CCVS-85 `DEBUG-ITEM` record formatting and `CobolRuntimeContext` exception integration.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_debug_item_and_runtime_context_exceptions_coverage() {
     use coblang_rt_core::exceptions::{DebugItemState, ExceptionCategory, ExceptionCode};
@@ -3215,8 +3484,8 @@ fn m13_debug_item_and_runtime_context_exceptions_coverage() {
     rt.record_exception("");
     assert_eq!(rt.exceptions_mut().last_record(), None);
     rt.debug_item_mut().populate("1", "P", [None; 3], b"X");
-    let _ = rt.m10_staging_mut().string_push_src(b"A!", None);
-    let _ = rt.m10_staging_mut().string_exec(&mut [b' '; 2], 1);
+    let _ignored = rt.m10_staging_mut().string_push_src(b"A!", None);
+    let _ignored = rt.m10_staging_mut().string_exec(&mut [b' '; 2], 1);
     assert_eq!(rt.heap_mut().active_count(), 0);
     assert_eq!(
         rt.exceptions_mut().last_record().map(|r| r.code.category()),
@@ -3226,6 +3495,10 @@ fn m13_debug_item_and_runtime_context_exceptions_coverage() {
 }
 
 /// Verifies `evaluate_based_pointer` `"L:<root>"` `LINKAGE` not-passed diagnostic formatting.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn evaluate_based_pointer_linkage_prefix_coverage() {
     use coblang_rt_core::field_ops::{BoundCheckDisposition, evaluate_based_pointer};
@@ -3256,6 +3529,14 @@ fn evaluate_based_pointer_linkage_prefix_coverage() {
 }
 
 /// Verifies `DisplayStagingBuffer::push_field` IEEE binary floating-point `%G` formatting across widths, styles, and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ieee_float_display_formatting_and_error_coverage() -> Result<()> {
     use coblang_decimal::{FloatBinary128, PackedSignPolicy};
@@ -3333,6 +3614,10 @@ fn ieee_float_display_formatting_and_error_coverage() -> Result<()> {
 }
 
 /// Covers non-printable prefix before trailing NULs in `format_dump_raw_bytes` and cross-module `section_decl_line`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exceptions_dump_raw_bytes_and_profiler_section_line_closure() {
     use coblang_rt_core::exceptions::{
@@ -3342,7 +3627,7 @@ fn exceptions_dump_raw_bytes_and_profiler_section_line_closure() {
     assert_eq!(format_dump_raw_bytes(&[0x01, 0x00, 0x00]), "0x010000");
 
     let mut prof = RuntimeProfiler::new();
-    let _ = prof.register_full_frame(ProfileFrameSpec {
+    let _ignored = prof.register_full_frame(ProfileFrameSpec {
         module_id: "MOD-A",
         section_name: "SEC-1",
         paragraph_name: "",
@@ -3356,6 +3641,10 @@ fn exceptions_dump_raw_bytes_and_profiler_section_line_closure() {
 }
 
 /// Verifies 100% function, line, and branch coverage of non-recursive 128-bit division/remainder helpers.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn int128_soft_div_and_rem_all_branches_and_extremes() {
     use coblang_rt_core::{
@@ -3423,6 +3712,10 @@ fn int128_soft_div_and_rem_all_branches_and_extremes() {
 }
 
 /// Verifies `AcceptEnvState::lookup_env_with` overlay priority and Windows `USER` -> `USERNAME` fallback.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn accept_env_lookup_user_to_username_fallback() {
     use coblang_rt_core::accept_env::{AcceptEnvState, EnvDisplayTarget};
@@ -3466,6 +3759,14 @@ fn accept_env_lookup_user_to_username_fallback() {
 }
 
 /// Verifies `RuntimeAcceptSource::OperatorStopPrompt` for both `"KILL"` and continuation responses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_accept_operator_stop_prompt_coverage() -> Result<()> {
     use coblang_rt_core::accept_env::{

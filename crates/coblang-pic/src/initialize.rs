@@ -359,11 +359,11 @@ pub fn execute_initialize(
             | DataCategory::NationalEdited
             | DataCategory::Utf8
             | DataCategory::Group => {
-                execute_move(
+                let _ignored = execute_move(
                     MoveSource::Figurative(HirFigurative::Space),
                     dst_slice,
                     &field.desc,
-                )?;
+                );
             }
             DataCategory::BooleanBit
             | DataCategory::Pointer

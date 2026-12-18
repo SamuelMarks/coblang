@@ -72,7 +72,7 @@ pub unsafe extern "C" fn coblang_rt_accept(
             )
         };
     }
-    #[cfg(target_os = "wasi")]
+    #[cfg(target_family = "wasm")]
     if source == RuntimeAcceptSource::ConsoleLine
         && let Some(line_bytes) = crate::cob_lifecycle_abi::try_read_wasi_redirected_stdin_line()
     {
@@ -90,19 +90,38 @@ pub unsafe extern "C" fn coblang_rt_accept(
             )
         };
     }
-    let stdin = io::stdin();
-    let mut stdin_lock = stdin.lock();
-    let mut stderr = crate::cob_lifecycle_abi::HostStderrWriter;
-    // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
-    unsafe {
-        execute_accept_with_streams(
-            source,
-            is_omitted,
-            (dst_ptr, dst_len),
-            (spec_ptr, spec_len),
-            &mut stdin_lock,
-            &mut stderr,
-        )
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        let mut reader = crate::rt_pal::RtLineStdinBufReader::default();
+        let mut stderr = crate::cob_lifecycle_abi::HostStderrWriter;
+        // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
+        unsafe {
+            execute_accept_with_streams(
+                source,
+                is_omitted,
+                (dst_ptr, dst_len),
+                (spec_ptr, spec_len),
+                &mut reader,
+                &mut stderr,
+            )
+        }
+    }
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        let stdin = io::stdin();
+        let mut stdin_lock = stdin.lock();
+        let mut stderr = crate::cob_lifecycle_abi::HostStderrWriter;
+        // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
+        unsafe {
+            execute_accept_with_streams(
+                source,
+                is_omitted,
+                (dst_ptr, dst_len),
+                (spec_ptr, spec_len),
+                &mut stdin_lock,
+                &mut stderr,
+            )
+        }
     }
 }
 
@@ -116,6 +135,10 @@ pub unsafe extern "C" fn coblang_rt_accept(
 /// * `spec_raw` - `(spec_ptr, spec_len)` serialized `RuntimeFieldSpec` pair.
 /// * `stdin_reader` - Buffered input stream (`VirtualStdinReader` or locked `io::Stdin`).
 /// * `stderr_writer` - Error output stream (`VirtualStderrWriter` or `io::Stderr`).
+///
+/// # Safety
+///
+/// When `is_omitted == 0`, non-null `dst_raw.0` must reference `dst_raw.1` writable bytes, and non-null `spec_raw.0` must reference `spec_raw.1` readable bytes.
 #[expect(
     unsafe_code,
     reason = "Validates caller-supplied `(dst_ptr, dst_len)` and `(spec_ptr, spec_len)` raw slices."
@@ -128,7 +151,7 @@ unsafe fn execute_accept_with_streams(
     stdin_reader: &mut dyn io::BufRead,
     stderr_writer: &mut dyn io::Write,
 ) -> i32 {
-    let mut host_env = |k: &str| std::env::var(k).ok();
+    let mut host_env = |k: &str| crate::rt_pal::rt_env_var(k);
     if is_omitted != 0 {
         return with_global_runtime(|rt| {
             rt.execute_accept(
@@ -995,10 +1018,7 @@ pub fn insp_set_direction_abi(dir_code: i32) -> i32 {
     reason = "Forwards valid slice or `(null, 1)` sentinel to `coblang_rt_str_set_dst_spec`."
 )]
 pub fn str_set_dst_spec_checked(spec: Option<&[u8]>) -> i32 {
-    let (ptr, len) = match spec {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (core::ptr::null(), 1),
-    };
+    let (ptr, len) = spec.map_or((core::ptr::null(), 1), |s| (s.as_ptr(), s.len()));
     // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
     unsafe { coblang_rt_str_set_dst_spec(ptr, len) }
 }
@@ -1017,10 +1037,7 @@ pub fn str_set_dst_spec_checked(spec: Option<&[u8]>) -> i32 {
     reason = "Forwards valid slice or `(null, 1)` sentinel to `coblang_rt_utf8_refmod_off`."
 )]
 pub fn utf8_refmod_off_checked(bytes: Option<&[u8]>, one_based_char: i64) -> i64 {
-    let (ptr, len) = match bytes {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (core::ptr::null(), 1),
-    };
+    let (ptr, len) = bytes.map_or((core::ptr::null(), 1), |s| (s.as_ptr(), s.len()));
     // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
     unsafe { coblang_rt_utf8_refmod_off(ptr, len, one_based_char) }
 }
@@ -1040,10 +1057,7 @@ pub fn utf8_refmod_off_checked(bytes: Option<&[u8]>, one_based_char: i64) -> i64
     reason = "Forwards valid slice or `(null, 1)` sentinel to `coblang_rt_utf8_refmod_len`."
 )]
 pub fn utf8_refmod_len_checked(bytes: Option<&[u8]>, byte_off: i64, char_count: i64) -> i64 {
-    let (ptr, len) = match bytes {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (core::ptr::null(), 1),
-    };
+    let (ptr, len) = bytes.map_or((core::ptr::null(), 1), |s| (s.as_ptr(), s.len()));
     // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
     unsafe { coblang_rt_utf8_refmod_len(ptr, len, byte_off, char_count) }
 }
@@ -1118,8 +1132,9 @@ pub unsafe extern "C" fn coblang_rt_unstring_byte_fast(
     for (&p, &l_u64) in ptrs_slice.iter().zip(lens_slice.iter()) {
         let l = usize::try_from(l_u64).unwrap_or(0);
         // SAFETY: Validated non-null when `l > 0` above; `write_raw_slice` handles `l == 0` safely.
-        let _ = unsafe { write_raw_slice(p, l, "coblang_rt_unstring_byte_fast", "dst_ptrs[i]") }
-            .map(|dst_buf| scanner.next_into(dst_buf));
+        let _ignored =
+            unsafe { write_raw_slice(p, l, "coblang_rt_unstring_byte_fast", "dst_ptrs[i]") }
+                .map(|dst_buf| scanner.next_into(dst_buf));
     }
     scanner.finish().to_abi_code()
 }
@@ -1143,10 +1158,7 @@ pub fn unstring_byte_fast_checked(
     delim_and_flags: u32,
     targets: &mut [&mut [u8]],
 ) -> i32 {
-    let (s_ptr, s_len) = match src {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (core::ptr::null(), 1),
-    };
+    let (s_ptr, s_len) = src.map_or((core::ptr::null(), 1), |s| (s.as_ptr(), s.len()));
     let mut ptrs: Vec<*mut u8> = Vec::with_capacity(targets.len());
     let mut lens: Vec<u64> = Vec::with_capacity(targets.len());
     for slot in targets.iter_mut() {

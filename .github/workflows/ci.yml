@@ -45,6 +45,9 @@ jobs:
           - os: windows-11-arm
             llvm_version: "20"
             msvc_arch: "arm64"
+          - os: windows-11-arm
+            llvm_version: "23"
+            msvc_arch: "arm64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -86,7 +89,8 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev shellcheck python3-pip
+          python3 -m pip install --break-system-packages --quiet mypy ruff coverage || python3 -m pip install --quiet mypy ruff coverage
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -109,11 +113,21 @@ jobs:
         run: |
           set -euo pipefail
           PY_BIN="$(command -v python3 || command -v python)"
+          NON_LLVM_CRATES=(
+            -p coblang-common -p coblang-decimal -p coblang-pic -p coblang-diag -p coblang-hir
+            -p coblang-pp -p coblang-syntax -p coblang-intrinsics -p coblang-sema -p coblang-isam
+            -p coblang-fileio -p coblang-sort -p coblang-report -p coblang-screen -p coblang-xml-json
+            -p coblang-rt-core -p coblang-dynload -p coblang-rt-abi -p coblang-wasm
+          )
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy --target wasm32-wasip1 --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
-          cargo clippy --target wasm32-unknown-unknown --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
+          cargo clippy --target wasm32-wasip1 --locked "${NON_LLVM_CRATES[@]}" -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --locked "${NON_LLVM_CRATES[@]}" -- -D warnings
           RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
             cargo doc --workspace --no-deps --document-private-items --quiet
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --no-deps --document-private-items --quiet --target wasm32-wasip1 "${NON_LLVM_CRATES[@]}"
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --no-deps --document-private-items --quiet --target wasm32-unknown-unknown "${NON_LLVM_CRATES[@]}"
           "${PY_BIN}" scripts/update-readme-shields.py --metric doc --verify-strict-100
           "${PY_BIN}" scripts/check_quality.py --policy-only
 
@@ -148,7 +162,9 @@ jobs:
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         shell: pwsh
-        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+        run: |
+          python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+          python -m pip install --quiet mypy ruff coverage
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -165,15 +181,28 @@ jobs:
       - name: Run Clippy, Cross-Target WASM Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
         shell: pwsh
         run: |
+          $nonLlvmCrates = @(
+            "-p", "coblang-common", "-p", "coblang-decimal", "-p", "coblang-pic",
+            "-p", "coblang-diag", "-p", "coblang-hir", "-p", "coblang-pp",
+            "-p", "coblang-syntax", "-p", "coblang-intrinsics", "-p", "coblang-sema",
+            "-p", "coblang-isam", "-p", "coblang-fileio", "-p", "coblang-sort",
+            "-p", "coblang-report", "-p", "coblang-screen", "-p", "coblang-xml-json",
+            "-p", "coblang-rt-core", "-p", "coblang-dynload", "-p", "coblang-rt-abi",
+            "-p", "coblang-wasm"
+          )
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --target wasm32-wasip1 --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
+          cargo clippy --target wasm32-wasip1 --locked @nonLlvmCrates -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --target wasm32-unknown-unknown --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --locked @nonLlvmCrates -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $prevRustdoc = $env:RUSTDOCFLAGS
           $env:RUSTDOCFLAGS = "-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
           cargo doc --workspace --no-deps --document-private-items --quiet
+          if ($LASTEXITCODE -ne 0) { $env:RUSTDOCFLAGS = $prevRustdoc; exit 1 }
+          cargo doc --no-deps --document-private-items --quiet --target wasm32-wasip1 @nonLlvmCrates
+          if ($LASTEXITCODE -ne 0) { $env:RUSTDOCFLAGS = $prevRustdoc; exit 1 }
+          cargo doc --no-deps --document-private-items --quiet --target wasm32-unknown-unknown @nonLlvmCrates
           $docExit = $LASTEXITCODE
           $env:RUSTDOCFLAGS = $prevRustdoc
           if ($docExit -ne 0) { exit $docExit }
@@ -185,6 +214,72 @@ jobs:
       - name: Verify README.md '% doc coverage' shield
         shell: pwsh
         run: python scripts/update-readme-shields.py --metric doc --readme README.md --check
+
+  # ---------------------------------------------------------------------------
+  # 1c. Formatting, Clippy, Rustdoc (LLVM 20 & LLVM 23), & Clean-Room Lints (macOS)
+  # ---------------------------------------------------------------------------
+  lint-macos:
+    name: Lint (macos-latest, LLVM/MLIR ${{ matrix.llvm_version }}, fmt, clippy, rustdoc)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm_version: ["20", "23"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM ${{ matrix.llvm_version }} & lint tools (macOS)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          VER="${{ matrix.llvm_version }}"
+          if [[ "${VER}" == "23" ]]; then
+            brew install shellcheck llvm@23 || brew install shellcheck llvm
+            LLVM_PREFIX="$(brew --prefix llvm@23 2>/dev/null || brew --prefix llvm)"
+          else
+            brew install shellcheck "llvm@${VER}"
+            LLVM_PREFIX="$(brew --prefix "llvm@${VER}")"
+          fi
+          python3 -m pip install --break-system-packages --quiet mypy ruff coverage || python3 -m pip install --quiet mypy ruff coverage
+          echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "MLIR_SYS_${VER}0_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_${VER}1_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_${VER}0_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-wasip1, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, Clippy, Cross-Target WASM Clippy, Rustdoc, & Doc Coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          NON_LLVM_CRATES=(
+            -p coblang-common -p coblang-decimal -p coblang-pic -p coblang-diag -p coblang-hir
+            -p coblang-pp -p coblang-syntax -p coblang-intrinsics -p coblang-sema -p coblang-isam
+            -p coblang-fileio -p coblang-sort -p coblang-report -p coblang-screen -p coblang-xml-json
+            -p coblang-rt-core -p coblang-dynload -p coblang-rt-abi -p coblang-wasm
+          )
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --features "llvm-${{ matrix.llvm_version }}" --locked -- -D warnings
+          cargo clippy --target wasm32-wasip1 --locked "${NON_LLVM_CRATES[@]}" -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --locked "${NON_LLVM_CRATES[@]}" -- -D warnings
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --workspace --no-deps --document-private-items --features "llvm-${{ matrix.llvm_version }}" --quiet
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --no-deps --document-private-items --quiet --target wasm32-wasip1 "${NON_LLVM_CRATES[@]}"
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --no-deps --document-private-items --quiet --target wasm32-unknown-unknown "${NON_LLVM_CRATES[@]}"
+          python3 scripts/update-readme-shields.py --metric doc --verify-strict-100
+          python3 scripts/check_quality.py --policy-only
 
   # ---------------------------------------------------------------------------
   # 2a. Unix Workspace Tests, 2,527-Test Ratchet & Benchmark Parity (Linux + macOS)
@@ -281,7 +376,7 @@ jobs:
           cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang --bin cobc-shim --bin cobcrun-shim
 
       - name: Run full ported test suite with expectation ratchet
-        run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+        run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j 8
 
       - name: Validate benchmark parity against GNU COBOL (Linux)
         if: runner.os == 'Linux'
@@ -316,6 +411,9 @@ jobs:
             msvc_arch: "x64"
           - os: windows-11-arm
             llvm_version: "20"
+            msvc_arch: "arm64"
+          - os: windows-11-arm
+            llvm_version: "23"
             msvc_arch: "arm64"
     steps:
       - name: Checkout repository
@@ -370,7 +468,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run full ported test suite with expectation ratchet
-        run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+        run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j 8
 
       - name: Validate benchmark parity & hyperfine --shell=none execution (Windows MSVC)
         shell: pwsh
@@ -420,7 +518,8 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+            clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev shellcheck python3-pip
+          python3 -m pip install --break-system-packages --quiet mypy ruff coverage || python3 -m pip install --quiet mypy ruff coverage
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -498,7 +597,9 @@ jobs:
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         shell: pwsh
-        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+        run: |
+          python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+          python -m pip install --quiet mypy ruff coverage
 
       - name: Install Rust nightly toolchain (for branch coverage)
         uses: dtolnay/rust-toolchain@nightly
@@ -542,21 +643,262 @@ jobs:
         run: if (Test-Path target/llvm-cov-coblang) { Remove-Item -Recurse -Force target/llvm-cov-coblang }
 
   # ---------------------------------------------------------------------------
-  # 2c. Cross-Target WebAssembly Conformance (2,527 Tests), WASI P2 & Node.js Matrix
+  # 3c. Full 7-Gate Quality Script & 100% Coverage (macOS + LLVM 20/23)
   # ---------------------------------------------------------------------------
-  test-wasm:
-    name: Test WASM (${{ matrix.os }}, wasm32-wasip1/wasip2/unknown-unknown)
-    needs:
-      - provision-msvc
+  coverage-macos:
+    name: Quality Gate & 100% Coverage (macos-latest, LLVM/MLIR ${{ matrix.llvm_version }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm_version: ["20", "23"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install host oracle & LLVM ${{ matrix.llvm_version }} dependencies (macOS)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          VER="${{ matrix.llvm_version }}"
+          if [[ "${VER}" == "23" ]]; then
+            brew install gnucobol shellcheck llvm@23 || brew install gnucobol shellcheck llvm
+            LLVM_PREFIX="$(brew --prefix llvm@23 2>/dev/null || brew --prefix llvm)"
+          else
+            brew install gnucobol shellcheck "llvm@${VER}"
+            LLVM_PREFIX="$(brew --prefix "llvm@${VER}")"
+          fi
+          python3 -m pip install --break-system-packages --quiet mypy ruff coverage || python3 -m pip install --quiet mypy ruff coverage
+          echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "MLIR_SYS_${VER}0_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_${VER}1_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_${VER}0_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+      - name: Install Rust nightly & stable toolchains
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache verified upstream COBOL test archives
+        uses: actions/cache@v6
+        with:
+          path: .upstream-cache
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
+
+      - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/fetch_upstream_tests.py
+
+      - name: Execute full 7-step quality & 100% coverage gate
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.llvm_version }}" == "23" ]]; then
+            cargo +nightly llvm-cov --workspace --all-targets --features llvm-23 --branch --include-build-script --include-ffi --ignore-filename-regex '(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)' --json --summary-only --output-path target/llvm-cov-llvm23.json
+            python3 scripts/update-readme-shields.py --metric test --readme README.md --summary-json target/llvm-cov-llvm23.json --check
+          else
+            python3 scripts/check_quality.py
+            python3 scripts/update-readme-shields.py --metric test --readme README.md --summary-json target/llvm-cov-coblang/llvm-cov-summary.json --check
+          fi
+
+      - name: Clean transient llvm-cov build artifacts before cache save
+        if: always()
+        run: rm -rf target/llvm-cov-coblang target/llvm-cov-llvm23.json
+
+  # ---------------------------------------------------------------------------
+  # 2d. Cross-ISA Native Targets (`ILP32`, Big-Endian `s390x`/`ppc64`, `ppc64le`, `riscv64gc`, `x86_64-apple-darwin`)
+  # ---------------------------------------------------------------------------
+  test-cross-isa:
+    name: Test Cross-ISA (${{ matrix.rust_target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            rust_target: i686-unknown-linux-gnu
+            apt_pkgs: "gcc-i686-linux-gnu libc6-dev-i386-cross qemu-user qemu-user-binfmt"
+            target_cc: "i686-linux-gnu-gcc"
+            qemu_wrap: "/usr/bin/qemu-i386 -L /usr/i686-linux-gnu"
+          - os: ubuntu-latest
+            rust_target: armv7-unknown-linux-gnueabihf
+            apt_pkgs: "gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user qemu-user-binfmt"
+            target_cc: "arm-linux-gnueabihf-gcc"
+            qemu_wrap: "/usr/bin/qemu-arm -L /usr/arm-linux-gnueabihf"
+          - os: ubuntu-latest
+            rust_target: s390x-unknown-linux-gnu
+            apt_pkgs: "gcc-s390x-linux-gnu libc6-dev-s390x-cross qemu-user qemu-user-binfmt"
+            target_cc: "s390x-linux-gnu-gcc"
+            qemu_wrap: "/usr/bin/qemu-s390x -L /usr/s390x-linux-gnu"
+          - os: ubuntu-latest
+            rust_target: powerpc64-unknown-linux-gnu
+            apt_pkgs: "gcc-powerpc64-linux-gnu libc6-dev-ppc64-cross qemu-user qemu-user-binfmt"
+            target_cc: "powerpc64-linux-gnu-gcc"
+            qemu_wrap: "/usr/bin/qemu-ppc64 -L /usr/powerpc64-linux-gnu"
+          - os: ubuntu-latest
+            rust_target: powerpc64le-unknown-linux-gnu
+            apt_pkgs: "gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross qemu-user qemu-user-binfmt"
+            target_cc: "powerpc64le-linux-gnu-gcc"
+            qemu_wrap: "/usr/bin/qemu-ppc64le -L /usr/powerpc64le-linux-gnu"
+          - os: ubuntu-latest
+            rust_target: riscv64gc-unknown-linux-gnu
+            apt_pkgs: "gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user qemu-user-binfmt"
+            target_cc: "riscv64-linux-gnu-gcc"
+            qemu_wrap: "/usr/bin/qemu-riscv64 -L /usr/riscv64-linux-gnu"
           - os: macos-latest
+            rust_target: x86_64-apple-darwin
+            apt_pkgs: ""
+            target_cc: ""
+            qemu_wrap: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM 20, MLIR 20 & Cross-ISA QEMU / GCC sysroots (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get "${APT_OPTS[@]}" update
+          fi
+          # shellcheck disable=SC2086
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
+            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev ${{ matrix.apt_pkgs }}
+          echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 20 & Rosetta 2 for x86_64-apple-darwin (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          softwareupdate --install-rosetta --agree-to-license || true
+          brew install llvm@20 zstd
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          echo "MLIR_SYS_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_201_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable & nightly toolchains for ${{ matrix.rust_target }}
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-isa-${{ matrix.rust_target }}
+
+      - name: Cache verified upstream COBOL test archives
+        uses: actions/cache@v6
+        with:
+          path: .upstream-cache
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
+
+      - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/fetch_upstream_tests.py
+
+      - name: Build target libcoblang_rt & host coblang-test and ratchet full conformance suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRIPLE="${{ matrix.rust_target }}"
+          TARGET_CC="${{ matrix.target_cc }}"
+          CROSS_ENV=()
+          if [[ -n "${TARGET_CC}" ]]; then
+            LINKER_VAR="CARGO_TARGET_$(echo "${TRIPLE}" | tr '[:lower:]-' '[:upper:]_')_LINKER"
+            CROSS_ENV+=("${LINKER_VAR}=${TARGET_CC}")
+          fi
+          if rustup target add --toolchain stable "${TRIPLE}" 2>/dev/null; then
+            env "${CROSS_ENV[@]}" cargo +stable build --release --locked --target "${TRIPLE}" -p coblang-rt-abi
+            env "${CROSS_ENV[@]}" cargo +stable build --release --locked --target "${TRIPLE}" -p coblang-dynload --example target_cobcrun_session
+          else
+            env "${CROSS_ENV[@]}" cargo +nightly -Z build-std=std,panic_abort build --release --locked --target "${TRIPLE}" -p coblang-rt-abi
+            env "${CROSS_ENV[@]}" cargo +nightly -Z build-std=std,panic_abort build --release --locked --target "${TRIPLE}" -p coblang-dynload --example target_cobcrun_session
+          fi
+          cargo +stable build --release --locked -p coblang-scaffold-driver -p coblang-test-runner
+          export COBLANG_RT_LIB_DIR="$PWD/target/${TRIPLE}/release"
+          export COBLANG_TARGET_COBCRUN_SESSION="$PWD/target/${TRIPLE}/release/examples/target_cobcrun_session"
+          export COBLANG_TARGET_CC="${TARGET_CC}"
+          WRAP_ARGS=()
+          if [[ -n "${{ matrix.qemu_wrap }}" ]]; then
+            export COBLANG_RUNNER_WRAPPER="${{ matrix.qemu_wrap }}"
+            WRAP_ARGS=(--runner-wrapper "${{ matrix.qemu_wrap }}")
+          fi
+          target/release/coblang-test run \
+            --target "${TRIPLE}" \
+            "${WRAP_ARGS[@]}" \
+            --bundle-dir tests \
+            --baseline tests/expectations/baseline.toml \
+            --ratchet \
+            --require-all-pass \
+            -j 8
+
+  # ---------------------------------------------------------------------------
+  # 2c. Cross-Target WebAssembly Conformance (2,527 Tests across all 5 WASM targets), WASI P2 & Node.js Matrix
+  # ---------------------------------------------------------------------------
+  test-wasm:
+    name: Test WASM (${{ matrix.os }}, ${{ matrix.wasm_target }}, LLVM ${{ matrix.llvm_version }})
+    needs:
+      - provision-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            wasm_target: wasm32-wasip1
+            llvm_version: "20"
+          - os: ubuntu-latest
+            wasm_target: wasm32-wasip1
+            llvm_version: "23"
+          - os: ubuntu-latest
+            wasm_target: wasm32-wasip1-threads
+            llvm_version: "20"
+          - os: ubuntu-latest
+            wasm_target: wasm32-wasip2
+            llvm_version: "20"
+          - os: ubuntu-latest
+            wasm_target: wasm32-unknown-unknown
+            llvm_version: "20"
+          - os: ubuntu-latest
+            wasm_target: wasm64-unknown-unknown
+            llvm_version: "20"
+          - os: macos-latest
+            wasm_target: wasm32-wasip1
+            llvm_version: "20"
           - os: windows-latest
+            wasm_target: wasm32-wasip1
+            llvm_version: "20"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -616,13 +958,22 @@ jobs:
         with:
           targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
 
+      - name: Install Rust nightly toolchain with rust-src & llvm-tools-preview for wasm64 & WASM coverage
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov (Linux wasm32-wasip1 coverage leg)
+        if: runner.os == 'Linux' && matrix.wasm_target == 'wasm32-wasip1' && matrix.llvm_version == '20'
+        uses: taiki-e/install-action@cargo-llvm-cov
+
       - name: Cache WebAssembly toolchain (wasi-sdk, wasmtime, binaryen, wasm-tools)
         uses: actions/cache@v6
         with:
           path: .wasm-cache
           key: wasm-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/provision_wasm_toolchain.py') }}
 
-      - name: Provision WebAssembly toolchain & build 4-target WASM sysroots
+      - name: Provision WebAssembly toolchain & build 5-target WASM sysroots
         shell: bash
         run: |
           set -euo pipefail
@@ -632,7 +983,11 @@ jobs:
             PY_BIN="$(command -v python3 || command -v python)"
           fi
           "${PY_BIN}" scripts/ci/provision_wasm_toolchain.py --skip-rustup
-          "${PY_BIN}" scripts/build_wasm_sysroot.py --locked
+          if [[ "${{ matrix.wasm_target }}" == "wasm32-wasip1" ]]; then
+            "${PY_BIN}" scripts/build_wasm_sysroot.py --locked
+          else
+            "${PY_BIN}" scripts/build_wasm_sysroot.py --locked --targets "${{ matrix.wasm_target }}"
+          fi
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -658,13 +1013,33 @@ jobs:
           fi
           "${PY_BIN}" scripts/fetch_upstream_tests.py
 
-      - name: Verify self-hosted coblang-wasm frontend, WASI P2 component, and Node.js ESM glue
+      - name: Verify self-hosted coblang-wasm frontend, WASI P2 component, strict tsc, and 100% Node.js ESM glue coverage
+        if: matrix.wasm_target == 'wasm32-wasip1'
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -n "${LIBSCRIPT_ROOT_DIR:-}" && -d "${LIBSCRIPT_ROOT_DIR}/installed/nodejs/bin" ]]; then
+            export PATH="${LIBSCRIPT_ROOT_DIR}/installed/nodejs/bin:${PATH}"
+          elif [[ -n "${LIBSCRIPT_DATA_DIR:-}" && -d "${LIBSCRIPT_DATA_DIR}/nodejs/bin" ]]; then
+            export PATH="${LIBSCRIPT_DATA_DIR}/nodejs/bin:${PATH}"
+          fi
+          if ! command -v node >/dev/null 2>&1; then
+            LIBSCRIPT_DIR="${RUNNER_TEMP:-/tmp}/libscript-nodejs"
+            git clone --depth 1 https://github.com/SamuelMarks/libscript.git "${LIBSCRIPT_DIR}"
+            LIBSCRIPT_ROOT_DIR="${LIBSCRIPT_DIR}" "${LIBSCRIPT_DIR}/libscript.sh" install nodejs latest
+            if [[ -d "${LIBSCRIPT_DIR}/installed/nodejs/bin" ]]; then
+              export PATH="${LIBSCRIPT_DIR}/installed/nodejs/bin:${PATH}"
+            fi
+          fi
+          if ! command -v tsc >/dev/null 2>&1; then
+            NPM_PREFIX="${RUNNER_TEMP:-/tmp}/coblang-ts-tools"
+            npm install --prefix "${NPM_PREFIX}" --no-audit --no-fund --silent typescript
+            export PATH="${NPM_PREFIX}/node_modules/.bin:${PATH}"
+          fi
+          cargo test --locked -p coblang-wasm
           cargo build --release --locked --target wasm32-wasip1 -p coblang-wasm
           cargo build --release --locked --target wasm32-unknown-unknown -p coblang-wasm --lib
-          cargo build --release --locked -p coblang-scaffold-driver -p coblang-test-runner
+          cargo build --release --locked --features "llvm-${{ matrix.llvm_version }}" -p coblang-scaffold-driver -p coblang-test-runner
           wasmtime run --dir=. target/wasm32-wasip1/release/coblang-wasm.wasm check benchmarks/suite/bench_01_comp5_scalar_loop.cob
           mkdir -p target/wasm-verify
           for FLAGS in "-O0 -fno-wasm-opt" "-O2" "-O3 -msimd128 -mtail-call -flto=thin -fwasm-opt" "-Os" "-Oz -flto -fwasm-opt"; do
@@ -675,6 +1050,8 @@ jobs:
           target/release/coblang -x -free --target=wasm32-wasip2 --wasm-component --emit-wit=target/wasm-verify/b01.wit benchmarks/suite/bench_01_comp5_scalar_loop.cob -o target/wasm-verify/b01.component.wasm
           wasm-tools validate target/wasm-verify/b01.component.wasm
           target/release/coblang -m -free --target=wasm32-unknown-unknown --emit-js-glue=target/wasm-verify benchmarks/suite/bench_01_comp5_scalar_loop.cob -o target/wasm-verify/b01_browser.wasm
+          cp target/wasm-verify/b01_browser.mjs target/wasm-verify/b01_browser_standalone.mjs
+          tsc --noEmit --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --allowJs --checkJs --target es2022 --module node16 --moduleResolution node16 target/wasm-verify/b01_browser_standalone.mjs target/wasm-verify/b01_browser.d.ts
           node -e '
             import("./target/wasm-verify/b01_browser.mjs").then(async (m) => {
               const fs = await import("node:fs");
@@ -683,16 +1060,27 @@ jobs:
             });
           '
 
-      - name: Run full 2,527-test COBOL conformance suite on wasm32-wasip1 under wasmtime
+      - name: Verify 100.00% WebAssembly guest runtime coverage (wasm32-wasip1, wasm32-wasip2, wasm32-unknown-unknown, wasm64-unknown-unknown)
+        if: runner.os == 'Linux' && matrix.wasm_target == 'wasm32-wasip1' && matrix.llvm_version == '20'
+        shell: bash
+        run: python3 scripts/wasm_guest_coverage.py
+
+      - name: Build coblang & coblang-test release binaries
+        if: matrix.wasm_target != 'wasm32-wasip1'
+        shell: bash
+        run: cargo build --release --locked --features "llvm-${{ matrix.llvm_version }}" -p coblang-scaffold-driver -p coblang-test-runner
+
+      - name: Run full 2,527-test COBOL conformance suite on ${{ matrix.wasm_target }} under wasmtime
         shell: bash
         run: |
           set -euo pipefail
           target/release/coblang-test run \
-            --target wasm32-wasip1 \
+            --target "${{ matrix.wasm_target }}" \
             --wasm-runner wasmtime \
             --bundle-dir tests \
-            --baseline tests/expectations/baseline-wasm32-wasip1.toml \
+            --baseline "tests/expectations/baseline-${{ matrix.wasm_target }}.toml" \
             --ratchet \
+            --require-all-pass \
             -j 8
 
   # ---------------------------------------------------------------------------
@@ -1107,6 +1495,11 @@ jobs:
           echo "TABLEGEN_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=${BREW_LIB}" >> "$GITHUB_ENV"
 
+      - name: Install Rust nightly toolchain with rust-src & llvm-tools-preview for wasm64
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, llvm-tools-preview
+
       - name: Install Rust stable toolchain for ${{ matrix.target }}
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -1207,6 +1600,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Install Rust nightly toolchain with rust-src & llvm-tools-preview for wasm64
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, llvm-tools-preview
+
       - name: Install Rust stable toolchain with WebAssembly targets
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -1218,7 +1616,7 @@ jobs:
           path: .wasm-cache
           key: wasm-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/provision_wasm_toolchain.py') }}
 
-      - name: Build 4-target WASM sysroots & standalone WASI / Component / Browser SDK archives
+      - name: Build 5-target WASM sysroots & standalone WASI / Component / Browser SDK archives
         run: |
           set -euo pipefail
           python3 scripts/ci/provision_wasm_toolchain.py --skip-rustup

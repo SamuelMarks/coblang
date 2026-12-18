@@ -114,7 +114,7 @@ pub struct CobField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CobModule {
     /// Caller module link in the active run-unit call chain.
-    pub next: *mut CobModule,
+    pub next: *mut Self,
     /// NUL-terminated logical module name (`PROGRAM-ID`), or null.
     pub module_name: *const c_char,
     /// NUL-terminated compilation timestamp string, or null.
@@ -186,12 +186,12 @@ impl CobDecimal {
     pub fn to_fixed_decimal(&self) -> Result<FixedDecimal> {
         if self.is_nan() {
             return Err(CoblangError::DecimalDomain {
-                operation: "CobDecimal::to_fixed_decimal",
+                operation: coblang_common::DecimalOpKind::FixedDecimalConstruct,
                 message: String::from("decimal register is NaN"),
             });
         }
-        let scale_i16 = i16::try_from(self.scale).map_err(|_| CoblangError::DecimalDomain {
-            operation: "CobDecimal::to_fixed_decimal",
+        let scale_i16 = i16::try_from(self.scale).map_err(|_err| CoblangError::DecimalDomain {
+            operation: coblang_common::DecimalOpKind::FixedDecimalConstruct,
             message: format!("decimal scale {} overflows i16", self.scale),
         })?;
         let mag = Uint256::from_limbs(self.limbs);

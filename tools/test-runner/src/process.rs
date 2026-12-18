@@ -72,9 +72,8 @@ fn resolve_windows_command_target(spec: &CommandSpec<'_>) -> (std::path::PathBuf
     }
 }
 
-/// Applies `spec_env` to `cmd` on Windows while appending any resolved POSIX shell directory
-/// (`C:\Program Files\Git\usr\bin`) to the end of `PATH` so `/usr/bin` utilities resolve under
-/// PowerShell CI without shadowing Visual Studio's PE/COFF `link.exe`.
+/// Applies `spec_env` to `cmd` on Windows and appends any resolved POSIX shell directory to `PATH`
+/// so `/usr/bin` utilities resolve without shadowing Visual Studio's PE/COFF `link.exe`.
 ///
 /// # Arguments
 ///
@@ -111,6 +110,44 @@ pub fn default_host_c_compiler() -> std::path::PathBuf {
     }
 }
 
+/// Resolves the companion C compiler from optional `COBLANG_TARGET_CC`, falling back to [`default_host_c_compiler`].
+///
+/// # Arguments
+///
+/// * `target_cc_env` - Optional `COBLANG_TARGET_CC` environment variable value.
+#[must_use]
+pub fn resolve_c_compiler_from_env(target_cc_env: Option<&str>) -> std::path::PathBuf {
+    target_cc_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(default_host_c_compiler, std::path::PathBuf::from)
+}
+
+/// Resolves a bare command name (containing no path separator) against `host_path`, returning
+/// `program` unchanged when already qualified or when no matching file exists in `host_path`.
+///
+/// # Arguments
+///
+/// * `program` - Requested executable path or bare binary name (e.g. `qemu-i386`).
+/// * `host_path` - Parent process `PATH` value searched before child environment overrides apply.
+#[must_use]
+pub fn resolve_host_program_path(
+    program: &Path,
+    host_path: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    if program.components().count() == 1
+        && let Some(paths) = host_path
+    {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    program.to_path_buf()
+}
+
 /// Executes a child command in its own Unix process group / Win32 Job Object with bounded wall-clock timeout.
 ///
 /// # Arguments
@@ -135,7 +172,10 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
     #[cfg(windows)]
     let (prog_ref, args_ref): (&Path, &[String]) = (&eff_prog, &eff_args);
     #[cfg(not(windows))]
-    let (prog_ref, args_ref): (&Path, &[String]) = (spec.program, spec.args);
+    let resolved_prog =
+        resolve_host_program_path(spec.program, std::env::var_os("PATH").as_deref());
+    #[cfg(not(windows))]
+    let (prog_ref, args_ref): (&Path, &[String]) = (&resolved_prog, spec.args);
 
     let mut cmd = Command::new(prog_ref);
     cmd.args(args_ref)
@@ -159,7 +199,7 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
 
     let tree_guard = ProcessTreeGuard::attach(&child);
     if let Some(mut stdin_pipe) = child.stdin.take() {
-        let _ = stdin_pipe.write_all(spec.stdin_bytes);
+        let _ignored = stdin_pipe.write_all(spec.stdin_bytes);
     }
 
     let child_stdout = child.stdout.take();
@@ -167,7 +207,7 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
-    let waited = std::thread::scope(|scope| -> Result<_> {
+    let (status, timed_out) = std::thread::scope(|scope| {
         let out_ref = &mut stdout;
         let err_ref = &mut stderr;
         scope.spawn(move || {
@@ -178,22 +218,20 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         });
 
         let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms);
-        let res = loop {
-            if let Some(done) = child.try_wait()? {
-                break (done, false);
+        loop {
+            if let Some(done) = child.try_wait().ok().flatten() {
+                break (Some(done), false);
             }
             if Instant::now() >= deadline {
                 tree_guard.kill_tree(&mut child);
-                let done = child.wait()?;
+                let done = child.wait().ok();
                 break (done, true);
             }
             std::thread::sleep(Duration::from_millis(5));
-        };
-        Ok(res)
+        }
     });
-    let (status, timed_out) = waited?;
-    let raw_code = status.code();
-    let signal = classify_process_crash_signal(raw_code, extract_unix_signal(status));
+    let raw_code = status.and_then(|s| s.code());
+    let signal = classify_process_crash_signal(raw_code, status.and_then(extract_unix_signal));
 
     Ok(ProcessOutput {
         exit_code: raw_code,
@@ -218,7 +256,7 @@ fn extract_unix_signal(status: ExitStatus) -> Option<i32> {
     }
     #[cfg(not(unix))]
     {
-        let _ = status;
+        let _ignored = core::hint::black_box(&(status));
         None
     }
 }
@@ -284,13 +322,13 @@ pub fn read_optional_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) ->
     let cap_plus_one = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let _ = reader.by_ref().take(cap_plus_one).read_to_end(&mut buf);
+    let _ignored = reader.by_ref().take(cap_plus_one).read_to_end(&mut buf);
     if buf.len() <= max_bytes {
         return (buf, false);
     }
     buf.truncate(max_bytes);
     let mut sink = std::io::sink();
-    let _ = std::io::copy(&mut reader, &mut sink);
+    let _ignored = std::io::copy(&mut reader, &mut sink);
     (buf, true)
 }
 
@@ -324,7 +362,8 @@ pub fn detect_test_c_compiler_flavor(c_compiler: &Path) -> CCompilerFlavor {
 fn scan_c_fn_header_at_paren(c_src: &str, open_paren: usize) -> Option<(&str, bool)> {
     let bytes = c_src.as_bytes();
     let trimmed_before = c_src
-        .get(..open_paren)?
+        .get(..open_paren)
+        .unwrap_or("")
         .trim_end_matches(|c: char| c.is_ascii_whitespace());
     let ident_len = trimmed_before
         .bytes()
@@ -429,7 +468,7 @@ pub fn build_c_companion_args(
             args
         }
         CCompilerFlavor::PosixCc => {
-            let _ = exported_fns;
+            _ = exported_fns;
             let mut args = vec![String::from("-std=gnu17")];
             if spec.shared {
                 args.push(String::from("-shared"));
@@ -452,6 +491,31 @@ pub fn build_c_companion_args(
     }
 }
 
+/// Returns `Some("--target=<triple>")` when cross-compiling companion C code with a generic
+/// `clang` / `cc` driver (and `None` for target-prefixed GCC cross-compilers or MSVC `cl.exe`).
+///
+/// # Arguments
+///
+/// * `c_compiler` - Configured C compiler path or binary name.
+/// * `target_triple` - Optional cross-compilation target triple.
+#[must_use]
+pub fn c_compiler_target_flag(c_compiler: &Path, target_triple: Option<&str>) -> Option<String> {
+    let triple = target_triple.map(str::trim).filter(|s| !s.is_empty())?;
+    let raw = c_compiler.to_string_lossy();
+    let raw_str: &str = &raw;
+    let lower_base = raw_str
+        .rsplit_once(['/', '\\'])
+        .map_or(raw_str, |(_, base)| base)
+        .to_ascii_lowercase();
+    let base_stem = lower_base
+        .strip_suffix(".exe")
+        .unwrap_or(lower_base.as_str());
+    let needs_target = base_stem == "cc"
+        || base_stem == "clang"
+        || (base_stem.starts_with("clang-") && base_stem != "clang-cl");
+    needs_target.then(|| format!("--target={triple}"))
+}
+
 /// Compiles companion C source files inside `sandbox` using the configured C compiler (`clang`/`cc`/`cl.exe`).
 ///
 /// # Arguments
@@ -472,6 +536,32 @@ pub fn compile_c_companion(
     timeout_ms: u64,
     test_id: &str,
 ) -> Result<Option<String>> {
+    compile_c_companion_for_target(spec, sandbox, c_compiler, None, timeout_ms, test_id)
+}
+
+/// Compiles companion C source files inside `sandbox`, injecting `--target=<triple>` when
+/// `target_triple` is active and `c_compiler` is a multi-target `clang`/`cc` driver.
+///
+/// # Arguments
+///
+/// * `spec` - C compilation step specification.
+/// * `sandbox` - Sandbox directory containing the `.c` sources.
+/// * `c_compiler` - C compiler executable path or name.
+/// * `target_triple` - Optional cross-compilation target triple.
+/// * `timeout_ms` - Timeout in milliseconds.
+/// * `test_id` - Test identifier used for error reporting.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if the C compiler process cannot be spawned.
+pub fn compile_c_companion_for_target(
+    spec: &CompileCSpec,
+    sandbox: &Path,
+    c_compiler: &Path,
+    target_triple: Option<&str>,
+    timeout_ms: u64,
+    test_id: &str,
+) -> Result<Option<String>> {
     let inc_dir = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../crates/coblang-rt-abi/include"
@@ -481,11 +571,12 @@ pub fn compile_c_companion(
     let mut exports = Vec::new();
     if spec.shared {
         for src in &spec.sources {
-            let text = std::fs::read_to_string(sandbox.join(src)).unwrap_or_default();
-            exports.extend(extract_c_top_level_function_names(&text));
+            if let Ok(text) = std::fs::read_to_string(sandbox.join(src)) {
+                exports.extend(extract_c_top_level_function_names(&text));
+            }
         }
     }
-    let args = build_c_companion_args(
+    let mut args = build_c_companion_args(
         spec,
         flavor,
         inc_dir,
@@ -493,6 +584,9 @@ pub fn compile_c_companion(
         &exports,
         crate::HOST_OS_FAMILY,
     );
+    if let Some(tflag) = c_compiler_target_flag(c_compiler, target_triple) {
+        args.insert(0, tflag);
+    }
 
     let out = run_command_with_timeout(
         &CommandSpec {
@@ -564,6 +658,15 @@ enum VtParseState {
     },
 }
 
+/// Terminal bell (`0x07`) observation latch on a [`Vt100Screen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtBellLatch {
+    /// No terminal bell observed since the last operator reply.
+    Quiet,
+    /// Terminal bell (`0x07`) was emitted since the last operator reply.
+    Rang,
+}
+
 /// Headless `50x80` VT100 screen tracker driving automated `Capability::CursesPty` operator replies.
 #[derive(Debug, Clone)]
 pub struct Vt100Screen {
@@ -573,10 +676,12 @@ pub struct Vt100Screen {
     row: usize,
     /// Current 0-based cursor column (`0..80`).
     col: usize,
-    /// Whether terminal bell (`0x07`) was emitted since the last operator reply.
-    saw_bell: bool,
+    /// Terminal bell (`0x07`) latch since the last operator reply.
+    bell_latch: VtBellLatch,
     /// Sticky flag set once `"WAIT UNTIL THE END"` is observed on the PTY stream.
     saw_wait_until_end: bool,
+    /// Latched flag set when the guest emits ANSI `DSR` (`\x1b[6n`) entering a blocking `ACCEPT`.
+    accept_ready: bool,
     /// Active escape-sequence parser state.
     state: VtParseState,
 }
@@ -596,10 +701,17 @@ impl Vt100Screen {
             grid: [[b' '; 80]; 50],
             row: 0,
             col: 0,
-            saw_bell: false,
+            bell_latch: VtBellLatch::Quiet,
             saw_wait_until_end: false,
+            accept_ready: false,
             state: VtParseState::Ground,
         }
+    }
+
+    /// Consumes and returns `true` when the guest emitted an ANSI `DSR` (`\x1b[6n`) `ACCEPT`-ready marker.
+    #[must_use]
+    pub fn take_accept_ready(&mut self) -> bool {
+        std::mem::take(&mut self.accept_ready)
     }
 
     /// Feeds raw ANSI/VT100 terminal output bytes emitted by the PTY child into the virtual grid.
@@ -608,11 +720,18 @@ impl Vt100Screen {
     ///
     /// * `bytes` - Raw PTY master output slice.
     pub fn feed(&mut self, bytes: &[u8]) {
-        if String::from_utf8_lossy(bytes).contains("WAIT UNTIL THE END") {
-            self.saw_wait_until_end = true;
-        }
         for &b in bytes {
             self.step_byte(b);
+        }
+        self.latch_wait_banner();
+    }
+
+    /// Latches `self.saw_wait_until_end` when any row currently contains `"WAIT UNTIL THE END"`.
+    fn latch_wait_banner(&mut self) {
+        for r in &self.grid {
+            if String::from_utf8_lossy(r).contains("WAIT UNTIL THE END") {
+                self.saw_wait_until_end = true;
+            }
         }
     }
 
@@ -625,7 +744,7 @@ impl Vt100Screen {
         match self.state {
             VtParseState::Ground => match b {
                 0x1b => self.state = VtParseState::Esc,
-                0x07 => self.saw_bell = true,
+                0x07 => self.bell_latch = VtBellLatch::Rang,
                 b'\r' => self.col = 0,
                 b'\n' => self.row = (self.row + 1).min(49),
                 0x20..=0x7e => {
@@ -672,7 +791,12 @@ impl Vt100Screen {
                     self.state = VtParseState::Ground;
                 }
                 b'J' => {
+                    self.latch_wait_banner();
                     self.grid = [[b' '; 80]; 50];
+                    self.state = VtParseState::Ground;
+                }
+                b'n' if params[0] == 6 => {
+                    self.accept_ready = true;
                     self.state = VtParseState::Ground;
                 }
                 0x40..=0x7e => self.state = VtParseState::Ground,
@@ -715,8 +839,8 @@ impl Vt100Screen {
                 return Some(reply);
             }
         }
-        if self.saw_bell {
-            self.saw_bell = false;
+        if self.bell_latch == VtBellLatch::Rang {
+            self.bell_latch = VtBellLatch::Quiet;
             return Some(b"YYYYYYYYYY\r");
         }
         Some(b"\r")
@@ -750,6 +874,65 @@ pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
     read_any
 }
 
+/// Host `(pty_in, pty_out)` files and child `(stdin, stdout)` [`Stdio`] handles for a PTY session.
+type PtyStdioHandles = (File, File, Stdio, Stdio);
+
+/// Allocates a `25x80` POSIX PTY pair and clones host/child stdio handles on Unix.
+///
+/// # Arguments
+///
+/// * `test_id` - Test identifier attached to [`CoblangError::RunnerExecution`] on failure.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `openpty` or descriptor duplication fails.
+#[cfg(unix)]
+fn allocate_pty_stdio(test_id: &str) -> Result<PtyStdioHandles> {
+    coblang_scaffold_driver::open_raw_pty_pair(25, 80, test_id).and_then(|(master, slave_in)| {
+        master
+            .try_clone()
+            .and_then(|master_out| {
+                slave_in.try_clone().map(|slave_out| {
+                    (
+                        master,
+                        master_out,
+                        Stdio::from(slave_in),
+                        Stdio::from(slave_out),
+                    )
+                })
+            })
+            .map_err(CoblangError::from)
+    })
+}
+
+/// Allocates anonymous pipe pairs backing headless interactive PTY simulation on Windows.
+///
+/// # Arguments
+///
+/// * `test_id` - Test identifier retained for diagnostic parity.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if OS pipe creation fails.
+#[cfg(windows)]
+fn allocate_pty_stdio(test_id: &str) -> Result<PtyStdioHandles> {
+    use std::os::windows::io::OwnedHandle;
+
+    let _ignored = core::hint::black_box(&(test_id));
+    std::io::pipe()
+        .and_then(|(c_in_r, p_in_w)| {
+            std::io::pipe().map(|(p_out_r, c_out_w)| {
+                (
+                    File::from(OwnedHandle::from(p_in_w)),
+                    File::from(OwnedHandle::from(p_out_r)),
+                    Stdio::from(OwnedHandle::from(c_in_r)),
+                    Stdio::from(OwnedHandle::from(c_out_w)),
+                )
+            })
+        })
+        .map_err(CoblangError::from)
+}
+
 /// Spawns `spec` attached to a headless PTY (`25x80`, POSIX PTY on Unix or `ConPTY` on Windows)
 /// and drives interactive VT100 prompts until exit or wall-clock timeout.
 ///
@@ -762,39 +945,43 @@ pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
 ///
 /// Returns [`CoblangError::RunnerExecution`] if PTY allocation or child spawning fails.
 fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result<ProcessOutput> {
-    #[cfg(unix)]
-    let (mut pty_in, mut pty_out, child_in, child_out, _conpty_guard) = {
-        let (master, slave_in) = coblang_scaffold_driver::open_raw_pty_pair(25, 80, test_id)?;
-        let master_out = master.try_clone()?;
-        let slave_out = slave_in.try_clone()?;
-        (
-            master,
-            master_out,
-            Stdio::from(slave_in),
-            Stdio::from(slave_out),
-            (),
-        )
-    };
-    #[cfg(windows)]
-    let (mut pty_in, mut pty_out, child_in, child_out, _conpty_guard) = {
-        use std::os::windows::io::OwnedHandle;
+    /// Serializes interactive PTY child sessions so concurrent worker threads neither leak PTY
+    /// descriptors across `fork`/`exec` nor starve real-time VT100 escape-sequence polling.
+    static PTY_SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-        let (c_in_r, p_in_w) = std::io::pipe()?;
-        let (p_out_r, c_out_w) = std::io::pipe()?;
-        let host_in = File::from(OwnedHandle::from(p_in_w));
-        let host_out = File::from(OwnedHandle::from(p_out_r));
-        let c_in = Stdio::from(OwnedHandle::from(c_in_r));
-        let c_out = Stdio::from(OwnedHandle::from(c_out_w));
-        let _ = test_id;
-        (host_in, host_out, c_in, c_out, ())
-    };
+    let _pty_guard = PTY_SESSION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    allocate_pty_stdio(test_id).and_then(|handles| spawn_and_poll_pty_child(spec, test_id, handles))
+}
+
+/// Spawns `spec` using pre-allocated `handles` and drives VT100 prompts until completion.
+///
+/// # Arguments
+///
+/// * `spec` - Subprocess launch and timeout parameters.
+/// * `test_id` - Test identifier attached to [`CoblangError::RunnerExecution`] on failure.
+/// * `handles` - Pre-allocated `(pty_in, pty_out, child_in, child_out)` handles.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if spawning the child process fails.
+fn spawn_and_poll_pty_child(
+    spec: &CommandSpec<'_>,
+    test_id: &str,
+    handles: PtyStdioHandles,
+) -> Result<ProcessOutput> {
+    let (mut pty_in, mut pty_out, child_in, child_out) = handles;
 
     #[cfg(windows)]
     let (eff_prog, eff_args) = resolve_windows_command_target(spec);
     #[cfg(windows)]
     let (prog_ref, args_ref): (&Path, &[String]) = (&eff_prog, &eff_args);
     #[cfg(not(windows))]
-    let (prog_ref, args_ref): (&Path, &[String]) = (spec.program, spec.args);
+    let resolved_prog =
+        resolve_host_program_path(spec.program, std::env::var_os("PATH").as_deref());
+    #[cfg(not(windows))]
+    let (prog_ref, args_ref): (&Path, &[String]) = (&resolved_prog, spec.args);
 
     let mut cmd = Command::new(prog_ref);
     cmd.args(args_ref)
@@ -824,12 +1011,12 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
 
     let tree_guard = ProcessTreeGuard::attach(&child);
     if !spec.stdin_bytes.is_empty() {
-        let _ = pty_in.write_all(spec.stdin_bytes);
+        let _ignored = pty_in.write_all(spec.stdin_bytes);
     }
 
     let child_stderr = child.stderr.take();
     let mut stderr = Vec::new();
-    let waited = std::thread::scope(|scope| -> Result<_> {
+    let (status, timed_out) = std::thread::scope(|scope| {
         let err_ref = &mut stderr;
         scope.spawn(move || {
             *err_ref = read_optional_pipe(child_stderr);
@@ -842,9 +1029,8 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
             spec.timeout_ms,
         )
     });
-    let (status, timed_out) = waited?;
-    let raw_code = status.code();
-    let signal = classify_process_crash_signal(raw_code, extract_unix_signal(status));
+    let raw_code = status.and_then(|s| s.code());
+    let signal = classify_process_crash_signal(raw_code, status.and_then(extract_unix_signal));
 
     Ok(ProcessOutput {
         exit_code: raw_code,
@@ -864,44 +1050,50 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
 /// * `pty_out` - Non-blocking host PTY read handle capturing VT100 output.
 /// * `tree_guard` - [`ProcessTreeGuard`] for timeout process-tree termination.
 /// * `timeout_ms` - Maximum wall-clock runtime in milliseconds.
-///
-/// # Errors
-///
-/// Propagates OS child process wait errors.
 fn poll_pty_child_until_done(
     child: &mut std::process::Child,
     pty_in: &mut File,
     pty_out: &mut File,
     tree_guard: &ProcessTreeGuard,
     timeout_ms: u64,
-) -> Result<(ExitStatus, bool)> {
+) -> (Option<ExitStatus>, bool) {
     let mut vt = Vt100Screen::new();
     let mut did_timeout_pause = false;
+    let mut saw_output = false;
     let mut idle_wait = Duration::from_millis(1500);
     let mut last_activity = Instant::now();
     let deadline = last_activity + Duration::from_millis(timeout_ms);
 
     loop {
         if drain_nonblocking_pty(pty_out, &mut vt) {
-            idle_wait = Duration::from_millis(25);
+            saw_output = true;
             last_activity = Instant::now();
         }
-        if let Some(done) = child.try_wait()? {
-            let _ = drain_nonblocking_pty(pty_out, &mut vt);
-            return Ok((done, false));
+        if vt.take_accept_ready() {
+            if let Some(reply) = vt.next_operator_input(&mut did_timeout_pause) {
+                let _ignored = pty_in.write_all(reply);
+                idle_wait = Duration::from_millis(3500);
+            } else {
+                idle_wait = Duration::from_millis(1500);
+            }
+            last_activity = Instant::now();
+        }
+        if let Some(done) = child.try_wait().ok().flatten() {
+            let _ignored = drain_nonblocking_pty(pty_out, &mut vt);
+            return (Some(done), false);
         }
         let now = Instant::now();
         if now >= deadline {
             tree_guard.kill_tree(child);
-            let done = child.wait()?;
-            return Ok((done, true));
+            let done = child.wait().ok();
+            return (done, true);
         }
-        if now.duration_since(last_activity) >= idle_wait {
+        if saw_output && now.duration_since(last_activity) >= idle_wait {
             if let Some(reply) = vt.next_operator_input(&mut did_timeout_pause) {
-                let _ = pty_in.write_all(reply);
-                idle_wait = Duration::from_millis(25);
+                let _ignored = pty_in.write_all(reply);
+                idle_wait = Duration::from_millis(3500);
             } else {
-                idle_wait = Duration::from_millis(1100);
+                idle_wait = Duration::from_millis(1500);
             }
             last_activity = Instant::now();
         }

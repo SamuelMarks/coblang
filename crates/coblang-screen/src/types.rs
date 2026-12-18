@@ -713,7 +713,7 @@ impl ScreenAttrFlags {
     /// # Arguments
     ///
     /// * `other` - Flags to set.
-    pub fn insert(&mut self, other: Self) {
+    pub const fn insert(&mut self, other: Self) {
         self.0 |= other.0;
     }
 
@@ -722,7 +722,7 @@ impl ScreenAttrFlags {
     /// # Arguments
     ///
     /// * `other` - Flags to clear.
-    pub fn remove(&mut self, other: Self) {
+    pub const fn remove(&mut self, other: Self) {
         self.0 &= !other.0;
     }
 
@@ -1016,7 +1016,6 @@ impl CursorFormat {
                     (c % 10) as u8 + b'0',
                 ];
                 out.copy_from_slice(&bytes);
-                Ok(())
             }
             Self::SixDigitLllCcc => {
                 let Some(out) = register_buf.get_mut(..6) else {
@@ -1038,9 +1037,9 @@ impl CursorFormat {
                     (c % 10) as u8 + b'0',
                 ];
                 out.copy_from_slice(&bytes);
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// Decodes a 4-byte (`LLCC`) or 6-byte (`LLLCCC`) `CURSOR` register buffer into an optional [`CursorPosition`].

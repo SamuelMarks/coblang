@@ -50,6 +50,23 @@ pub struct SymbolCandidate {
     pub visibility: GlobalVisibility,
 }
 
+/// Section-sensitive paragraph or section lookup query passed to [`SymbolTable::resolve_procedure_in_section`].
+#[derive(Debug, Clone, Copy)]
+pub struct SectionProcedureLookup {
+    /// Current program lexical [`ScopeId`].
+    pub scope: ScopeId,
+    /// Target paragraph or section symbol.
+    pub name: SymbolId,
+    /// Explicit `IN`/`OF` section qualifier, if any.
+    pub section_qual: Option<SymbolId>,
+    /// Enclosing `SECTION` symbol of the referencing statement, if any.
+    pub current_section: Option<SymbolId>,
+    /// Whether `-Wgoto-section` and `-Wgoto-different-section` flow warnings should be emitted.
+    pub emit_goto_warnings: bool,
+    /// Reference source span.
+    pub span: SourceSpan,
+}
+
 /// Registered paragraph or section entry in `PROCEDURE DIVISION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcedureEntry {
@@ -106,7 +123,7 @@ pub struct SymbolTable {
 impl SymbolTable {
     /// Returns `true` when lowering is currently inside a downgraded unreachable branch.
     #[must_use]
-    pub fn in_ignored_branch(&self) -> bool {
+    pub const fn in_ignored_branch(&self) -> bool {
         self.in_ignored_branch.get()
     }
 
@@ -115,7 +132,7 @@ impl SymbolTable {
     /// # Arguments
     ///
     /// * `active` - New unreachable-branch flag state.
-    pub fn set_in_ignored_branch(&self, active: bool) -> bool {
+    pub const fn set_in_ignored_branch(&self, active: bool) -> bool {
         self.in_ignored_branch.replace(active)
     }
 
@@ -251,17 +268,14 @@ impl SymbolTable {
                 endian: BinaryEndianness::Native,
                 trunc: TruncationPolicy::TruncateToPic,
             };
-            let tally_res = self.register_special_item_with_visibility(
+            self.register_special_item_sym(
                 scope,
-                "TALLY",
-                tally_ty,
-                4,
+                tally_sym,
+                (tally_ty, 4),
                 GlobalVisibility::Global,
                 synth_span,
                 items,
-                interner,
             );
-            tally_res?;
         }
         let int_regs = [
             "NUMBER-OF-CALL-PARAMETERS",
@@ -271,7 +285,7 @@ impl SymbolTable {
             "PRINT-SWITCH",
         ];
         for reg in int_regs {
-            self.register_special_item(scope, reg, s9_9.clone(), 4, synth_span, items, interner)?;
+            self.register_special_item(scope, reg, (s9_9.clone(), 4), synth_span, items, interner)?;
         }
         for reg in [
             "RETURN-CODE",
@@ -284,8 +298,7 @@ impl SymbolTable {
             let reg_res = self.register_special_item(
                 scope,
                 reg,
-                s9_9_pic.clone(),
-                4,
+                (s9_9_pic.clone(), 4),
                 synth_span,
                 items,
                 interner,
@@ -294,7 +307,30 @@ impl SymbolTable {
         }
 
         self.register_crt_status_special_register(scope, synth_span, items, interner)?;
+        self.register_string_and_object_special_registers(scope, synth_span, items, interner)?;
+        self.register_debug_item_group(scope, synth_span, items, interner)?;
+        Ok(())
+    }
 
+    /// Registers string (`WHEN-COMPILED`, `XML-*`) and `EXCEPTION-OBJECT` special registers into `scope`.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Target lexical [`ScopeId`].
+    /// * `synth_span` - Synthetic zero-length [`SourceSpan`].
+    /// * `items` - Program [`HirDataItem`] arena.
+    /// * `interner` - Shared [`SymbolInterner`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+    fn register_string_and_object_special_registers(
+        &mut self,
+        scope: ScopeId,
+        synth_span: SourceSpan,
+        items: &mut Vec<HirDataItem>,
+        interner: &mut SymbolInterner,
+    ) -> Result<()> {
         let str_regs = [
             ("WHEN-COMPILED", 16_u32),
             ("XML-EVENT", 30_u32),
@@ -310,9 +346,36 @@ impl SymbolTable {
                 byte_len: len,
                 justified: JustifiedSpec::Left,
             };
-            self.register_special_item(scope, reg, ty, len, synth_span, items, interner)?;
+            self.register_special_item(scope, reg, (ty, len), synth_span, items, interner)?;
         }
-        self.register_debug_item_group(scope, synth_span, items, interner)?;
+        let exc_sym = interner.intern("EXCEPTION-OBJECT")?;
+        if self.resolve_symbol_silent(scope, exc_sym, &[]).is_none() {
+            self.register_special_item_sym(
+                scope,
+                exc_sym,
+                (HirType::ObjectRef { class_sym: None }, 8),
+                GlobalVisibility::Local,
+                synth_span,
+                items,
+            );
+        }
+        let mcs_sym = interner.intern("MCS-STATUS")?;
+        if self.resolve_symbol_silent(scope, mcs_sym, &[]).is_none() {
+            self.register_special_item_sym(
+                scope,
+                mcs_sym,
+                (
+                    HirType::Alphanumeric {
+                        byte_len: 2,
+                        justified: JustifiedSpec::Left,
+                    },
+                    2,
+                ),
+                GlobalVisibility::Local,
+                synth_span,
+                items,
+            );
+        }
         Ok(())
     }
 
@@ -356,6 +419,7 @@ impl SymbolTable {
             total_byte_size: 4,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: Some(HirConstValue::Figurative(HirFigurative::Zero)),
             span: synth_span,
         });
@@ -419,7 +483,14 @@ impl SymbolTable {
                 } else {
                     (reg_ty.clone(), 4)
                 };
-                self.register_special_item(scope, reg, ty, sz, synth_span, items, interner)?;
+                self.register_special_item_sym(
+                    scope,
+                    sym,
+                    (ty, sz),
+                    GlobalVisibility::Local,
+                    synth_span,
+                    items,
+                );
             }
         }
         Ok(())
@@ -472,6 +543,7 @@ impl SymbolTable {
             total_byte_size: total_len,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: None,
             span,
         });
@@ -504,6 +576,7 @@ impl SymbolTable {
                 total_byte_size: len,
                 dimensions: Vec::new(),
                 redefines: None,
+                strong_typedef: None,
                 initial_value: init,
                 span,
             });
@@ -528,8 +601,7 @@ impl SymbolTable {
     ///
     /// * `scope` - Target program/function/method scope.
     /// * `reg` - Special register name.
-    /// * `ty` - Synthesized HIR type.
-    /// * `byte_size` - Static byte width.
+    /// * `spec` - Pair of synthesized `(HirType, static_byte_size)`.
     /// * `span` - Synthetic source span.
     /// * `items` - Program data-item arena.
     /// * `interner` - Symbol interner.
@@ -537,64 +609,40 @@ impl SymbolTable {
     /// # Errors
     ///
     /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Internal special-register builder helper."
-    )]
     fn register_special_item(
         &mut self,
         scope: ScopeId,
         reg: &str,
-        ty: HirType,
-        byte_size: u32,
-        span: SourceSpan,
-        items: &mut Vec<HirDataItem>,
-        interner: &mut SymbolInterner,
-    ) -> Result<()> {
-        self.register_special_item_with_visibility(
-            scope,
-            reg,
-            ty,
-            byte_size,
-            GlobalVisibility::Local,
-            span,
-            items,
-            interner,
-        )
-    }
-
-    /// Inserts a synthesized special-register [`HirDataItem`] with explicit [`GlobalVisibility`].
-    ///
-    /// # Arguments
-    ///
-    /// * `scope` - Target program/function/method scope.
-    /// * `reg` - Special register name.
-    /// * `ty` - Synthesized HIR type.
-    /// * `byte_size` - Static byte width.
-    /// * `visibility` - Lexical visibility (`Local` vs `Global` for `TALLY`).
-    /// * `span` - Synthetic source span.
-    /// * `items` - Program data-item arena.
-    /// * `interner` - Symbol interner.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Internal special-register builder helper with explicit visibility."
-    )]
-    fn register_special_item_with_visibility(
-        &mut self,
-        scope: ScopeId,
-        reg: &str,
-        ty: HirType,
-        byte_size: u32,
-        visibility: GlobalVisibility,
+        spec: (HirType, u32),
         span: SourceSpan,
         items: &mut Vec<HirDataItem>,
         interner: &mut SymbolInterner,
     ) -> Result<()> {
         let sym = interner.intern(reg)?;
+        self.register_special_item_sym(scope, sym, spec, GlobalVisibility::Local, span, items);
+        Ok(())
+    }
+
+    /// Inserts a pre-interned special-register [`HirDataItem`] with explicit [`GlobalVisibility`].
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Target program/function/method scope.
+    /// * `sym` - Pre-interned special register [`SymbolId`].
+    /// * `spec` - Pair of synthesized `(HirType, static_byte_size)`.
+    /// * `visibility` - Lexical visibility (`Local` vs `Global` for `TALLY`).
+    /// * `span` - Synthetic source span.
+    /// * `items` - Program data-item arena.
+    fn register_special_item_sym(
+        &mut self,
+        scope: ScopeId,
+        sym: SymbolId,
+        spec: (HirType, u32),
+        visibility: GlobalVisibility,
+        span: SourceSpan,
+        items: &mut Vec<HirDataItem>,
+    ) {
+        let (ty, byte_size) = spec;
         let id = DataItemId::new(u32::try_from(items.len()).unwrap_or(0));
         items.push(HirDataItem {
             id,
@@ -609,6 +657,7 @@ impl SymbolTable {
             total_byte_size: byte_size,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: None,
             span,
         });
@@ -621,7 +670,6 @@ impl SymbolTable {
                 visibility,
             },
         );
-        Ok(())
     }
 
     /// Evicts synthesized special-register bindings for `reg_sym` across `scope` and its `parent_scope` chain.
@@ -653,7 +701,7 @@ impl SymbolTable {
                     _ => true,
                 });
                 if list.is_empty() {
-                    let _ = sc.by_name.remove(&reg_sym);
+                    let _ignored = sc.by_name.remove(&reg_sym);
                 }
             }
             cur_opt = next_parent;
@@ -725,8 +773,8 @@ impl SymbolTable {
         system_device: SymbolId,
     ) {
         if let Some(sc) = self.scope_mut(scope) {
-            let _ = sc.device_mnemonics.insert(mnemonic);
-            let _ = sc.device_mnemonic_targets.insert(mnemonic, system_device);
+            let _ignored = sc.device_mnemonics.insert(mnemonic);
+            let _ignored = sc.device_mnemonic_targets.insert(mnemonic, system_device);
         }
     }
 
@@ -921,29 +969,23 @@ impl SymbolTable {
     ///
     /// # Arguments
     ///
-    /// * `scope` - Current program scope.
-    /// * `name` - Target paragraph or section symbol.
-    /// * `section_qual` - Explicit `IN`/`OF` section qualifier, if any.
-    /// * `current_section` - Enclosing `SECTION` symbol of the referencing statement, if any.
-    /// * `emit_goto_warnings` - Whether `-Wgoto-section` and `-Wgoto-different-section` should be emitted.
-    /// * `span` - Reference source span.
+    /// * `lookup` - [`SectionProcedureLookup`] specifying target procedure, qualifier, enclosing section, and `GO TO` warning toggle.
     /// * `interner` - Symbol interner.
     /// * `sink` - Diagnostic sink.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Resolves section-sensitive procedure target and optional GO TO flow warnings."
-    )]
     pub fn resolve_procedure_in_section(
         &self,
-        scope: ScopeId,
-        name: SymbolId,
-        section_qual: Option<SymbolId>,
-        current_section: Option<SymbolId>,
-        emit_goto_warnings: bool,
-        span: SourceSpan,
+        lookup: SectionProcedureLookup,
         interner: &SymbolInterner,
         sink: &mut DiagnosticSink,
     ) -> Option<ProcedureId> {
+        let SectionProcedureLookup {
+            scope,
+            name,
+            section_qual,
+            current_section,
+            emit_goto_warnings,
+            span,
+        } = lookup;
         let sc = self.scope(scope)?;
         let matches: Vec<&ProcedureEntry> = sc
             .procedures
@@ -1178,7 +1220,9 @@ pub fn validate_program_group_definitions(
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
-    let check_data_vs_prog = dialect.feature_rules.get("program-name-redefinition")
+    let check_data_vs_prog = dialect
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::ProgramNameRedefinition)
         != Some(&coblang_diag::FeatureDisposition::Ignore);
     let strict_iso_label_clash = matches!(
         dialect.base_dialect,
@@ -1336,7 +1380,7 @@ fn collect_and_check_prog_name_collisions_policy(
         .chain(prog.data.file_section.iter().flat_map(|fd| &fd.records));
     for entry in all_entries {
         if let coblang_syntax::ast::DataEntryName::Named(sym) = entry.name {
-            let _ = data_syms.insert(sym);
+            let _ignored = data_syms.insert(sym);
             if warn_data_collision && sym == prog_sym {
                 let lbl = interner.resolve_original(sym).unwrap_or("program");
                 sink.emit(Diagnostic::warning(
@@ -1418,7 +1462,7 @@ pub fn validate_procedure_section_redefinitions(
     let mut seen_sections = BTreeSet::new();
     let mut seen_paras = BTreeSet::new();
     for para in &proc_div.paragraphs {
-        let _ = seen_paras.insert(para.name);
+        let _ignored = seen_paras.insert(para.name);
     }
     for sec in &proc_div.sections {
         let is_dup_sec = !seen_sections.insert(sec.name) || seen_paras.contains(&sec.name);
@@ -1439,13 +1483,13 @@ pub fn validate_procedure_section_redefinitions(
                     format!("redefinition of '{lbl}'"),
                 ));
             }
-            let _ = seen_paras.insert(para.name);
+            let _ignored = seen_paras.insert(para.name);
         }
     }
 }
 
 /// Entry-point role of a compiled COBOL program unit (`-x` executable main vs callable module).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum ProgramEntryRole {
     /// Outermost executable main entry point (`-x`).
     ExecutableMain,
@@ -1454,7 +1498,7 @@ pub enum ProgramEntryRole {
 }
 
 /// Form of the `PROCEDURE DIVISION RETURNING` header clause.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum ReturningHeaderClause {
     /// Named returning data item or no `OMITTED` keyword.
     NamedOrAbsent,
@@ -1662,7 +1706,7 @@ fn validate_program_unit_definitions(
         ));
     }
     if depth > 0 && pid.attributes.common == CommonVisibility::Common {
-        let _ = visible_commons.insert(raw_key.clone());
+        let _ignored = visible_commons.insert(raw_key.clone());
     }
     let own_data_names = collect_and_check_prog_name_collisions(prog, pid.name, interner, sink);
     if let Some(ret_sym) = prog.procedure.header.returning {
@@ -1692,7 +1736,7 @@ fn validate_program_unit_definitions(
             sink,
         );
     }
-    let _ = ancestors.pop();
+    let _ignored = ancestors.pop();
 }
 
 /// Collects data-item symbols declared in `prog` and checks data/label collisions against `prog_sym` (`syn_definition/0020..0021`).
@@ -1719,7 +1763,7 @@ fn collect_and_check_prog_name_collisions(
         .chain(prog.data.file_section.iter().flat_map(|fd| &fd.records));
     for entry in all_entries {
         if let coblang_syntax::ast::DataEntryName::Named(sym) = entry.name {
-            let _ = data_syms.insert(sym);
+            let _ignored = data_syms.insert(sym);
             if sym == prog_sym {
                 let lbl = interner.resolve_original(sym).unwrap_or("program");
                 sink.emit(Diagnostic::warning(
@@ -1796,7 +1840,7 @@ fn validate_function_unit_definitions(
             ));
         }
     } else {
-        let _ = seen_funcs.insert(fid.name, fid.prototype);
+        let _ignored = seen_funcs.insert(fid.name, fid.prototype);
     }
     let proc_sp = func.procedure.span.unwrap_or(fid.span);
     if let Some(ret_sym) = func.procedure.header.returning {
@@ -1916,6 +1960,13 @@ pub fn validate_procedure_division_labels(
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
+    let mut ctx = LabelValidationCtx {
+        scope,
+        symtab,
+        dialect,
+        interner,
+        sink,
+    };
     let mut seen_sections = BTreeSet::new();
     let mut seen_unsectioned = BTreeSet::new();
     for para in &proc_div.paragraphs {
@@ -1923,42 +1974,39 @@ pub fn validate_procedure_division_labels(
             para.name,
             para.span,
             &mut seen_unsectioned,
-            scope,
-            symtab,
-            dialect,
-            interner,
-            sink,
+            &mut ctx,
         );
     }
     for sec in &proc_div.sections {
         if seen_unsectioned.contains(&sec.name) {
-            let _ = seen_sections.insert(sec.name);
+            let _ignored = seen_sections.insert(sec.name);
         }
-        check_label_redefinition_and_var_clash(
-            sec.name,
-            sec.span,
-            &mut seen_sections,
-            scope,
-            symtab,
-            dialect,
-            interner,
-            sink,
-        );
+        check_label_redefinition_and_var_clash(sec.name, sec.span, &mut seen_sections, &mut ctx);
         let mut seen_in_sec = BTreeSet::new();
-        let _ = seen_in_sec.insert(sec.name);
+        let _ignored = seen_in_sec.insert(sec.name);
         for para in &sec.paragraphs {
             check_label_redefinition_and_var_clash(
                 para.name,
                 para.span,
                 &mut seen_in_sec,
-                scope,
-                symtab,
-                dialect,
-                interner,
-                sink,
+                &mut ctx,
             );
         }
     }
+}
+
+/// Shared scope, symbol-table, dialect, and diagnostic context for procedure-label validation.
+struct LabelValidationCtx<'a> {
+    /// Unit lexical [`ScopeId`].
+    scope: ScopeId,
+    /// Populated [`SymbolTable`].
+    symtab: &'a SymbolTable,
+    /// Active [`DialectConfig`].
+    dialect: &'a DialectConfig,
+    /// Symbol interner.
+    interner: &'a SymbolInterner,
+    /// Diagnostic sink.
+    sink: &'a mut DiagnosticSink,
 }
 
 /// Checks a single section or paragraph label for duplicate definition and COBOL-2014 data-name collision.
@@ -1968,48 +2016,37 @@ pub fn validate_procedure_division_labels(
 /// * `name` - Section or paragraph symbol.
 /// * `span` - Header span.
 /// * `seen` - Set of labels already declared in the current namespace.
-/// * `scope` - Unit lexical [`ScopeId`].
-/// * `symtab` - Populated [`SymbolTable`].
-/// * `dialect` - Active [`DialectConfig`].
-/// * `interner` - Symbol interner.
-/// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Checks both duplicate procedure labels and strict-ISO data-name reuse."
-)]
+/// * `ctx` - Shared [`LabelValidationCtx`].
 fn check_label_redefinition_and_var_clash(
     name: SymbolId,
     span: SourceSpan,
     seen: &mut BTreeSet<SymbolId>,
-    scope: ScopeId,
-    symtab: &SymbolTable,
-    dialect: &DialectConfig,
-    interner: &SymbolInterner,
-    sink: &mut DiagnosticSink,
+    ctx: &mut LabelValidationCtx<'_>,
 ) {
-    let lbl = interner.resolve_original(name).unwrap_or("label");
+    let lbl = ctx.interner.resolve_original(name).unwrap_or("label");
     if !seen.insert(name) {
-        sink.emit(Diagnostic::error(
+        ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(span),
             format!("redefinition of '{lbl}'"),
         ));
     }
     if matches!(
-        dialect.base_dialect,
+        ctx.dialect.base_dialect,
         Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
-    ) && symtab
-        .scope(scope)
+    ) && ctx
+        .symtab
+        .scope(ctx.scope)
         .is_some_and(|sc| sc.by_name.contains_key(&name))
     {
-        sink.emit(Diagnostic::error(
+        ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0009DialectUnconformable,
             Some(span),
             String::from(
                 "user-defined word re-used with different type does not conform to ISO COBOL",
             ),
         ));
-        sink.emit(Diagnostic::error(
+        ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(span),
             format!("redefinition of '{lbl}' as label-name"),
@@ -2129,20 +2166,25 @@ mod tests {
             initial_defines: &[],
             copybook_resolver: &resolver,
         };
+        let empty_grp = CompilationGroup {
+            units: Vec::new(),
+            turn_directives: Vec::new(),
+            dpc_in_data_directives: Vec::new(),
+            span: sp(),
+        };
         let out_grp =
             preprocess_source_file("sym.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
                 .ok()
                 .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok())
-                .unwrap_or(CompilationGroup {
-                    units: Vec::new(),
-                    turn_directives: Vec::new(),
-                    dpc_in_data_directives: Vec::new(),
-                    span: sp(),
-                });
+                .unwrap_or(empty_grp);
         (out_grp, interner)
     }
 
     /// Exercises custom/disabled special registers and `evict_synthesized_register_chain`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn custom_registers_and_eviction_chain() {
         let mut interner = SymbolInterner::new();
@@ -2156,7 +2198,7 @@ mod tests {
         let child = symtab.create_scope(Some(parent));
         let pre_scope = symtab.create_scope(None);
         let mut items = Vec::new();
-        let _ = symtab.inject_special_registers(parent, &mut items, &mut interner);
+        let _ignored = symtab.inject_special_registers(parent, &mut items, &mut interner);
 
         let tally_sym = sym(&mut interner, "TALLY");
         let dbg_sym = sym(&mut interner, "DEBUG-ITEM");
@@ -2171,16 +2213,16 @@ mod tests {
                 },
             );
         }
-        let _ = symtab.inject_special_registers(pre_scope, &mut items, &mut interner);
+        let _ignored = symtab.inject_special_registers(pre_scope, &mut items, &mut interner);
         symtab.evict_synthesized_register_chain(pre_scope, tally_sym, &items);
 
         let mut custom = BTreeSet::new();
-        let _ = custom.insert(String::from("MY-REG"));
-        let _ = custom.insert(String::from("CURRENT-DATE"));
-        let _ = custom.insert(String::from("TIME-OF-DAY"));
-        let _ = custom.insert(String::from("RETURN-CODE"));
-        let _ = symtab.inject_custom_registers(child, &custom, &mut items, &mut interner);
-        let _ = symtab.inject_custom_registers(child, &custom, &mut items, &mut interner);
+        let _ignored = custom.insert(String::from("MY-REG"));
+        let _ignored = custom.insert(String::from("CURRENT-DATE"));
+        let _ignored = custom.insert(String::from("TIME-OF-DAY"));
+        let _ignored = custom.insert(String::from("RETURN-CODE"));
+        let _ignored = symtab.inject_custom_registers(child, &custom, &mut items, &mut interner);
+        let _ignored = symtab.inject_custom_registers(child, &custom, &mut items, &mut interner);
 
         let user_id = DataItemId::new(u32::try_from(items.len()).unwrap_or(0));
         items.push(HirDataItem {
@@ -2199,6 +2241,7 @@ mod tests {
             total_byte_size: 1,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: None,
             span: sp(),
         });
@@ -2306,6 +2349,10 @@ mod tests {
     }
 
     /// Exercises `resolve_procedure_in_section` local section disambiguation and cross-section `GO TO` warnings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn resolve_procedure_local_disambiguation() {
         let fx = build_sectioned_proc_fixture();
@@ -2313,18 +2360,20 @@ mod tests {
         let [l_sym, _, _, _] = fx.paras;
         let [proc_local, proc_sec2, _, _] = fx.ids;
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
-        let _ = pol.apply_cli_flag("-Wunreachable");
+        let _ignored = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wunreachable");
         let mut sink = DiagnosticSink::new(pol, 100);
         assert!(
             fx.symtab
                 .resolve_procedure_in_section(
-                    ScopeId::new(99),
-                    l_sym,
-                    None,
-                    None,
-                    false,
-                    sp(),
+                    SectionProcedureLookup {
+                        scope: ScopeId::new(99),
+                        name: l_sym,
+                        section_qual: None,
+                        current_section: None,
+                        emit_goto_warnings: false,
+                        span: sp(),
+                    },
                     &fx.interner,
                     &mut sink
                 )
@@ -2332,12 +2381,14 @@ mod tests {
         );
         assert_eq!(
             fx.symtab.resolve_procedure_in_section(
-                fx.scope,
-                l_sym,
-                Some(s1),
-                Some(s3),
-                false,
-                sp(),
+                SectionProcedureLookup {
+                    scope: fx.scope,
+                    name: l_sym,
+                    section_qual: Some(s1),
+                    current_section: Some(s3),
+                    emit_goto_warnings: false,
+                    span: sp(),
+                },
                 &fx.interner,
                 &mut sink
             ),
@@ -2345,45 +2396,53 @@ mod tests {
         );
         assert_eq!(
             fx.symtab.resolve_procedure_in_section(
-                fx.scope,
-                l_sym,
-                None,
-                Some(s1),
-                true,
-                sp(),
+                SectionProcedureLookup {
+                    scope: fx.scope,
+                    name: l_sym,
+                    section_qual: None,
+                    current_section: Some(s1),
+                    emit_goto_warnings: true,
+                    span: sp(),
+                },
                 &fx.interner,
                 &mut sink
             ),
             Some(proc_local)
         );
-        let _ = fx.symtab.resolve_procedure_in_section(
-            fx.scope,
-            l_sym,
-            None,
-            None,
-            false,
-            sp(),
+        let _ignored = fx.symtab.resolve_procedure_in_section(
+            SectionProcedureLookup {
+                scope: fx.scope,
+                name: l_sym,
+                section_qual: None,
+                current_section: None,
+                emit_goto_warnings: false,
+                span: sp(),
+            },
             &fx.interner,
             &mut sink,
         );
-        let _ = fx.symtab.resolve_procedure_in_section(
-            fx.scope,
-            s1,
-            None,
-            Some(s1),
-            true,
-            sp(),
+        let _ignored = fx.symtab.resolve_procedure_in_section(
+            SectionProcedureLookup {
+                scope: fx.scope,
+                name: s1,
+                section_qual: None,
+                current_section: Some(s1),
+                emit_goto_warnings: true,
+                span: sp(),
+            },
             &fx.interner,
             &mut sink,
         );
         assert_eq!(
             fx.symtab.resolve_procedure_in_section(
-                fx.scope,
-                s2,
-                None,
-                Some(s1),
-                true,
-                sp(),
+                SectionProcedureLookup {
+                    scope: fx.scope,
+                    name: s2,
+                    section_qual: None,
+                    current_section: Some(s1),
+                    emit_goto_warnings: true,
+                    span: sp(),
+                },
                 &fx.interner,
                 &mut sink
             ),
@@ -2392,6 +2451,10 @@ mod tests {
     }
 
     /// Exercises `resolve_procedure_in_section` foreign/unsectioned `GO TO`, ambiguity, undefined, and duplicate targets.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn resolve_procedure_ambiguity_and_duplicates() {
         let mut fx = build_sectioned_proc_fixture();
@@ -2399,16 +2462,18 @@ mod tests {
         let [l_sym, e2, unsec, undef] = fx.paras;
         let [_, _, proc_ext2, proc_unsec] = fx.ids;
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 100);
         assert_eq!(
             fx.symtab.resolve_procedure_in_section(
-                fx.scope,
-                e2,
-                None,
-                Some(s1),
-                true,
-                sp(),
+                SectionProcedureLookup {
+                    scope: fx.scope,
+                    name: e2,
+                    section_qual: None,
+                    current_section: Some(s1),
+                    emit_goto_warnings: true,
+                    span: sp(),
+                },
                 &fx.interner,
                 &mut sink
             ),
@@ -2416,44 +2481,52 @@ mod tests {
         );
         assert_eq!(
             fx.symtab.resolve_procedure_in_section(
-                fx.scope,
-                unsec,
-                None,
-                Some(s1),
-                true,
-                sp(),
+                SectionProcedureLookup {
+                    scope: fx.scope,
+                    name: unsec,
+                    section_qual: None,
+                    current_section: Some(s1),
+                    emit_goto_warnings: true,
+                    span: sp(),
+                },
                 &fx.interner,
                 &mut sink
             ),
             Some(proc_unsec)
         );
-        let _ = fx.symtab.resolve_procedure_in_section(
-            fx.scope,
-            l_sym,
-            None,
-            Some(s3),
-            false,
-            sp(),
+        let _ignored = fx.symtab.resolve_procedure_in_section(
+            SectionProcedureLookup {
+                scope: fx.scope,
+                name: l_sym,
+                section_qual: None,
+                current_section: Some(s3),
+                emit_goto_warnings: false,
+                span: sp(),
+            },
             &fx.interner,
             &mut sink,
         );
-        let _ = fx.symtab.resolve_procedure_in_section(
-            fx.scope,
-            undef,
-            None,
-            Some(s1),
-            true,
-            sp(),
+        let _ignored = fx.symtab.resolve_procedure_in_section(
+            SectionProcedureLookup {
+                scope: fx.scope,
+                name: undef,
+                section_qual: None,
+                current_section: Some(s1),
+                emit_goto_warnings: true,
+                span: sp(),
+            },
             &fx.interner,
             &mut sink,
         );
-        let _ = fx.symtab.resolve_procedure_in_section(
-            fx.scope,
-            undef,
-            None,
-            Some(s1),
-            false,
-            sp(),
+        let _ignored = fx.symtab.resolve_procedure_in_section(
+            SectionProcedureLookup {
+                scope: fx.scope,
+                name: undef,
+                section_qual: None,
+                current_section: Some(s1),
+                emit_goto_warnings: false,
+                span: sp(),
+            },
             &fx.interner,
             &mut sink,
         );
@@ -2464,13 +2537,15 @@ mod tests {
                 section: Some(s1),
             });
         }
-        let _ = fx.symtab.resolve_procedure_in_section(
-            fx.scope,
-            l_sym,
-            Some(s1),
-            Some(s1),
-            false,
-            sp(),
+        let _ignored = fx.symtab.resolve_procedure_in_section(
+            SectionProcedureLookup {
+                scope: fx.scope,
+                name: l_sym,
+                section_qual: Some(s1),
+                current_section: Some(s1),
+                emit_goto_warnings: false,
+                span: sp(),
+            },
             &fx.interner,
             &mut sink,
         );
@@ -2478,6 +2553,10 @@ mod tests {
     }
 
     /// Exercises all exact/partial/ambiguous/global/qualifier branches of `lookup_symbol_status`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn lookup_symbol_status_all_branches() {
         let mut interner = SymbolInterner::new();
@@ -2555,7 +2634,7 @@ mod tests {
                 visibility: GlobalVisibility::Local,
             },
         );
-        let _ = symtab.resolve_symbol(child, leaf, &[], sp(), &interner, &mut sink);
+        let _ignored = symtab.resolve_symbol(child, leaf, &[], sp(), &interner, &mut sink);
         symtab.insert_symbol(
             child,
             leaf,
@@ -2565,10 +2644,14 @@ mod tests {
                 visibility: GlobalVisibility::Local,
             },
         );
-        let _ = symtab.resolve_symbol(child, leaf, &[q1], sp(), &interner, &mut sink);
+        let _ignored = symtab.resolve_symbol(child, leaf, &[q1], sp(), &interner, &mut sink);
     }
 
     /// Exercises `validate_compilation_group_definitions` on C keywords, `COMMON`, nested collisions, and `PROGRAM-ID` identifiers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn compilation_group_program_id_and_nesting_diagnostics() {
         let src = r"
@@ -2625,7 +2708,7 @@ END CLASS C-DUMMY.
 ";
         let (grp, interner) = parse_group(src);
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 200);
         validate_compilation_group_definitions(&grp, Some("short"), &interner, &mut sink);
         validate_compilation_group_definitions(&grp, Some("ok_stem"), &interner, &mut sink);
@@ -2669,6 +2752,10 @@ END CLASS C-DUMMY.
     }
 
     /// Exercises `FUNCTION-ID` prototypes/definitions and `RETURNING` validation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn function_units_returning_and_procedure_labels() {
         let src = r#"
@@ -2735,17 +2822,21 @@ END FUNCTION F2.
 "#;
         let (grp, interner) = parse_group(src);
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 200);
         validate_compilation_group_definitions(&grp, None, &interner, &mut sink);
         assert!(sink.has_errors());
     }
 
     /// Exercises `validate_procedure_division_labels` duplicate sections/paragraphs and COBOL-2014 variable reuse.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn procedure_label_redefinitions_and_iso_reuse() {
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 200);
         let lbl_src = r"
 IDENTIFICATION DIVISION.
@@ -2805,6 +2896,10 @@ END CLASS LBL-CLS.
     }
 
     /// Exercises `insert_group_global_constant` resolution across sibling scopes and qualified non-fallback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn group_global_constant_resolution_branches() {
         let mut interner = SymbolInterner::new();
@@ -2824,8 +2919,13 @@ END CLASS LBL-CLS.
     }
 
     /// Exercises `in_ignored_branch`, `evict_synthesized_debug_item_group`, `__MISSING_IDENT`,
+    ///
     /// dialect-reserved undefined words, duplicate `resolve_procedure`, synthetic/prototype programs,
     /// section redefinitions, and `validate_main_program_using_params`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn ignored_branch_debug_evict_synth_prog_and_main_using() {
         let mut interner = SymbolInterner::new();
@@ -2838,8 +2938,8 @@ END CLASS LBL-CLS.
         let parent = symtab.create_scope(None);
         let child = symtab.create_scope(Some(parent));
         let mut items = Vec::new();
-        let _ = symtab.inject_special_registers(parent, &mut items, &mut interner);
-        let _ = symtab.inject_special_registers(child, &mut items, &mut interner);
+        let _ignored = symtab.inject_special_registers(parent, &mut items, &mut interner);
+        let _ignored = symtab.inject_special_registers(child, &mut items, &mut interner);
         symtab.insert_symbol(
             child,
             SymbolId::new(99_999),
@@ -2858,14 +2958,16 @@ END CLASS LBL-CLS.
                 .resolve_symbol(parent, s_missing, &[], sp(), &interner, &mut sink)
                 .is_none()
         );
-        let _ = symtab.resolve_symbol(parent, s_other_res, &[], sp(), &interner, &mut sink);
+        let _ignored = symtab.resolve_symbol(parent, s_other_res, &[], sp(), &interner, &mut sink);
         let prev = symtab.set_in_ignored_branch(true);
         assert!(!prev);
-        let _ = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
-        let _ = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
-        let _ = symtab.set_in_ignored_branch(false);
-        let _ = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
-        let _ = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
+        let _ignored = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
+        let _ignored = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
+        let _ignored = symtab.set_in_ignored_branch(false);
+        let _ignored =
+            symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
+        let _ignored =
+            symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
 
         let prog_src = r"
 IDENTIFICATION DIVISION.
@@ -2900,8 +3002,8 @@ END PROGRAM OUTER-P.
 ";
         let (mut grp, p_int) = parse_group(prog_src);
         let mut ignore_redef = DialectConfig::for_dialect(Dialect::Cobol2023);
-        let _ = ignore_redef.feature_rules.insert(
-            String::from("program-name-redefinition"),
+        let _ignored = ignore_redef.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::ProgramNameRedefinition,
             coblang_diag::FeatureDisposition::Ignore,
         );
         for u in &mut grp.units {
@@ -2917,7 +3019,7 @@ END PROGRAM OUTER-P.
     /// Exercises `validate_main_program_using_params` and `first_proc_division_stmt_span` across all AST shapes.
     fn exercise_main_using_unit_helper() {
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 200);
         let snippets = [
             "IDENTIFICATION DIVISION.\nFUNCTION-ID. F0.\nEND FUNCTION F0.\nIDENTIFICATION DIVISION.\nPROGRAM-ID. M0.\nPROCEDURE DIVISION USING P-G.\n    STOP RUN.\n",
@@ -3031,6 +3133,7 @@ END PROGRAM OUTER-P.
             total_byte_size: 4,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: None,
             span: sp(),
         }
@@ -3131,5 +3234,23 @@ END PROGRAM OUTER-P.
                 sink,
             );
         }
+    }
+
+    /// Exercises `SymbolTable::inject_custom_registers` when the interner reaches its capacity limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capacity-limited interner unexpectedly succeeds.
+    #[test]
+    fn inject_custom_registers_interner_limit_error() {
+        let mut st = SymbolTable::default();
+        let sc = st.create_scope(None);
+        let regs = BTreeSet::from([String::from("TIME-OF-DAY")]);
+        let mut items = Vec::new();
+        let mut capped = SymbolInterner::with_limit(0);
+        assert!(
+            st.inject_custom_registers(sc, &regs, &mut items, &mut capped)
+                .is_err()
+        );
     }
 }

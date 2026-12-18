@@ -25,14 +25,20 @@ pub enum RoundingMode {
     AwayFromZero,
 }
 
-/// Dialect intermediate precision discipline for multi-operator `COMPUTE` and division (`-farithmetic-osvs`).
+/// Dialect intermediate precision discipline for multi-operator `COMPUTE` and division (`-farithmetic-osvs` & `OPTIONS. ARITHMETIC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ArithmeticDialectMode {
-    /// Standard ISO / `GnuCOBOL` full 38-fractional-digit intermediate division precision.
+    /// Standard `GnuCOBOL` / `NATIVE` full 38-fractional-digit truncated intermediate division precision.
     #[default]
     Default,
     /// IBM `OS/VS` `dmax` intermediate precision (`max(max_operand_scale, target_scale + is_rounded)`).
     Osvs,
+    /// ISO/IEC 1989:2002 `ARITHMETIC IS STANDARD` (32+ decimal digit fixed-point intermediate with nearest-away-from-zero quotient rounding).
+    IsoStandard,
+    /// ISO/IEC 1989:2002 `ARITHMETIC IS STANDARD-BINARY` (IEEE-754 binary floating-point intermediates).
+    IsoStandardBinary,
+    /// ISO/IEC 1989:2014 `ARITHMETIC IS STANDARD-DECIMAL` (34-digit IEEE 754-2008 decimal floating-point intermediates).
+    IsoStandardDecimal,
 }
 
 impl ArithmeticDialectMode {
@@ -51,7 +57,10 @@ impl ArithmeticDialectMode {
         is_rounded: bool,
     ) -> i16 {
         match self {
-            Self::Default => 38,
+            Self::Default
+            | Self::IsoStandard
+            | Self::IsoStandardBinary
+            | Self::IsoStandardDecimal => 38,
             Self::Osvs => {
                 let tgt = target_scale.saturating_add(if is_rounded { 1 } else { 0 });
                 let dmax = if max_operand_scale > tgt {

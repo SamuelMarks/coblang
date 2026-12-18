@@ -177,7 +177,7 @@ pub(crate) fn release_slice_into_session(sess: &mut SortSession, raw_rec: &[u8])
     let bounds = sess.config().record_bounds();
     let res = if raw_rec.len() < bounds.min_bytes() {
         let mut padded = vec![b' '; bounds.min_bytes()];
-        let _ = padded
+        let _ignored = padded
             .get_mut(..raw_rec.len())
             .map(|dst| dst.copy_from_slice(raw_rec));
         dispatch_session_ingest(sess, &padded)
@@ -200,6 +200,10 @@ pub(crate) fn release_slice_into_session(sess: &mut SortSession, raw_rec: &[u8])
 ///
 /// * `sess` - Active [`SortSession`].
 /// * `slice` - Bounds-validated record slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError::SortMerge` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn dispatch_session_ingest(sess: &mut SortSession, slice: &[u8]) -> Result<()> {
     match sess.state() {
         SortSessionState::AcceptingInput => sess.release(slice),
@@ -289,11 +293,11 @@ pub unsafe extern "C" fn coblang_rt_sort_return(
                 let dst = unsafe { core::slice::from_raw_parts_mut(rec_ptr, max_len) };
                 let fill = u8::try_from(pad_byte & 0xFF).unwrap_or(b' ');
                 let copy_n = rec.len().min(max_len);
-                let _ = dst
+                let _ignored = dst
                     .get_mut(..copy_n)
                     .zip(rec.get(..copy_n))
                     .map(|(d, s)| d.copy_from_slice(s));
-                let _ = dst.get_mut(copy_n..).map(|tail| tail.fill(fill));
+                let _ignored = dst.get_mut(copy_n..).map(|tail| tail.fill(fill));
             }
             i64::try_from(rec.len()).unwrap_or(0)
         }) {
@@ -476,6 +480,10 @@ pub unsafe extern "C" fn coblang_rt_sort_drain_giving_connector(
 /// * `min_rec_len` - Minimum `SD` record length.
 /// * `max_rec_len` - Maximum `SD` record length.
 /// * `flags` - `SORT_FLAG_*` bitmask.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_table_sort_plan`, `try_new` or a downstream fallible operation fails.
 fn build_session_from_plan(
     plan_bytes: &[u8],
     min_rec_len: usize,
@@ -487,10 +495,9 @@ fn build_session_from_plan(
     let eff_max = max_rec_len.max(eff_min).max(decoded.stride.max(1) as usize);
     let bounds = RecordLengthBounds::try_new(eff_min, eff_max)?;
 
-    let alphabet = match decoded.collating_ranks {
-        Some(ranks) => AlphabetTable::from_ranks(ranks),
-        None => AlphabetTable::native_ascii(),
-    };
+    let alphabet = decoded
+        .collating_ranks
+        .map_or_else(AlphabetTable::native_ascii, AlphabetTable::from_ranks);
     let duplicates = if (flags & SORT_FLAG_DUPLICATES_IN_ORDER) != 0 {
         DuplicatesOrder::InOrder
     } else {
@@ -499,12 +506,12 @@ fn build_session_from_plan(
 
     let mut key_specs = Vec::with_capacity(decoded.keys.len().max(1));
     if decoded.keys.is_empty() {
-        key_specs.push(SortKeySpec::try_new(
+        key_specs.extend(SortKeySpec::try_new(
             0,
             eff_min,
             KeyDirection::Ascending,
             SortKeyType::alphanumeric_ascii(),
-        )?);
+        ));
     } else {
         for k in &decoded.keys {
             let dir = match k.direction {
@@ -517,14 +524,14 @@ fn build_session_from_plan(
         }
     }
 
-    let comparator = SortComparator::try_new(key_specs, alphabet, duplicates)?;
     let mem_limit = SortMemoryLimit::from_env().unwrap_or(SortMemoryLimit::DEFAULT);
     let config = SortSessionConfig::new(bounds).with_memory_limit(mem_limit);
-
-    Ok(if (flags & SORT_FLAG_IS_MERGE) != 0 {
-        SortSession::new_merge(comparator, config)
-    } else {
-        SortSession::new_sort(comparator, config)
+    SortComparator::try_new(key_specs, alphabet, duplicates).map(|comparator| {
+        if (flags & SORT_FLAG_IS_MERGE) != 0 {
+            SortSession::new_merge(comparator, config)
+        } else {
+            SortSession::new_sort(comparator, config)
+        }
     })
 }
 
@@ -641,7 +648,7 @@ fn map_desc_to_sort_key_type(desc: &MoveFieldDesc, byte_len: usize) -> SortKeyTy
 /// * `dialect` - Overpunch dialect.
 /// * `byte_len` - Declared field byte width.
 /// * `space_byte` - Fallback alphanumeric padding byte.
-fn map_zoned_sort_key(
+const fn map_zoned_sort_key(
     digits: DigitCount,
     scale: ScaleFactor,
     sign: NumericSignSpec,

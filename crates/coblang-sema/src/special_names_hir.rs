@@ -233,7 +233,7 @@ fn compile_custom_alphabet_specs(
         {
             let tie_bytes = resolve_spec_bytes(also_atom, dialect, interner);
             for &tb in &tie_bytes {
-                let _ = mark_rank_if_unassigned(tb, last_rank, &mut assigned, &mut ranks);
+                let _ignored = mark_rank_if_unassigned(tb, last_rank, &mut assigned, &mut ranks);
             }
             idx += 2;
         }
@@ -558,32 +558,41 @@ fn parse_switch_index_for_dialect(sys: &str, base_dialect: Dialect) -> u8 {
     0
 }
 
+/// Shared scope, symbol-table, dialect, and interner context for `SPECIAL-NAMES` and device validation.
+#[derive(Debug, Clone, Copy)]
+pub struct SpecialNamesCheckEnv<'a> {
+    /// Active unit lexical [`ScopeId`].
+    pub scope: ScopeId,
+    /// Symbol table for resolving data targets and `SPECIAL-NAMES` mnemonics.
+    pub symtab: &'a SymbolTable,
+    /// Active [`DialectConfig`].
+    pub dialect: &'a DialectConfig,
+    /// Shared [`SymbolInterner`].
+    pub interner: &'a SymbolInterner,
+}
+
 /// Validates all `SPECIAL-NAMES` clauses (`ALPHABET`, `CLASS`, `CURRENCY SIGN`, `SWITCH`, `CRT STATUS`, `CURSOR`).
 ///
 /// # Arguments
 ///
 /// * `env` - AST `ENVIRONMENT DIVISION`.
-/// * `scope` - Unit [`ScopeId`].
-/// * `symtab` - Symbol table for resolving `CRT STATUS` / `CURSOR` targets.
 /// * `items` - Solved [`HirDataItem`] slice.
 /// * `sn_role_items` - Items carrying `IS SPECIAL-NAMES` clauses in `DATA DIVISION`.
-/// * `dialect` - Active [`DialectConfig`].
-/// * `interner` - Symbol interner.
+/// * `check_env` - Shared [`SpecialNamesCheckEnv`] holding scope, symbol table, dialect, and interner.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Cross-validates SPECIAL-NAMES AST against solved Data Division and symbol tables."
-)]
 pub fn validate_special_names_division(
     env: &EnvironmentDivision,
-    scope: ScopeId,
-    symtab: &SymbolTable,
     items: &[HirDataItem],
     sn_role_items: &[(SpecialNamesDataRole, DataItemId)],
-    dialect: &DialectConfig,
-    interner: &SymbolInterner,
+    check_env: SpecialNamesCheckEnv<'_>,
     sink: &mut DiagnosticSink,
 ) {
+    let SpecialNamesCheckEnv {
+        scope,
+        symtab,
+        dialect,
+        interner,
+    } = check_env;
     let sn = &env.configuration.special_names;
     validate_alphabet_decls(&sn.alphabets, dialect, interner, sink);
     validate_class_decls(&sn.classes, dialect, interner, sink);
@@ -643,16 +652,7 @@ pub fn validate_special_names_division(
             );
         }
     }
-    validate_crt_and_cursor_clauses(
-        sn,
-        fallback_sp,
-        scope,
-        symtab,
-        items,
-        sn_role_items,
-        interner,
-        sink,
-    );
+    validate_crt_and_cursor_clauses(sn, fallback_sp, items, sn_role_items, check_env, sink);
 }
 
 /// Validates that a referenced alphabet symbol names either a standard collating sequence or a declared `ALPHABET`.
@@ -1163,26 +1163,24 @@ fn validate_switch_decls(
 ///
 /// * `sn` - AST `SPECIAL-NAMES` paragraph.
 /// * `span` - Fallback environment span for clause diagnostics.
-/// * `scope` - Unit [`ScopeId`].
-/// * `symtab` - Symbol table.
 /// * `items` - Solved [`HirDataItem`] slice.
 /// * `sn_role_items` - Data Division `IS SPECIAL-NAMES` role items.
-/// * `interner` - Symbol interner.
+/// * `check_env` - Shared [`SpecialNamesCheckEnv`] holding scope, symbol table, dialect, and interner.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Validates CRT STATUS and CURSOR clauses against Data Division and symbol scope."
-)]
 fn validate_crt_and_cursor_clauses(
     sn: &coblang_syntax::ast::SpecialNamesParagraph,
     span: SourceSpan,
-    scope: ScopeId,
-    symtab: &SymbolTable,
     items: &[HirDataItem],
     sn_role_items: &[(SpecialNamesDataRole, DataItemId)],
-    interner: &SymbolInterner,
+    check_env: SpecialNamesCheckEnv<'_>,
     sink: &mut DiagnosticSink,
 ) {
+    let SpecialNamesCheckEnv {
+        scope,
+        symtab,
+        interner,
+        ..
+    } = check_env;
     if let Some(crt_sym) = sn.crt_status {
         let crt_sp = sn.crt_status_span.unwrap_or(span);
         if let Some((_, role_id)) = sn_role_items
@@ -1221,12 +1219,12 @@ fn validate_crt_and_cursor_clauses(
                 String::from("duplicate CURSOR clause"),
             ));
         }
-        let _ = symtab.resolve_symbol(scope, cur_sym, &[], cur_sp, interner, sink);
+        let _ignored = symtab.resolve_symbol(scope, cur_sym, &[], cur_sp, interner, sink);
     }
 }
 
 /// Direction of an `ACCEPT FROM` or `DISPLAY UPON` device transfer.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum DeviceIoDirection {
     /// Input transfer (`ACCEPT ... FROM <device>`).
     AcceptInput,
@@ -1240,26 +1238,22 @@ pub enum DeviceIoDirection {
 ///
 /// * `device_sym` - Device or mnemonic symbol.
 /// * `direction` - Input (`ACCEPT FROM`) vs output (`DISPLAY UPON`) transfer direction.
-/// * `scope` - Active [`ScopeId`].
-/// * `symtab` - Symbol table containing `SPECIAL-NAMES` `device_mnemonics`.
-/// * `dialect` - Active [`DialectConfig`].
-/// * `interner` - Symbol interner.
 /// * `span` - Statement/device span.
+/// * `check_env` - Shared [`SpecialNamesCheckEnv`] holding scope, symbol table, dialect, and interner.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Validates mnemonic device resolution and input/output direction across dialect rules."
-)]
 pub fn validate_accept_display_device(
     device_sym: SymbolId,
     direction: DeviceIoDirection,
-    scope: ScopeId,
-    symtab: &SymbolTable,
-    dialect: &DialectConfig,
-    interner: &SymbolInterner,
     span: SourceSpan,
+    check_env: SpecialNamesCheckEnv<'_>,
     sink: &mut DiagnosticSink,
 ) {
+    let SpecialNamesCheckEnv {
+        scope,
+        symtab,
+        dialect,
+        interner,
+    } = check_env;
     let orig = interner.resolve_original(device_sym).unwrap_or("device");
     let mapped_sys = symtab
         .scope(scope)
@@ -1413,6 +1407,10 @@ mod tests {
     }
 
     /// Tests `parse_switch_index` and `is_valid_switch_system_name` across ISO, IBM, and ACU dialects.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn switch_index_and_system_name_validation() {
         assert_eq!(ebcdic_collation_ranks().len(), 256);
@@ -1441,15 +1439,19 @@ mod tests {
         assert!(is_valid_switch_system_name("SW-5", &acu));
         assert!(is_valid_switch_system_name("SW15", &acu));
         assert!(!is_valid_switch_system_name("OTHER-SW", &acu));
-        let _ = acu.explicit_reserved_words.insert(String::from("USW-31:1"));
+        let _ignored = acu.explicit_reserved_words.insert(String::from("USW-31:1"));
         assert!(is_valid_switch_system_name("USW-31", &acu));
-        let _ = acu
+        let _ignored = acu
             .explicit_not_reserved_words
             .insert(String::from("SWITCH-1"));
         assert!(!is_valid_switch_system_name("SWITCH-1", &acu));
     }
 
     /// Exercises `build_special_names_tables` and `build_special_names_tables_with_dialect`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn build_tables_alphabets_classes_and_switches() {
         let src = r#"
@@ -1511,7 +1513,7 @@ END CLASS T1-CLS.
         let s_thru = sym(&mut interner, "THRU");
         let s_also = sym(&mut interner, "ALSO");
         let s_word = sym(&mut interner, "CUSTOMWORD");
-        let _ = compile_custom_alphabet_specs(
+        let _ignored = compile_custom_alphabet_specs(
             &[
                 SpecialNamesAtom::Word(s_word),
                 SpecialNamesAtom::Word(s_thru),
@@ -1519,7 +1521,7 @@ END CLASS T1-CLS.
             &gnu,
             &interner,
         );
-        let _ = compile_custom_alphabet_specs(
+        let _ignored = compile_custom_alphabet_specs(
             &[
                 SpecialNamesAtom::Word(s_word),
                 SpecialNamesAtom::Word(s_also),
@@ -1536,7 +1538,7 @@ END CLASS T1-CLS.
             alphabet: Some(sym(&mut interner, "NO-ALPHA")),
             span: sp(),
         };
-        let _ = compile_custom_class(&cls_empty, &[], &gnu, &interner);
+        let _ignored = compile_custom_class(&cls_empty, &[], &gnu, &interner);
     }
 
     /// Parses the shared `SPECIAL-NAMES` fixture and returns `(EnvironmentDivision, DataDivision, SymbolInterner)`.
@@ -1596,6 +1598,10 @@ PROCEDURE DIVISION.
     }
 
     /// Exercises `validate_special_names_division` across alphabets, classes, currency signs, switches, CRT STATUS, and CURSOR.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn validate_special_names_currency_alphabets_and_classes() {
         let (env, data, mut interner) = parse_special_names_diag_fixture();
@@ -1603,7 +1609,7 @@ PROCEDURE DIVISION.
         let scope = symtab.create_scope(None);
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 300);
         let items = solve_data_division(
             &data,
@@ -1620,12 +1626,25 @@ PROCEDURE DIVISION.
             (SpecialNamesDataRole::Cursor, DataItemId::new(1)),
         ];
         validate_special_names_division(
-            &env, scope, &symtab, &items, &roles, &gnu, &interner, &mut sink,
+            &env,
+            &items,
+            &roles,
+            SpecialNamesCheckEnv {
+                scope,
+                symtab: &symtab,
+                dialect: &gnu,
+                interner: &interner,
+            },
+            &mut sink,
         );
         assert!(sink.has_errors());
     }
 
     /// Exercises out-of-bounds role IDs, empty symbol tables, `EBCDIC` collating sequence, and default `EnvironmentDivision`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn validate_special_names_roles_and_empty_tables() {
         let (mut env, data, mut interner) = parse_special_names_diag_fixture();
@@ -1633,7 +1652,7 @@ PROCEDURE DIVISION.
         let scope = symtab.create_scope(None);
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, 300);
         let items = solve_data_division(
             &data,
@@ -1651,34 +1670,40 @@ PROCEDURE DIVISION.
         ];
         validate_special_names_division(
             &env,
-            scope,
-            &symtab,
             &[],
             &roles_oob,
-            &gnu,
-            &interner,
+            SpecialNamesCheckEnv {
+                scope,
+                symtab: &symtab,
+                dialect: &gnu,
+                interner: &interner,
+            },
             &mut sink,
         );
         let empty_st = SymbolTable::default();
         validate_special_names_division(
             &env,
-            scope,
-            &empty_st,
             &[],
             &roles_oob,
-            &gnu,
-            &interner,
+            SpecialNamesCheckEnv {
+                scope,
+                symtab: &empty_st,
+                dialect: &gnu,
+                interner: &interner,
+            },
             &mut sink,
         );
         env.configuration.program_collating_sequence = Some(sym(&mut interner, "EBCDIC"));
         validate_special_names_division(
             &env,
-            scope,
-            &symtab,
             &items,
             &[],
-            &gnu,
-            &interner,
+            SpecialNamesCheckEnv {
+                scope,
+                symtab: &symtab,
+                dialect: &gnu,
+                interner: &interner,
+            },
             &mut sink,
         );
         env.configuration.special_names.crt_status = None;
@@ -1686,12 +1711,14 @@ PROCEDURE DIVISION.
         env.configuration.program_collating_sequence = None;
         validate_special_names_division(
             &env,
-            scope,
-            &symtab,
             &items,
             &[],
-            &gnu,
-            &interner,
+            SpecialNamesCheckEnv {
+                scope,
+                symtab: &symtab,
+                dialect: &gnu,
+                interner: &interner,
+            },
             &mut sink,
         );
         exercise_mismatched_alphabets_and_dup_switches(
@@ -1705,12 +1732,14 @@ PROCEDURE DIVISION.
         let def_env = EnvironmentDivision::default();
         validate_special_names_division(
             &def_env,
-            scope,
-            &symtab,
             &[],
             &[],
-            &gnu,
-            &interner,
+            SpecialNamesCheckEnv {
+                scope,
+                symtab: &symtab,
+                dialect: &gnu,
+                interner: &interner,
+            },
             &mut sink,
         );
         assert!(sink.has_errors());
@@ -1772,10 +1801,25 @@ PROCEDURE DIVISION.
             span: sp(),
         });
         let cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
-        validate_special_names_division(env, scope, symtab, items, &[], &cob23, interner, sink);
+        validate_special_names_division(
+            env,
+            items,
+            &[],
+            SpecialNamesCheckEnv {
+                scope,
+                symtab,
+                dialect: &cob23,
+                interner,
+            },
+            sink,
+        );
     }
 
     /// Exercises trailing `THRU` and `ALSO` atoms in `validate_custom_alphabet_duplicates`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn custom_alphabet_trailing_keywords() {
         let mut interner = SymbolInterner::new();
@@ -1809,6 +1853,10 @@ PROCEDURE DIVISION.
     }
 
     /// Exercises `validate_accept_display_device` across input-only, output-only, bidirectional, mnemonic, and disabled devices.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn accept_display_device_checks() {
         let mut interner = SymbolInterner::new();
@@ -1825,14 +1873,14 @@ PROCEDURE DIVISION.
         symtab.register_device_mnemonic(scope, mnem_out, sysout);
         for candidate in [scope, ScopeId::new(99)] {
             if let Some(sc) = symtab.scope_mut(candidate) {
-                let _ = sc.device_mnemonics.insert(mnem_plain);
+                let _ignored = sc.device_mnemonics.insert(mnem_plain);
             }
         }
         let mut dialect = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = dialect
+        let _ignored = dialect
             .explicit_reserved_words
             .insert(String::from("CUSTOM-DEV"));
-        let _ = dialect
+        let _ignored = dialect
             .explicit_not_reserved_words
             .insert(String::from("PRINTER"));
 
@@ -1853,11 +1901,13 @@ PROCEDURE DIVISION.
             validate_accept_display_device(
                 dev,
                 dir,
-                scope,
-                &symtab,
-                &dialect,
-                &interner,
                 sp(),
+                SpecialNamesCheckEnv {
+                    scope,
+                    symtab: &symtab,
+                    dialect: &dialect,
+                    interner: &interner,
+                },
                 &mut sink,
             );
         }

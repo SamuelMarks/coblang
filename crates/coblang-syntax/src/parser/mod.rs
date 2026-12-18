@@ -1,16 +1,24 @@
 //! Resilient recursive-descent COBOL parser cursor and multi-unit compilation-group driver.
 
+/// ISO/IEC 1989:2023 (`COBOL-2023`) Asynchronous Execution and MCS statement parser.
+pub mod cobol2023;
+/// ANSI COBOL-68/74/85 Communications Module parser.
+pub mod comm;
 /// `DATA DIVISION` section, `FD`/`SD`/`RD`, screen, and arbitrary-order `01`..`88` entry parser.
 pub mod data;
 /// Pratt expression, `DataRef` subscript/refmod, and abbreviated relation condition parser.
 pub mod expr_cond;
 /// `IDENTIFICATION` and `ENVIRONMENT` division parser.
 pub mod ident_env;
-/// Milestone M18 (`REPORT SECTION`) and Milestone M19 (`SCREEN SECTION` & extended I/O) parser.
+/// Milestone M18 (`REPORT SECTION`) and Milestone M19 (`SCREEN SECTION` & extended I/O)
+///
+/// parser.
 pub mod report_screen;
 /// `PROCEDURE DIVISION`, `DECLARATIVES`, section/paragraph, and 47-verb statement parser.
 pub mod stmt;
-/// Auxiliary `PROCEDURE DIVISION` statement diagnostics (`EXAMINE`, conventions, `NEXT SENTENCE`, and control-flow checks).
+/// Auxiliary `PROCEDURE DIVISION` statement diagnostics (`EXAMINE`, conventions, `NEXT SENTENCE`,
+///
+/// and control-flow checks).
 pub mod stmt_diag;
 /// `>>COBOL-WORDS` and Micro Focus `$SET` reserved-word alias/override table builder.
 pub mod word_directives;
@@ -98,6 +106,33 @@ pub(crate) enum OptionsEntryConvState {
     Specified,
 }
 
+/// Parameter or noise-word slot in a CODASYL `COBOL-60` `DEFINE` macro-verb format template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MacroFormatItem {
+    /// Formal parameter placeholder bound to an actual argument at call sites.
+    Param(SymbolId),
+    /// Optional noise keyword in `DEFINE ... FORMAT IS ...` (`TO`, `FROM`, `BY`, `INTO`, `GIVING`, `WITH`).
+    NoiseWord(SymbolId),
+}
+
+/// Body of a CODASYL `COBOL-60` `DEFINE` macro-verb (`AS <statements>` vs `PROCEDURE IS <paragraph>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MacroVerbBody {
+    /// Inline template token stream ending with `TokenKind::Eof`.
+    InlineTokens(Vec<Token>),
+    /// Out-of-line procedure target (`DEFINE V FORMAT IS ... PROCEDURE IS P-IMPL.`).
+    ProcedureTarget(SymbolId),
+}
+
+/// Registered CODASYL `COBOL-60` `DEFINE` macro-verb specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefinedMacroVerb {
+    /// Ordered format items (formal parameters and optional noise words).
+    pub(crate) format: Vec<MacroFormatItem>,
+    /// Macro implementation body.
+    pub(crate) body: MacroVerbBody,
+}
+
 /// Indicates whether an explicit `IDENTIFICATION DIVISION.` header preceded a compilation unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentHeaderPresence {
@@ -108,6 +143,7 @@ pub(crate) enum IdentHeaderPresence {
 }
 
 /// Stateful token-stream cursor for resilient COBOL parsing.
+#[derive(Debug)]
 pub struct Parser<'a> {
     /// Lexed token slice ending with `TokenKind::Eof`.
     pub(crate) tokens: &'a [Token],
@@ -169,6 +205,8 @@ pub struct Parser<'a> {
     pub(crate) root_line_map: &'a [(u32, u32)],
     /// ACUCOBOL `USAGE HANDLE` item subkinds declared in the active unit.
     pub(crate) handle_items: BTreeMap<SymbolId, HandleSubkind>,
+    /// CODASYL `COBOL-60` `DEFINE` user macro-verbs declared in the active unit.
+    pub(crate) defined_macro_verbs: BTreeMap<SymbolId, DefinedMacroVerb>,
     /// Active `>>COBOL-WORDS`, `$SET`, and `-freserved=` word override table.
     pub(crate) word_directives: word_directives::WordDirectiveTable,
 }
@@ -338,6 +376,7 @@ pub(crate) fn parse_tokens_with_directives(
         synth_ws_entries: Vec::new(),
         root_line_map: env.root_line_map,
         handle_items: BTreeMap::new(),
+        defined_macro_verbs: BTreeMap::new(),
         word_directives,
     };
     parser.parse_compilation_group()
@@ -365,7 +404,7 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Returns [`CoblangError::ResourceLimitExceeded`] if `self.steps` exceeds `self.max_steps`.
-    pub(crate) fn tick(&mut self) -> Result<()> {
+    pub(crate) const fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > self.max_steps {
             return Err(CoblangError::ResourceLimitExceeded {
@@ -382,7 +421,7 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Returns [`CoblangError::ResourceLimitExceeded`] if nesting depth exceeds `self.max_depth`.
-    pub(crate) fn enter_depth(&mut self) -> Result<()> {
+    pub(crate) const fn enter_depth(&mut self) -> Result<()> {
         let next = self.depth.saturating_add(1);
         if next > self.max_depth {
             return Err(CoblangError::ResourceLimitExceeded {
@@ -396,7 +435,7 @@ impl Parser<'_> {
     }
 
     /// Decrements recursion depth when leaving a nested production.
-    pub(crate) fn exit_depth(&mut self) {
+    pub(crate) const fn exit_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
 
@@ -506,6 +545,7 @@ impl Parser<'_> {
         self.data_item_sizes.clear();
         self.synth_ws_entries.clear();
         self.handle_items.clear();
+        self.defined_macro_verbs.clear();
         let start_span = self.current_span();
         let had_ident_header = self.consume_ident_division_header();
 
@@ -536,52 +576,12 @@ impl Parser<'_> {
     /// # Errors
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Orchestrates IDENTIFICATION, OPTIONS, ENVIRONMENT, DATA, PROCEDURE, nested programs, and END PROGRAM."
-    )]
     pub(crate) fn parse_program_unit(
         &mut self,
         start_span: SourceSpan,
         ident_header: IdentHeaderPresence,
     ) -> Result<ProgramUnit> {
-        if ident_header == IdentHeaderPresence::Present
-            && (self.at_word("IDENTIFICATION") || self.at_word("ID"))
-            && self.peek_word_at(1, "DIVISION")
-        {
-            self.emit_syntax_error(
-                self.current_span(),
-                "syntax error, unexpected IDENTIFICATION, expecting CLASS-ID or FUNCTION-ID or INTERFACE-ID or PROGRAM-ID",
-            );
-            while (self.at_word("IDENTIFICATION") || self.at_word("ID"))
-                && self.peek_word_at(1, "DIVISION")
-            {
-                let _ = self.consume_ident_division_header();
-            }
-        } else if ident_header == IdentHeaderPresence::Absent
-            && !self.is_explicitly_relaxed()
-            && matches!(
-                self.dialect.base_dialect,
-                Dialect::Cobol2002 | Dialect::Cobol2014
-            )
-        {
-            self.emit_syntax_error(
-                self.current_span(),
-                "IDENTIFICATION DIVISION header missing",
-            );
-        } else if ident_header == IdentHeaderPresence::Absent
-            && self.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict
-            && matches!(
-                self.dialect.base_dialect,
-                Dialect::Cobol85 | Dialect::Ibm | Dialect::Bs2000
-            )
-            && !self.at_word("PROGRAM-ID")
-        {
-            self.emit_syntax_error(
-                self.current_span(),
-                "expected `IDENTIFICATION DIVISION.` header",
-            );
-        }
+        self.validate_ident_division_header(ident_header);
 
         let program_id = if self.at_word("PROGRAM-ID") {
             self.parse_program_id_clause()?
@@ -612,13 +612,83 @@ impl Parser<'_> {
         }
         self.open_program_names.push(identification.program_id.name);
         let nested_programs = self.parse_nested_program_units()?;
-        let _ = self.open_program_names.pop();
+        let _ignored = self.open_program_names.pop();
 
-        let mut end_span = procedure
+        let default_end = procedure
             .span
             .or(data.span)
             .or(environment.span)
             .unwrap_or(identification.span);
+        let end_span =
+            self.maybe_consume_end_program_marker(identification.program_id.name, default_end);
+
+        Ok(ProgramUnit {
+            identification,
+            environment,
+            data,
+            procedure,
+            nested_programs,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    /// Validates `IDENTIFICATION DIVISION` header presence or duplicate headers at the start of a program unit.
+    ///
+    /// # Arguments
+    ///
+    /// * `ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header was already consumed.
+    fn validate_ident_division_header(&mut self, ident_header: IdentHeaderPresence) {
+        if ident_header == IdentHeaderPresence::Present
+            && (self.at_word("IDENTIFICATION") || self.at_word("ID"))
+            && self.peek_word_at(1, "DIVISION")
+        {
+            self.emit_syntax_error(
+                self.current_span(),
+                "syntax error, unexpected IDENTIFICATION, expecting CLASS-ID or FUNCTION-ID or INTERFACE-ID or PROGRAM-ID",
+            );
+            while (self.at_word("IDENTIFICATION") || self.at_word("ID"))
+                && self.peek_word_at(1, "DIVISION")
+            {
+                let _ignored = self.consume_ident_division_header();
+            }
+        } else if ident_header == IdentHeaderPresence::Absent
+            && !self.is_explicitly_relaxed()
+            && !self.dialect.is_gcobol_flavor()
+            && matches!(
+                self.dialect.base_dialect,
+                Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
+            )
+        {
+            self.emit_syntax_error(
+                self.current_span(),
+                "IDENTIFICATION DIVISION header missing",
+            );
+        } else if ident_header == IdentHeaderPresence::Absent
+            && self.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict
+            && matches!(
+                self.dialect.base_dialect,
+                Dialect::Cobol85 | Dialect::Ibm | Dialect::Bs2000
+            )
+            && !self.at_word("PROGRAM-ID")
+        {
+            self.emit_syntax_error(
+                self.current_span(),
+                "expected `IDENTIFICATION DIVISION.` header",
+            );
+        }
+    }
+
+    /// Consumes a trailing `END PROGRAM <name>.` marker unless it belongs to an enclosing ancestor program.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog_name` - Current program unit's `PROGRAM-ID` [`SymbolId`].
+    /// * `default_end` - Fallback end [`SourceSpan`] when no `END PROGRAM` belongs to this unit.
+    fn maybe_consume_end_program_marker(
+        &mut self,
+        prog_name: SymbolId,
+        default_end: SourceSpan,
+    ) -> SourceSpan {
         if self.at_word("END") && self.peek_word_at(1, "PROGRAM") {
             let belongs_to_ancestor = self
                 .tokens
@@ -641,23 +711,13 @@ impl Parser<'_> {
                     _ => None,
                 })
                 .is_some_and(|end_sym| {
-                    end_sym != identification.program_id.name
-                        && self.open_program_names.contains(&end_sym)
+                    end_sym != prog_name && self.open_program_names.contains(&end_sym)
                 });
             if !belongs_to_ancestor {
-                end_span =
-                    self.consume_end_unit_marker("PROGRAM", Some(identification.program_id.name));
+                return self.consume_end_unit_marker("PROGRAM", Some(prog_name));
             }
         }
-
-        Ok(ProgramUnit {
-            identification,
-            environment,
-            data,
-            procedure,
-            nested_programs,
-            span: start_span.merge(end_span),
-        })
+        default_end
     }
 
     /// Parses zero or more nested `PROGRAM-ID` subprograms while isolating outer unit symbol sets.
@@ -685,6 +745,7 @@ impl Parser<'_> {
             let saved_sizes = self.data_item_sizes.clone();
             let saved_synth = std::mem::take(&mut self.synth_ws_entries);
             let nested_start = self.current_span();
+            self.reject_in_pre_cobol85("nested program", nested_start);
             let nested_hdr = self.consume_ident_division_header();
             let nested_res = if self.at_word("FUNCTION-ID") {
                 self.emit_syntax_error(
@@ -739,7 +800,7 @@ impl Parser<'_> {
             while !self.at_eof() && self.peek().kind != TokenKind::Period {
                 self.advance();
             }
-            let _ = self.consume_period();
+            let _ignored = self.consume_period();
             if self.at_word("PROCEDURE") && self.peek_word_at(1, "DIVISION") {
                 self.emit_syntax_error(self.current_span(), "syntax error, unexpected `PROCEDURE`");
             }
@@ -751,7 +812,7 @@ impl Parser<'_> {
             self.emit_missing_header(pic_sp, "PROCEDURE DIVISION");
             self.emit_syntax_error(pic_sp, "syntax error, unexpected PICTURE");
             self.advance();
-            let _ = self.consume_word("IS");
+            let _ignored = self.consume_word("IS");
             if let TokenKind::PictureString(psym) = self.peek().kind {
                 let pstr_sp = self.current_span();
                 let raw_pic = self
@@ -781,7 +842,7 @@ impl Parser<'_> {
                     "PICTURE string must contain at least one valid symbol",
                 );
             }
-            let _ = self.consume_period();
+            let _ignored = self.consume_period();
         } else {
             self.emit_missing_header(self.current_span(), "PROGRAM-ID");
             if ident_header == IdentHeaderPresence::Present {
@@ -825,7 +886,7 @@ impl Parser<'_> {
     fn parse_function_unit(&mut self, start_span: SourceSpan) -> Result<FunctionUnit> {
         let function_id = self.parse_function_id_clause()?;
         if function_id.prototype == crate::ast::PrototypeKind::Concrete {
-            let _ = self.bare_functions.insert(function_id.name);
+            let _ignored = self.bare_functions.insert(function_id.name);
         }
         let options: OptionsParagraph = self.parse_optional_options_paragraph();
         let environment: EnvironmentDivision = self.parse_optional_environment_division()?;
@@ -846,6 +907,7 @@ impl Parser<'_> {
         while !self.at_eof() && self.starts_nested_program() {
             self.enter_depth()?;
             let nested_start = self.current_span();
+            self.reject_in_pre_cobol85("nested program", nested_start);
             let nested_hdr = self.consume_ident_division_header();
             if self.at_word("FUNCTION-ID") {
                 self.emit_syntax_error(
@@ -854,7 +916,7 @@ impl Parser<'_> {
                 );
                 let nested_fn = self.parse_function_unit(nested_start);
                 self.exit_depth();
-                let _ = nested_fn?;
+                let _ignored = nested_fn?;
             } else {
                 self.emit_syntax_error(
                     self.current_span(),
@@ -862,17 +924,18 @@ impl Parser<'_> {
                 );
                 let nested_pr = self.parse_program_unit(nested_start, nested_hdr);
                 self.exit_depth();
-                let _ = nested_pr?;
+                let _ignored = nested_pr?;
             }
         }
-        let mut end_span = procedure
-            .span
-            .or(data.span)
-            .or(environment.span)
-            .unwrap_or(function_id.span);
-        if self.at_word("END") && self.peek_word_at(1, "FUNCTION") {
-            end_span = self.consume_end_unit_marker("FUNCTION", Some(function_id.name));
-        }
+        let end_span = if self.at_word("END") && self.peek_word_at(1, "FUNCTION") {
+            self.consume_end_unit_marker("FUNCTION", Some(function_id.name))
+        } else {
+            procedure
+                .span
+                .or(data.span)
+                .or(environment.span)
+                .unwrap_or(function_id.span)
+        };
         Ok(FunctionUnit {
             function_id,
             options,
@@ -899,7 +962,7 @@ impl Parser<'_> {
         let mut object = None;
 
         while !self.at_eof() {
-            let _ = self.consume_ident_division_header();
+            let _ignored = self.consume_ident_division_header();
             if self.at_word("FACTORY") {
                 factory = Some(self.parse_class_compartment("FACTORY")?);
             } else if self.at_word("OBJECT") {
@@ -947,17 +1010,17 @@ impl Parser<'_> {
         self.consume_to_period();
         if self.consume_word("IMPLEMENTS") {
             self.collect_implements_targets(&mut implements);
-            let _ = self.consume_period();
+            let _ignored = self.consume_period();
         }
-        let _ = self.parse_optional_environment_division()?;
+        let _ignored = self.parse_optional_environment_division()?;
         let data = self.parse_optional_data_division()?;
-        let _ = self.consume_word("PROCEDURE");
-        let _ = self.consume_word("DIVISION");
-        let _ = self.consume_period();
+        let _ignored = self.consume_word("PROCEDURE");
+        let _ignored = self.consume_word("DIVISION");
+        let _ignored = self.consume_period();
 
         let mut methods = Vec::new();
         while !self.at_eof() {
-            let _ = self.consume_ident_division_header();
+            let _ignored = self.consume_ident_division_header();
             if self.at_word("METHOD-ID") {
                 methods.push(self.parse_method_unit()?);
             } else {
@@ -965,7 +1028,7 @@ impl Parser<'_> {
             }
         }
         if self.at_word("END") && self.peek_word_at(1, kind_kw) {
-            let _ = self.consume_end_unit_marker(kind_kw, None);
+            let _ignored = self.consume_end_unit_marker(kind_kw, None);
         }
         Ok(ClassCompartment {
             implements,
@@ -1001,23 +1064,24 @@ impl Parser<'_> {
     fn parse_interface_unit(&mut self, start_span: SourceSpan) -> Result<InterfaceUnit> {
         let interface_id = self.parse_interface_id_clause()?;
         let environment = self.parse_optional_environment_division()?;
-        let _ = self.consume_word("PROCEDURE");
-        let _ = self.consume_word("DIVISION");
-        let _ = self.consume_period();
+        let _ignored = self.consume_word("PROCEDURE");
+        let _ignored = self.consume_word("DIVISION");
+        let _ignored = self.consume_period();
 
         let mut methods = Vec::new();
         while !self.at_eof() {
-            let _ = self.consume_ident_division_header();
+            let _ignored = self.consume_ident_division_header();
             if self.at_word("METHOD-ID") {
                 methods.push(self.parse_method_unit()?);
             } else {
                 break;
             }
         }
-        let mut end_span = interface_id.span;
-        if self.at_word("END") && self.peek_word_at(1, "INTERFACE") {
-            end_span = self.consume_end_unit_marker("INTERFACE", Some(interface_id.name));
-        }
+        let end_span = if self.at_word("END") && self.peek_word_at(1, "INTERFACE") {
+            self.consume_end_unit_marker("INTERFACE", Some(interface_id.name))
+        } else {
+            interface_id.span
+        };
         Ok(InterfaceUnit {
             interface_id,
             environment,
@@ -1103,7 +1167,7 @@ impl Parser<'_> {
             );
         }
         let end_span = self.current_span();
-        let _ = self.consume_period();
+        let _ignored = self.consume_period();
         end_span
     }
 
@@ -1316,7 +1380,7 @@ impl Parser<'_> {
                     )
                 ) || self.peek().kind == TokenKind::Period
                 {
-                    let _ = self.consume_period();
+                    let _ignored = self.consume_period();
                     break;
                 }
                 self.pos += 1;
@@ -1403,7 +1467,7 @@ impl Parser<'_> {
         let disp = self
             .dialect
             .feature_rules
-            .get("missing-period")
+            .get(&coblang_diag::FeatureRuleKey::MissingPeriod)
             .copied()
             .unwrap_or(default_disp);
         match disp {
@@ -1559,7 +1623,7 @@ impl Parser<'_> {
     /// Consumes a `Word` or `StringLit` or `IntegerLit` as a `SymbolId` (used for program/entry names).
     pub(crate) fn eat_any_word_or_string_sym(&mut self) -> Option<(SymbolId, SourceSpan)> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?.clone();
+        let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Word { sym, .. } | TokenKind::IntegerLit(sym) => {
                 self.advance();
@@ -1626,7 +1690,7 @@ impl Parser<'_> {
     /// Consumes a `Word`, `IntegerLit`, or `StringLit` into a strongly-typed [`crate::ast::SpecialNamesAtom`].
     pub(crate) fn eat_special_names_atom(&mut self) -> Option<crate::ast::SpecialNamesAtom> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?.clone();
+        let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Word { sym, .. } => {
                 self.advance();
@@ -1661,6 +1725,93 @@ impl Parser<'_> {
             String::from(msg),
         ));
     }
+
+    /// Returns `true` when enforcing strict standard COBOL prior to `COBOL-74` (`Cobol60`..=`Cobol68`).
+    #[must_use]
+    pub(crate) const fn is_pre_cobol74_strict(&self) -> bool {
+        self.dialect.is_strict_standard_cobol()
+            && matches!(
+                self.dialect.base_dialect,
+                Dialect::Cobol60
+                    | Dialect::Cobol61
+                    | Dialect::Cobol61Extended
+                    | Dialect::Cobol65
+                    | Dialect::Cobol68
+            )
+    }
+
+    /// Emits `E0009DialectUnconformable` for `construct` when `self.is_pre_cobol74_strict()` holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `construct` - Human-readable COBOL-74+ feature or verb name.
+    /// * `span` - Offending token span.
+    pub(crate) fn reject_in_pre_cobol74(&mut self, construct: &str, span: SourceSpan) {
+        if self.is_pre_cobol74_strict() {
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    "{construct} does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
+    }
+
+    /// Returns `true` when enforcing strict standard COBOL prior to `COBOL-85` (`Cobol60`..=`Cobol74`).
+    #[must_use]
+    pub(crate) const fn is_pre_cobol85_strict(&self) -> bool {
+        self.dialect.is_strict_standard_cobol()
+            && !self.dialect.is_cobc_flavor()
+            && self.dialect.base_dialect.is_pre_cobol85()
+    }
+
+    /// Emits `E0009DialectUnconformable` for `construct` when `self.is_pre_cobol85_strict()` holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `construct` - Human-readable COBOL-85+ feature, clause, or verb name.
+    /// * `span` - Offending token span.
+    pub(crate) fn reject_in_pre_cobol85(&mut self, construct: &str, span: SourceSpan) {
+        if self.is_pre_cobol85_strict() {
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    "{construct} does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
+    }
+
+    /// Returns `true` when enforcing strict standard COBOL prior to `COBOL-2002` (`Cobol60`..=`Cobol85`).
+    #[must_use]
+    pub(crate) const fn is_pre_cobol2002_strict(&self) -> bool {
+        self.dialect.is_strict_standard_cobol()
+            && !self.dialect.is_cobc_flavor()
+            && self.dialect.base_dialect.is_cobol85_or_earlier()
+    }
+
+    /// Emits `E0009DialectUnconformable` for `construct` when `self.is_pre_cobol2002_strict()` holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `construct` - Human-readable COBOL-2002+ feature, clause, or verb name.
+    /// * `span` - Offending token span.
+    pub(crate) fn reject_in_pre_cobol2002(&mut self, construct: &str, span: SourceSpan) {
+        if self.is_pre_cobol2002_strict() {
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    "{construct} does not conform to {}",
+                    self.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
+    }
 }
 
 /// Static sentinel EOF token returned by [`Parser::peek`] when `pos` is past the slice end.
@@ -1680,7 +1831,7 @@ pub(crate) static SENTINEL_EOF: Token = Token {
 ///
 /// * `unit` - Compilation unit reference.
 #[must_use]
-fn unit_span(unit: &CompilationUnit) -> SourceSpan {
+const fn unit_span(unit: &CompilationUnit) -> SourceSpan {
     match unit {
         CompilationUnit::Program(p) => p.span,
         CompilationUnit::Function(f) => f.span,

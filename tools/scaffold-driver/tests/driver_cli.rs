@@ -24,6 +24,14 @@ fn svec(items: &[&str]) -> Vec<String> {
 }
 
 /// Tests all compilation modes, dialects, formats, optimization levels, and flags across flavors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_flag_matrix_and_error_cases() -> Result<()> {
     assert_eq!(scaffold_unimplemented_exit_code(), EXIT_UNIMPLEMENTED);
@@ -133,6 +141,10 @@ fn driver_flag_matrix_and_error_cases() -> Result<()> {
 }
 
 /// Verifies that malformed or incomplete CLI option sequences return `Err`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_invalid_cli_cases() {
     for bad in [
@@ -156,6 +168,14 @@ fn driver_invalid_cli_cases() {
 }
 
 /// Tests `execute_driver` and `execute_cobcrun` in-memory stream execution and exit codes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn execute_driver_and_cobcrun_streams() -> Result<()> {
     let temp = std::env::temp_dir().join(format!("coblang-drv-test-{}", std::process::id()));
@@ -273,6 +293,14 @@ fn execute_driver_and_cobcrun_streams() -> Result<()> {
 }
 
 /// Spawns all four scaffold binary targets to verify process entry points and exit codes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn spawn_all_four_scaffold_binaries() -> Result<()> {
     for bin in [
@@ -309,6 +337,14 @@ fn run_cdrv(args: &[&str], env_vars: &[(String, String)], cwd: &std::path::Path)
 }
 
 /// Exercises `execute_compiler_driver` queries, invalid flags, missing files, and unimplemented modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn execute_compiler_driver_preprocess_and_listing_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-compdrv-{}", std::process::id()));
@@ -339,6 +375,14 @@ fn execute_compiler_driver_preprocess_and_listing_coverage() -> Result<()> {
 }
 
 /// Exercises `execute_compiler_driver` `-E` outputs (`stdout`, `-o .`, `-o file`), listings, and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn execute_compiler_driver_outputs_and_errors() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-compdrv2-{}", std::process::id()));
@@ -424,6 +468,14 @@ fn execute_compiler_driver_outputs_and_errors() -> Result<()> {
 }
 
 /// Exercises remaining `-conf=` / `-cb_conf=` / `-w` / `-d` / `-I` / directory-read edge cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn execute_compiler_driver_conf_and_read_error_edges() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-compdrv3-{}", std::process::id()));
@@ -524,6 +576,14 @@ fn execute_compiler_driver_conf_and_read_error_edges() -> Result<()> {
 }
 
 /// Exercises `--emit-mlir`, `--emit-mlir-llvm`, `-emit-llvm`, `-S`, `-c`, `-m`, `-x`, `-save-temps`, and codegen error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-cgdrv-{}", std::process::id()));
@@ -629,13 +689,23 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
 /// * `tmp` - Scratch directory containing `hello.bin`, `hello.cob`, and `sub2.cob`.
 /// * `rt_dir` - Directory containing `libcoblang_rt` / `coblang_rt.dll`.
 /// * `rt_env` - `COBLANG_RT_LIB_DIR` environment slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `output` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_hello_and_multi_unit_links(
     tmp: &std::path::Path,
     rt_dir: &std::path::Path,
     rt_env: &[(String, String)],
 ) -> Result<()> {
     #[cfg(not(windows))]
-    let _ = rt_dir;
+    {
+        _ = rt_dir;
+    }
     let mut hello_cmd = Command::new(tmp.join("hello.bin"));
     hello_cmd.current_dir(tmp);
     #[cfg(windows)]
@@ -678,6 +748,10 @@ fn verify_hello_and_multi_unit_links(
 /// # Arguments
 ///
 /// * `tmp` - Scratch directory containing `hello.cob` and `bad_cg.cob`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_driver_error_and_screen_cli_flags(tmp: &std::path::Path) {
     assert_eq!(
         run_cdrv(&["-x", "bad_cg.cob"], &[], tmp).0,
@@ -728,6 +802,14 @@ fn verify_driver_error_and_screen_cli_flags(tmp: &std::path::Path) {
 ///
 /// * `tmp` - Scratch directory containing `hello.cob`.
 /// * `rt_env` - Runtime library environment pairs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `broken` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_c_companion_and_dialect_cli_flags(
     tmp: &std::path::Path,
     rt_env: &[(String, String)],
@@ -836,10 +918,18 @@ fn run_crun(
 }
 
 /// Exercises all `cobcrun` CLI option parsing, short-circuit banners, and `.cfg`/`.conf` rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobcrun_driver_cli_and_config_parsing_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-crun-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let sub = tmp.join("sub");
     let cfg_dir = tmp.join("cfgd");
     std::fs::create_dir_all(&sub)?;
@@ -938,6 +1028,14 @@ fn cobcrun_driver_cli_and_config_parsing_coverage() -> Result<()> {
 /// # Arguments
 ///
 /// * `tmp` - Temporary directory containing `mock_rt.c` and `hello_mod.c`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `status` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_mock_cobcrun_dsos(tmp: &std::path::Path) -> Result<()> {
     #[cfg(not(target_env = "msvc"))]
     {
@@ -1010,10 +1108,18 @@ fn compile_mock_cobcrun_dsos(tmp: &std::path::Path) -> Result<()> {
 
 /// Exercises `execute_cobcrun_driver` across bare stems, directories, `.cfg` files,
 /// >31-char preload shifting, `COB_LIBRARY_PATH`, and preload warning diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cobcrun_driver_dynamic_execution_and_error_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-crun-exec-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let sub = tmp.join("sub");
     let mock_rt = tmp.join("mock_rt");
     std::fs::create_dir_all(&sub)?;
@@ -1084,10 +1190,18 @@ fn cobcrun_driver_dynamic_execution_and_error_coverage() -> Result<()> {
 
 /// Verifies `-fmemory-check` compiles cleanly with canary guard instrumentation,
 /// and exercises `-g` / `-g0` DWARF debug info emission plus `execute_compiler_driver_typed`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-memchk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let cob = tmp.join("p.cob");
     std::fs::write(
@@ -1164,13 +1278,23 @@ fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
     Ok(())
 }
 
-/// Exercises `-febcdic-table=*`, `-DCHARSET=*`, `-fpretty-display`, `-fdefaultbyte=*`,
+/// Exercises extended CLI dialect/charset flags and all four driver binary entrypoints.
+///
+/// Covers `-febcdic-table=*`, `-DCHARSET=*`, `-fpretty-display`, `-fdefaultbyte=*`,
 /// `-fdpc-in-data=*`, `-freserved=*`, `-fxml-parse-xmlss`, `-fintrinsics=*`, `-fexec-charset=*`,
-/// and all four driver binary entrypoints (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`).
+/// `coblang`, `cobc-shim`, `gcobol-shim`, and `cobcrun-shim`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_ebcdic_tables_and_extra_dialect_switches_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-ebcdic-drv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     std::fs::write(
         tmp.join("p.cob"),
@@ -1275,10 +1399,18 @@ fn driver_ebcdic_tables_and_extra_dialect_switches_coverage() -> Result<()> {
 
 /// Exercises negative `-fdefaultbyte=*`, `-fdpc-in-data=*`, `-freserved=*`, `-fexec-charset=*`
 /// diagnostics and invokes all four driver binary shims (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn driver_extra_flag_error_paths_and_shim_binaries() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-errsw-drv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     std::fs::write(
         tmp.join("p.cob"),

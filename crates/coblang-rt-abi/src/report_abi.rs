@@ -181,7 +181,7 @@ impl ReportFlags {
     ///
     /// * `bit` - Single-bit flag mask to update.
     /// * `enabled` - New boolean value for `bit`.
-    fn set_to(&mut self, bit: u16, enabled: bool) {
+    const fn set_to(&mut self, bit: u16, enabled: bool) {
         if enabled {
             self.0 |= bit;
         } else {
@@ -242,7 +242,7 @@ struct ManagedReport {
 
 impl ManagedReport {
     /// Creates an inactive, unconfigured [`ManagedReport`].
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             report_name: String::new(),
             file_name: String::new(),
@@ -388,7 +388,7 @@ pub fn reset_report_runtime_state() {
     unsafe_code,
     reason = "Internal pointer-slice decoder for C-ABI strings."
 )]
-unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+const unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 {
         &[]
     } else {
@@ -693,12 +693,12 @@ pub unsafe extern "C" fn coblang_rt_report_initiate(
             return 1;
         };
         if rep.lifecycle == ReportLifecycleState::Active {
-            let _ = writeln!(
-                std::io::stderr(),
+            let _ignored = writeln!(
+                crate::cob_lifecycle_abi::HostStderrWriter,
                 "libcob: {site}: error: INITIATE {} was already done",
                 rep.report_name
             );
-            let _ = std::io::stderr().flush();
+            let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
             return 1;
         }
         rep.lifecycle = ReportLifecycleState::Active;
@@ -901,11 +901,11 @@ pub unsafe extern "C" fn coblang_rt_report_begin_generate(
     });
 
     if let Some(rname) = inactive_name {
-        let _ = writeln!(
-            std::io::stderr(),
+        let _ignored = writeln!(
+            crate::cob_lifecycle_abi::HostStderrWriter,
             "libcob: {site}: error: GENERATE {rname} but no INITIATE was done"
         );
-        let _ = std::io::stderr().flush();
+        let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
         if implicit_close_open_files_with_warning(&site) {
             crate::exit_process_flushing_coverage(1);
         }
@@ -975,11 +975,11 @@ pub unsafe extern "C" fn coblang_rt_report_begin_terminate(
     });
 
     if let Some(rname) = inactive_name {
-        let _ = writeln!(
-            std::io::stderr(),
+        let _ignored = writeln!(
+            crate::cob_lifecycle_abi::HostStderrWriter,
             "libcob: {site}: error: TERMINATE {rname} but no INITIATE was done"
         );
-        let _ = std::io::stderr().flush();
+        let _ignored = crate::cob_lifecycle_abi::HostStderrWriter.flush();
         if implicit_close_open_files_with_warning(&site) {
             crate::exit_process_flushing_coverage(1);
         }
@@ -1283,7 +1283,7 @@ pub unsafe extern "C" fn coblang_rt_report_sync_sum_field(
     let dst_spec = unsafe { core::slice::from_raw_parts(dst_spec_ptr, dst_spec_len) };
     // SAFETY: Caller guarantees `[dst_ptr..dst_ptr + dst_len)` is writable.
     let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_len) };
-    let _ = runtime_execute_move(
+    let _ignored = runtime_execute_move(
         RuntimeMoveSourceKind::DecimalAscii,
         ascii.as_bytes(),
         &[],
@@ -1608,19 +1608,24 @@ fn resolve_targets_for_specs(
             }
             RtLineSpec::Relative(delta) => {
                 if idx == 0 {
-                    if let Some(fd) = first_detail_floor {
-                        if lc < fd {
-                            fd.max(lc.saturating_add(delta))
-                        } else {
-                            lc.saturating_add(delta)
-                        }
-                    } else if let Some(hf) = heading_floor
-                        && lc == 0
-                    {
-                        hf.saturating_add(delta.saturating_sub(1)).max(1)
-                    } else {
-                        lc.saturating_add(delta).max(1)
-                    }
+                    first_detail_floor.map_or_else(
+                        || {
+                            if let Some(hf) = heading_floor
+                                && lc == 0
+                            {
+                                hf.saturating_add(delta.saturating_sub(1)).max(1)
+                            } else {
+                                lc.saturating_add(delta).max(1)
+                            }
+                        },
+                        |fd| {
+                            if lc < fd {
+                                fd.max(lc.saturating_add(delta))
+                            } else {
+                                lc.saturating_add(delta)
+                            }
+                        },
+                    )
                 } else {
                     lc.saturating_add(delta)
                 }
@@ -1687,7 +1692,7 @@ pub extern "C" fn coblang_rt_report_after_hook(
         if rep.flags.has(ReportFlags::SUPPRESS_CURRENT_GROUP)
             && matches!(rep.queue.front(), Some(ReportPhase::RenderPrepared { .. }))
         {
-            let _ = rep.queue.pop_front();
+            let _ignored = rep.queue.pop_front();
         }
     });
 }
@@ -2106,20 +2111,20 @@ fn parse_decimal_bytes(s: &str) -> Option<FixedDecimal> {
     if s.is_empty() {
         return Some(FixedDecimal::ZERO);
     }
-    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
-        (true, r.trim())
-    } else if let Some(r) = s.strip_prefix('+') {
-        (false, r.trim())
-    } else {
-        (false, s)
-    };
-    let (rest, trailing_neg) = if let Some(r) = rest.strip_suffix('-') {
-        (r.trim(), true)
-    } else if let Some(r) = rest.strip_suffix('+') {
-        (r.trim(), false)
-    } else {
-        (rest, false)
-    };
+    let (neg, rest) = s.strip_prefix('-').map_or_else(
+        || {
+            s.strip_prefix('+')
+                .map_or((false, s), |r| (false, r.trim()))
+        },
+        |r| (true, r.trim()),
+    );
+    let (rest, trailing_neg) = rest.strip_suffix('-').map_or_else(
+        || {
+            rest.strip_suffix('+')
+                .map_or((rest, false), |r| (r.trim(), false))
+        },
+        |r| (r.trim(), true),
+    );
     let is_neg = neg || trailing_neg;
     let mut cleaned = String::with_capacity(rest.len() + 1);
     if is_neg {

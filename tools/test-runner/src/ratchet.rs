@@ -1,6 +1,6 @@
 //! Expectation baseline ratchet, scoreboard summary formatting, and `llvm-lit` bridge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -46,7 +46,7 @@ impl OutcomeCounts {
     /// # Arguments
     ///
     /// * `outcome` - Classified test outcome to record.
-    pub fn record(&mut self, outcome: TestOutcome) {
+    pub const fn record(&mut self, outcome: TestOutcome) {
         self.total += 1;
         match outcome {
             TestOutcome::Pass => self.pass += 1,
@@ -68,7 +68,7 @@ pub fn encode_expectations(entries: &BTreeMap<String, ExpectationEntry>) -> Stri
     let mut out = format!("# coblang expectation baseline v1{LF}");
     for (id, entry) in entries {
         let clean_note = entry.note.replace([TAB, LF, '\u{000d}'], " ");
-        let _ = writeln!(out, "{id}{TAB}{}{TAB}{clean_note}", entry.outcome.as_str());
+        let _ignored = writeln!(out, "{id}{TAB}{}{TAB}{clean_note}", entry.outcome.as_str());
     }
     out
 }
@@ -113,11 +113,12 @@ pub fn decode_expectations(text: &str) -> Result<BTreeMap<String, ExpectationEnt
             continue;
         }
         let cols: Vec<&str> = raw.splitn(3, TAB).collect();
-        let &[c0, c1, c2] =
-            <&[&str; 3]>::try_from(cols.as_slice()).map_err(|_| CoblangError::ManifestFormat {
-                line: line_no,
+        let &[c0, c1, c2] = <&[&str; 3]>::try_from(cols.as_slice()).map_err(|_err| {
+            CoblangError::ManifestFormat {
+                line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                 message: String::from("expected 3 tab-separated columns in expectation file"),
-            })?;
+            }
+        })?;
         let outcome = TestOutcome::parse_token(c1, line_no)?;
         map.insert(
             String::from(c0),
@@ -130,10 +131,84 @@ pub fn decode_expectations(text: &str) -> Result<BTreeMap<String, ExpectationEnt
     Ok(map)
 }
 
-/// Enforces the expectation ratchet across `records` and optional baseline `expectations`.
+/// Completeness rule governing how executed test IDs are matched against baseline expectation keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompletenessPolicy {
+    /// Require an exact `1:1` set match between executed `records` and baseline `expectations`.
+    #[default]
+    ExactSetParity,
+    /// Allow `records` to cover a filtered subset of `expectations` (`--filter` or `--tag` active),
+    /// while still requiring every executed test ID to exist in `expectations`.
+    FilteredSubsetAllowed,
+}
+
+/// Zero-tolerance policy governing whether `XFAIL` or `SKIP` outcomes are permitted during a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NonPassTolerance {
+    /// Permit `XFAIL` and `SKIP` only when explicitly recorded with identical status in the baseline.
+    #[default]
+    BaselineAllowed,
+    /// Forbid any `XFAIL` outcome (`--require-zero-xfail`).
+    ForbidXFail,
+    /// Forbid any `SKIP` outcome (`--require-zero-skip`).
+    ForbidSkip,
+    /// Forbid both `XFAIL` and `SKIP` outcomes (`--require-all-pass`).
+    RequireAllPass,
+}
+
+impl NonPassTolerance {
+    /// Returns an updated [`NonPassTolerance`] that also forbids `XFAIL` outcomes.
+    #[must_use]
+    pub const fn with_forbid_xfail(self) -> Self {
+        match self {
+            Self::BaselineAllowed | Self::ForbidXFail => Self::ForbidXFail,
+            Self::ForbidSkip | Self::RequireAllPass => Self::RequireAllPass,
+        }
+    }
+
+    /// Returns an updated [`NonPassTolerance`] that also forbids `SKIP` outcomes.
+    #[must_use]
+    pub const fn with_forbid_skip(self) -> Self {
+        match self {
+            Self::BaselineAllowed | Self::ForbidSkip => Self::ForbidSkip,
+            Self::ForbidXFail | Self::RequireAllPass => Self::RequireAllPass,
+        }
+    }
+
+    /// Returns `true` when `XFAIL` outcomes are forbidden under this policy.
+    #[must_use]
+    pub const fn forbids_xfail(self) -> bool {
+        matches!(self, Self::ForbidXFail | Self::RequireAllPass)
+    }
+
+    /// Returns `true` when `SKIP` outcomes are forbidden under this policy.
+    #[must_use]
+    pub const fn forbids_skip(self) -> bool {
+        matches!(self, Self::ForbidSkip | Self::RequireAllPass)
+    }
+}
+
+/// Combined ratchet enforcement configuration (`CompletenessPolicy` + `NonPassTolerance`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RatchetPolicy {
+    /// Baseline key-completeness rule (`ExactSetParity` vs `FilteredSubsetAllowed`).
+    pub completeness: CompletenessPolicy,
+    /// Non-`PASS` tolerance rule (`BaselineAllowed`, `ForbidXFail`, `ForbidSkip`, or `RequireAllPass`).
+    pub tolerance: NonPassTolerance,
+}
+
+impl RatchetPolicy {
+    /// Default strict full-suite ratchet (`ExactSetParity` + `BaselineAllowed`).
+    pub const STRICT: Self = Self {
+        completeness: CompletenessPolicy::ExactSetParity,
+        tolerance: NonPassTolerance::BaselineAllowed,
+    };
+}
+
+/// Enforces the strict full-suite expectation ratchet across `records` and optional baseline `expectations`.
 ///
-/// Fails if any test has outcome `FAIL`, outcome `XPASS`, or regressed from `PASS` in `expectations`
-/// to `XFAIL`/`FAIL`, or progressed from `XFAIL` in `expectations` to `PASS` without updating baseline.
+/// Fails on any `FAIL`, `XPASS`, `PASS -> XFAIL`/`SKIP` regression, `XFAIL`/`SKIP -> PASS` unrecorded
+/// progression, `XFAIL <-> SKIP` status drift, untracked test ID, or unexecuted baseline entry.
 ///
 /// # Arguments
 ///
@@ -142,13 +217,35 @@ pub fn decode_expectations(text: &str) -> Result<BTreeMap<String, ExpectationEnt
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::RatchetViolation`] when any regression, `FAIL`, or `XPASS` occurs.
+/// Returns [`CoblangError::RatchetViolation`] when any regression, drift, `FAIL`, `XPASS`, or set mismatch occurs.
 pub fn verify_ratchet(
     records: &[TestExecutionRecord],
     expectations: Option<&BTreeMap<String, ExpectationEntry>>,
 ) -> Result<()> {
+    verify_ratchet_with_policy(records, expectations, RatchetPolicy::STRICT)
+}
+
+/// Enforces the expectation ratchet under an explicit [`RatchetPolicy`].
+///
+/// # Arguments
+///
+/// * `records` - Executed test records.
+/// * `expectations` - Optional baseline expectation map to compare against.
+/// * `policy` - Active completeness and zero-tolerance policy.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RatchetViolation`] when any policy rule is violated.
+pub fn verify_ratchet_with_policy(
+    records: &[TestExecutionRecord],
+    expectations: Option<&BTreeMap<String, ExpectationEntry>>,
+    policy: RatchetPolicy,
+) -> Result<()> {
     let mut violations = Vec::new();
+    let mut executed_ids = BTreeSet::new();
+
     for rec in records {
+        executed_ids.insert(rec.id.as_str());
         if rec.outcome == TestOutcome::Fail {
             violations.push(format!("FAIL {}: {}", rec.id, rec.detail));
             continue;
@@ -157,23 +254,65 @@ pub fn verify_ratchet(
             violations.push(format!("XPASS {}: {}", rec.id, rec.detail));
             continue;
         }
-        if let Some(exp_map) = expectations
-            && let Some(baseline) = exp_map.get(&rec.id)
-        {
-            if baseline.outcome == TestOutcome::Pass
-                && rec.outcome != TestOutcome::Pass
-                && rec.outcome != TestOutcome::Skip
-            {
+        if policy.tolerance.forbids_xfail() && rec.outcome == TestOutcome::XFail {
+            violations.push(format!("FORBIDDEN XFAIL {}: {}", rec.id, rec.detail));
+        }
+        if policy.tolerance.forbids_skip() && rec.outcome == TestOutcome::Skip {
+            violations.push(format!("FORBIDDEN SKIP {}: {}", rec.id, rec.detail));
+        }
+        if let Some(exp_map) = expectations {
+            let Some(baseline) = exp_map.get(&rec.id) else {
                 violations.push(format!(
-                    "REGRESSION {}: baseline PASS became {} ({})",
+                    "UNTRACKED TEST {}: missing from expectation baseline (observed {})",
                     rec.id,
-                    rec.outcome.as_str(),
-                    rec.detail
+                    rec.outcome.as_str()
                 ));
-            } else if baseline.outcome == TestOutcome::XFail && rec.outcome == TestOutcome::Pass {
+                continue;
+            };
+            match (baseline.outcome, rec.outcome) {
+                (TestOutcome::Pass, actual) if actual != TestOutcome::Pass => {
+                    violations.push(format!(
+                        "REGRESSION {}: baseline PASS became {} ({})",
+                        rec.id,
+                        actual.as_str(),
+                        rec.detail
+                    ));
+                }
+                (TestOutcome::XFail, TestOutcome::Pass) => {
+                    violations.push(format!(
+                        "UNRECORDED PROGRESSION {}: baseline XFAIL became PASS (update baseline!)",
+                        rec.id
+                    ));
+                }
+                (TestOutcome::Skip, TestOutcome::Pass) => {
+                    violations.push(format!(
+                        "UNRECORDED PROGRESSION {}: baseline SKIP became PASS (update baseline!)",
+                        rec.id
+                    ));
+                }
+                (TestOutcome::XFail, TestOutcome::Skip)
+                | (TestOutcome::Skip, TestOutcome::XFail) => {
+                    violations.push(format!(
+                        "STATUS DRIFT {}: baseline {} became {} ({})",
+                        rec.id,
+                        baseline.outcome.as_str(),
+                        rec.outcome.as_str(),
+                        rec.detail
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(exp_map) = expectations
+        && policy.completeness == CompletenessPolicy::ExactSetParity
+    {
+        for (expected_id, entry) in exp_map {
+            if !executed_ids.contains(expected_id.as_str()) {
                 violations.push(format!(
-                    "UNRECORDED PROGRESSION {}: baseline XFAIL became PASS (update baseline!)",
-                    rec.id
+                    "MISSING EXECUTION {expected_id}: expected {} in baseline but test was not executed",
+                    entry.outcome.as_str()
                 ));
             }
         }
@@ -207,11 +346,11 @@ pub fn render_summary_markdown(records: &[TestExecutionRecord]) -> String {
     }
 
     let mut md = format!("# `coblang` Conformance Scoreboard{LF}{LF}");
-    let _ = writeln!(md, "## Suite Summary{LF}");
-    let _ = writeln!(md, "| Suite | Total | PASS | XFAIL | FAIL | XPASS | SKIP |");
-    let _ = writeln!(md, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let _ignored = writeln!(md, "## Suite Summary{LF}");
+    let _ignored = writeln!(md, "| Suite | Total | PASS | XFAIL | FAIL | XPASS | SKIP |");
+    let _ignored = writeln!(md, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (suite, c) in &by_suite {
-        let _ = writeln!(
+        let _ignored = writeln!(
             md,
             "| `{}` | {} | {} | {} | {} | {} | {} |",
             suite.as_str(),
@@ -223,20 +362,20 @@ pub fn render_summary_markdown(records: &[TestExecutionRecord]) -> String {
             c.skip
         );
     }
-    let _ = writeln!(
+    let _ignored = writeln!(
         md,
         "| **TOTAL** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |{LF}",
         total.total, total.pass, total.xfail, total.fail, total.xpass, total.skip
     );
 
-    let _ = writeln!(md, "## Capability & Feature Taxonomy{LF}");
-    let _ = writeln!(
+    let _ignored = writeln!(md, "## Capability & Feature Taxonomy{LF}");
+    let _ignored = writeln!(
         md,
         "| Feature Tag | Total | PASS | XFAIL | FAIL | XPASS | SKIP |"
     );
-    let _ = writeln!(md, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let _ignored = writeln!(md, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (tag, c) in &by_tag {
-        let _ = writeln!(
+        let _ignored = writeln!(
             md,
             "| `{}` | {} | {} | {} | {} | {} | {} |",
             tag.as_str(),
@@ -322,10 +461,10 @@ pub fn emit_lit_wrappers(
             m.id
         );
         if m.xfail_reason.is_some() {
-            let _ = writeln!(content, "# XFAIL: *");
+            let _ignored = writeln!(content, "# XFAIL: *");
         }
         if m.skip_reason.is_some() {
-            let _ = writeln!(content, "# UNSUPPORTED: true");
+            let _ignored = writeln!(content, "# UNSUPPORTED: true");
         }
         std::fs::write(dest, content)?;
     }

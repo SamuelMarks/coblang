@@ -75,7 +75,7 @@ pub(crate) fn lower_accept_stmt(
         HirAcceptTarget::Omitted
     } else {
         let Some(pl) = resolve_place(target, ctx) else {
-            let _ = lower_event_handlers(handlers, ctx);
+            let _ignored = lower_event_handlers(handlers, ctx);
             return;
         };
         HirAcceptTarget::Place(pl)
@@ -85,11 +85,13 @@ pub(crate) fn lower_accept_stmt(
         crate::special_names_hir::validate_accept_display_device(
             *dev_sym,
             crate::special_names_hir::DeviceIoDirection::AcceptInput,
-            ctx.scope,
-            ctx.symtab,
-            ctx.dialect,
-            ctx.interner,
             span,
+            crate::special_names_hir::SpecialNamesCheckEnv {
+                scope: ctx.scope,
+                symtab: ctx.symtab,
+                dialect: ctx.dialect,
+                interner: ctx.interner,
+            },
             ctx.sink,
         );
     }
@@ -262,14 +264,11 @@ pub(crate) fn lower_string_stmt(
 ) {
     let mut pieces = Vec::new();
     for g in groups {
-        let delim = match &g.delimiter {
-            None => HirStringDelim::Size,
-            Some(d_ast) => {
-                let d_hir = lower_expr_with_cat(d_ast, ctx).0;
-                check_display_usage_expr(&d_hir, "STRING", ctx);
-                HirStringDelim::Pattern(d_hir)
-            }
-        };
+        let delim = g.delimiter.as_ref().map_or(HirStringDelim::Size, |d_ast| {
+            let d_hir = lower_expr_with_cat(d_ast, ctx).0;
+            check_display_usage_expr(&d_hir, "STRING", ctx);
+            HirStringDelim::Pattern(d_hir)
+        });
         for s_ast in &g.sources {
             let s_hir = lower_expr_with_cat(s_ast, ctx).0;
             check_display_usage_expr(&s_hir, "STRING", ctx);
@@ -659,9 +658,9 @@ fn lower_inspect_tally_clause(
         });
     } else {
         if let Some(p) = pattern {
-            let _ = lower_inspect_operand(p, ctx);
+            let _ignored = lower_inspect_operand(p, ctx);
         }
-        let _ = lower_inspect_bounds(bounds, ctx);
+        let _ignored = lower_inspect_bounds(bounds, ctx);
     }
 }
 
@@ -807,7 +806,7 @@ fn static_inspect_operand_len(expr: &HirExpr, interner: &SymbolInterner) -> Opti
                 if let Some(len_e) = &rm.length {
                     return eval_const_hir_int(len_e, interner);
                 }
-                let _ = eval_const_hir_int(&rm.offset, interner)?;
+                let _ignored = eval_const_hir_int(&rm.offset, interner)?;
             }
             Some(pl.effective_ty.static_byte_size())
         }
@@ -1016,6 +1015,7 @@ fn check_display_usage_type(
             | HirType::National { .. }
             | HirType::NationalEdited { .. }
             | HirType::Utf8 { .. }
+            | HirType::Utf8Chars { .. }
             | HirType::Group { .. }
     );
     if !is_valid_display {
@@ -1140,7 +1140,7 @@ mod tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Patches synthetic `Stmt::Accept` forms across `OMITTED`, `Screen`, `AddressOf`, `InputDevice(None)`, and `ProcessInfo`.
@@ -1208,26 +1208,29 @@ mod tests {
         };
         patch_accept_stmt(99, &mut dummy_cont, omitted_sym);
         let mut patched = 0_usize;
-        let _ = preprocess_source_file("m10.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
-            .ok()
-            .and_then(|unit| parse_preprocessed_unit(&unit, dcfg, &mut interner, &mut sink).ok())
-            .map(|mut group| {
-                for u in &mut group.units {
-                    if let coblang_syntax::ast::CompilationUnit::Program(p) = u {
-                        for st in p
-                            .procedure
-                            .initial_sentences
-                            .iter_mut()
-                            .flat_map(|s| s.statements.iter_mut())
-                            .take(4)
-                        {
-                            patch_accept_stmt(patched, st, omitted_sym);
-                            patched += 1;
+        let _ignored =
+            preprocess_source_file("m10.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+                .ok()
+                .and_then(|unit| {
+                    parse_preprocessed_unit(&unit, dcfg, &mut interner, &mut sink).ok()
+                })
+                .map(|mut group| {
+                    for u in &mut group.units {
+                        if let coblang_syntax::ast::CompilationUnit::Program(p) = u {
+                            for st in p
+                                .procedure
+                                .initial_sentences
+                                .iter_mut()
+                                .flat_map(|s| s.statements.iter_mut())
+                                .take(4)
+                            {
+                                patch_accept_stmt(patched, st, omitted_sym);
+                                patched += 1;
+                            }
                         }
                     }
-                }
-                lower_compilation_group(&group, dcfg, &mut interner, &mut sink)
-            });
+                    lower_compilation_group(&group, dcfg, &mut interner, &mut sink)
+                });
         must(patched == 4);
         sink
     }
@@ -1428,7 +1431,7 @@ mod tests {
         must(alphabet_converting_bytes(&asc_cross, &eb_cfg) == asc_cross.ranks);
 
         let mut dup_ranks: Vec<u8> = (0_u8..=255_u8).collect();
-        let _ = dup_ranks.get_mut(usize::from(b'B')).map(|s| *s = b'A');
+        let _ignored = dup_ranks.get_mut(usize::from(b'B')).map(|s| *s = b'A');
         let custom_alpha = HirAlphabetTable {
             name: s5,
             ranks: dup_ranks,
@@ -1504,6 +1507,6 @@ mod tests {
         let sink = run_sema(cob, &asc_cfg);
         must(sink.error_count() >= 1);
         let acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
-        let _ = run_sema(cob, &acu_cfg);
+        let _ignored = run_sema(cob, &acu_cfg);
     }
 }

@@ -42,7 +42,7 @@ impl<'ctx> VerifiedCobolMlirModule<'ctx> {
 pub fn verify_cobol_module(module: Module<'_>) -> Result<VerifiedCobolMlirModule<'_>> {
     if !module.as_operation().verify() {
         return Err(CoblangError::MlirVerification {
-            stage: "cobol.builtin",
+            stage: coblang_common::MlirVerifyStage::BuiltinModule,
             ir_snippet: String::from("<invalid-mlir-module>"),
             message: String::from("MLIR builtin module verifier rejected `cobol` module"),
         });
@@ -81,19 +81,23 @@ fn verify_block_ops(block: BlockRef<'_, '_>) -> Result<()> {
 /// # Arguments
 ///
 /// * `op` - Operation reference under inspection.
-/// * `stage` - Static stage name for error reporting.
+/// * `op_label` - Static operation name for error reporting.
 /// * `keys` - Required attribute names.
 ///
 /// # Errors
 ///
 /// Returns [`CoblangError::MlirVerification`] if any required attribute in `keys` is absent from `op`.
-fn require_attributes(op: OperationRef<'_, '_>, stage: &'static str, keys: &[&str]) -> Result<()> {
+fn require_attributes(
+    op: OperationRef<'_, '_>,
+    op_label: &'static str,
+    keys: &[&str],
+) -> Result<()> {
     for &key in keys {
         if !op.has_attribute(key) {
             return Err(CoblangError::MlirVerification {
-                stage,
+                stage: coblang_common::MlirVerifyStage::DialectOperation,
                 ir_snippet: op.to_string(),
-                message: format!("missing required attribute `{key}` on `{stage}`"),
+                message: format!("missing required attribute `{key}` on `{op_label}`"),
             });
         }
     }
@@ -105,7 +109,7 @@ fn require_attributes(op: OperationRef<'_, '_>, stage: &'static str, keys: &[&st
 /// # Arguments
 ///
 /// * `op` - Operation reference under inspection.
-/// * `stage` - Static stage name for error reporting.
+/// * `op_label` - Static operation name for error reporting.
 /// * `expected_operands` - Exact expected operand count (`None` when variadic).
 /// * `expected_results` - Exact expected result count.
 ///
@@ -114,7 +118,7 @@ fn require_attributes(op: OperationRef<'_, '_>, stage: &'static str, keys: &[&st
 /// Returns [`CoblangError::MlirVerification`] if operand or result count does not match expectations.
 fn require_arity(
     op: OperationRef<'_, '_>,
-    stage: &'static str,
+    op_label: &'static str,
     expected_operands: Option<usize>,
     expected_results: usize,
 ) -> Result<()> {
@@ -122,20 +126,20 @@ fn require_arity(
         && op.operand_count() != exp_ops
     {
         return Err(CoblangError::MlirVerification {
-            stage,
+            stage: coblang_common::MlirVerifyStage::DialectOperation,
             ir_snippet: op.to_string(),
             message: format!(
-                "`{stage}` expected {exp_ops} operand(s), found {}",
+                "`{op_label}` expected {exp_ops} operand(s), found {}",
                 op.operand_count()
             ),
         });
     }
     if op.result_count() != expected_results {
         return Err(CoblangError::MlirVerification {
-            stage,
+            stage: coblang_common::MlirVerifyStage::DialectOperation,
             ir_snippet: op.to_string(),
             message: format!(
-                "`{stage}` expected {expected_results} result(s), found {}",
+                "`{op_label}` expected {expected_results} result(s), found {}",
                 op.result_count()
             ),
         });
@@ -160,15 +164,16 @@ fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
     }
     let Some(kind) = CobolOpKind::from_op_name(op_name) else {
         return Err(CoblangError::MlirVerification {
-            stage: "cobol.dialect",
+            stage: coblang_common::MlirVerifyStage::DialectLookup,
             ir_snippet: op.to_string(),
             message: format!("unknown `cobol` dialect operation `{op_name}`"),
         });
     };
-    let stage = kind.op_name();
+    let op_label = kind.op_name();
+    let stage = coblang_common::MlirVerifyStage::DialectOperation;
     match kind {
-        CobolOpKind::Program => verify_program_op(op, stage),
-        CobolOpKind::Storage => verify_storage_op(op, stage),
+        CobolOpKind::Program => verify_program_op(op, op_label),
+        CobolOpKind::Storage => verify_storage_op(op, op_label),
         CobolOpKind::Subscript => {
             if op.operand_count() < 2 {
                 return Err(CoblangError::MlirVerification {
@@ -177,8 +182,8 @@ fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
                     message: String::from("`cobol.subscript` requires base pointer + >= 1 index"),
                 });
             }
-            require_arity(op, stage, None, 1)?;
-            require_attributes(op, stage, &["strides", "bounds_mode"])
+            require_arity(op, op_label, None, 1)?;
+            require_attributes(op, op_label, &["strides", "bounds_mode"])
         }
         CobolOpKind::RefMod => {
             if op.operand_count() < 3 || op.operand_count() > 4 {
@@ -188,8 +193,8 @@ fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
                     message: String::from("`cobol.refmod` expects 3 or 4 operands"),
                 });
             }
-            require_arity(op, stage, None, 2)?;
-            require_attributes(op, stage, &["char_width", "bounds_mode"])
+            require_arity(op, op_label, None, 2)?;
+            require_attributes(op, op_label, &["char_width", "bounds_mode"])
         }
         CobolOpKind::Display => {
             if !op.operand_count().is_multiple_of(2) {
@@ -201,10 +206,10 @@ fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
                     ),
                 });
             }
-            require_arity(op, stage, None, 0)?;
+            require_arity(op, op_label, None, 0)?;
             require_attributes(
                 op,
-                stage,
+                op_label,
                 &["device", "advancing", "item_kinds", "item_scales"],
             )
         }
@@ -216,12 +221,12 @@ fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
                     message: String::from("`cobol.rt_dispatch` allows at most 1 result"),
                 });
             }
-            require_attributes(op, stage, &["callee"])
+            require_attributes(op, op_label, &["callee"])
         }
         other => {
             let (exp_ops, exp_res, req_attrs) = fixed_op_schema(other);
-            require_arity(op, stage, exp_ops, exp_res)?;
-            require_attributes(op, stage, req_attrs)
+            require_arity(op, op_label, exp_ops, exp_res)?;
+            require_attributes(op, op_label, req_attrs)
         }
     }
 }
@@ -231,7 +236,7 @@ fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
 /// # Arguments
 ///
 /// * `kind` - Operation kind variant.
-fn fixed_op_schema(kind: CobolOpKind) -> (Option<usize>, usize, &'static [&'static str]) {
+const fn fixed_op_schema(kind: CobolOpKind) -> (Option<usize>, usize, &'static [&'static str]) {
     match kind {
         CobolOpKind::FieldView => (
             Some(0),
@@ -288,16 +293,17 @@ fn fixed_op_schema(kind: CobolOpKind) -> (Option<usize>, usize, &'static [&'stat
 /// # Arguments
 ///
 /// * `op` - `cobol.program` operation reference.
-/// * `stage` - Static stage label.
+/// * `op_label` - Static operation label.
 ///
 /// # Errors
 ///
 /// Returns [`CoblangError::MlirVerification`] if `cobol.program` lacks required attributes or a non-empty entry block.
-fn verify_program_op(op: OperationRef<'_, '_>, stage: &'static str) -> Result<()> {
-    require_arity(op, stage, Some(0), 0)?;
+fn verify_program_op(op: OperationRef<'_, '_>, op_label: &'static str) -> Result<()> {
+    let stage = coblang_common::MlirVerifyStage::DialectOperation;
+    require_arity(op, op_label, Some(0), 0)?;
     require_attributes(
         op,
-        stage,
+        op_label,
         &[
             "sym_name",
             "raw_c_alias",
@@ -336,16 +342,17 @@ fn verify_program_op(op: OperationRef<'_, '_>, stage: &'static str) -> Result<()
 /// # Arguments
 ///
 /// * `op` - `cobol.storage` operation reference.
-/// * `stage` - Static stage label.
+/// * `op_label` - Static operation label.
 ///
 /// # Errors
 ///
 /// Returns [`CoblangError::MlirVerification`] if `cobol.storage` attributes or hex initializer payload are malformed.
-fn verify_storage_op(op: OperationRef<'_, '_>, stage: &'static str) -> Result<()> {
-    require_arity(op, stage, Some(0), 0)?;
+fn verify_storage_op(op: OperationRef<'_, '_>, op_label: &'static str) -> Result<()> {
+    let stage = coblang_common::MlirVerifyStage::StorageHexInit;
+    require_arity(op, op_label, Some(0), 0)?;
     require_attributes(
         op,
-        stage,
+        op_label,
         &[
             "sym_name",
             "storage_kind",

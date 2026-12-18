@@ -1,7 +1,7 @@
 //! Safe lifetime-branded MLIR `Block`, `BlockRef`, `BlockArgument`, and `BlockLike` trait.
 
 use std::marker::PhantomData;
-use std::mem::forget;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
 use coblang_common::{CoblangError, Result};
@@ -217,7 +217,7 @@ impl<'c> Block<'c> {
     #[must_use]
     pub const fn into_raw(self) -> MlirBlock {
         let raw = self.raw;
-        forget(self);
+        let _consumed = ManuallyDrop::new(self);
         raw
     }
 
@@ -414,7 +414,7 @@ fn raw_block_argument(raw_blk: MlirBlock, index: usize) -> Result<MlirValue> {
     let count = usize::try_from(unsafe { mlirBlockGetNumArguments(raw_blk) }).unwrap_or(0);
     if index >= count {
         return Err(CoblangError::MlirIrBuild {
-            construct: "BlockLike::argument",
+            construct: coblang_common::MlirBuildConstruct::BlockArgument,
             message: format!("block argument index {index} out of bounds for count {count}"),
         });
     }

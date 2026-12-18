@@ -88,6 +88,14 @@ fn mk_pp(text: &str, kind: PpTokenKind, zone: MarginZone, spacing: SpacingHint) 
 }
 
 /// Exercises `parse_preprocessed_unit` and `parse_preprocessed_unit_with_limits` with empty and non-empty streams.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn crate_entrypoints_empty_and_non_empty_preprocessed_units() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Default);
@@ -155,6 +163,14 @@ STOP RUN.
 }
 
 /// Exercises punctuation, `::` vs `: :`, commas/semicolons, exponentiation, and concatenation operators.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_punctuation_and_arithmetic_operators() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Gnu);
@@ -176,6 +192,14 @@ fn lexer_punctuation_and_arithmetic_operators() -> Result<()> {
 }
 
 /// Exercises relational operators (`<=`, `>=`, `<>`, `!=`, `<`, `>`, `=`) and word reservation roles.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_relational_operators_and_word_roles() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Gnu);
@@ -210,6 +234,14 @@ fn lexer_relational_operators_and_word_roles() -> Result<()> {
 }
 
 /// Exercises stray `==`, non-tight colons, trailing hyphens, invalid characters, and empty words.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_stray_pseudo_colons_and_invalid_words() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Gnu);
@@ -281,6 +313,14 @@ fn lexer_stray_pseudo_colons_and_invalid_words() -> Result<()> {
 }
 
 /// Exercises `PICTURE` mode scanning, `IS`, separators, `.` errors, EOF errors, and `PICTURE SYMBOL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_picture_mode_and_error_branches() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Default);
@@ -345,6 +385,14 @@ fn lexer_picture_mode_and_error_branches() -> Result<()> {
 }
 
 /// Exercises valid comma-decimal, signed decimal, scientific float, HP octal, and `END PROGRAM` reset.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_comma_decimal_and_signed_float_literals() -> Result<()> {
     let mut dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -398,6 +446,14 @@ fn lexer_comma_decimal_and_signed_float_literals() -> Result<()> {
 }
 
 /// Exercises malformed HP octal, digit-limit overflow, multi-dot, exponent-error, and digit-letter literals.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_malformed_numeric_float_octal_and_digit_limits() -> Result<()> {
     let mut dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -428,6 +484,14 @@ fn lexer_malformed_numeric_float_octal_and_digit_limits() -> Result<()> {
 }
 
 /// Exercises `DECIMAL-POINT [IS] COMMA` lookahead edge cases, trailing tokens, and EOF boundaries.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_decimal_point_clause_lookahead_edges() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -525,12 +589,20 @@ fn lexer_decimal_point_clause_lookahead_edges() -> Result<()> {
     ];
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
     let mut interner = SymbolInterner::new();
-    let _ = lex_tokens(&pps, eof_span, &dialect, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pps, eof_span, &dialect, &mut interner, &mut sink)?;
     assert!(!sink.has_errors());
     Ok(())
 }
 
 /// Exercises `DECIMAL-POINT` and `DECIMAL-POINT IS` truncated at EOF.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_decimal_point_clause_eof_truncation_edges() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -549,7 +621,7 @@ fn lexer_decimal_point_clause_eof_truncation_edges() -> Result<()> {
         MarginZone::AreaB,
         SpacingHint::Space,
     )];
-    let _ = lex_tokens(&pps_dp_eof, eof_span, &dialect, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pps_dp_eof, eof_span, &dialect, &mut interner, &mut sink)?;
 
     let pps_dp_is_eof = vec![
         mk_pp(
@@ -565,12 +637,20 @@ fn lexer_decimal_point_clause_eof_truncation_edges() -> Result<()> {
             SpacingHint::Space,
         ),
     ];
-    let _ = lex_tokens(&pps_dp_is_eof, eof_span, &dialect, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pps_dp_is_eof, eof_span, &dialect, &mut interner, &mut sink)?;
     assert!(!sink.has_errors());
     Ok(())
 }
 
 /// Exercises comma-decimal non-fusion when separator punctuation, spacing, or token kind prevents fusion.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_comma_decimal_spacing_and_delimiter_non_fusion() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -676,6 +756,14 @@ fn lexer_comma_decimal_spacing_and_delimiter_non_fusion() -> Result<()> {
 }
 
 /// Exercises comma-decimal non-digit operands and embedded sign/dot/operator word segment scanning.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_comma_decimal_non_digit_and_operator_segments() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -779,6 +867,14 @@ fn lexer_comma_decimal_non_digit_and_operator_segments() -> Result<()> {
 }
 
 /// Exercises all 10 string literal prefixes, quote escaping, dialect checks, and malformed hex/bit/UTF-8 literals.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_all_ten_string_prefixes_and_error_cases() -> Result<()> {
     let cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -860,12 +956,20 @@ fn lexer_all_ten_string_prefixes_and_error_cases() -> Result<()> {
     ];
     let mut s_str = DiagnosticSink::new(WarningPolicy::new(), 50);
     let mut i_str = SymbolInterner::new();
-    let _ = lex_tokens(&raw_str_pps, eof_span, &cob23, &mut i_str, &mut s_str)?;
+    let _ignored = lex_tokens(&raw_str_pps, eof_span, &cob23, &mut i_str, &mut s_str)?;
     assert_eq!(s_str.error_count(), 5);
     Ok(())
 }
 
 /// Exercises `IDENTIFICATION DIVISION` comment paragraphs, dialect dispositions, and word-length checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_comment_paragraphs_dispositions_and_word_limits() -> Result<()> {
     let fixed_comment_src = concat!(
@@ -931,7 +1035,7 @@ fn lexer_comment_paragraphs_dispositions_and_word_limits() -> Result<()> {
         let mut custom = DialectConfig::for_dialect(Dialect::Default);
         custom
             .feature_rules
-            .insert(String::from("hp-octal-literals"), disp);
+            .insert(coblang_diag::FeatureRuleKey::HpOctalLiterals, disp);
         let (_, _, sc) = lex_snippet("MOVE %10 TO X.\n", SourceFormat::Free, &custom)?;
         if matches!(
             disp,
@@ -944,15 +1048,24 @@ fn lexer_comment_paragraphs_dispositions_and_word_limits() -> Result<()> {
 }
 
 /// Exercises `syn_literals` extensions: `NC`/`L`, zero-length, MF odd `X`, `B`/`BX`/`%octal` bounds, float rules, `CommaIsDecimal`, GCOS EBCDIC symbolic literals, and parser edge cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn lexer_and_parser_literal_extensions_coverage() -> Result<()> {
     use coblang_diag::InternalCharsetMode;
     use coblang_syntax::parse_preprocessed_unit;
 
     let mut d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    d_gnu
-        .feature_rules
-        .insert(String::from("hp-octal-literals"), FeatureDisposition::Ok);
+    d_gnu.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::HpOctalLiterals,
+        FeatureDisposition::Ok,
+    );
     let (_, _, s1) = lex_snippet(
         concat!(
             "IDENTIFICATION DIVISION.\nPROGRAM-ID. L1.\n",
@@ -982,7 +1095,7 @@ fn lexer_and_parser_literal_extensions_coverage() -> Result<()> {
 
     let mut d_nc_ok = DialectConfig::for_dialect(Dialect::Gnu);
     d_nc_ok.feature_rules.insert(
-        String::from("national-character-literals"),
+        coblang_diag::FeatureRuleKey::NationalCharacterLiterals,
         FeatureDisposition::Ok,
     );
     let (_, _, s_nc_ok) = lex_snippet("DISPLAY NC'A'.\n", SourceFormat::Free, &d_nc_ok)?;
@@ -1002,7 +1115,7 @@ fn lexer_and_parser_literal_extensions_coverage() -> Result<()> {
     // GCOS symbolic EBCDIC character sequences in ASCII and EBCDIC modes + error paths.
     let mut d_gcos = DialectConfig::for_dialect(Dialect::Gnu);
     d_gcos.feature_rules.insert(
-        String::from("ebcdic-symbolic-characters"),
+        coblang_diag::FeatureRuleKey::EbcdicSymbolicCharacters,
         FeatureDisposition::Ok,
     );
     let gcos_src = concat!(
@@ -1052,7 +1165,7 @@ fn lexer_and_parser_literal_extensions_coverage() -> Result<()> {
         &mut psink,
     )?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, &d_gnu, &mut interner, &mut psink)?;
+    let _ignored = parse_preprocessed_unit(&unit, &d_gnu, &mut interner, &mut psink)?;
     assert!(psink.has_errors());
     Ok(())
 }

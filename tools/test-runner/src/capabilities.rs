@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+pub use coblang_common::TargetEndianness;
 use coblang_common::{Capability, WasmTargetTripleKind};
 
 /// Policy controlling whether unknown `iconv` codepages may probe the host `iconv` CLI.
@@ -15,22 +16,19 @@ pub enum IconvProbePolicy {
     ProbeSystemIconv,
 }
 
-/// Target byte-order classification for capability registration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetEndianness {
-    /// Little-endian target architecture.
-    LittleEndian,
-    /// Big-endian target architecture.
-    BigEndian,
+/// Classifies native host byte order from the two-byte `1_u16.to_ne_bytes()` representation.
+///
+/// # Arguments
+///
+/// * `ne_bytes` - Native-endian byte pair of `1_u16` (`[1, 0]` on little-endian, `[0, 1]` on big-endian).
+#[must_use]
+pub const fn classify_native_u16_bytes(ne_bytes: [u8; 2]) -> TargetEndianness {
+    if ne_bytes[0] == 1 {
+        TargetEndianness::Little
+    } else {
+        TargetEndianness::Big
+    }
 }
-
-/// Compile-time endianness of the current host target.
-#[cfg(target_endian = "big")]
-const HOST_ENDIANNESS: TargetEndianness = TargetEndianness::BigEndian;
-
-/// Compile-time endianness of the current host target.
-#[cfg(target_endian = "little")]
-const HOST_ENDIANNESS: TargetEndianness = TargetEndianness::LittleEndian;
 
 /// Snapshot of host/target capabilities used to evaluate `required_capabilities` on tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,40 +52,43 @@ impl HostCapabilities {
         enabled.insert(Capability::Isam);
         enabled.insert(Capability::Xml);
         enabled.insert(Capability::Json);
-        insert_endian_capability(&mut enabled, HOST_ENDIANNESS);
+        insert_endian_capability(&mut enabled, classify_native_u16_bytes(1_u16.to_ne_bytes()));
         Self {
             enabled,
             iconv_policy: IconvProbePolicy::ProbeSystemIconv,
         }
     }
 
-    /// Detects target-aware capabilities, omitting native-OS-only features (`SharedLibraries`,
-    /// `PosixTools`, `CursesPty`) when cross-executing on a WebAssembly target triple.
+    /// Detects target-aware capabilities, adapting endianness for cross-ISA native targets
+    /// (`s390x-*`, `powerpc64-*`, etc.) and omitting `SharedLibraries` on WebAssembly targets.
     ///
     /// # Arguments
     ///
-    /// * `target_triple` - Optional cross-target triple (e.g. `Some("wasm32-wasip1")`).
+    /// * `target_triple` - Optional cross-target triple (e.g. `Some("wasm32-wasip1")` or `Some("s390x-unknown-linux-gnu")`).
     #[must_use]
     pub fn detect_for_target(target_triple: Option<&str>) -> Self {
-        let Some(wasm_kind) =
-            target_triple.and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
-        else {
+        let Some(triple) = target_triple else {
             return Self::detect_host();
         };
+        if WasmTargetTripleKind::parse_triple(triple).is_err() {
+            let mut caps = Self::detect_host();
+            caps.enabled.remove(&Capability::BigEndian);
+            caps.enabled.remove(&Capability::LittleEndian);
+            insert_endian_capability(
+                &mut caps.enabled,
+                TargetEndianness::from_target_triple(triple),
+            );
+            return caps;
+        }
         let mut enabled = BTreeSet::new();
+        enabled.insert(Capability::CCompiler);
         enabled.insert(Capability::Int128);
         enabled.insert(Capability::Isam);
         enabled.insert(Capability::Xml);
         enabled.insert(Capability::Json);
-        insert_endian_capability(&mut enabled, TargetEndianness::LittleEndian);
-        if matches!(
-            wasm_kind,
-            WasmTargetTripleKind::Wasm32Wasip1
-                | WasmTargetTripleKind::Wasm32Wasip1Threads
-                | WasmTargetTripleKind::Wasm32Wasip2
-        ) {
-            enabled.insert(Capability::CCompiler);
-        }
+        enabled.insert(Capability::PosixTools);
+        enabled.insert(Capability::CursesPty);
+        insert_endian_capability(&mut enabled, TargetEndianness::Little);
         Self {
             enabled,
             iconv_policy: IconvProbePolicy::ProbeSystemIconv,
@@ -148,10 +149,10 @@ impl HostCapabilities {
 /// * `endianness` - Target byte-order classification.
 pub fn insert_endian_capability(enabled: &mut BTreeSet<Capability>, endianness: TargetEndianness) {
     match endianness {
-        TargetEndianness::BigEndian => {
+        TargetEndianness::Big => {
             enabled.insert(Capability::BigEndian);
         }
-        TargetEndianness::LittleEndian => {
+        TargetEndianness::Little => {
             enabled.insert(Capability::LittleEndian);
         }
     }

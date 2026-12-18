@@ -67,7 +67,7 @@ fn run_src_with_copybooks(
     let mut sink = DiagnosticSink::new(pol, 2048);
     let unit = preprocess_source_file("s11.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(())
 }
 
@@ -100,7 +100,7 @@ fn mk_pp(kind: PpTokenKind, text: &str, zone: MarginZone, spacing: SpacingHint) 
 ///
 /// * `sym` - Interned symbol ID.
 /// * `sp` - Source span.
-fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
+const fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
     Token {
         kind: TokenKind::Word {
             sym,
@@ -162,7 +162,7 @@ fn cover_lib_and_lexer_remaining_gaps() -> Result<()> {
         );
     }
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
 
     cover_lexer_picture_and_national_zero_len(&gnu)
 }
@@ -212,7 +212,7 @@ fn cover_lexer_picture_and_national_zero_len(gnu: &DialectConfig) -> Result<()> 
             SpacingHint::Tight,
         ),
     ];
-    let _ = lex_tokens(&pic_dot_tight, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pic_dot_tight, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let pic_tab_ctrl = [
         mk_pp(
@@ -228,7 +228,7 @@ fn cover_lexer_picture_and_national_zero_len(gnu: &DialectConfig) -> Result<()> 
             SpacingHint::Space,
         ),
     ];
-    let _ = lex_tokens(&pic_tab_ctrl, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pic_tab_ctrl, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let pic_fused_dot = [
         mk_pp(
@@ -250,14 +250,15 @@ fn cover_lexer_picture_and_national_zero_len(gnu: &DialectConfig) -> Result<()> 
             SpacingHint::Tight,
         ),
     ];
-    let _ = lex_tokens(&pic_fused_dot, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = lex_tokens(&pic_fused_dot, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let mut nat_cfg = gnu.clone();
-    nat_cfg
-        .feature_rules
-        .insert(String::from("national-literals"), FeatureDisposition::Ok);
     nat_cfg.feature_rules.insert(
-        String::from("hexadecimal-national-literals"),
+        coblang_diag::FeatureRuleKey::NationalLiterals,
+        FeatureDisposition::Ok,
+    );
+    nat_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::HexadecimalNationalLiterals,
         FeatureDisposition::Ok,
     );
     run_src(
@@ -313,7 +314,7 @@ fn cover_word_directives_mod_and_report_screen_gaps() -> Result<()> {
     pol.apply_cli_flag("-Wall")?;
     let mut sink = DiagnosticSink::new(pol, 256);
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
 
     for prog_src in [
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. \"\".\nPROCEDURE DIVISION.\n    CONTINUE.\nIDENTIFICATION DIVISION.\nPROGRAM-ID. IN1.\nPROCEDURE DIVISION.\n    CONTINUE.\nEND PROGRAM \"\".\n",
@@ -387,9 +388,10 @@ fn cover_data_constant_and_dialect_branches() -> Result<()> {
     }
 
     let mut mf_ok = mf;
-    mf_ok
-        .feature_rules
-        .insert(String::from("constant-01"), FeatureDisposition::Ok);
+    mf_ok.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Constant01,
+        FeatureDisposition::Ok,
+    );
     run_src(
         "PROGRAM-ID. MFC4.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 C6 CONSTANT AS 1.\n",
         SourceFormat::Free,
@@ -464,7 +466,7 @@ fn cover_ident_env_remaining_gaps() -> Result<()> {
         dot,
     ];
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
-    let _ = parse_tokens(&sw_toks, eof_sp, &gnu, &mut capped, &mut sink)?;
+    let _ignored = parse_tokens(&sw_toks, eof_sp, &gnu, &mut capped, &mut sink)?;
 
     cover_select_free_format_clauses()
 }
@@ -477,13 +479,17 @@ fn cover_ident_env_remaining_gaps() -> Result<()> {
 fn cover_select_free_format_clauses() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cfg.feature_rules.insert(
-        String::from("assign-using-variable"),
+        coblang_diag::FeatureRuleKey::AssignUsingVariable,
         FeatureDisposition::Warning,
     );
-    cfg.feature_rules
-        .insert(String::from("assign-disk-from"), FeatureDisposition::Error);
-    cfg.feature_rules
-        .insert(String::from("assign-ext-dyn"), FeatureDisposition::Ok);
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AssignDiskFrom,
+        FeatureDisposition::Error,
+    );
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AssignExtDyn,
+        FeatureDisposition::Ok,
+    );
 
     let src = "\
 IDENTIFICATION DIVISION.
@@ -538,20 +544,24 @@ PROCEDURE DIVISION.
     run_src(goto_prog, SourceFormat::Free, &gnu)?;
 
     let mut wno = gnu.clone();
-    wno.feature_rules
-        .insert(String::from("__wno_dialect"), FeatureDisposition::Ok);
+    wno.driver_flags.set(
+        coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+        true,
+    );
     run_src(goto_prog, SourceFormat::Free, &wno)?;
 
     let mut efg_ok = gnu.clone();
-    efg_ok
-        .feature_rules
-        .insert(String::from("entry-for-goto"), FeatureDisposition::Ok);
+    efg_ok.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::EntryForGoto,
+        FeatureDisposition::Ok,
+    );
     run_src(goto_prog, SourceFormat::Free, &efg_ok)?;
 
     let mut ge_err = gnu.clone();
-    ge_err
-        .feature_rules
-        .insert(String::from("goto-entry"), FeatureDisposition::Error);
+    ge_err.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::GotoEntry,
+        FeatureDisposition::Error,
+    );
     run_src(goto_prog, SourceFormat::Free, &ge_err)?;
 
     let c85 = DialectConfig::for_dialect(Dialect::Cobol85);
@@ -621,7 +631,7 @@ fn cover_stmt_remaining_verbs_and_paragraphs(
             span: eof_sp,
         },
     ];
-    let _ = parse_tokens(&goto_eof, eof_sp, gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&goto_eof, eof_sp, gnu, &mut interner, &mut sink)?;
 
     let mut gnu_noref = gnu.clone();
     gnu_noref.reserved_words.remove("REFERENCES");

@@ -5,7 +5,7 @@ use coblang_common::{CoblangError, Result};
 use coblang_decimal::SizeErrorStatus;
 
 /// Total number of canonical ISO/IEC 1989:2023 `EC-*` selectors and leaf conditions in [`EXCEPTION_CATALOG`].
-pub const EXCEPTION_CATALOG_LEN: usize = 146;
+pub const EXCEPTION_CATALOG_LEN: usize = 156;
 
 /// Fixed 56-byte header prefix of the NIST CCVS-85 `DEBUG-ITEM` special register preceding `DEBUG-CONTENTS`.
 pub const DEBUG_ITEM_HEADER_LEN: usize = 56;
@@ -48,6 +48,8 @@ pub enum ExceptionCategory {
     All,
     /// `EC-ARGUMENT-*` intrinsic/UDF argument violations.
     Argument,
+    /// `EC-ASYNC-*` ISO/IEC 1989:2023 asynchronous execution conditions.
+    Async,
     /// `EC-BOUND-*` subscript, `ODO`, `RefMod`, pointer, and table-limit bounds violations.
     Bound,
     /// `EC-CONTINUE-*` `CONTINUE AFTER` negative-duration violations.
@@ -64,6 +66,8 @@ pub enum ExceptionCategory {
     Imp,
     /// `EC-LOCALE-*` locale loading and formatting conditions.
     Locale,
+    /// `EC-MCS-*` ISO/IEC 1989:2023 Message Control System conditions.
+    Mcs,
     /// `EC-OO-*` object-oriented conformance, null-reference, and method lookup conditions.
     Oo,
     /// `EC-ORDER-*` ordering/collation support conditions.
@@ -92,7 +96,7 @@ pub enum ExceptionCategory {
     Validate,
 }
 
-/// Strongly-typed ISO/IEC 1989:2023 `EC-*` exception condition identifier (`0..=145`).
+/// Strongly-typed ISO/IEC 1989:2023 `EC-*` exception condition identifier (`0..=155`).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExceptionCode {
@@ -388,6 +392,26 @@ pub enum ExceptionCode {
     EcFlowCommit = 144,
     /// `EC-FLOW-ROLLBACK` transaction `ROLLBACK` failure (`ISO/IEC 1989:2023`).
     EcFlowRollback = 145,
+    /// `EC-ASYNC` category (`ISO/IEC 1989:2023`).
+    EcAsync = 146,
+    /// `EC-ASYNC-COMPLETED` `WAIT FOR` handle already completed/awaited (`ISO/IEC 1989:2023`).
+    EcAsyncCompleted = 147,
+    /// `EC-ASYNC-FAILED` asynchronous task terminated abnormally (`ISO/IEC 1989:2023`).
+    EcAsyncFailed = 148,
+    /// `EC-ASYNC-IMP` implementor asynchronous execution condition (`ISO/IEC 1989:2023`).
+    EcAsyncImp = 149,
+    /// `EC-ASYNC-INVALID-HANDLE` uninitialized or unknown `ASYNC-HANDLE` (`ISO/IEC 1989:2023`).
+    EcAsyncInvalidHandle = 150,
+    /// `EC-MCS` category (`ISO/IEC 1989:2023`).
+    EcMcs = 151,
+    /// `EC-MCS-IMP` implementor MCS condition (`ISO/IEC 1989:2023`).
+    EcMcsImp = 152,
+    /// `EC-MCS-INVALID-TAG` invalid or blank MCS destination/source tag (`ISO/IEC 1989:2023`).
+    EcMcsInvalidTag = 153,
+    /// `EC-MCS-MESSAGE-LENGTH` received MCS message exceeds destination buffer (`ISO/IEC 1989:2023`).
+    EcMcsMessageLength = 154,
+    /// `EC-MCS-NO-CONVERSATION` inactive or unknown MCS conversation handle (`ISO/IEC 1989:2023`).
+    EcMcsNoConversation = 155,
 }
 
 /// Static descriptor entry in [`EXCEPTION_CATALOG`] indexed by `ExceptionCode as usize`.
@@ -411,7 +435,7 @@ const ROOT_EXCEPTION_SPEC: ExceptionSpec = ExceptionSpec {
     level: ExceptionLevel::All,
 };
 
-/// Complete ordered catalog of all `146` ISO/IEC 1989:2023 `EC-*` selectors and leaf conditions.
+/// Complete ordered catalog of all `156` ISO/IEC 1989:2023 `EC-*` selectors and leaf conditions.
 pub const EXCEPTION_CATALOG: [ExceptionSpec; EXCEPTION_CATALOG_LEN] = {
     use ExceptionCategory as C;
     use ExceptionCode as E;
@@ -1293,6 +1317,66 @@ pub const EXCEPTION_CATALOG: [ExceptionSpec; EXCEPTION_CATALOG_LEN] = {
             category: C::Flow,
             level: L::Leaf,
         },
+        ExceptionSpec {
+            code: E::EcAsync,
+            name: "EC-ASYNC",
+            category: C::Async,
+            level: L::Category,
+        },
+        ExceptionSpec {
+            code: E::EcAsyncCompleted,
+            name: "EC-ASYNC-COMPLETED",
+            category: C::Async,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcAsyncFailed,
+            name: "EC-ASYNC-FAILED",
+            category: C::Async,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcAsyncImp,
+            name: "EC-ASYNC-IMP",
+            category: C::Async,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcAsyncInvalidHandle,
+            name: "EC-ASYNC-INVALID-HANDLE",
+            category: C::Async,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcMcs,
+            name: "EC-MCS",
+            category: C::Mcs,
+            level: L::Category,
+        },
+        ExceptionSpec {
+            code: E::EcMcsImp,
+            name: "EC-MCS-IMP",
+            category: C::Mcs,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcMcsInvalidTag,
+            name: "EC-MCS-INVALID-TAG",
+            category: C::Mcs,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcMcsMessageLength,
+            name: "EC-MCS-MESSAGE-LENGTH",
+            category: C::Mcs,
+            level: L::Leaf,
+        },
+        ExceptionSpec {
+            code: E::EcMcsNoConversation,
+            name: "EC-MCS-NO-CONVERSATION",
+            category: C::Mcs,
+            level: L::Leaf,
+        },
     ]
 };
 
@@ -1303,7 +1387,7 @@ impl ExceptionCode {
         &EXCEPTION_CATALOG
     }
 
-    /// Encodes this [`ExceptionCode`] as its stable `u16` C-ABI code (`0..=145`).
+    /// Encodes this [`ExceptionCode`] as its stable `u16` C-ABI code (`0..=155`).
     #[must_use]
     pub const fn to_abi_id(self) -> u16 {
         self as u16
@@ -1313,11 +1397,11 @@ impl ExceptionCode {
     ///
     /// # Arguments
     ///
-    /// * `raw` - Raw numeric C-ABI exception ID (`0..=145`).
+    /// * `raw` - Raw numeric C-ABI exception ID (`0..=155`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::InvalidDomainValue`] if `raw >= 146`.
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw >= 156`.
     pub fn from_abi_id(raw: u16) -> Result<Self> {
         EXCEPTION_CATALOG
             .get(usize::from(raw))
@@ -1325,7 +1409,7 @@ impl ExceptionCode {
             .ok_or_else(|| CoblangError::InvalidDomainValue {
                 domain_type: "ExceptionCode",
                 value: raw.to_string(),
-                reason: String::from("ABI exception ID out of range 0..=145"),
+                reason: String::from("ABI exception ID out of range 0..=155"),
             })
     }
 
@@ -1450,6 +1534,7 @@ impl ExceptionCode {
                 | Self::EcStorageImp
                 | Self::EcStorageNotAlloc
                 | Self::EcUserException
+                | Self::EcMcsMessageLength
                 | Self::EcValidateContent
                 | Self::EcValidateFormat
                 | Self::EcValidateImp
@@ -1736,7 +1821,7 @@ impl ExceptionRuntimeState {
     ///
     /// * `code` - [`ExceptionCode`] condition to query.
     #[must_use]
-    pub fn is_enabled(&self, code: ExceptionCode) -> bool {
+    pub const fn is_enabled(&self, code: ExceptionCode) -> bool {
         let id = code.to_abi_id();
         let [w0, w1, w2] = self.enabled_bits;
         let word = match id / 64 {
@@ -1753,7 +1838,7 @@ impl ExceptionRuntimeState {
     ///
     /// * `code` - [`ExceptionCode`] condition to query.
     #[must_use]
-    pub fn is_location_enabled(&self, code: ExceptionCode) -> bool {
+    pub const fn is_location_enabled(&self, code: ExceptionCode) -> bool {
         let id = code.to_abi_id();
         let [w0, w1, w2] = self.location_bits;
         let word = match id / 64 {
@@ -1950,7 +2035,7 @@ impl ExceptionRuntimeState {
     }
 
     /// Marks completion of the active `DECLARATIVES` `USE` handler.
-    pub fn leave_declarative(&mut self) {
+    pub const fn leave_declarative(&mut self) {
         self.declarative_guard = DeclarativeGuardState::Idle;
     }
 
@@ -2056,7 +2141,7 @@ impl DebugItemState {
     /// # Arguments
     ///
     /// * `switch` - Desired [`DebugRuntimeSwitch`] policy.
-    pub fn set_runtime_switch(&mut self, switch: DebugRuntimeSwitch) {
+    pub const fn set_runtime_switch(&mut self, switch: DebugRuntimeSwitch) {
         self.runtime_switch = switch;
     }
 
@@ -2316,13 +2401,13 @@ impl RuntimeTraceTracker {
         line: u32,
     ) -> Option<String> {
         let eff_line = if line > 0 {
-            let _ = self.module_lines.insert(String::from(module_id), line);
+            let _ignored = self.module_lines.insert(String::from(module_id), line);
             line
         } else {
             self.module_lines.get(module_id).copied().unwrap_or(1)
         };
         if kind == TraceItemKind::Exit {
-            let _ = self.module_lines.remove(module_id);
+            let _ignored = self.module_lines.remove(module_id);
         }
         if !self.active {
             return None;
@@ -2607,7 +2692,7 @@ fn format_quoted_dump_chunks(bytes: &[u8]) -> String {
             out.push('\'');
         } else {
             let pos1 = offset + 1;
-            let _ = write!(out, "\n{pos1:>40}:'");
+            let _ignored = write!(out, "\n{pos1:>40}:'");
         }
         for &b in chunk {
             out.push(char::from(b));
@@ -2665,7 +2750,7 @@ pub fn format_dump_raw_bytes(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(2 + bytes.len() * 2);
     hex.push_str("0x");
     for &b in bytes {
-        let _ = write!(hex, "{b:02x}");
+        let _ignored = write!(hex, "{b:02x}");
     }
     hex
 }
@@ -2722,13 +2807,13 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
         if let [(proc_lbl, file, line)] = frame.locations.as_slice()
             && proc_lbl.is_empty()
         {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 " Last statement of \"{}\" was {verb} at line {line} of {file}",
                 frame.module_name
             );
         } else {
-            let _ = writeln!(
+            let _ignored = writeln!(
                 out,
                 " Last statement of \"{}\" was {verb}",
                 frame.module_name
@@ -2738,9 +2823,9 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
                     continue;
                 }
                 if proc_lbl.is_empty() {
-                    let _ = writeln!(out, "\tat {file}:{line}");
+                    let _ignored = writeln!(out, "\tat {file}:{line}");
                 } else {
-                    let _ = writeln!(out, "\t{proc_lbl} at {file}:{line}");
+                    let _ignored = writeln!(out, "\t{proc_lbl} at {file}:{line}");
                 }
             }
         }
@@ -2749,7 +2834,7 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
         } else {
             frame.entry_name.as_str()
         };
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "\tENTRY {ent} at {}:{}",
             frame.entry_file, frame.entry_line
@@ -2760,7 +2845,7 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
     } else {
         started_by
     };
-    let _ = writeln!(out, " Started by {root}");
+    let _ignored = writeln!(out, " Started by {root}");
     out
 }
 
@@ -2784,7 +2869,7 @@ pub fn format_module_dump_report(
         out.push('\n');
     }
     for m in modules {
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "Dump Program-Id {} from {} compiled {}\n",
             m.program_id, m.source_file, m.compile_time
@@ -2796,7 +2881,7 @@ pub fn format_module_dump_report(
                 out.push('\n');
             }
         }
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "END OF DUMP - {}\n**********************\n",
             m.program_id
@@ -3027,8 +3112,15 @@ pub fn format_dump_typed_bytes(bytes: &[u8], spec: DumpValueSpec) -> Option<Stri
             leading_sign,
             separate_sign,
         } => Some(
-            try_format_dump_zoned(bytes, digits, scale, signed, leading_sign, separate_sign)
-                .unwrap_or_else(|| format_gnu_dump_alphanumeric(bytes)),
+            try_format_dump_zoned(
+                bytes,
+                digits,
+                scale,
+                DumpSignedness::from_signed(signed),
+                ZonedSignPosition::from_leading(leading_sign),
+                separate_sign,
+            )
+            .unwrap_or_else(|| format_gnu_dump_alphanumeric(bytes)),
         ),
         DumpValueSpec::PackedDecimal {
             digits,
@@ -3036,15 +3128,27 @@ pub fn format_dump_typed_bytes(bytes: &[u8], spec: DumpValueSpec) -> Option<Stri
             signed,
             comp6,
         } => Some(
-            try_format_dump_packed(bytes, digits, scale, signed, comp6)
-                .unwrap_or_else(|| format_gnu_dump_alphanumeric(bytes)),
+            try_format_dump_packed(
+                bytes,
+                digits,
+                scale,
+                DumpSignedness::from_signed(signed),
+                comp6,
+            )
+            .unwrap_or_else(|| format_gnu_dump_alphanumeric(bytes)),
         ),
         DumpValueSpec::BinaryInt {
             digits,
             scale,
             signed,
             big_endian,
-        } => Some(format_dump_binary(bytes, digits, scale, signed, big_endian)),
+        } => Some(format_dump_binary(
+            bytes,
+            digits,
+            scale,
+            DumpSignedness::from_signed(signed),
+            big_endian,
+        )),
         DumpValueSpec::Pointer => Some(format_dump_pointer_bytes(bytes)),
     }
 }
@@ -3056,12 +3160,72 @@ pub fn format_dump_typed_bytes(bytes: &[u8], spec: DumpValueSpec) -> Option<Stri
 /// * `bytes` - Live `4`-byte or `8`-byte pointer storage slice.
 #[must_use]
 fn format_dump_pointer_bytes(bytes: &[u8]) -> String {
-    if let Ok(arr4) = <[u8; 4]>::try_from(bytes) {
-        format!("0x{:08x}", u32::from_ne_bytes(arr4))
-    } else if let Ok(arr8) = <[u8; 8]>::try_from(bytes) {
-        format!("0x{:016x}", u64::from_ne_bytes(arr8))
-    } else {
-        format_dump_raw_bytes(bytes)
+    <[u8; 4]>::try_from(bytes).map_or_else(
+        |_| {
+            <[u8; 8]>::try_from(bytes).map_or_else(
+                |_| format_dump_raw_bytes(bytes),
+                |arr8| format!(" 0x{:016x}", u64::from_ne_bytes(arr8)),
+            )
+        },
+        |arr4| format!(" 0x{:08x}", u32::from_ne_bytes(arr4)),
+    )
+}
+
+/// Whether a `-fdump` numeric item was declared with a signed `PICTURE` (`S`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DumpSignedness {
+    /// Unsigned numeric item (`PIC 9(...)`).
+    Unsigned,
+    /// Signed numeric item (`PIC S9(...)`).
+    Signed,
+}
+
+impl DumpSignedness {
+    /// Classifies a boolean `signed` descriptor flag into [`DumpSignedness`].
+    ///
+    /// # Arguments
+    ///
+    /// * `signed` - `true` when the item is declared `SIGNED`.
+    #[must_use]
+    const fn from_signed(signed: bool) -> Self {
+        if signed { Self::Signed } else { Self::Unsigned }
+    }
+
+    /// Returns `true` when [`Self::Signed`].
+    #[must_use]
+    const fn is_signed(self) -> bool {
+        matches!(self, Self::Signed)
+    }
+}
+
+/// Sign position (`LEADING` vs `TRAILING`) on a zoned `USAGE DISPLAY` `-fdump` item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZonedSignPosition {
+    /// `SIGN IS TRAILING` (default).
+    Trailing,
+    /// `SIGN IS LEADING`.
+    Leading,
+}
+
+impl ZonedSignPosition {
+    /// Classifies a boolean `leading_sign` descriptor flag into [`ZonedSignPosition`].
+    ///
+    /// # Arguments
+    ///
+    /// * `leading_sign` - `true` when `SIGN IS LEADING`.
+    #[must_use]
+    const fn from_leading(leading_sign: bool) -> Self {
+        if leading_sign {
+            Self::Leading
+        } else {
+            Self::Trailing
+        }
+    }
+
+    /// Returns `true` when [`Self::Leading`].
+    #[must_use]
+    const fn is_leading(self) -> bool {
+        matches!(self, Self::Leading)
     }
 }
 
@@ -3071,13 +3235,13 @@ fn format_dump_pointer_bytes(bytes: &[u8]) -> String {
 ///
 /// * `digits_ascii` - Zero-padded ASCII digit slice of length `digits`.
 /// * `scale` - Fractional digit count (`0..=digits.len()`).
-/// * `signed` - Whether the field is declared `SIGNED`.
+/// * `signedness` - Whether the field is declared `SIGNED`.
 /// * `is_neg` - Whether the decoded value is strictly negative (`< 0`).
 #[must_use]
 fn format_dump_fixed_digits(
     digits_ascii: &[u8],
     scale: usize,
-    signed: bool,
+    signedness: DumpSignedness,
     is_neg: bool,
 ) -> String {
     let any_nonzero = digits_ascii.iter().any(|&d| d != b'0');
@@ -3085,7 +3249,7 @@ fn format_dump_fixed_digits(
     let split_at = digits_ascii.len() - eff_scale;
     let mut out = String::with_capacity(digits_ascii.len() + 3);
     out.push(' ');
-    if signed {
+    if signedness.is_signed() {
         out.push(if is_neg && any_nonzero { '-' } else { '+' });
     }
     for &b in digits_ascii.get(..split_at).unwrap_or(&[]) {
@@ -3125,18 +3289,20 @@ const fn decode_zoned_sign_byte(b: u8) -> Option<(u8, bool)> {
 /// * `bytes` - Raw storage slice.
 /// * `digits` - Declared decimal digit count.
 /// * `scale` - Fractional digit count.
-/// * `signed` - Whether declared `SIGNED`.
-/// * `leading_sign` - `SIGN IS LEADING` flag.
+/// * `signedness` - Whether declared `SIGNED`.
+/// * `sign_pos` - `SIGN IS LEADING` vs `SIGN IS TRAILING`.
 /// * `separate_sign` - `SIGN IS SEPARATE` flag.
 #[must_use]
 fn try_format_dump_zoned(
     bytes: &[u8],
     digits: u8,
     scale: u8,
-    signed: bool,
-    leading_sign: bool,
+    signedness: DumpSignedness,
+    sign_pos: ZonedSignPosition,
     separate_sign: bool,
 ) -> Option<String> {
+    let signed = signedness.is_signed();
+    let leading_sign = sign_pos.is_leading();
     let mut out_digits = Vec::with_capacity(bytes.len());
     let mut is_neg = false;
     if signed && separate_sign {
@@ -3185,7 +3351,7 @@ fn try_format_dump_zoned(
     Some(format_dump_fixed_digits(
         &out_digits,
         usize::from(scale),
-        signed,
+        signedness,
         is_neg,
     ))
 }
@@ -3197,16 +3363,17 @@ fn try_format_dump_zoned(
 /// * `bytes` - Raw packed storage slice.
 /// * `digits` - Declared decimal digit count.
 /// * `scale` - Fractional digit count.
-/// * `signed` - Whether declared `SIGNED`.
+/// * `signedness` - Whether declared `SIGNED`.
 /// * `comp6` - `true` for unsigned `COMP-6`.
 #[must_use]
 fn try_format_dump_packed(
     bytes: &[u8],
     digits: u8,
     scale: u8,
-    signed: bool,
+    signedness: DumpSignedness,
     comp6: bool,
 ) -> Option<String> {
+    let signed = signedness.is_signed();
     let (&last, prefix) = bytes.split_last()?;
     let mut nibs = Vec::with_capacity(bytes.len() * 2);
     for &b in prefix {
@@ -3243,7 +3410,7 @@ fn try_format_dump_packed(
     Some(format_dump_fixed_digits(
         &trimmed,
         usize::from(scale),
-        signed,
+        signedness,
         is_neg,
     ))
 }
@@ -3255,16 +3422,17 @@ fn try_format_dump_packed(
 /// * `bytes` - Raw integer bytes.
 /// * `digits` - Declared decimal digit width.
 /// * `scale` - Fractional digit count.
-/// * `signed` - Whether declared `SIGNED`.
+/// * `signedness` - Whether declared `SIGNED`.
 /// * `big_endian` - `true` for big-endian storage (`COMP` / `COMP-4` / `COMP-X`).
 #[must_use]
 fn format_dump_binary(
     bytes: &[u8],
     digits: u8,
     scale: u8,
-    signed: bool,
+    signedness: DumpSignedness,
     big_endian: bool,
 ) -> String {
+    let signed = signedness.is_signed();
     if bytes.is_empty() || bytes.len() > 16 {
         return format_gnu_dump_alphanumeric(bytes);
     }
@@ -3318,7 +3486,7 @@ fn format_dump_binary(
         let keep_from = dec_b.len() - want;
         padded.extend_from_slice(dec_b.get(keep_from..).unwrap_or(dec_b));
     }
-    format_dump_fixed_digits(&padded, usize::from(scale), signed, is_neg)
+    format_dump_fixed_digits(&padded, usize::from(scale), signedness, is_neg)
 }
 
 /// Formats printable ASCII `bytes` in `GnuCOBOL` 57-character quoted `-fdump` chunks (`57:'...'`).
@@ -3337,7 +3505,7 @@ fn format_gnu_quoted_chunks(bytes: &[u8]) -> String {
         if offset == 0 {
             out.push('\'');
         } else {
-            let _ = write!(out, "\n{offset:>40}:'");
+            let _ignored = write!(out, "\n{offset:>40}:'");
         }
         for &b in chunk {
             out.push(char::from(b));
@@ -3369,7 +3537,7 @@ fn format_gnu_escaped_chunks(bytes: &[u8]) -> String {
         };
         if col_used > 0 && col_used + width > 57 {
             let pos1 = idx + 1;
-            let _ = write!(out, "\n{pos1:>38} : ");
+            let _ignored = write!(out, "\n{pos1:>38} : ");
             col_used = 0;
         }
         if esc_prefix {
@@ -3409,12 +3577,12 @@ fn format_gnu_hex_ruler(bytes: &[u8]) -> String {
             });
         }
         let pos1 = row_off + 1;
-        let _ = write!(out, "\n{pos1:>38} x ");
+        let _ignored = write!(out, "\n{pos1:>38} x ");
         for (i, &b) in chunk.iter().enumerate() {
             if i > 0 && i % 4 == 0 {
                 out.push(' ');
             }
-            let _ = write!(out, "{b:02X}");
+            let _ignored = write!(out, "{b:02X}");
         }
         row_off = end;
     }
@@ -3500,7 +3668,7 @@ fn format_sub_list_suffix(subs: &[u32]) -> String {
         if i > 0 {
             s.push(',');
         }
-        let _ = write!(s, "{v}");
+        let _ignored = write!(s, "{v}");
     }
     s.push(')');
     s
@@ -3514,7 +3682,11 @@ fn format_sub_list_suffix(subs: &[u32]) -> String {
 #[must_use]
 fn format_single_rich_dump_row(row: &DumpRichRow) -> String {
     let indent = dump_level_indent(row.level);
-    let lvl_col = format!("{indent}{:02}", row.level);
+    let lvl_col = if row.level == 0 {
+        String::from("   INDEX")
+    } else {
+        format!("{indent}{:02}", row.level)
+    };
     let sub_suffix = format_sub_list_suffix(&row.subscripts);
     let dot = if row.is_group { "." } else { "" };
     match row.formatted_value.as_deref() {
@@ -3533,6 +3705,14 @@ fn format_single_rich_dump_row(row: &DumpRichRow) -> String {
                 "{lhs:<41}\n >>>> Dump of {} aborted! <<<< !!\n**********************\n",
                 row.name
             )
+        }
+        Some(v) if v.starts_with("<ABORTED_PARENT:") => {
+            let parent = v
+                .strip_prefix("<ABORTED_PARENT:")
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(row.name.as_str());
+            let lhs = format!("{lvl_col:<10}{}{sub_suffix}", row.name);
+            format!("{lhs}\n >>>> Dump of {parent} aborted! <<<<\n**********************\n")
         }
         Some(v) => {
             let lhs = format!("{lvl_col:<10}{}{sub_suffix}", row.name);
@@ -3567,6 +3747,7 @@ pub fn format_dump_section_block(block: &DumpSectionBlock) -> String {
             && let Some(val) = row.formatted_value.as_deref()
             && val != "<NULL> address"
             && val != "<ABORTED>"
+            && !val.starts_with("<ABORTED_PARENT:")
         {
             let mut run_end_idx = idx;
             let mut last_sub = sub_start;
@@ -3592,13 +3773,13 @@ pub fn format_dump_section_block(block: &DumpSectionBlock) -> String {
                 };
                 let mut range_lbl = String::from("(");
                 for &ps in prefix_subs {
-                    let _ = write!(range_lbl, "{ps},");
+                    let _ignored = write!(range_lbl, "{ps},");
                 }
                 range_lbl.push_str(&tail_range);
                 range_lbl.push(')');
                 let indent = dump_level_indent(row.level);
                 let lvl_col = format!("{indent}{:02}", row.level);
-                let _ = writeln!(
+                let _ignored = writeln!(
                     out,
                     "{lvl_col:<10}{} {range_lbl} same as ({sub_start})",
                     row.name
@@ -3633,7 +3814,7 @@ pub fn format_rich_module_dump_report(
         out.push('\n');
     }
     for m in modules {
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "Dump Program-Id {} from {} compiled {}\n",
             m.program_id, m.source_file, m.compile_time
@@ -3645,7 +3826,7 @@ pub fn format_rich_module_dump_report(
                 out.push('\n');
             }
         }
-        let _ = writeln!(
+        let _ignored = writeln!(
             out,
             "END OF DUMP - {}\n**********************\n",
             m.program_id
@@ -3674,9 +3855,13 @@ pub fn verify_memory_canary(
     line: u32,
     actual: &[u8],
 ) -> Option<String> {
-    let _ = module_id;
+    _ = module_id;
     if actual == MEMORY_CHECK_CANARY {
         None
+    } else if item_name == "*INIT" {
+        Some(format!(
+            "libcob: {source_file}:{line}: error: memory violation detected after INIT CALL\n"
+        ))
     } else if item_name.is_empty() || item_name == "*" {
         Some(format!(
             "libcob: {source_file}:{line}: error: memory violation detected after CALL\n"
@@ -3805,6 +3990,7 @@ pub const PROF_VIRTUAL_TICK_NS: u64 = 1_000_000;
 pub const DEFAULT_PROF_CSV_FORMAT: &str = "%m,%s,%p,%e,%w,%k,%t,%h,%n";
 
 /// Strongly-typed outcome of entering a `-fprof` call-stack frame.
+#[derive(Debug)]
 pub enum ProfileEnterOutcome {
     /// Frame entry was recorded cleanly (or ignored after an earlier overflow abort).
     Recorded,
@@ -4086,7 +4272,7 @@ impl RuntimeProfiler {
         self.pending_enter_prefix.clear();
         if !self.aborted_on_overflow && self.should_unwind_dangling_entry_module(frame_id) {
             self.pending_enter_prefix = self.render_current_stack_line("EXIT").unwrap_or_default();
-            let _ = self.pop_top_frame_tick_inner();
+            let _ignored = self.pop_top_frame_tick_inner();
         }
         let ts = self.virtual_clock_ns;
         match self.enter_frame(frame_id, call_site_file, call_site_line, ts) {
@@ -4170,7 +4356,7 @@ impl RuntimeProfiler {
             );
             for &(fid, _) in self.active_stack.iter().rev() {
                 if let Some(meta) = self.frames.get(fid.as_u32() as usize) {
-                    let _ = writeln!(
+                    let _ignored = writeln!(
                         msg,
                         "libcob: {call_site_file}:{call_site_line}: warning:   * {} at {}:{}",
                         meta.name, meta.source_file, meta.line
@@ -4256,7 +4442,7 @@ impl RuntimeProfiler {
         let mut out = String::new();
         for &(fid, _) in &self.active_stack {
             if let Some(m) = self.frames.get(fid.as_u32() as usize) {
-                let _ = write!(
+                let _ignored = write!(
                     out,
                     "{} ({}:{} {}) -> ",
                     m.name,
@@ -4299,7 +4485,7 @@ impl RuntimeProfiler {
         let mut csv = String::from("module,name,source,line,kind,calls,ticks\n");
         for f in &self.frames {
             if f.call_count > 0 {
-                let _ = writeln!(
+                let _ignored = writeln!(
                     csv,
                     "{},{},{},{},{},{},{}",
                     f.module_id,
@@ -4394,7 +4580,7 @@ fn expand_prof_template_row(fmt_str: &str, f: &ProfileFrameMeta, pid: u32) -> St
         if ch == '%' {
             match chars.next() {
                 Some('i') => {
-                    let _ = write!(out, "{pid}");
+                    let _ignored = write!(out, "{pid}");
                 }
                 Some('m') => out.push_str(&f.module_id),
                 Some('s') => out.push_str(&f.section_name),
@@ -4402,21 +4588,21 @@ fn expand_prof_template_row(fmt_str: &str, f: &ProfileFrameMeta, pid: u32) -> St
                 Some('e') => out.push_str(&f.entry_name),
                 Some('f') => out.push_str(&f.source_file),
                 Some('l') => {
-                    let _ = write!(out, "{}", f.line);
+                    let _ignored = write!(out, "{}", f.line);
                 }
                 Some('w') => {
-                    let _ = write!(out, "{}:{}", f.source_file, f.line);
+                    let _ignored = write!(out, "{}:{}", f.source_file, f.line);
                 }
                 Some('k') => out.push_str(f.kind.csv_kind_label()),
                 Some('t') => {
-                    let _ = write!(out, "{}", f.total_ticks);
+                    let _ignored = write!(out, "{}", f.total_ticks);
                 }
                 Some('h') => {
                     let ms = f.total_ticks / 1_000_000;
-                    let _ = write!(out, "{}.{:03} s", ms / 1000, ms % 1000);
+                    let _ignored = write!(out, "{}.{:03} s", ms / 1000, ms % 1000);
                 }
                 Some('n') => {
-                    let _ = write!(out, "{}", f.call_count);
+                    let _ignored = write!(out, "{}", f.call_count);
                 }
                 Some(other) => {
                     out.push('%');
@@ -4437,6 +4623,10 @@ mod tests {
     use super::*;
 
     /// Verifies `-fdump` raw byte, row, section, stacktrace, and module dump formatting (`0149`/`0150`/`0152`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn dump_and_stacktrace_formatting_rules() {
         assert_eq!(format_dump_raw_bytes(b""), "''");
@@ -4537,6 +4727,10 @@ mod tests {
     }
 
     /// Verifies `verify_memory_canary` (`0210`) and recursive `RuntimeProfiler` (`0218`/`0219`/`0220`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn memory_canary_and_recursive_profiler_semantics() {
         assert_eq!(

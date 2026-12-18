@@ -65,6 +65,34 @@ pub struct DpcInDataRecord {
     pub span: SourceSpan,
 }
 
+/// ISO/IEC 1989:2002 `>>LEAP-SECOND [ON | OFF]` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LeapSecondMode {
+    /// Leap-second time accounting disabled (`>>LEAP-SECOND OFF`, default).
+    #[default]
+    Off,
+    /// Leap-second time accounting enabled (`>>LEAP-SECOND [ON]`).
+    On,
+}
+
+/// ISO/IEC 1989:2002 `>>PROPAGATE [ON | OFF]` exception propagation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PropagateMode {
+    /// Automatic exception propagation disabled (`>>PROPAGATE OFF`, default).
+    #[default]
+    Off,
+    /// Automatic exception propagation enabled (`>>PROPAGATE [ON]`).
+    On,
+}
+
+/// Saved snapshot entry pushed by `>>PUSH` and restored by `>>POP`.
+type CdfSavedFrame = (
+    BTreeMap<String, CdfValue>,
+    BTreeMap<String, String>,
+    LeapSecondMode,
+    PropagateMode,
+);
+
 /// Mutable state for ISO CDF variables, `>>PUSH`/`>>POP` stacks, and `>>TURN` records.
 #[derive(Debug, Clone)]
 pub struct CdfEnv {
@@ -74,14 +102,20 @@ pub struct CdfEnv {
     raw_tokens: BTreeMap<String, String>,
     /// External `-D` / environment parameter table queried by `>>DEFINE ... AS PARAMETER`.
     external_params: BTreeMap<String, CdfValue>,
-    /// Saved variable snapshots pushed by `>>PUSH`.
-    saved_stack: Vec<(BTreeMap<String, CdfValue>, BTreeMap<String, String>)>,
+    /// Saved variable and directive snapshots pushed by `>>PUSH`.
+    saved_stack: Vec<CdfSavedFrame>,
     /// Uppercase variable names explicitly supplied via CLI `-D` definitions (preserved across target switches).
     user_defined_keys: std::collections::BTreeSet<String>,
     /// Active dialect disposition for `>>DEFINE CONSTANT` (`define-constant-directive`).
     define_constant_disp: FeatureDisposition,
     /// Active dialect disposition for `CONTROL DIVISION` (`control-division`).
     control_division_disp: FeatureDisposition,
+    /// Active dialect disposition for ISO-2002+ `>>` compiler directives.
+    chevron_directive_disp: FeatureDisposition,
+    /// Active `>>LEAP-SECOND` mode.
+    leap_second: LeapSecondMode,
+    /// Active `>>PROPAGATE` mode.
+    propagate: PropagateMode,
     /// Human-readable standard label for dialect conformance diagnostics.
     dialect_label: String,
     /// Ordered log of `>>TURN` directives encountered in active compilation branches.
@@ -103,6 +137,9 @@ impl Default for CdfEnv {
             user_defined_keys: std::collections::BTreeSet::new(),
             define_constant_disp: FeatureDisposition::Ok,
             control_division_disp: FeatureDisposition::Ok,
+            chevron_directive_disp: FeatureDisposition::Ok,
+            leap_second: LeapSecondMode::Off,
+            propagate: PropagateMode::Off,
             dialect_label: String::from("GnuCOBOL"),
             turn_records: Vec::new(),
             dpc_in_data_records: Vec::new(),
@@ -275,14 +312,22 @@ impl CdfEnv {
         }
         self.define_constant_disp = dialect_cfg
             .feature_rules
-            .get("define-constant-directive")
+            .get(&coblang_diag::FeatureRuleKey::DefineConstantDirective)
             .copied()
             .unwrap_or(FeatureDisposition::Ok);
         self.control_division_disp = dialect_cfg
             .feature_rules
-            .get("control-division")
+            .get(&coblang_diag::FeatureRuleKey::ControlDivision)
             .copied()
             .unwrap_or(FeatureDisposition::Unconformable);
+        self.chevron_directive_disp = if dialect_cfg.is_strict_standard_cobol()
+            && !dialect_cfg.is_cobc_flavor()
+            && dialect_cfg.base_dialect.is_cobol85_or_earlier()
+        {
+            FeatureDisposition::Unconformable
+        } else {
+            FeatureDisposition::Ok
+        };
         self.dialect_label = String::from(format_dialect_standard_name(dialect_cfg.base_dialect));
     }
 
@@ -321,9 +366,21 @@ impl CdfEnv {
         if let Some(raw) = cdf_value_to_raw_token(&val) {
             self.raw_tokens.insert(up.clone(), raw);
         } else {
-            let _ = self.raw_tokens.remove(&up);
+            let _ignored = self.raw_tokens.remove(&up);
         }
         self.vars.insert(up, val);
+    }
+
+    /// Returns the active [`LeapSecondMode`] configured by `>>LEAP-SECOND`.
+    #[must_use]
+    pub const fn leap_second_mode(&self) -> LeapSecondMode {
+        self.leap_second
+    }
+
+    /// Returns the active [`PropagateMode`] configured by `>>PROPAGATE`.
+    #[must_use]
+    pub const fn propagate_mode(&self) -> PropagateMode {
+        self.propagate
     }
 }
 
@@ -344,11 +401,9 @@ const fn format_dialect_standard_name(dialect: Dialect) -> &'static str {
 /// * `raw` - Raw environment variable string.
 #[must_use]
 fn parse_external_param_str(raw: &str) -> CdfValue {
-    if let Ok(n) = raw.trim().parse::<i128>() {
-        CdfValue::Integer(n)
-    } else {
-        CdfValue::Text(String::from(raw))
-    }
+    raw.trim()
+        .parse::<i128>()
+        .map_or_else(|_| CdfValue::Text(String::from(raw)), CdfValue::Integer)
 }
 
 /// Formats a [`CdfValue`] as its raw COBOL token text for source-level constant substitution.
@@ -429,19 +484,30 @@ pub fn process_cdf_lines(
         let active = current_branch_active(&stack);
 
         if line.indicator == LineIndicator::VendorDirectiveDollar {
-            if active == BranchActivity::Active {
-                handle_vendor_dollar_directive(trimmed, line.span, env, sink);
-                let after_dollar = trimmed.strip_prefix('$').unwrap_or(trimmed).trim_start();
-                if after_dollar
+            let after_dollar = trimmed.strip_prefix('$').unwrap_or(trimmed).trim_start();
+            handle_vendor_dollar_directive(after_dollar, line.span, active, &mut stack, env, sink);
+            if active == BranchActivity::Active
+                && after_dollar
                     .get(..3)
                     .is_some_and(|p| p.eq_ignore_ascii_case("SET"))
-                {
-                    out.push(line.clone());
-                }
+            {
+                out.push(line.clone());
             }
             continue;
         }
         if let Some(directive_body) = trimmed.strip_prefix(">>") {
+            if active == BranchActivity::Active
+                && env.chevron_directive_disp == FeatureDisposition::Unconformable
+            {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0009DialectUnconformable,
+                    Some(line.span),
+                    format!(
+                        "compiler directive `>>` does not conform to {}",
+                        env.dialect_label
+                    ),
+                ));
+            }
             handle_chevron_directive(directive_body, line.span, active, &mut stack, env, sink);
             if active == BranchActivity::Active {
                 let d_trim = directive_body.trim_start();
@@ -639,7 +705,7 @@ fn emit_control_division_disposition(env: &CdfEnv, span: SourceSpan, sink: &mut 
 ///
 /// * `stack` - Active conditional frame stack.
 #[must_use]
-fn current_branch_active(stack: &[CondFrame]) -> BranchActivity {
+const fn current_branch_active(stack: &[CondFrame]) -> BranchActivity {
     match stack.last().copied() {
         None => BranchActivity::Active,
         Some(CondFrame::If { current_active, .. } | CondFrame::Evaluate { current_active, .. }) => {
@@ -662,17 +728,21 @@ fn is_cbl_control_directive(trimmed: &str) -> bool {
         || upper == "*CBL"
 }
 
-/// Processes `$SET`, `$DISPLAY`, and `$XFD` vendor directives.
+/// Processes `$IF` / `$ELIF` / `$ELSE` / `$END` conditional compilation and `$SET` / `$DISPLAY` / `$XFD` vendor directives.
 ///
 /// # Arguments
 ///
 /// * `trimmed` - Trimmed directive text following `$`.
 /// * `span` - Directive [`SourceSpan`].
+/// * `active` - Current [`BranchActivity`].
+/// * `stack` - Conditional nesting stack.
 /// * `env` - Mutable [`CdfEnv`].
 /// * `sink` - [`DiagnosticSink`].
 fn handle_vendor_dollar_directive(
     trimmed: &str,
     span: SourceSpan,
+    active: BranchActivity,
+    stack: &mut Vec<CondFrame>,
     env: &mut CdfEnv,
     sink: &mut DiagnosticSink,
 ) {
@@ -683,6 +753,19 @@ fn handle_vendor_dollar_directive(
     let rest = trimmed.get(kw_len..).unwrap_or("").trim();
 
     match kw.as_str() {
+        "IF" => handle_if(rest.trim_end_matches('.'), span, active, stack, env, sink),
+        "ELIF" | "ELSE-IF" => handle_elif(rest.trim_end_matches('.'), span, stack, env, sink),
+        "ELSE" => handle_else(span, stack, sink),
+        "END" | "END-IF" => {
+            if !matches!(stack.pop(), Some(CondFrame::If { .. })) {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0001Preprocessor,
+                    Some(span),
+                    String::from("unmatched `$END` directive"),
+                ));
+            }
+        }
+        _ if active == BranchActivity::Inactive => {}
         "DISPLAY" => {
             env.display_messages
                 .push(String::from(rest.trim_matches(DQ).trim_matches(SQ)));
@@ -740,6 +823,65 @@ fn validate_xfd_directive(
     }
 }
 
+/// Parses an optional level argument following `$SET SSRANGE` and records the corresponding `>>TURN` masks.
+///
+/// # Arguments
+///
+/// * `tokens` - Uppercase `$SET` option tokens.
+/// * `idx` - Mutable cursor into `tokens` (advanced when a level argument is consumed).
+/// * `span` - Directive [`SourceSpan`].
+/// * `env` - Mutable [`CdfEnv`].
+/// * `sink` - [`DiagnosticSink`].
+fn apply_dollar_set_ssrange(
+    tokens: &[String],
+    idx: &mut usize,
+    span: SourceSpan,
+    env: &mut CdfEnv,
+    sink: &mut DiagnosticSink,
+) {
+    let mut mode = coblang_common::SsrangeMode::Level2;
+    if let Some(arg_tok) = tokens.get(*idx + 1).map(String::as_str)
+        && !is_known_dollar_set_keyword(arg_tok)
+    {
+        if let Some(parsed_mode) = coblang_common::SsrangeMode::parse_directive_option(arg_tok) {
+            mode = parsed_mode;
+        } else {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0001Preprocessor,
+                Some(span),
+                format!("invalid SSRANGE directive option `{arg_tok}`"),
+            ));
+        }
+        *idx += 1;
+    }
+    env.turn_records.push(TurnDirectiveRecord {
+        exception_names: vec![String::from("EC-BOUND-FATAL")],
+        state: TurnCheckingState::EnabledWithLocation,
+        span,
+    });
+    let (zero_state, grp_state) = match mode {
+        coblang_common::SsrangeMode::Level1 => {
+            (TurnCheckingState::Disabled, TurnCheckingState::Enabled)
+        }
+        coblang_common::SsrangeMode::Level3 => {
+            (TurnCheckingState::Enabled, TurnCheckingState::Disabled)
+        }
+        coblang_common::SsrangeMode::Off | coblang_common::SsrangeMode::Level2 => {
+            (TurnCheckingState::Disabled, TurnCheckingState::Disabled)
+        }
+    };
+    env.turn_records.push(TurnDirectiveRecord {
+        exception_names: vec![String::from("SSRANGE-ZERO-LENGTH")],
+        state: zero_state,
+        span,
+    });
+    env.turn_records.push(TurnDirectiveRecord {
+        exception_names: vec![String::from("SSRANGE-GROUP-BOUNDS")],
+        state: grp_state,
+        span,
+    });
+}
+
 /// Processes `$SET ...` options (`CONSTANT`, `SSRANGE`, `BOUND`, `DPC-IN-DATA`, `ODOSLIDE`).
 ///
 /// # Arguments
@@ -764,41 +906,26 @@ fn handle_dollar_set_options(
     }
 
     let tokens: Vec<String> = rest
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '=' | '(' | ')'))
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '=' | '(' | ')' | DQ | SQ))
         .filter(|t| !t.is_empty())
         .map(str::to_ascii_uppercase)
         .collect();
     let mut idx = 0;
     while let Some(tok) = tokens.get(idx).map(String::as_str) {
         match tok {
-            "SSRANGE" => {
-                if let Some(arg_tok) = tokens.get(idx + 1).map(String::as_str)
-                    && !is_known_dollar_set_keyword(arg_tok)
-                {
-                    let unquoted = arg_tok.trim_matches(|c| c == DQ || c == SQ);
-                    if !matches!(unquoted, "1" | "2" | "3") {
-                        sink.emit(Diagnostic::error(
-                            DiagnosticCode::E0001Preprocessor,
-                            Some(span),
-                            format!("invalid SSRANGE directive option `{unquoted}`"),
-                        ));
-                    }
-                    idx += 1;
-                }
-                env.turn_records.push(TurnDirectiveRecord {
-                    exception_names: vec![String::from("EC-BOUND-FATAL")],
-                    state: TurnCheckingState::EnabledWithLocation,
-                    span,
-                });
-            }
+            "SSRANGE" => apply_dollar_set_ssrange(&tokens, &mut idx, span, env, sink),
             "BOUND" => env.turn_records.push(TurnDirectiveRecord {
                 exception_names: vec![String::from("EC-BOUND-FATAL")],
                 state: TurnCheckingState::EnabledWithLocation,
                 span,
             }),
             "NOBOUND" | "NO-BOUND" | "NOSSRANGE" | "NO-SSRANGE" => {
+                _ = coblang_common::SsrangeMode::Off;
                 env.turn_records.push(TurnDirectiveRecord {
-                    exception_names: vec![String::from("EC-BOUND-FATAL")],
+                    exception_names: vec![
+                        String::from("EC-BOUND-FATAL"),
+                        String::from("SSRANGE-GROUP-BOUNDS"),
+                    ],
                     state: TurnCheckingState::Disabled,
                     span,
                 });
@@ -1024,19 +1151,42 @@ fn handle_active_chevron_directive(
         "DEFINE" => handle_define(rest, span, env, sink),
         "SET" => handle_dollar_set_options(rest, span, env, sink),
         "TURN" => handle_turn(rest, span, env, sink),
-        "PUSH" => env
-            .saved_stack
-            .push((env.vars.clone(), env.raw_tokens.clone())),
+        "PUSH" => env.saved_stack.push((
+            env.vars.clone(),
+            env.raw_tokens.clone(),
+            env.leap_second,
+            env.propagate,
+        )),
         "POP" => {
-            if let Some((prev_vars, prev_raw)) = env.saved_stack.pop() {
+            if let Some((prev_vars, prev_raw, prev_leap, prev_prop)) = env.saved_stack.pop() {
                 env.vars = prev_vars;
                 env.raw_tokens = prev_raw;
+                env.leap_second = prev_leap;
+                env.propagate = prev_prop;
             } else {
                 sink.emit(Diagnostic::error(
                     DiagnosticCode::E0001Preprocessor,
                     Some(span),
                     String::from("`>>POP` with empty `>>PUSH` stack"),
                 ));
+            }
+        }
+        "LEAP-SECOND" => {
+            if let Some(enabled) = parse_iso_on_off_arg("LEAP-SECOND", rest, span, sink) {
+                env.leap_second = if enabled {
+                    LeapSecondMode::On
+                } else {
+                    LeapSecondMode::Off
+                };
+            }
+        }
+        "PROPAGATE" => {
+            if let Some(enabled) = parse_iso_on_off_arg("PROPAGATE", rest, span, sink) {
+                env.propagate = if enabled {
+                    PropagateMode::On
+                } else {
+                    PropagateMode::Off
+                };
             }
         }
         "DISPLAY" => env
@@ -1077,6 +1227,35 @@ fn handle_active_chevron_directive(
                 ));
             }
         }
+    }
+}
+
+/// Parses the optional `[ON | OFF]` operand of an ISO `>>LEAP-SECOND` or `>>PROPAGATE` directive.
+///
+/// # Arguments
+///
+/// * `directive` - Canonical directive keyword (`"LEAP-SECOND"` or `"PROPAGATE"`).
+/// * `rest` - Trimmed directive tail text.
+/// * `span` - Directive [`SourceSpan`].
+/// * `sink` - Mutable [`DiagnosticSink`].
+fn parse_iso_on_off_arg(
+    directive: &str,
+    rest: &str,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) -> Option<bool> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ON") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("OFF") {
+        Some(false)
+    } else {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            format!("invalid `>>{directive}` argument `{trimmed}`; expected `ON` or `OFF`"),
+        ));
+        None
     }
 }
 
@@ -1462,15 +1641,22 @@ fn apply_define_parameter(name: &str, override_mode: DefineOverrideMode, env: &m
 fn bind_literal_token_to_env(name: &str, raw_tok: &str, env: &mut CdfEnv) {
     let up = name.to_ascii_uppercase();
     env.raw_tokens.insert(up.clone(), String::from(raw_tok));
-    let val = if let Ok(int_val) = raw_tok.parse::<i128>() {
-        CdfValue::Integer(int_val)
-    } else if let Some(inner) = raw_tok.strip_prefix(DQ).and_then(|s| s.strip_suffix(DQ)) {
-        CdfValue::Text(inner.replace(r#""""#, r#"""#))
-    } else if let Some(inner) = raw_tok.strip_prefix(SQ).and_then(|s| s.strip_suffix(SQ)) {
-        CdfValue::Text(inner.replace("''", "'"))
-    } else {
-        CdfValue::Text(String::from(raw_tok))
-    };
+    let val = raw_tok.parse::<i128>().map_or_else(
+        |_| {
+            raw_tok
+                .strip_prefix(DQ)
+                .and_then(|s| s.strip_suffix(DQ))
+                .map(|inner| inner.replace(r#""""#, r#"""#))
+                .or_else(|| {
+                    raw_tok
+                        .strip_prefix(SQ)
+                        .and_then(|s| s.strip_suffix(SQ))
+                        .map(|inner| inner.replace("''", "'"))
+                })
+                .map_or_else(|| CdfValue::Text(String::from(raw_tok)), CdfValue::Text)
+        },
+        CdfValue::Integer,
+    );
     env.vars.insert(up, val);
 }
 
@@ -1676,8 +1862,8 @@ fn split_top_kw<'a>(s: &'a str, kw_upper: &str) -> Option<(&'a str, &'a str)> {
             .get(idx..idx + kw_len)
             .is_some_and(|sub| sub.eq_ignore_ascii_case(kw_upper))
         {
-            let lhs = s.get(..idx)?;
-            let rhs = s.get(idx + kw_len..)?;
+            let lhs = s.get(..idx).unwrap_or("");
+            let rhs = s.get(idx + kw_len..).unwrap_or("");
             return Some((lhs, rhs));
         }
     }
@@ -1715,7 +1901,11 @@ fn split_relational_expr(expr: &str) -> Option<(&str, RelKind, &str)> {
             _ => None,
         };
         if let Some((op_len, kind)) = matched {
-            return Some((expr.get(..idx)?, kind, expr.get(idx + op_len..)?));
+            return Some((
+                expr.get(..idx).unwrap_or(""),
+                kind,
+                expr.get(idx + op_len..).unwrap_or(""),
+            ));
         }
     }
     None

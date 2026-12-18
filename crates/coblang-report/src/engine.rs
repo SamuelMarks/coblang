@@ -327,7 +327,7 @@ impl ReportState {
     /// # Arguments
     ///
     /// * `value` - New `PAGE-COUNTER` integer value.
-    pub fn set_page_counter(&mut self, value: u32) {
+    pub const fn set_page_counter(&mut self, value: u32) {
         self.page_counter = value;
     }
 
@@ -720,7 +720,7 @@ impl ReportState {
             for addend in &counter_desc.addends {
                 if let SumAddend::SourceField(fid) = addend {
                     let delta = env.read_field(*fid)?.decode_decimal()?;
-                    let (updated, _) = acc_slot.checked_add(&delta)?;
+                    let (updated, _) = acc_slot.checked_add_infallible(&delta);
                     *acc_slot = updated;
                 }
             }
@@ -814,7 +814,7 @@ impl ReportState {
                         .get(sub_id.as_usize())
                         .copied()
                         .unwrap_or(FixedDecimal::ZERO);
-                    let (updated, _) = acc_slot.checked_add(&sub_val)?;
+                    let (updated, _) = acc_slot.checked_add_infallible(&sub_val);
                     *acc_slot = updated;
                 }
             }
@@ -1116,7 +1116,7 @@ impl ReportState {
     ///
     /// * `ng` - Configured [`NextGroupSpec`].
     /// * `footing_limit` - `FOOTING` line boundary of the active `PageLimits`.
-    fn apply_body_next_group(&mut self, ng: NextGroupSpec, footing_limit: u32) {
+    const fn apply_body_next_group(&mut self, ng: NextGroupSpec, footing_limit: u32) {
         match ng {
             NextGroupSpec::NextPage => {
                 self.deferred_page_break = DeferredPageBreak::Pending;
@@ -1490,55 +1490,40 @@ impl ReportState {
                 desc: dst_desc,
             } => {
                 let mut dst = vec![dst_desc.overpunch.space_byte(); *byte_len];
-                match source {
-                    ItemValueSource::Literal(bytes) => {
-                        execute_move(MoveSource::AlphanumericLiteral(bytes), &mut dst, dst_desc)?;
-                    }
-                    ItemValueSource::DecimalLiteral(dec) => {
-                        execute_move(MoveSource::Decimal(*dec), &mut dst, dst_desc)?;
-                    }
+                let fv_holder;
+                let move_src = match source {
+                    ItemValueSource::Literal(bytes) => MoveSource::AlphanumericLiteral(bytes),
+                    ItemValueSource::DecimalLiteral(dec) => MoveSource::Decimal(*dec),
                     ItemValueSource::PageCounter => {
-                        let dec = FixedDecimal::from_i64(i64::from(self.page_counter));
-                        execute_move(MoveSource::Decimal(dec), &mut dst, dst_desc)?;
+                        MoveSource::Decimal(FixedDecimal::from_i64(i64::from(self.page_counter)))
                     }
                     ItemValueSource::LineCounter => {
-                        let dec = FixedDecimal::from_i64(i64::from(self.line_counter));
-                        execute_move(MoveSource::Decimal(dec), &mut dst, dst_desc)?;
+                        MoveSource::Decimal(FixedDecimal::from_i64(i64::from(self.line_counter)))
                     }
-                    ItemValueSource::SumCounter(sum_id) => {
-                        let dec = self
-                            .sum_values
+                    ItemValueSource::SumCounter(sum_id) => MoveSource::Decimal(
+                        self.sum_values
                             .get(sum_id.as_usize())
                             .copied()
-                            .unwrap_or(FixedDecimal::ZERO);
-                        execute_move(MoveSource::Decimal(dec), &mut dst, dst_desc)?;
-                    }
+                            .unwrap_or(FixedDecimal::ZERO),
+                    ),
                     ItemValueSource::SourceField(fid) => {
-                        let fv = env.read_field(*fid)?;
-                        if let Some(src_desc) = &fv.desc {
-                            execute_move(
-                                MoveSource::Field {
-                                    bytes: &fv.bytes,
-                                    desc: src_desc,
-                                },
-                                &mut dst,
-                                dst_desc,
-                            )?;
+                        fv_holder = env.read_field(*fid)?;
+                        if let Some(src_desc) = &fv_holder.desc {
+                            MoveSource::Field {
+                                bytes: &fv_holder.bytes,
+                                desc: src_desc,
+                            }
                         } else if matches!(
                             dst_desc.category(),
                             DataCategory::Numeric | DataCategory::NumericEdited
                         ) {
-                            let dec = FieldValue::raw(&fv.bytes).decode_decimal()?;
-                            execute_move(MoveSource::Decimal(dec), &mut dst, dst_desc)?;
+                            MoveSource::Decimal(FieldValue::raw(&fv_holder.bytes).decode_decimal()?)
                         } else {
-                            execute_move(
-                                MoveSource::AlphanumericLiteral(&fv.bytes),
-                                &mut dst,
-                                dst_desc,
-                            )?;
+                            MoveSource::AlphanumericLiteral(&fv_holder.bytes)
                         }
                     }
-                }
+                };
+                execute_move(move_src, &mut dst, dst_desc)?;
                 Ok(dst)
             }
         }

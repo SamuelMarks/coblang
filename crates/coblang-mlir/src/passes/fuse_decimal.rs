@@ -22,7 +22,7 @@ use coblang_hir::{BlankZeroSpec, HirType, NumericSignSpec, Signedness};
 use coblang_pic::decode_numeric_field;
 use coblang_rt_core::desc_codec::{RuntimeFieldSpec, decode_field_spec};
 use coblang_rt_core::field_ops::{RuntimeMoveSourceKind, runtime_execute_move};
-use melior::dialect::{arith, llvm};
+use melior::dialect::arith;
 use melior::ir::attribute::IntegerAttribute;
 use melior::ir::block::BlockLike;
 use melior::ir::operation::{OperationBuilder, OperationLike};
@@ -30,7 +30,7 @@ use melior::ir::r#type::IntegerType;
 use melior::ir::{Block, BlockRef, Module, OperationRef, Region, RegionLike, Type, Value};
 
 use crate::context::CobolMlirContext;
-use crate::ops::{CobolOpKind, CobolRtDispatchOp, RtDispatchTarget, StorageKind};
+use crate::ops::{CobolOpKind, CobolRtDispatchOp, RtDispatchTarget, StorageKind, unwrap_built_op};
 use crate::passes::{
     ReadOnlyConstPool, SsaOriginMap, SsaRemap, SsaValueOrigin, bind_cloned_results, build_safe_op,
     clone_op_into_block, emit_cloned_op_shell, finish_pass_module, read_op_str_attr,
@@ -138,7 +138,7 @@ pub fn run_fuse_decimal_pass<'ctx>(
         if name_id.as_string_ref().as_str().unwrap_or("") == CobolOpKind::Program.op_name() {
             let (prog_op, cnt) = fuse_program_decimals(ctx, op, &pool);
             fused_count = fused_count.saturating_add(cnt);
-            let _ = out_module.body().append_operation(prog_op);
+            let _ignored = out_module.body().append_operation(prog_op);
         } else {
             clone_op_into_block(op, out_module.body(), &mut top_remap, &[]);
         }
@@ -309,24 +309,28 @@ fn try_fuse_dec_push_field<'a, 'ctx>(
     let fused_op = match &entry.source {
         ForwardedDecimalSource::AsciiLiteral {
             lit_ptr, lit_len, ..
-        } => CobolRtDispatchOp {
-            target: RtDispatchTarget::DecPushAscii,
-            operands: &[*lit_ptr, *lit_len],
-        }
-        .build(ctx, loc)
-        .unwrap_or(llvm::unreachable(loc)),
+        } => unwrap_built_op(
+            CobolRtDispatchOp {
+                target: RtDispatchTarget::DecPushAscii,
+                operands: &[*lit_ptr, *lit_len],
+            }
+            .build(ctx, loc),
+            loc,
+        ),
         ForwardedDecimalSource::DecimalField {
             src_ptr,
             src_len,
             src_spec_ptr,
             src_spec_len,
             ..
-        } => CobolRtDispatchOp {
-            target: RtDispatchTarget::DecPushField,
-            operands: &[*src_ptr, *src_len, *src_spec_ptr, *src_spec_len],
-        }
-        .build(ctx, loc)
-        .unwrap_or(llvm::unreachable(loc)),
+        } => unwrap_built_op(
+            CobolRtDispatchOp {
+                target: RtDispatchTarget::DecPushField,
+                operands: &[*src_ptr, *src_len, *src_spec_ptr, *src_spec_len],
+            }
+            .build(ctx, loc),
+            loc,
+        ),
     };
     let appended = dst_blk.append_operation(fused_op);
     bind_cloned_results(op, appended, remap);
@@ -353,14 +357,90 @@ fn match_fusable_dec_push<'b, 'a, 'ctx>(
     {
         return None;
     }
-    let ptr_v = op.operand(0).ok()?;
-    let len_v = op.operand(1).ok()?;
-    let spec_ptr_v = op.operand(2).ok()?;
-    let spec_len_v = op.operand(3).ok()?;
-    let slice_key = resolve_local_static_slice(ptr_v, len_v, pool, origins)?;
-    let spec_bytes = pool.resolve_const_bytes(spec_ptr_v, spec_len_v, origins)?;
-    live.get(&slice_key)
-        .filter(|entry| entry.carrier_spec_bytes == spec_bytes)
+    let raw_ops: Vec<_> = (0..4).filter_map(|i| op.operand(i).ok()).collect();
+    <[Value<'ctx, '_>; 4]>::try_from(raw_ops)
+        .ok()
+        .and_then(|[ptr_v, len_v, spec_ptr_v, spec_len_v]| {
+            resolve_local_static_slice(ptr_v, len_v, pool, origins)
+                .zip(pool.resolve_const_bytes(spec_ptr_v, spec_len_v, origins))
+        })
+        .and_then(|(slice_key, spec_bytes)| {
+            live.get(&slice_key)
+                .filter(|entry| entry.carrier_spec_bytes == spec_bytes)
+        })
+}
+
+/// Resolved operands and constant metadata of a `coblang_rt_move_desc` dispatch operation.
+struct ResolvedMoveDesc<'ctx, 'op, 'a> {
+    /// Resolved `RuntimeMoveSourceKind` of operand `0` when constant and in `0..=11`.
+    src_kind_opt: Option<RuntimeMoveSourceKind>,
+    /// Optional local/working `StaticSliceKey` of the source operand.
+    src_slice_opt: Option<StaticSliceKey>,
+    /// Raw `(src_ptr, src_len)` operands in the source block.
+    src_raw_pair: (Value<'ctx, 'op>, Value<'ctx, 'op>),
+    /// Optional constant `RuntimeFieldSpec` bytes of the source operand.
+    src_spec_bytes_opt: Option<Vec<u8>>,
+    /// Optional local/working `StaticSliceKey` of the destination operand.
+    dst_slice_opt: Option<StaticSliceKey>,
+    /// Optional constant `RuntimeFieldSpec` bytes of the destination operand.
+    dst_spec_bytes_opt: Option<Vec<u8>>,
+    /// Remapped 9-operand array in the destination block.
+    mapped_arr: [Value<'ctx, 'a>; 9],
+}
+
+/// Target MLIR emission site and remapped operands for a forwarded `MoveDesc` operation.
+struct ForwardedMoveEmitSite<'ctx, 'op, 'a> {
+    /// Owning `CobolMlirContext`.
+    ctx: &'ctx CobolMlirContext,
+    /// Original `MoveDesc` `OperationRef`.
+    op: OperationRef<'ctx, 'op>,
+    /// Destination `BlockRef`.
+    dst_blk: BlockRef<'ctx, 'a>,
+    /// Remapped 9-operand array of `op`.
+    mapped_arr: [Value<'ctx, 'a>; 9],
+}
+
+/// Resolves constant source kinds, static storage slices, and field descriptors from a 9-operand `MoveDesc` array.
+///
+/// # Arguments
+///
+/// * `pair_arr` - Paired `(raw_val, mapped_val)` 9-operand array of `MoveDesc`.
+/// * `pool` - Read-only constant storage pool.
+/// * `origins` - Active `SsaOriginMap`.
+fn resolve_move_desc_operands<'ctx, 'op, 'a>(
+    pair_arr: &[(Value<'ctx, 'op>, Value<'ctx, 'a>); 9],
+    pool: &ReadOnlyConstPool,
+    origins: &SsaOriginMap,
+) -> ResolvedMoveDesc<'ctx, 'op, 'a> {
+    let [
+        (kind_raw, _),
+        (src_ptr_raw, _),
+        (src_len_raw, _),
+        (src_spec_ptr_raw, _),
+        (src_spec_len_raw, _),
+        (dst_ptr_raw, _),
+        (dst_len_raw, _),
+        (dst_spec_ptr_raw, _),
+        (dst_spec_len_raw, _),
+    ] = *pair_arr;
+    let mapped_arr = pair_arr.map(|(_, mv)| mv);
+    let src_kind_opt = resolve_const_int(kind_raw, origins)
+        .and_then(|c| i32::try_from(c).ok())
+        .filter(|&c| (0..=11).contains(&c))
+        .map(RuntimeMoveSourceKind::from_abi_code);
+    let src_slice_opt = resolve_local_static_slice(src_ptr_raw, src_len_raw, pool, origins);
+    let dst_slice_opt = resolve_local_static_slice(dst_ptr_raw, dst_len_raw, pool, origins);
+    let src_spec_bytes_opt = pool.resolve_const_bytes(src_spec_ptr_raw, src_spec_len_raw, origins);
+    let dst_spec_bytes_opt = pool.resolve_const_bytes(dst_spec_ptr_raw, dst_spec_len_raw, origins);
+    ResolvedMoveDesc {
+        src_kind_opt,
+        src_slice_opt,
+        src_raw_pair: (src_ptr_raw, src_len_raw),
+        src_spec_bytes_opt,
+        dst_slice_opt,
+        dst_spec_bytes_opt,
+        mapped_arr,
+    }
 }
 
 /// Fuses `MOVE TMP TO DST` (when `TMP` is in `live`) and records lossless decimal packs into `live`.
@@ -392,112 +472,83 @@ fn try_fuse_or_record_move_desc<'a, 'ctx>(
         return None;
     }
 
-    let raw_ops: Vec<_> = (0..9).filter_map(|i| op.operand(i).ok()).collect();
-    let mapped_ops: Vec<_> = raw_ops
-        .iter()
-        .filter_map(|&v| remap.get(&val_key(v)).copied())
+    let paired_ops: Vec<(Value<'ctx, '_>, Value<'ctx, 'a>)> = (0..9)
+        .filter_map(|i| op.operand(i).ok())
+        .filter_map(|v| remap.get(&val_key(v)).copied().map(|mv| (v, mv)))
         .collect();
-    let [
-        kind_raw,
-        src_ptr_raw,
-        src_len_raw,
-        src_spec_ptr_raw,
-        src_spec_len_raw,
-        dst_ptr_raw,
-        dst_len_raw,
-        dst_spec_ptr_raw,
-        dst_spec_len_raw,
-    ] = <[Value<'ctx, '_>; 9]>::try_from(raw_ops).ok()?;
-    let mapped_arr = <[Value<'ctx, 'a>; 9]>::try_from(mapped_ops).ok()?;
+    <[(Value<'ctx, '_>, Value<'ctx, 'a>); 9]>::try_from(paired_ops)
+        .ok()
+        .map(|pair_arr| {
+            let mut resolved = resolve_move_desc_operands(&pair_arr, pool, origins);
+            let forwarded = resolved
+                .src_slice_opt
+                .as_ref()
+                .zip(resolved.src_spec_bytes_opt.as_ref())
+                .filter(|_| resolved.src_kind_opt == Some(RuntimeMoveSourceKind::Field))
+                .and_then(|(s_slice, s_spec_b)| {
+                    live.get(s_slice)
+                        .filter(|entry| &entry.carrier_spec_bytes == s_spec_b)
+                        .map(|entry| entry.source.clone())
+                });
 
-    let src_kind_opt = resolve_const_int(kind_raw, origins)
-        .and_then(|c| i32::try_from(c).ok())
-        .filter(|&c| (0..=11).contains(&c))
-        .map(RuntimeMoveSourceKind::from_abi_code);
-    let src_slice_opt = resolve_local_static_slice(src_ptr_raw, src_len_raw, pool, origins);
-    let dst_slice_opt = resolve_local_static_slice(dst_ptr_raw, dst_len_raw, pool, origins);
-    let src_spec_bytes_opt = pool.resolve_const_bytes(src_spec_ptr_raw, src_spec_len_raw, origins);
-    let dst_spec_bytes_opt = pool.resolve_const_bytes(dst_spec_ptr_raw, dst_spec_len_raw, origins);
+            if let Some(d_slice) = &resolved.dst_slice_opt {
+                invalidate_overlapping(d_slice, live);
+            } else {
+                live.clear();
+            }
 
-    let forwarded = src_slice_opt
-        .as_ref()
-        .zip(src_spec_bytes_opt.as_ref())
-        .filter(|_| src_kind_opt == Some(RuntimeMoveSourceKind::Field))
-        .and_then(|(s_slice, s_spec_b)| {
-            live.get(s_slice)
-                .filter(|entry| &entry.carrier_spec_bytes == s_spec_b)
-                .map(|entry| entry.source.clone())
-        });
+            if let Some(fwd) = forwarded {
+                let site = ForwardedMoveEmitSite {
+                    ctx,
+                    op,
+                    dst_blk,
+                    mapped_arr: resolved.mapped_arr,
+                };
+                emit_forwarded_move_desc(
+                    &site,
+                    (resolved.dst_slice_opt, resolved.dst_spec_bytes_opt),
+                    fwd,
+                    remap,
+                    live,
+                );
+                return true;
+            }
 
-    if let Some(d_slice) = &dst_slice_opt {
-        invalidate_overlapping(d_slice, live);
-    } else {
-        live.clear();
-    }
-
-    if let Some(fwd) = forwarded {
-        emit_forwarded_move_desc(
-            ctx,
-            op,
-            dst_blk,
-            (dst_slice_opt, dst_spec_bytes_opt),
-            fwd,
-            &mapped_arr,
-            remap,
-            live,
-        );
-        return Some(true);
-    }
-
-    clone_op_into_block(op, dst_blk, remap, &[]);
-    let candidate_fwd = build_direct_forward_source(
-        src_kind_opt,
-        src_slice_opt,
-        (src_ptr_raw, src_len_raw),
-        src_spec_bytes_opt,
-        dst_slice_opt.as_ref(),
-        dst_spec_bytes_opt.as_deref(),
-        pool,
-        origins,
-        &mapped_arr,
-    );
-    record_carrier_if_lossless(dst_slice_opt, dst_spec_bytes_opt, candidate_fwd, live);
-    Some(false)
+            clone_op_into_block(op, dst_blk, remap, &[]);
+            let candidate_fwd = build_direct_forward_source(&mut resolved, pool, origins);
+            record_carrier_if_lossless(
+                resolved.dst_slice_opt,
+                resolved.dst_spec_bytes_opt,
+                candidate_fwd,
+                live,
+            );
+            false
+        })
 }
 
 /// Emits a fused `coblang_rt_move_desc` (or canonical self-move zero constant) for a forwarded decimal source.
 ///
 /// # Arguments
 ///
-/// * `ctx` - Owning [`CobolMlirContext`].
-/// * `op` - Original `MoveDesc` [`OperationRef`].
-/// * `dst_blk` - Destination [`BlockRef`].
+/// * `site` - Target MLIR emission site and remapped operands of the original `MoveDesc`.
 /// * `dst_meta` - Destination `(Option<StaticSliceKey>, Option<Vec<u8>>)`.
-/// * `fwd` - Forwarded [`ForwardedDecimalSource`].
-/// * `mapped_arr` - Cloned 9-operand array of `op`.
-/// * `remap` - Active [`SsaRemap`].
-/// * `live` - Mutable [`LivePackMap`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal MoveDesc forwarding emitter."
-)]
+/// * `fwd` - Forwarded `ForwardedDecimalSource`.
+/// * `remap` - Active `SsaRemap`.
+/// * `live` - Mutable `LivePackMap`.
 fn emit_forwarded_move_desc<'a, 'ctx>(
-    ctx: &'ctx CobolMlirContext,
-    op: OperationRef<'ctx, '_>,
-    dst_blk: BlockRef<'ctx, 'a>,
+    site: &ForwardedMoveEmitSite<'ctx, '_, 'a>,
     dst_meta: (Option<StaticSliceKey>, Option<Vec<u8>>),
     fwd: ForwardedDecimalSource<'ctx, 'a>,
-    mapped_arr: &[Value<'ctx, 'a>; 9],
     remap: &mut SsaRemap<'a, 'ctx>,
     live: &mut LivePackMap<'a, 'ctx>,
 ) {
     let (dst_slice_opt, dst_spec_bytes_opt) = dst_meta;
-    let loc = op.location();
+    let loc = site.op.location();
     if is_packed_self_roundtrip(&fwd, dst_slice_opt.as_ref(), dst_spec_bytes_opt.as_deref()) {
-        let i32_ty: Type<'ctx> = IntegerType::new(ctx.raw(), 32).into();
-        let z_op = arith::constant(ctx.raw(), IntegerAttribute::new(i32_ty, 0).into(), loc);
-        let appended = dst_blk.append_operation(z_op);
-        bind_cloned_results(op, appended, remap);
+        let i32_ty: Type<'ctx> = IntegerType::new(site.ctx.raw(), 32).into();
+        let z_op = arith::constant(site.ctx.raw(), IntegerAttribute::new(i32_ty, 0).into(), loc);
+        let appended = site.dst_blk.append_operation(z_op);
+        bind_cloned_results(site.op, appended, remap);
         return;
     }
 
@@ -534,25 +585,27 @@ fn emit_forwarded_move_desc<'a, 'ctx>(
         target_buf_len,
         target_desc_ptr,
         target_desc_len,
-    ] = *mapped_arr;
-    let new_move = CobolRtDispatchOp {
-        target: RtDispatchTarget::MoveDesc,
-        operands: &[
-            fwd_kind,
-            fwd_ptr,
-            fwd_len,
-            fwd_spec_ptr,
-            fwd_spec_len,
-            target_buf_ptr,
-            target_buf_len,
-            target_desc_ptr,
-            target_desc_len,
-        ],
-    }
-    .build(ctx, loc)
-    .unwrap_or(llvm::unreachable(loc));
-    let appended = dst_blk.append_operation(new_move);
-    bind_cloned_results(op, appended, remap);
+    ] = site.mapped_arr;
+    let new_move = unwrap_built_op(
+        CobolRtDispatchOp {
+            target: RtDispatchTarget::MoveDesc,
+            operands: &[
+                fwd_kind,
+                fwd_ptr,
+                fwd_len,
+                fwd_spec_ptr,
+                fwd_spec_len,
+                target_buf_ptr,
+                target_buf_len,
+                target_desc_ptr,
+                target_desc_len,
+            ],
+        }
+        .build(site.ctx, loc),
+        loc,
+    );
+    let appended = site.dst_blk.append_operation(new_move);
+    bind_cloned_results(site.op, appended, remap);
     record_carrier_if_lossless(dst_slice_opt, dst_spec_bytes_opt, Some(fwd), live);
 }
 
@@ -560,7 +613,7 @@ fn emit_forwarded_move_desc<'a, 'ctx>(
 ///
 /// # Arguments
 ///
-/// * `fwd` - Forwarded [`ForwardedDecimalSource`].
+/// * `fwd` - Forwarded `ForwardedDecimalSource`.
 /// * `dst_slice_opt` - Destination static slice.
 /// * `dst_spec_bytes_opt` - Destination serialized `RuntimeFieldSpec`.
 fn is_packed_self_roundtrip(
@@ -584,100 +637,119 @@ fn is_packed_self_roundtrip(
             == Some(orig_spec)
 }
 
-/// Builds a [`ForwardedDecimalSource`] when a `MoveDesc` packs a literal or field losslessly into `dst`.
+/// Returns `true` when executing `MOVE lit_bytes TO dst` round-trips back to the exact `orig_dec` value.
 ///
 /// # Arguments
 ///
-/// * `src_kind_opt` - Resolved [`RuntimeMoveSourceKind`].
-/// * `src_slice_opt` - Optional static slice of source field.
-/// * `src_raw_pair` - Raw `(src_ptr, src_len)` operands.
-/// * `src_spec_bytes_opt` - Optional source `RuntimeFieldSpec` bytes.
-/// * `dst_slice_opt` - Optional static slice of destination carrier.
-/// * `dst_spec_bytes_opt` - Optional destination `RuntimeFieldSpec` byte slice.
+/// * `lit_bytes` - Raw ASCII decimal literal bytes.
+/// * `orig_dec` - Parsed `FixedDecimal` value of `lit_bytes`.
+/// * `dst_byte_len` - Destination carrier byte size.
+/// * `dst_spec_bytes` - Serialized `RuntimeFieldSpec` bytes of the destination carrier.
+/// * `dst_spec` - Decoded `RuntimeFieldSpec` of the destination carrier.
+fn is_lossless_ascii_pack(
+    lit_bytes: &[u8],
+    orig_dec: &FixedDecimal,
+    dst_byte_len: u32,
+    dst_spec_bytes: &[u8],
+    dst_spec: &RuntimeFieldSpec,
+) -> bool {
+    let mut tmp_buf = vec![0_u8; dst_byte_len as usize];
+    runtime_execute_move(
+        RuntimeMoveSourceKind::DecimalAscii,
+        lit_bytes,
+        &[],
+        &mut tmp_buf,
+        dst_spec_bytes,
+    )
+    .ok()
+    .and_then(|()| decode_numeric_field(&tmp_buf, &dst_spec.desc).ok())
+    .is_some_and(|roundtrip| roundtrip == *orig_dec)
+}
+
+/// Builds a `ForwardedDecimalSource` when a `MoveDesc` packs a literal or field losslessly into `dst`.
+///
+/// # Arguments
+///
+/// * `resolved` - Resolved operands and constant metadata of the `MoveDesc` operation.
 /// * `pool` - Read-only constant storage pool.
-/// * `origins` - Active [`SsaOriginMap`].
-/// * `mapped_arr` - Cloned 9-operand array of `MoveDesc`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal decimal pack lossless-carrier classifier."
-)]
+/// * `origins` - Active `SsaOriginMap`.
 fn build_direct_forward_source<'ctx, 'a>(
-    src_kind_opt: Option<RuntimeMoveSourceKind>,
-    src_slice_opt: Option<StaticSliceKey>,
-    src_raw_pair: (Value<'ctx, '_>, Value<'ctx, '_>),
-    src_spec_bytes_opt: Option<Vec<u8>>,
-    dst_slice_opt: Option<&StaticSliceKey>,
-    dst_spec_bytes_opt: Option<&[u8]>,
+    resolved: &mut ResolvedMoveDesc<'ctx, '_, 'a>,
     pool: &ReadOnlyConstPool,
     origins: &SsaOriginMap,
-    mapped_arr: &[Value<'ctx, 'a>; 9],
 ) -> Option<ForwardedDecimalSource<'ctx, 'a>> {
-    let dst_slice = dst_slice_opt?;
-    let dst_spec_bytes = dst_spec_bytes_opt?;
-    let dst_spec = decode_field_spec(dst_spec_bytes).ok()?;
-    if !is_exact_decimal_carrier(&dst_spec.desc.ty) {
-        return None;
-    }
-
-    let [
-        kind_val,
-        payload_ptr,
-        payload_len,
-        spec_ptr,
-        spec_len,
-        _,
-        _,
-        _,
-        _,
-    ] = *mapped_arr;
-
-    match src_kind_opt? {
-        RuntimeMoveSourceKind::DecimalAscii => {
-            let lit_bytes = pool.resolve_const_bytes(src_raw_pair.0, src_raw_pair.1, origins)?;
-            let lit_str = core::str::from_utf8(&lit_bytes).ok()?;
-            let orig_dec = FixedDecimal::parse_str(lit_str).ok()?;
-            let mut tmp_buf = vec![0_u8; dst_slice.byte_len as usize];
-            runtime_execute_move(
-                RuntimeMoveSourceKind::DecimalAscii,
-                &lit_bytes,
-                &[],
-                &mut tmp_buf,
-                dst_spec_bytes,
-            )
-            .ok()?;
-            let roundtrip = decode_numeric_field(&tmp_buf, &dst_spec.desc).ok()?;
-            if roundtrip != orig_dec {
-                return None;
-            }
-            Some(ForwardedDecimalSource::AsciiLiteral {
-                kind_val,
-                lit_ptr: payload_ptr,
-                lit_len: payload_len,
-                empty_spec_ptr: spec_ptr,
-                empty_spec_len: spec_len,
+    let src_slice_opt = resolved.src_slice_opt.take();
+    let src_spec_bytes_opt = resolved.src_spec_bytes_opt.as_deref();
+    let src_raw_pair = resolved.src_raw_pair;
+    let mapped_arr = resolved.mapped_arr;
+    resolved
+        .dst_slice_opt
+        .as_ref()
+        .zip(resolved.dst_spec_bytes_opt.as_deref())
+        .zip(resolved.src_kind_opt)
+        .and_then(|((dst_slice, dst_spec_bytes), src_kind)| {
+            let dst_spec = decode_field_spec(dst_spec_bytes)
+                .ok()
+                .filter(|sp| is_exact_decimal_carrier(&sp.desc.ty));
+            dst_spec.and_then(|dst_spec| {
+                let [
+                    kind_val,
+                    payload_ptr,
+                    payload_len,
+                    spec_ptr,
+                    spec_len,
+                    _,
+                    _,
+                    _,
+                    _,
+                ] = mapped_arr;
+                match src_kind {
+                    RuntimeMoveSourceKind::DecimalAscii => pool
+                        .resolve_const_bytes(src_raw_pair.0, src_raw_pair.1, origins)
+                        .and_then(|b| {
+                            core::str::from_utf8(&b)
+                                .ok()
+                                .and_then(|s| FixedDecimal::parse_str(s).ok())
+                                .map(|dec| (b, dec))
+                        })
+                        .filter(|(lit_bytes, orig_dec)| {
+                            is_lossless_ascii_pack(
+                                lit_bytes,
+                                orig_dec,
+                                dst_slice.byte_len,
+                                dst_spec_bytes,
+                                &dst_spec,
+                            )
+                        })
+                        .map(|_| ForwardedDecimalSource::AsciiLiteral {
+                            kind_val,
+                            lit_ptr: payload_ptr,
+                            lit_len: payload_len,
+                            empty_spec_ptr: spec_ptr,
+                            empty_spec_len: spec_len,
+                        }),
+                    RuntimeMoveSourceKind::Field => src_slice_opt
+                        .zip(src_spec_bytes_opt)
+                        .and_then(|(sl, sb)| decode_field_spec(sb).ok().map(|sp| (sl, sp)))
+                        .filter(|(src_slice, src_spec)| {
+                            !src_slice.overlaps(dst_slice)
+                                && is_lossless_field_carrier(&src_spec.desc.ty, &dst_spec.desc.ty)
+                        })
+                        .map(
+                            |(src_slice, src_spec)| ForwardedDecimalSource::DecimalField {
+                                src_slice,
+                                src_spec,
+                                kind_val,
+                                src_ptr: payload_ptr,
+                                src_len: payload_len,
+                                src_spec_ptr: spec_ptr,
+                                src_spec_len: spec_len,
+                            },
+                        ),
+                    _ => None,
+                }
             })
-        }
-        RuntimeMoveSourceKind::Field => {
-            let src_slice = src_slice_opt?;
-            if src_slice.overlaps(dst_slice) {
-                return None;
-            }
-            let src_spec = decode_field_spec(&src_spec_bytes_opt?).ok()?;
-            if !is_lossless_field_carrier(&src_spec.desc.ty, &dst_spec.desc.ty) {
-                return None;
-            }
-            Some(ForwardedDecimalSource::DecimalField {
-                src_slice,
-                src_spec,
-                kind_val,
-                src_ptr: payload_ptr,
-                src_len: payload_len,
-                src_spec_ptr: spec_ptr,
-                src_spec_len: spec_len,
-            })
-        }
-        _ => None,
-    }
+        })
 }
 
 /// Inserts `(dst_slice -> LivePackedEntry)` into `live` when `fwd_opt` is `Some` and lossless for `dst_spec`.
@@ -717,7 +789,7 @@ fn record_carrier_if_lossless<'a, 'ctx>(
         }
     };
     if can_record {
-        let _ = live.insert(
+        let _ignored = live.insert(
             dst_slice,
             LivePackedEntry {
                 carrier_spec_bytes: dst_spec_bytes,
@@ -801,26 +873,27 @@ fn resolve_local_static_slice(
     pool: &ReadOnlyConstPool,
     origins: &SsaOriginMap,
 ) -> Option<StaticSliceKey> {
-    let byte_len = u32::try_from(resolve_const_int(len_val, origins)?)
-        .ok()
-        .filter(|&b| b > 0)?;
-    let Some(SsaValueOrigin::FieldSlice {
-        storage_sym,
-        byte_offset,
-        ..
-    }) = origins.get(&val_key(ptr_val))
-    else {
-        return None;
-    };
-    let kind = pool.storage_kind_of(storage_sym)?;
-    if kind != StorageKind::Working.as_str() && kind != StorageKind::Local.as_str() {
-        return None;
-    }
-    Some(StaticSliceKey {
-        storage_sym: storage_sym.clone(),
-        byte_offset: *byte_offset,
-        byte_len,
-    })
+    resolve_const_int(len_val, origins)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&b| b > 0)
+        .zip(origins.get(&val_key(ptr_val)))
+        .and_then(|(byte_len, origin)| match origin {
+            SsaValueOrigin::FieldSlice {
+                storage_sym,
+                byte_offset,
+                ..
+            } => pool
+                .storage_kind_of(storage_sym)
+                .filter(|&kind| {
+                    kind == StorageKind::Working.as_str() || kind == StorageKind::Local.as_str()
+                })
+                .map(|_| StaticSliceKey {
+                    storage_sym: storage_sym.clone(),
+                    byte_offset: *byte_offset,
+                    byte_len,
+                }),
+            SsaValueOrigin::IntConst(_) => None,
+        })
 }
 
 /// Removes any tracked entry in `live` whose carrier or source overlaps `written`.

@@ -7,7 +7,7 @@
 
 - **Every Formal COBOL Standard (`1960`–`2023`)**: First-class compilation and chronological `StandardEra` enforcement across **COBOL-60**, **COBOL-61**, **COBOL-61 Extended**, **COBOL-65**, **COBOL-68**, **COBOL-74**, **COBOL-85**, **COBOL-2002**, **COBOL-2014**, and **COBOL-2023**, alongside major enterprise vendor dialects (`IBM`, `Micro Focus`, `GnuCOBOL`, `ACUCOBOL-GT`, `BS2000`, `X/Open`), pure-Rust SBCS/MBCS `CodepageId` transcoding (`EBCDIC`, `ISO-8859`, `Windows-1252`, `Shift_JIS`, `EUC-JP`, `GB18030`), and provenance-preserving `EXEC SQL` / `EXEC CICS` preprocessing.
 - **Faster Than Other Open-Source COBOL Compilers (Native & WebAssembly)**: Outperforms both **`GnuCOBOL` (`cobc`)** (by **~4x–7.7x** geometric mean across Linux, macOS, and Windows, with module-outlined `-O1`/`-O2` wide-decimal helpers compiling faster than `cobc -O2`) and **`GCC COBOL` (`gcobol`)** (by **~16.7x–20x** geometric mean on Linux `x86_64` and `aarch64`), while emitting `simd128` + `tail-call` + cross-language `ThinLTO` + Binaryen `wasm-opt` WebAssembly binaries benchmarked under both Wasmtime JIT and Cranelift `.cwasm` AOT — see **[`BENCHMARKS.md`](BENCHMARKS.md)** for full methodology, per-workload data, and `--tier=enterprise` stress suites.
-- **Zero Native `XFAIL`s, Memory-Safe, & Monotonically Verified**: `22/26` workspace crates enforce `#![forbid(unsafe_code)]`, backed by **100% 5-way documentation coverage**, **100% function, line, and branch test coverage**, and dual monotonic **2,527-test** native (`baseline.toml`: **`2,516 PASS / 0 XFAIL / 11 SKIP / 0 FAIL`**, including **`426/426` NIST CCVS-85** and **`543/543` `gcobol`**) and WebAssembly (`baseline-wasm32-wasip1.toml`: **`2,328 PASS / 63 XFAIL / 136 SKIP / 0 FAIL`**) conformance ratchets across **56 `.bundle` manifests**.
+- **Zero `XFAIL`s & Zero `SKIP`s Across Native & All 5 WebAssembly Targets**: `22/26` workspace crates enforce `#![forbid(unsafe_code)]`, backed by **100% 5-way documentation coverage**, **100.00% function, line, branch, and region test coverage**, and monotonic **2,586-test** native (`baseline.toml`: **`2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL`**, including **`435/435` NIST CCVS-85 across all 13 modules (`NC`..`CM`)**, **`543/543` `gcobol`**, **`1,556/1,556` `gnucobol`**, and **`10` dedicated `COBOL-60`..`COBOL-2023` standard suites**) and 5-target WebAssembly (`baseline-wasm32-wasip1.toml`, `wasip1-threads`, `wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`: **`2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL`**) conformance ratchets across **67 `.bundle` manifests**.
 
 ---
 
@@ -17,16 +17,16 @@
 
 | Standard | Specification Body | CLI Flag(s) | Key Era Capabilities Supported |
 | :--- | :--- | :--- | :--- |
-| **COBOL-60** | CODASYL (April 1960) | `-std=cobol60`, `-std=cobol-60` | Original 4-division architecture, Fixed Reference Format, `PERFORM ... THRU`, `ALTER`, `NOTE`, `EXAMINE`, fixed-point `PICTURE` arithmetic |
-| **COBOL-61** | CODASYL (1961 Revision) | `-std=cobol61`, `-std=cobol-61` | Revised `DATA DIVISION` level hierarchy (`01`–`49`, `77`, `88`), `REDEFINES`, `ACCEPT` / `DISPLAY`, sequential mass-storage I/O |
-| **COBOL-61 Extended** | CODASYL (1962) | `-std=cobol61ext`, `-std=cobol-61-extended` | Built-in `SORT` (`SD`, `USING`/`GIVING`, `INPUT`/`OUTPUT PROCEDURE` `RELEASE`/`RETURN`) and declarative `REPORT WRITER` (`REPORT SECTION`, `RD`, control breaks) |
-| **COBOL-65** | CODASYL (1965) | `-std=cobol65`, `-std=cobol-65` | `OCCURS ... INDEXED BY` table handling, `SET`, linear and binary `SEARCH` / `SEARCH ALL`, direct/relative mass-storage file handling |
-| **COBOL-68** | ANS X3.23-1968 | `-std=cobol68`, `-std=cobol-68` | First ANSI USA Standard COBOL, standardized `COPY` library inclusion, inter-program `CALL`, standardized `FILE-CONTROL` |
-| **COBOL-74** | ANS X3.23-1974 / ISO 1989:1978 | `-std=cobol74`, `-std=cobol-74` | `INSPECT` (`TALLYING`/`REPLACING`), `STRING`, `UNSTRING`, `MERGE`, `INDEXED` (`ISAM`) dynamic/random access, `LINAGE` pagination, `DECLARATIVES` |
-| **COBOL-85** | ANS X3.23-1985 / ISO 1989:1985 | `-std=cobol85`, `-std=cobol-85` | Structured scope terminators (`END-IF`, `END-PERFORM`, `END-READ`, ...), `EVALUATE`, inline `PERFORM`, `INITIALIZE`, reference modification `(off:len)`, nested programs (`GLOBAL`/`COMMON`), 1989 Intrinsic Functions Amendment (validated against NIST CCVS-85) |
-| **COBOL-2002** | ISO/IEC 1989:2002 | `-std=cobol2002`, `-std=cobol-2002` | Free Reference Format, Object-Oriented COBOL (`CLASS-ID`, `FACTORY`, `OBJECT`, `METHOD-ID`, `INVOKE`), `USAGE NATIONAL` (`UTF-16`), `ALLOCATE`/`FREE` (`BASED`), `EC-*` structured exception hierarchy (`>>TURN`), ISO CDF (`>>IF`, `>>DEFINE`), user-defined functions (`FUNCTION-ID`), `SCREEN SECTION` |
-| **COBOL-2014** | ISO/IEC 1989:2014 | `-std=cobol2014`, `-std=cobol-2014` | IEEE 754 decimal floating-point (`FLOAT-DECIMAL-16`, `FLOAT-DECIMAL-34`, 76-digit `SignedInt256` intermediates), `VALIDATE` facility, `TYPEDEF` strong types, expanded financial & mathematical intrinsics |
-| **COBOL-2023** | ISO/IEC 1989:2023 | `-std=cobol2023`, `-std=cobol-2023`, `-dialect iso` | Native `UTF-8` (`PIC U` / `BYTE-LENGTH`), streaming `XML PARSE` / `XML GENERATE` & `JSON PARSE` / `JSON GENERATE`, all 8 ISO rounding modes (`NEAREST-EVEN`, `PROHIBITED`, ...), `CONTINUE AFTER`, transaction `COMMIT` / `ROLLBACK` |
+| **COBOL-60** | CODASYL (April 1960) | `-std=cobol60`, `-std=cobol-60` | Original 4-division architecture, pre-`PICTURE` `SIZE`/`CLASS`/`POINT LOCATION`/`SIGNED` & editing clauses, immutable `CONSTANT SECTION`, `INCLUDE`, `DEFINE` macros, `COMPUTE EQUALS`/`FROM`, `ENTER`, `PERFORM ... THRU`, `ALTER`, `NOTE`, `EXAMINE` |
+| **COBOL-61** | CODASYL (1961 Revision) | `-std=cobol61`, `-std=cobol-61` | Standardized `PICTURE` (`PIC`) alongside `SIZE`/`CLASS`/`POINT LOCATION`, `66 ... RENAMES`, `SEEK`, `REDEFINES`, `ACCEPT` / `DISPLAY`, sequential mass-storage I/O |
+| **COBOL-61 Extended** | CODASYL (1962) | `-std=cobol61ext`, `-std=cobol-61-extended` | Built-in `SORT` (`SD`, `USING`/`GIVING`, `INPUT`/`OUTPUT PROCEDURE` `RELEASE`/`RETURN`), `CORRESPONDING`, and declarative `REPORT WRITER` (`REPORT SECTION`, `RD`, control breaks) |
+| **COBOL-65** | CODASYL (1965) | `-std=cobol65`, `-std=cobol-65` | `COPY` library inclusion, `OCCURS ... INDEXED BY` table handling, `SET`, linear and binary `SEARCH` / `SEARCH ALL`, `ACTUAL KEY` direct/relative mass-storage file handling |
+| **COBOL-68** | ANS X3.23-1968 | `-std=cobol68`, `-std=cobol-68` | First ANSI USA Standard COBOL, inter-program `CALL ... USING`, `COMMUNICATION SECTION` (`CD`, `ENABLE`, `DISABLE`, `SEND`, `RECEIVE`, `PURGE`), standardized `FILE-CONTROL` |
+| **COBOL-74** | ANS X3.23-1974 / ISO 1989:1978 | `-std=cobol74`, `-std=cobol-74` | `INSPECT` (`TALLYING`/`REPLACING`), `STRING`, `UNSTRING`, `MERGE`, `INDEXED` (`ISAM`) dynamic/random access, era-accurate `FILE STATUS` & `PERFORM ... AFTER` order, `LINAGE`, `DECLARATIVES` |
+| **COBOL-85** | ANS X3.23-1985 / ISO 1989:1985 | `-std=cobol85`, `-std=cobol-85` | Structured scope terminators (`END-IF`, `END-PERFORM`, `END-READ`, ...), `EVALUATE`, inline `PERFORM`, `INITIALIZE`, reference modification `(off:len)`, nested programs (`GLOBAL`/`COMMON`), 42 X3.23a-1989 Intrinsic Functions (validated `435/435` across all 13 NIST CCVS-85 modules including `CM`) |
+| **COBOL-2002** | ISO/IEC 1989:2002 | `-std=cobol2002`, `-std=cobol-2002` | Free Reference Format, generic OO COBOL (`CLASS-ID`/`INTERFACE-ID ... USING`, `PROPERTY`, `RAISE` exception objects), `VALIDATE`, `TYPEDEF IS STRONG`, `USAGE BIT` (`PIC 1`), `USAGE NATIONAL` (`UTF-16`), `ALLOCATE`/`FREE` (`BASED`), `EC-*` (`>>TURN`), ISO CDF (`>>IF`, `>>LEAP-SECOND`, `>>PROPAGATE`), `FUNCTION-ID`, `SCREEN SECTION` |
+| **COBOL-2014** | ISO/IEC 1989:2014 | `-std=cobol2014`, `-std=cobol-2014` | Dynamic-capacity tables (`OCCURS DYNAMIC CAPACITY`), IEEE 754 decimal floating-point (`FLOAT-DECIMAL-16`/`34`, `ARITHMETIC IS STANDARD-DECIMAL`), OO method overloading, `PROCEDURE DIVISION RAISING`, `USAGE FUNCTION-POINTER`, `IS [NOT] SPECIFIED`, ISO 8601 formatted date/time intrinsics |
+| **COBOL-2023** | ISO/IEC 1989:2023 | `-std=cobol2023`, `-std=cobol-2023`, `-dialect iso` | Asynchronous execution (`USAGE ASYNC-HANDLE`, `CALL`/`PERFORM ... ASYNC`, `WAIT FOR`), ISO-2023 MCS `SEND`/`RECEIVE`, logical `XOR`, character- vs byte-capacity `UTF-8` (`PIC U(n)` vs `BYTE-LENGTH`), `XML`/`JSON PARSE` & `GENERATE`, 8 ISO rounding modes, `CONTINUE AFTER`, `APPLY COMMIT` transactional `COMMIT` / `ROLLBACK` |
 
 In addition to the 10 formal standards above, `coblang` ships drop-in enterprise vendor dialect profiles (`-std=ibm`, `-std=mf`, `-std=gnu`, `-std=acu`, `-std=bs2000`, `-std=xopen`) and custom configuration loading (`-conf=<path>`, `-cb_conf=<key>=<val>`).
 
@@ -72,10 +72,10 @@ cargo run -p coblang-scaffold-driver --bin coblang -- -x -std=cobol2023 -free -O
 # Compile legacy COBOL-60 / COBOL-74 fixed-format source
 cargo run -p coblang-scaffold-driver --bin coblang -- -x -std=cobol60 -fixed -O2 legacy1960.cob -o legacy1960
 
-# Run all 2,527 conformance tests against the monotonic baseline ratchet
-cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+# Run all 2,586 conformance tests against the zero-XFAIL/zero-SKIP monotonic baseline ratchet
+cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j 8
 
-# Regenerate the conformance scoreboard (2,516 PASS / 0 XFAIL / 11 SKIP / 0 FAIL)
+# Regenerate the conformance scoreboard (2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL)
 cargo run -p coblang-test-runner --bin coblang-test -- summary --bundle-dir tests --output tests/expectations/SCOREBOARD.md --json tests/expectations/SCOREBOARD.json -j 8
 
 # Run differential benchmarks (or `--tier=enterprise` 250k-LOC / multi-process ISAM WAL / external SORT stress suite)
@@ -124,10 +124,10 @@ cargo run -p coblang-scaffold-driver --bin coblang -- \
 cargo run -p coblang-scaffold-driver --bin coblang -- -m --target=wasm32-wasip1 -O3 taxcalc.cob -o TAXCALC.wasm
 cargo run -p coblang-scaffold-driver --bin cobcrun-shim -- -M . TAXCALC
 
-# 5. Run the full 2,527-test COBOL conformance ratchet & scoreboard compiled to wasm32-wasip1 under Wasmtime (2,328 PASS / 63 XFAIL / 136 SKIP / 0 FAIL)
+# 5. Run the full 2,586-test COBOL conformance ratchet & scoreboard compiled to wasm32-wasip1 under Wasmtime (2,586 PASS / 0 XFAIL / 0 SKIP / 0 FAIL)
 cargo run -p coblang-test-runner --bin coblang-test -- run \
   --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests \
-  --baseline tests/expectations/baseline-wasm32-wasip1.toml --ratchet -j 8
+  --baseline tests/expectations/baseline-wasm32-wasip1.toml --ratchet --require-all-pass -j 8
 cargo run -p coblang-test-runner --bin coblang-test -- summary \
   --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests \
   --output tests/expectations/SCOREBOARD_WASM.md --json tests/expectations/SCOREBOARD_WASM.json -j 8
@@ -141,7 +141,7 @@ cargo run -p coblang-test-runner --bin coblang-test -- summary \
 - **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — End-to-end compiler & runtime architecture, 26-crate safety matrix (`22/26` `#![forbid(unsafe_code)]`), multi-ISA (`x86_64`/`aarch64`/`s390x`/`ppc64`/`riscv64`/`i686`/`armv7`) & PE/COFF codegen, hierarchical `DebugTypeTree` DWARF/CodeView, `WalJournal` & `OsRecordLockPort`, WebAssembly (`ILP32`/`WASM64`, `simd128`, `+tail-call`, WASI P2 WIT, `MemoryVfs`), and `cobol.*` MLIR 20/23 passes.
 - **[`USAGE.md`](USAGE.md)** — Complete CLI reference (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), macOS/Linux/Windows MSVC & WebAssembly setup, all 17 dialect profiles (`COBOL-60`–`COBOL-2023` & vendor dialects), SBCS/MBCS `CodepageId` & `EXEC SQL`/`CICS` flags, sanitizers, DWARF pretty-printers, runtime environment variables, and `coblang-test` harness guide.
 - **[`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md)** — Mathematical models for two-phase `COPY`/`REPLACE`/`CDF` provenance, `REDEFINES`/`ODO` target-parameterized byte layout, `SignedInt256` 38/76-digit decimal rounding, `PERFORM ... THRU` / `ALTER` CFG & bounded `THRU` promotion, and `COBLWAL1` page-level undo journaling.
-- **[`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md)** — Reproducible experimental design across all 2,527 conformance tests (`NC`..`OB`, `gcobol`, `gnucobol`), MLIR fast-path & WASI AOT ablation benchmarks, `--tier=enterprise` compilation/stress protocol, TCB safety audit, and ACM Artifact Evaluation guide.
+- **[`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md)** — Reproducible experimental design across all 2,586 conformance tests (`NC`..`CM`, `gcobol`, `gnucobol`, and all 10 `COBOL-60`..`COBOL-2023` standard suites), MLIR fast-path & WASI AOT ablation benchmarks, `--tier=enterprise` compilation/stress protocol, TCB safety audit, and ACM Artifact Evaluation guide.
 
 ---
 

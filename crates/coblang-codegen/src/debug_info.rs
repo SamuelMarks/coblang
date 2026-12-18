@@ -199,7 +199,7 @@ pub enum DebugTypeTree {
     /// 1-based COBOL `OCCURS` array (`lower_bound = 1`, `count = max_occurs`, optional ODO upper-bound reference).
     OccursArray {
         /// Single-occurrence element type.
-        element: Box<DebugTypeTree>,
+        element: Box<Self>,
         /// Maximum static occurrence count (`>= 1`).
         max_occurs: u64,
         /// Single-element byte stride (`>= 1`).
@@ -435,8 +435,8 @@ pub fn build_dwarf_compile_unit_spec(
             .unwrap_or("UDF");
         let canon = mangle_program_symbol(ext, SymbolMangleStyle::CobolCanonical);
         let rc_sym = format!("__cobol_rc_{canon}");
-        let _ = used_syms.insert(canon.clone());
-        let _ = prog_syms.insert(udf.body.id, (canon.clone(), String::new()));
+        let _ignored = used_syms.insert(canon.clone());
+        let _ignored = prog_syms.insert(udf.body.id, (canon.clone(), String::new()));
         flattened.push((&udf.body, canon, rc_sym));
     }
     for cls in &hir.classes {
@@ -445,19 +445,22 @@ pub fn build_dwarf_compile_unit_spec(
             let base = mangle_program_symbol(orig, SymbolMangleStyle::CobolCanonical);
             let canon = alloc_unique_sym(&base, meth.id, &mut used_syms);
             let rc_sym = format!("__cobol_rc_{canon}");
-            let _ = prog_syms.insert(meth.id, (canon.clone(), String::new()));
+            let _ignored = prog_syms.insert(meth.id, (canon.clone(), String::new()));
             flattened.push((meth, canon, rc_sym));
         }
     }
 
+    let spec_ctx = ModuleDebugSpecCtx {
+        prog_syms: &prog_syms,
+        source_map,
+        interner,
+    };
     for (prog, canon_sym, rc_sym) in flattened {
         append_program_debug_specs(
             prog,
             &canon_sym,
             &rc_sym,
-            &prog_syms,
-            source_map,
-            interner,
+            &spec_ctx,
             &mut subprograms,
             &mut global_variables,
         );
@@ -539,7 +542,7 @@ pub fn emit_debug_info_for_format(
         populate_di_builder_metadata(ctx, raw_mod, spec, config.format);
         if let Some(detail) = verify_llvm_module_raw(raw_mod) {
             return Err(CoblangError::DebugInfoEmission {
-                format: config.format.label(),
+                format: config.format,
                 target_triple: config.target_triple.clone(),
                 message: detail,
             });
@@ -783,10 +786,10 @@ unsafe fn emit_global_variable_expr(
 ) {
     // SAFETY: All metadata and module pointers are live and owned by the caller's `OwnedLlvmModule`.
     unsafe {
-        let ty_md = match &gvar.type_tree {
-            Some(tree) => build_dwarf_type_tree(env.dib, env.di_file, env.format, tree),
-            None => build_dwarf_type(env.dib, gvar.type_kind, gvar.byte_size),
-        };
+        let ty_md = gvar.type_tree.as_ref().map_or_else(
+            || build_dwarf_type(env.dib, gvar.type_kind, gvar.byte_size),
+            |tree| build_dwarf_type_tree(env.dib, env.di_file, env.format, tree),
+        );
         let mut expr_ops = [DW_OP_PLUS_UCONST, gvar.byte_offset];
         let expr_md = if gvar.byte_offset == 0 {
             LLVMDIBuilderCreateExpression(env.dib, ptr::null_mut(), 0)
@@ -921,10 +924,10 @@ unsafe fn emit_local_variable(
 ) {
     // SAFETY: All LLVM context, builder, module, scope, and instruction handles are valid and owned by `llvm_mod`.
     unsafe {
-        let ty_md = match &lvar.type_tree {
-            Some(tree) => build_dwarf_type_tree(env.dib, env.di_file, env.format, tree),
-            None => build_dwarf_type(env.dib, lvar.type_kind, lvar.byte_size),
-        };
+        let ty_md = lvar.type_tree.as_ref().map_or_else(
+            || build_dwarf_type(env.dib, lvar.type_kind, lvar.byte_size),
+            |tree| build_dwarf_type_tree(env.dib, env.di_file, env.format, tree),
+        );
         let line = lvar.line.max(1);
         let var_md = LLVMDIBuilderCreateAutoVariable(
             env.dib,
@@ -952,7 +955,7 @@ unsafe fn emit_local_variable(
                 LLVMDIBuilderCreateExpression(env.dib, ops_off.as_mut_ptr(), ops_off.len())
             };
             let loc_md = LLVMDIBuilderCreateDebugLocation(env.ctx, line, 1, sp_md, ptr::null_mut());
-            let _ = LLVMDIBuilderInsertDbgValueRecordBefore(
+            let _ignored = LLVMDIBuilderInsertDbgValueRecordBefore(
                 env.dib, backing, var_md, expr_md, loc_md, first_inst,
             );
         }
@@ -1239,7 +1242,7 @@ unsafe fn build_occurs_array_tree_type(
         let mut subs = [subrange];
         let arr_md =
             LLVMDIBuilderCreateArrayType(dib, total_bits, 8, elem_md, subs.as_mut_ptr(), 1);
-        if let Some(odo_var) = depending_on_name {
+        depending_on_name.map_or(arr_md, |odo_var| {
             let odo_tag = format!("__cobol_odo_{odo_var}");
             LLVMDIBuilderCreateTypedef(
                 dib,
@@ -1251,9 +1254,7 @@ unsafe fn build_occurs_array_tree_type(
                 di_file,
                 8,
             )
-        } else {
-            arr_md
-        }
+        })
     }
 }
 
@@ -1577,7 +1578,7 @@ fn alloc_unique_sym(
         String::from(base)
     } else {
         let unique = format!("{base}_u{}", unit_id.as_u32());
-        let _ = used_syms.insert(unique.clone());
+        let _ignored = used_syms.insert(unique.clone());
         unique
     }
 }
@@ -1603,11 +1604,22 @@ fn collect_unit_tree<'a>(
     let orig = interner.resolve_original(prog.name).unwrap_or("PROG");
     let base = mangle_program_symbol(orig, SymbolMangleStyle::CobolCanonical);
     let canon = alloc_unique_sym(&base, prog.id, used_syms);
-    let _ = prog_syms.insert(prog.id, (canon.clone(), String::new()));
+    let _ignored = prog_syms.insert(prog.id, (canon.clone(), String::new()));
     out.push((prog, canon, String::from(rc_sym)));
     for child in &prog.nested {
         collect_unit_tree(child, rc_sym, interner, used_syms, prog_syms, out);
     }
+}
+
+/// Shared module-level lookup context for emitting DWARF specifications across flattened program units.
+#[derive(Debug, Clone, Copy)]
+struct ModuleDebugSpecCtx<'a> {
+    /// Module-wide `(canon_sym, raw_alias)` map.
+    prog_syms: &'a BTreeMap<ProgramUnitId, (String, String)>,
+    /// [`SourceMap`] for line resolution.
+    source_map: &'a SourceMap,
+    /// [`SymbolInterner`] for identifier resolution.
+    interner: &'a SymbolInterner,
 }
 
 /// Appends subprogram, paragraph, global-variable, and local-variable DWARF specs for `prog`.
@@ -1617,25 +1629,22 @@ fn collect_unit_tree<'a>(
 /// * `prog` - Source [`HirProgram`].
 /// * `canon_sym` - Canonical mangled LLVM function name of `prog`.
 /// * `rc_sym` - Backing `RETURN-CODE` global symbol.
-/// * `prog_syms` - Module-wide `(canon_sym, raw_alias)` map.
-/// * `source_map` - [`SourceMap`] for line resolution.
-/// * `interner` - [`SymbolInterner`] for identifier resolution.
+/// * `ctx` - Shared [`ModuleDebugSpecCtx`] containing symbol table, source map, and interner.
 /// * `subprograms` - Output [`DwarfSubprogramSpec`] vector.
 /// * `global_variables` - Output [`DwarfGlobalVarSpec`] vector.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal HIR-to-DWARF collector."
-)]
 fn append_program_debug_specs(
     prog: &HirProgram,
     canon_sym: &str,
     rc_sym: &str,
-    prog_syms: &BTreeMap<ProgramUnitId, (String, String)>,
-    source_map: &SourceMap,
-    interner: &SymbolInterner,
+    ctx: &ModuleDebugSpecCtx<'_>,
     subprograms: &mut Vec<DwarfSubprogramSpec>,
     global_variables: &mut Vec<DwarfGlobalVarSpec>,
 ) {
+    let ModuleDebugSpecCtx {
+        prog_syms,
+        source_map,
+        interner,
+    } = *ctx;
     let prog_display = interner.resolve_original(prog.name).unwrap_or(canon_sym);
     let prog_line = span_line_or_one(source_map, prog.span);
 
@@ -1816,14 +1825,13 @@ fn build_item_debug_type_tree(
     include_root_redefines: bool,
     ctx: &ProgramDebugTreeCtx<'_>,
 ) -> DebugTypeTree {
+    let fallback_bytes = u64::from(item.total_byte_size.max(1));
     let elem_bytes = ctx
         .storage_plan
         .items
         .get(item.id.as_u32() as usize)
         .and_then(Option::as_ref)
-        .map_or(u64::from(item.total_byte_size.max(1)), |r| {
-            u64::from(r.elem_byte_len.max(1))
-        });
+        .map_or(fallback_bytes, |r| u64::from(r.elem_byte_len.max(1)));
     let conds = ctx
         .conditions_by_parent
         .get(&item.id)
@@ -1945,7 +1953,7 @@ fn build_unarrayed_debug_type(
                 conditions_88,
             }
         }
-        HirType::Utf8 { .. } => DebugTypeTree::Primitive {
+        HirType::Utf8 { .. } | HirType::Utf8Chars { .. } => DebugTypeTree::Primitive {
             kind: DwarfDataTypeKind::Alphanumeric,
             byte_size: elem_bytes,
             typedef_tag: Some(format!("__cobol_utf8_{elem_bytes}")),
@@ -2251,6 +2259,7 @@ fn span_line_or_one(source_map: &SourceMap, span: SourceSpan) -> u32 {
 }
 
 /// Constructs a standalone [`OwnedLlvmModule`] without pre-populated `"Debug Info Version"` flags
+///
 /// (including an `@__ext_decl_global` external global declaration and an optional unterminated
 /// function block) to exercise module-flag bootstrap and `LLVMVerifyModule` failure handling.
 ///
@@ -2270,11 +2279,11 @@ pub fn new_synthetic_dwarf_test_module(inject_unterminated_fn: bool) -> OwnedLlv
         let raw_mod = LLVMModuleCreateWithNameInContext(c"dwarf_test_mod".as_ptr(), ctx);
         let i32_ty = LLVMInt32TypeInContext(ctx);
         let fn_ty = LLVMFunctionType(i32_ty, ptr::null_mut(), 0, 0);
-        let _ = LLVMAddGlobal(raw_mod, i32_ty, c"__ext_decl_global".as_ptr());
-        let _ = LLVMAddFunction(raw_mod, c"__ext_decl_fn".as_ptr(), fn_ty);
+        let _ignored = LLVMAddGlobal(raw_mod, i32_ty, c"__ext_decl_global".as_ptr());
+        let _ignored = LLVMAddFunction(raw_mod, c"__ext_decl_fn".as_ptr(), fn_ty);
         if inject_unterminated_fn {
             let bad_fn = LLVMAddFunction(raw_mod, c"__broken_fn".as_ptr(), fn_ty);
-            let _ = LLVMAppendBasicBlockInContext(ctx, bad_fn, c"unterminated".as_ptr());
+            let _ignored = LLVMAppendBasicBlockInContext(ctx, bad_fn, c"unterminated".as_ptr());
         }
         OwnedLlvmModule::from_raw_parts(ctx, raw_mod)
     }

@@ -59,7 +59,7 @@ impl<'a> StringRef<'a> {
     /// # Errors
     ///
     /// Returns [`Utf8Error`] if the underlying bytes are not valid UTF-8.
-    pub fn as_str(&self) -> Result<&'a str, Utf8Error> {
+    pub const fn as_str(&self) -> Result<&'a str, Utf8Error> {
         std::str::from_utf8(self.as_bytes())
     }
 

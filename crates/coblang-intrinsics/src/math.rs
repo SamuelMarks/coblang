@@ -489,6 +489,10 @@ pub fn math_tan(arg: &FixedDecimal) -> FixedDecimal {
 /// * `dividend` - Numerator operand.
 /// * `divisor` - Non-zero denominator operand.
 /// * `q_mode` - Integer quotient rounding mode (`TowardLesser` for `MOD`, `Truncation` for `REM`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn eval_remainder_with_mode(
     fn_name: &'static str,
     dividend: &FixedDecimal,
@@ -965,10 +969,10 @@ pub fn math_format_decimal_f128(val: &FixedDecimal) -> String {
         }
     }
     while out.ends_with('0') {
-        let _ = out.pop();
+        let _ignored = out.pop();
     }
     if out.ends_with('.') {
-        let _ = out.pop();
+        let _ignored = out.pop();
     }
     out
 }

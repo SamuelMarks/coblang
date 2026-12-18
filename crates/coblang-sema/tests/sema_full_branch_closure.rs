@@ -49,7 +49,7 @@ fn run_free_sema(file_name: &str, src: &str, dcfg: &DialectConfig) -> Result<Dia
     let mut sink = DiagnosticSink::new(wpol, 512);
     let unit = preprocess_source_file(file_name, Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     let grp = parse_preprocessed_unit(&unit, dcfg, &mut interner, &mut sink)?;
-    let _ = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
     Ok(sink)
 }
 
@@ -130,7 +130,7 @@ fn cover_intrinsics_odo_return_and_ebcdic_find_substitute() -> Result<()> {
 #[test]
 fn cover_m13_special_names_screen_and_symbols_gaps() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_free_sema(
+    let _ignored = run_free_sema(
         "m13_sn_scr.cob",
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. M13-SCR.\n\
@@ -183,7 +183,7 @@ fn cover_m13_special_names_screen_and_symbols_gaps() -> Result<()> {
 #[test]
 fn cover_m20_xml_parse_validating_all_arms() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_free_sema(
+    let _ignored = run_free_sema(
         "xml_validating_arms.cob",
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. XML-VAL-ARMS.\n\
@@ -229,11 +229,11 @@ fn cover_hp_octal_implicit_pic_era_and_refmod_group_bounds() -> Result<()> {
 
     let mut era_cfg = DialectConfig::for_dialect(Dialect::Cobol85);
     era_cfg.feature_rules.insert(
-        String::from("national-usage"),
+        coblang_diag::FeatureRuleKey::NationalUsage,
         FeatureDisposition::Unconformable,
     );
     era_cfg.feature_rules.insert(
-        String::from("utf8-usage"),
+        coblang_diag::FeatureRuleKey::Utf8Usage,
         FeatureDisposition::Unconformable,
     );
     let sink_era = run_free_sema(
@@ -254,16 +254,17 @@ fn cover_hp_octal_implicit_pic_era_and_refmod_group_bounds() -> Result<()> {
     )?;
 
     let mut hp_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    hp_cfg
-        .feature_rules
-        .insert(String::from("hp-octal-literals"), FeatureDisposition::Ok);
+    hp_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::HpOctalLiterals,
+        FeatureDisposition::Ok,
+    );
     hp_cfg.apply_conf_key_value("ref-mod-group-bounds", "yes", "<test>", 1)?;
     ensure_ok(
         hp_cfg.ref_mod_group_bounds(),
         "ref_mod_group_bounds enabled",
     )?;
 
-    let _ = run_free_sema(
+    let _ignored = run_free_sema(
         "hp_octal_and_rmgb.cob",
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. HP-RMGB.\n\
@@ -305,10 +306,10 @@ fn cover_hp_octal_implicit_pic_era_and_refmod_group_bounds() -> Result<()> {
 fn cover_m14_microfocus_implicit_relative_key() -> Result<()> {
     let mut mf_strict = DialectConfig::for_dialect(Dialect::MicroFocus);
     mf_strict.feature_rules.insert(
-        String::from("implicit-assign-dynamic-var"),
+        coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar,
         FeatureDisposition::Error,
     );
-    let _ = run_free_sema(
+    let _ignored = run_free_sema(
         "mf_rk_strict.cob",
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. MF-RK-STRICT.\n\
@@ -368,7 +369,7 @@ fn cover_m14_microfocus_implicit_relative_key() -> Result<()> {
 #[test]
 fn cover_m14_retry_multi_record_lock_and_rewrite_locks() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_free_sema(
+    let _ignored = run_free_sema(
         "m14_retry_locks.cob",
         "IDENTIFICATION DIVISION.\n\
          PROGRAM-ID. M14-RETRY-LOCKS.\n\
@@ -464,6 +465,6 @@ fn cover_m14_open_with_empty_retry_slice() -> Result<()> {
     {
         retries.clear();
     }
-    let _ = lower_compilation_group(&grp, &gnu, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, &gnu, &mut interner, &mut sink);
     Ok(())
 }

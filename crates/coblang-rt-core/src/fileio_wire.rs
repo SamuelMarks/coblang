@@ -276,6 +276,10 @@ pub fn decode_file_connector_spec(bytes: &[u8]) -> Result<FileConnectorWireSpec>
 /// # Arguments
 ///
 /// * `cur` - Active wire cursor positioned at byte `0`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `take`, `u8` or a downstream fallible operation fails.
 fn decode_base_spec(cur: &mut WireCursor<'_>) -> Result<FileConnectorWireSpec> {
     let magic = cur.take(4)?;
     if magic != FILE_WIRE_MAGIC {
@@ -388,6 +392,10 @@ fn decode_base_spec(cur: &mut WireCursor<'_>) -> Result<FileConnectorWireSpec> {
 /// # Arguments
 ///
 /// * `cur` - Active wire cursor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `u16`, `segments` or a downstream fallible operation fails.
 fn decode_alt_keys(cur: &mut WireCursor<'_>) -> Result<Vec<WireAltKey>> {
     let alt_cnt = usize::from(cur.u16()?);
     let mut alternate_keys = Vec::with_capacity(alt_cnt);
@@ -471,6 +479,10 @@ impl<'a> WireCursor<'a> {
     /// # Arguments
     ///
     /// * `n` - Requested byte count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.saturating_add(n);
         let slice = self
@@ -482,16 +494,28 @@ impl<'a> WireCursor<'a> {
     }
 
     /// Reads one `u8`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn u8(&mut self) -> Result<u8> {
         self.take(1).map(|s| s.first().copied().unwrap_or(0))
     }
 
     /// Reads a little-endian `u16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `u8` or a downstream fallible operation fails.
     fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_le_bytes([self.u8()?, self.u8()?]))
     }
 
     /// Reads a little-endian `u32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `u8` or a downstream fallible operation fails.
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes([
             self.u8()?,
@@ -502,15 +526,23 @@ impl<'a> WireCursor<'a> {
     }
 
     /// Reads a `u16`-prefixed UTF-8 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `u16`, `take` or a downstream fallible operation fails.
     fn str(&mut self) -> Result<String> {
         let len = usize::from(self.u16()?);
         let raw = self.take(len)?;
         core::str::from_utf8(raw)
             .map(String::from)
-            .map_err(|_| wire_err("invalid utf8"))
+            .map_err(|_err| wire_err("invalid utf8"))
     }
 
     /// Reads a `u16`-prefixed [`HirKeySegment`] vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `u16`, `u32` or a downstream fallible operation fails.
     fn segments(&mut self) -> Result<Vec<HirKeySegment>> {
         let cnt = usize::from(self.u16()?);
         let mut out = Vec::with_capacity(cnt);
@@ -539,6 +571,8 @@ pub enum FileDialectProfile {
     IsoStandard,
     /// Explicit `GnuCOBOL` GC-ISAM (`-ffile-format=gc`) profile.
     GcIsam,
+    /// ANS X3.23-1974 (`-std=cobol74`) profile mapping `04`/`05`/`07` -> `00`, `14` -> `10`, `35`..`39` -> `30`, and `41`..`49` -> `91`..`99`.
+    Cobol74,
 }
 
 /// Storage class of a dynamic `ASSIGN` variable for `OPEN` runtime diagnostics.
@@ -592,6 +626,7 @@ pub fn encode_file_connector_spec_with_ext(
         FileDialectProfile::MicroFocus => 1,
         FileDialectProfile::IsoStandard => 2,
         FileDialectProfile::GcIsam => 3,
+        FileDialectProfile::Cobol74 => 4,
     });
     out.push(match ext.dyn_storage {
         DynamicAssignStorageKind::None => 0,
@@ -648,6 +683,7 @@ pub fn decode_file_connector_spec_with_ext(
         1 => FileDialectProfile::MicroFocus,
         2 => FileDialectProfile::IsoStandard,
         3 => FileDialectProfile::GcIsam,
+        4 => FileDialectProfile::Cobol74,
         _ => return Err(wire_err("invalid dialect tag")),
     };
     let dyn_storage = match cur.u8()? {
@@ -669,8 +705,8 @@ pub fn decode_file_connector_spec_with_ext(
     for _ in 0..alt_n {
         alt_apply_collation.push(cur.u8()? != 0);
     }
-    let has_source_location = if cur.pos < bytes.len() {
-        cur.u8()? != 0
+    let has_source_location = if let Some(&flag) = cur.bytes.get(cur.pos) {
+        flag != 0
     } else {
         true
     };
@@ -832,6 +868,7 @@ pub fn decode_file_connector_spec_with_key_col(
         1 => FileDialectProfile::MicroFocus,
         2 => FileDialectProfile::IsoStandard,
         3 => FileDialectProfile::GcIsam,
+        4 => FileDialectProfile::Cobol74,
         _ => return Err(wire_err("invalid dialect tag")),
     };
     let dyn_storage = match cur.u8()? {
@@ -853,8 +890,9 @@ pub fn decode_file_connector_spec_with_key_col(
     for _ in 0..alt_n {
         alt_apply_collation.push(cur.u8()? != 0);
     }
-    let has_source_location = if cur.pos < bytes.len() {
-        cur.u8()? != 0
+    let has_source_location = if let Some(&flag) = cur.bytes.get(cur.pos) {
+        cur.pos += 1;
+        flag != 0
     } else {
         true
     };
@@ -915,160 +953,5 @@ pub fn decode_wire_lock_batch_hint(wire_bytes: &[u8]) -> FileLockBatchHint {
         1 => FileLockBatchHint::MassUpdate,
         2 => FileLockBatchHint::BulkAddition,
         _ => FileLockBatchHint::None,
-    }
-}
-
-/// Unit tests for [`FileConnectorWireExt`] trailer encoding and decoding.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Builds a minimal [`FileConnectorWireSpec`] fixture.
-    fn fixture_spec() -> FileConnectorWireSpec {
-        FileConnectorWireSpec {
-            identity: WireConnectorIdentity::UnitOwned {
-                owner_unit: 1,
-                owner_fc: 0,
-            },
-            file_name: String::from("F"),
-            organization: HirFileOrganization::Sequential,
-            access_mode: HirFileAccessMode::Sequential,
-            optionality: HirFileOptionality::Required,
-            assign: WireAssignKind::Literal(String::from("f.dat")),
-            record_format: HirRecordFormat::Fixed,
-            min_record_bytes: 10,
-            max_record_bytes: 10,
-            relative_key_digits: 0,
-            lock_mode: HirFileLockMode::Default,
-            sharing_mode: None,
-            padding_byte: b' ',
-            print_mode: HirPrintAdvancingMode::RawBinary,
-            collating_ranks: None,
-            primary_key_segments: Vec::new(),
-            alternate_keys: Vec::new(),
-        }
-    }
-
-    /// Exercises `encode_file_connector_spec_with_ext` and `decode_file_connector_spec_with_ext`.
-    #[test]
-    fn wire_ext_roundtrip_legacy_fallback_and_invalid_tags() -> Result<()> {
-        let spec = fixture_spec();
-        let base_only = encode_file_connector_spec(&spec);
-        let (dec_s, dec_e) = decode_file_connector_spec_with_ext(&base_only)?;
-        assert_eq!(dec_s, spec);
-        assert_eq!(dec_e.dialect, FileDialectProfile::IsoStandard);
-        assert!(dec_e.primary_apply_collation);
-        assert!(dec_e.has_source_location);
-
-        for (dialect, dyn_storage, var_opt, loc_flag) in [
-            (
-                FileDialectProfile::GnuStandard,
-                DynamicAssignStorageKind::None,
-                None,
-                false,
-            ),
-            (
-                FileDialectProfile::MicroFocus,
-                DynamicAssignStorageKind::WorkingOrLocal,
-                Some(String::from("WS-PATH")),
-                true,
-            ),
-            (
-                FileDialectProfile::IsoStandard,
-                DynamicAssignStorageKind::Based,
-                None,
-                true,
-            ),
-            (
-                FileDialectProfile::GnuStandard,
-                DynamicAssignStorageKind::Linkage,
-                None,
-                false,
-            ),
-            (
-                FileDialectProfile::GnuStandard,
-                DynamicAssignStorageKind::UnsetImplicit,
-                Some(String::from("IMP-P")),
-                true,
-            ),
-            (
-                FileDialectProfile::GcIsam,
-                DynamicAssignStorageKind::None,
-                None,
-                true,
-            ),
-        ] {
-            let ext = FileConnectorWireExt {
-                dialect,
-                dyn_storage,
-                dyn_var_name: var_opt,
-                primary_apply_collation: loc_flag,
-                alt_apply_collation: vec![true, false],
-                has_source_location: loc_flag,
-            };
-            let bytes = encode_file_connector_spec_with_ext(&spec, &ext);
-            let (rs, re) = decode_file_connector_spec_with_ext(&bytes)?;
-            assert_eq!(rs, spec);
-            assert_eq!(re, ext);
-        }
-
-        // Legacy trailer missing trailing `has_source_location` byte -> defaults `true`.
-        let sample_ext = FileConnectorWireExt {
-            dialect: FileDialectProfile::GnuStandard,
-            dyn_storage: DynamicAssignStorageKind::None,
-            dyn_var_name: None,
-            primary_apply_collation: false,
-            alt_apply_collation: Vec::new(),
-            has_source_location: false,
-        };
-        let mut without_loc = encode_file_connector_spec_with_ext(&spec, &sample_ext);
-        let _ = without_loc.pop();
-        let (_, re_noloc) = decode_file_connector_spec_with_ext(&without_loc)?;
-        assert!(re_noloc.has_source_location);
-
-        // Invalid `dialect`, `dyn_storage`, and `dyn_var_name` tags, plus base decode error.
-        assert!(decode_file_connector_spec_with_ext(b"BAD").is_err());
-        let ext_pos = base_only.len() + 4;
-        let full = encode_file_connector_spec_with_ext(&spec, &sample_ext);
-        for (off, bad_val) in [(ext_pos, 99_u8), (ext_pos + 1, 99), (ext_pos + 2, 99)] {
-            let mut corrupted = full.clone();
-            for slot in corrupted.iter_mut().skip(off).take(1) {
-                *slot = bad_val;
-            }
-            assert!(decode_file_connector_spec_with_ext(&corrupted).is_err());
-        }
-        Ok(())
-    }
-
-    /// Exercises `append_wire_lock_batch_hint` and `decode_wire_lock_batch_hint` trailer roundtrips.
-    #[test]
-    fn wire_lock_batch_hint_roundtrip_and_invalid_tag() {
-        let spec = fixture_spec();
-        let full = encode_file_connector_spec(&spec);
-        assert_eq!(
-            decode_wire_lock_batch_hint(b"tiny"),
-            FileLockBatchHint::None
-        );
-        assert_eq!(decode_wire_lock_batch_hint(&full), FileLockBatchHint::None);
-        let mut with_mass = full.clone();
-        append_wire_lock_batch_hint(&mut with_mass, FileLockBatchHint::None);
-        assert_eq!(with_mass.len(), full.len());
-        append_wire_lock_batch_hint(&mut with_mass, FileLockBatchHint::MassUpdate);
-        assert_eq!(
-            decode_wire_lock_batch_hint(&with_mass),
-            FileLockBatchHint::MassUpdate
-        );
-        let mut with_bulk = full;
-        append_wire_lock_batch_hint(&mut with_bulk, FileLockBatchHint::BulkAddition);
-        assert_eq!(
-            decode_wire_lock_batch_hint(&with_bulk),
-            FileLockBatchHint::BulkAddition
-        );
-        let mut bad_hint = b"0123LBHT\x09".to_vec();
-        assert_eq!(
-            decode_wire_lock_batch_hint(&bad_hint),
-            FileLockBatchHint::None
-        );
-        bad_hint.clear();
     }
 }

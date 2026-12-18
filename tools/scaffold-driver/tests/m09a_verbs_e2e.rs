@@ -19,6 +19,10 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 /// # Arguments
 ///
 /// * `tag` - Disambiguating label for the temporary directory name.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
     let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -42,6 +46,14 @@ fn find_rt_lib_dir() -> PathBuf {
 /// * `dir` - Isolated scratch directory.
 /// * `src` - COBOL source text.
 /// * `extra_flags` - Optional additional CLI compiler flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `write` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_in_dir(dir: &Path, src: &str, extra_flags: &[&str]) -> Result<PathBuf> {
     let cob_path = dir.join("prog.cob");
     let bin_path = dir.join("prog.bin");
@@ -91,6 +103,10 @@ fn compile_in_dir(dir: &Path, src: &str, extra_flags: &[&str]) -> Result<PathBuf
 /// * `stdin_bytes` - Bytes piped to child stdin.
 /// * `cli_args` - Runtime command-line arguments passed to the binary.
 /// * `envs` - Runtime `(key, value)` environment pairs.
+///
+/// # Errors
+///
+/// Returns `Err(String, String))` when validation, decoding, or execution fails.
 fn run_cobol_full(
     tag: &str,
     src: &str,
@@ -133,15 +149,24 @@ fn run_cobol_full(
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok((code, stdout, stderr))
 }
 
 /// Verifies `ADD` (`TO`, `GIVING`, `CORRESPONDING`, `ROUNDED`, `SIZE ERROR`),
+///
 /// `SUBTRACT` (`FROM`, `GIVING`, `CORRESPONDING`, `ROUNDED`, `SIZE ERROR`),
 /// `MULTIPLY` (`BY`, `GIVING`, `ROUNDED`, `SIZE ERROR`),
 /// `DIVIDE` (`INTO`, `BY`, `GIVING`, `REMAINDER`, `ROUNDED`, `SIZE ERROR`),
 /// and `COMPUTE` (`ROUNDED MODE`, `SIZE ERROR`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_add_subtract_multiply_divide_and_compute_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -197,10 +222,19 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies `MOVE` (elementary, group, `CORRESPONDING`, de-editing),
+///
 /// `INITIALIZE` (`WITH FILLER`, `REPLACING`, `TO VALUE`, `DEFAULT`),
 /// `INSPECT` (`TALLYING`, `REPLACING`, `CONVERTING`), `TRANSFORM`,
 /// `STRING` (`DELIMITED BY`, `WITH POINTER`, `OVERFLOW`),
 /// and `UNSTRING` (`DELIMITED BY`, `DELIMITER IN`, `COUNT IN`, `POINTER`, `TALLYING`, `OVERFLOW`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_move_initialize_inspect_transform_string_and_unstring_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -268,8 +302,17 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies `IF` (`THEN`/`ELSE`/`END-IF`), `NEXT SENTENCE`, `EVALUATE` (`ALSO`, `THRU`, `WHEN OTHER`),
+///
 /// `PERFORM` (inline, `THRU`, `TIMES`, `UNTIL`, `VARYING ... AFTER`), `GO TO` (unconditional, `DEPENDING ON`, altered),
 /// `ALTER` (`PROCEED TO`), and `SEARCH` (serial `SEARCH` & binary `SEARCH ALL`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_if_next_sentence_evaluate_perform_goto_alter_and_search_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -357,6 +400,14 @@ P-STEP2.
 }
 
 /// Verifies `ACCEPT` (console, date/day/time, args, env, screen) and `DISPLAY` (`UPON`, `WITH NO ADVANCING`, env, screen).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_accept_and_display_all_modes_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -421,6 +472,14 @@ SCR!
 
 /// Verifies `ALLOCATE` (character count & `BASED`, `INITIALIZED`, `RETURNING`), `FREE`,
 /// `CALL` (`BY REFERENCE`/`CONTENT`/`VALUE`/`OMITTED`/`RETURNING`/`EXCEPTION`), and `CANCEL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_allocate_free_call_and_cancel_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -480,6 +539,14 @@ END PROGRAM SUBPRG.
 }
 
 /// Verifies `EXIT` (`PARAGRAPH`, `SECTION`, `PERFORM`, `PERFORM CYCLE`, `PROGRAM`, `FUNCTION`, `METHOD`) and `GOBACK RETURNING`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_exit_all_forms_and_goback_returning_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -568,6 +635,14 @@ END PROGRAM EXITPRG.
 
 /// Verifies sequential/LINAGE `OPEN` (`INPUT`, `OUTPUT`, `EXTEND`), `CLOSE` (`REEL`/`UNIT`, `WITH LOCK`),
 /// `WRITE` (`FROM`, `BEFORE`/`AFTER ADVANCING`, `END-OF-PAGE`), `READ` (`NEXT`, `INTO`, `AT END`), and `DELETE FILE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_sequential_and_linage_open_write_read_close_delete_file_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -636,6 +711,14 @@ PROCEDURE DIVISION.
 /// Verifies indexed `OPEN I-O`, `WRITE` (`INVALID KEY`), `START` (`KEY IS`, `INVALID KEY`),
 /// `READ` (`NEXT`, `PREVIOUS`, `INTO`, `KEY IS`, `WITH LOCK`, `INVALID KEY`), `REWRITE` (`FROM`, `INVALID KEY`),
 /// `UNLOCK`, and `DELETE` (`INVALID KEY`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_isam_start_read_rewrite_unlock_and_delete_record_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -706,6 +789,14 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies file `SORT`, table `SORT`, `MERGE` (`ON KEY`, `COLLATING SEQUENCE`, `USING`, `GIVING`, `OUTPUT PROCEDURE`), `RELEASE`, and `RETURN`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_sort_merge_release_return_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -808,6 +899,14 @@ DRAIN-MERGE SECTION.
 }
 
 /// Verifies Report Writer statements: `INITIATE`, `GENERATE` (detail & summary report), `SUPPRESS PRINTING`, and `TERMINATE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_report_writer_initiate_generate_suppress_terminate_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -887,6 +986,14 @@ MAIN-SEC SECTION.
 }
 
 /// Verifies `RAISE` (`EXCEPTION`), `RESUME` (`AT NEXT STATEMENT`, `AT proc`), `XML GENERATE`, `XML PARSE`, `JSON GENERATE`, `JSON PARSE`, and `INVOKE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_exceptions_raise_resume_and_xml_json_invoke_e2e() -> Result<()> {
     let src = r#"               >>TURN EC-ALL CHECKING ON
@@ -949,6 +1056,14 @@ XML-CB.
 
 /// Verifies `COMMIT`, `ROLLBACK`, `CONTINUE` (plain & `AFTER`), and `SET`
 /// (`INDEX`, `ADDRESS OF`, `POINTER`, `88` `TRUE`/`FALSE`, `SWITCH`, `LOCALE`, `LAST EXCEPTION`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_commit_rollback_continue_after_and_set_all_forms_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -1027,6 +1142,14 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies `EXHIBIT` (plain, `NAMED`, `CHANGED`, `CHANGED NAMED`, `UPON`) and `STOP` (`literal` & `RUN RETURNING`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_exhibit_and_stop_literal_returning_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -1065,6 +1188,14 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies `ENTRY` alternate subprogram entry points (`USING`, shared `WORKING-STORAGE`, sequential fallthrough, and `PROGRAM-POINTER`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_entry_alternate_subprogram_points_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -1117,6 +1248,14 @@ END PROGRAM STATEFUL.
 }
 
 /// Verifies ISO Data Division `VALIDATE` (`DESTINATION`, `DEFAULT`, `PRESENT WHEN`, `88 VALID`/`INVALID`, `INVALID WHEN`, and `VALIDATE-STATUS`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verbs_validate_data_division_status_and_destination_rules_e2e() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.

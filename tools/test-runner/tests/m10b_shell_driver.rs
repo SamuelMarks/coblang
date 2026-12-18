@@ -96,6 +96,14 @@ fn make_manifest(
 }
 
 /// Verifies embedded `__cobc-shim` and `__cobcrun-shim` subcommand dispatch in `cli.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn embedded_shim_dispatch_covers_cobc_cobcrun_and_non_shim() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-emb-shim-{}", std::process::id()));
@@ -161,11 +169,15 @@ fn embedded_shim_dispatch_covers_cobc_cobcrun_and_non_shim() -> Result<()> {
     );
 
     std::fs::remove_dir_all(&tmp)?;
-    let _ = OutputMatcher::Ignore;
+    _ = OutputMatcher::Ignore;
     Ok(())
 }
 
 /// Verifies M4 parsing, two-pass bracket unquoting, quadrigraphs, quoting, and candidate predicates.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m4_parser_unquoting_and_candidate_selection_branches() {
     assert_eq!(
@@ -259,6 +271,14 @@ fn m4_parser_unquoting_and_candidate_selection_branches() {
 }
 
 /// Verifies `classify_shell_driver_output`, `resolve_shim_exec_lines`, and `extract_at_setup_body`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn output_classification_shim_resolution_and_setup_lookup_branches() -> Result<()> {
     assert_eq!(
@@ -319,9 +339,9 @@ fn output_classification_shim_resolution_and_setup_lookup_branches() -> Result<(
     );
 
     let tmp = std::env::temp_dir().join(format!("coblang-shim-res-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let _ = resolve_shim_exec_lines(&CompilerBackend::External {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::External {
         flavor: coblang_common::DriverFlavor::Cobc,
         compiler_bin: PathBuf::from("/usr/bin/cobc"),
         cobcrun_bin: None,
@@ -329,7 +349,7 @@ fn output_classification_shim_resolution_and_setup_lookup_branches() -> Result<(
             coblang_test_runner::matcher::DiagnosticMessagePolicy::IgnoreMessagePattern,
         compile_timeout_ms: 1_000,
     });
-    let _ = resolve_shim_exec_lines(&CompilerBackend::External {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::External {
         flavor: coblang_common::DriverFlavor::Cobc,
         compiler_bin: PathBuf::from("/usr/bin/cobc"),
         cobcrun_bin: Some(PathBuf::from("/usr/bin/cobcrun")),
@@ -337,7 +357,7 @@ fn output_classification_shim_resolution_and_setup_lookup_branches() -> Result<(
             coblang_test_runner::matcher::DiagnosticMessagePolicy::IgnoreMessagePattern,
         compile_timeout_ms: 1_000,
     });
-    let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
         compiler_bin: tmp.join("coblang"),
         cobcrun_bin: tmp.join("cobcrun-shim"),
         compile_timeout_ms: 1_000,
@@ -363,10 +383,18 @@ fn output_classification_shim_resolution_and_setup_lookup_branches() -> Result<(
 
 /// Executes end-to-end `.at` transpilation (`AT_DATA`, `AT_CHECK`, `AT_SKIP_IF`, `stdout`/`stderr`,
 /// `expout`/`experr`, and `run-if-fail`/`run-if-pass` branches).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn shell_driver_end_to_end_execution_pass_skip_and_fail_paths() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-at-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let cache_dir = tmp.join("cache/tests/testsuite.src");
     std::fs::create_dir_all(&cache_dir)?;
 
@@ -475,10 +503,18 @@ fn shell_driver_end_to_end_execution_pass_skip_and_fail_paths() -> Result<()> {
 }
 
 /// Exercises `execute_single_test` integration against `.upstream-cache` when present.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn shell_driver_upstream_cache_single_test_integration() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-at-up-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let cfg = RunnerConfig {
         backend: CompilerBackend::InProcessCompiler,
@@ -512,10 +548,12 @@ fn shell_driver_upstream_cache_single_test_integration() -> Result<()> {
     );
     if resolve_upstream_at_path(&real_skip, None).is_some() {
         let skip_rec = execute_single_test(&real_skip, &cfg, 98)?;
-        assert!(matches!(
+        assert!(
+            matches!(skip_rec.outcome, TestOutcome::Skip | TestOutcome::Pass),
+            "outcome={:?} detail={}",
             skip_rec.outcome,
-            TestOutcome::Skip | TestOutcome::Pass
-        ));
+            skip_rec.detail
+        );
     }
     assert_eq!(coblang_test_runner::runner_smoke_check()?, 78);
 
@@ -524,10 +562,18 @@ fn shell_driver_upstream_cache_single_test_integration() -> Result<()> {
 }
 
 /// Covers shim resolution and runtime library directory probing branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn shell_driver_shim_and_runtime_probing_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-sdprobe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let empty_src = make_manifest(
@@ -564,17 +610,17 @@ fn shell_driver_shim_and_runtime_probing_branches() -> Result<()> {
     let b_shims = resolve_embedded_shims_from(Some(&d_both.join("exe")));
     assert!(!b_shims.0.contains("__cobc-shim"));
 
-    let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
         compiler_bin: PathBuf::from(""),
         cobcrun_bin: tmp.join("cobcrun-shim"),
         compile_timeout_ms: 1_000,
     });
-    let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
         compiler_bin: tmp.join("only_cobc/coblang"),
         cobcrun_bin: tmp.join("only_cobc/cobcrun-shim"),
         compile_timeout_ms: 1_000,
     });
-    let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+    let _ignored = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
         compiler_bin: deep.join("only_cobc/coblang"),
         cobcrun_bin: deep.join("only_cobc/cobcrun-shim"),
         compile_timeout_ms: 1_000,
@@ -610,10 +656,18 @@ fn shell_driver_shim_and_runtime_probing_branches() -> Result<()> {
 }
 
 /// Covers M4 comment/bracket edge cases, runtime symlink creation, and transpiler IO error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn shell_driver_m4_comment_and_runtime_symlink_edges() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-10b-sdedge-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let ml_at = format!("AT_SETUP([{LF}multi title{LF}]){LF}echo ok{LF}AT_CLEANUP{LF}");
@@ -633,7 +687,7 @@ fn shell_driver_m4_comment_and_runtime_symlink_edges() -> Result<()> {
     std::fs::write(
         cache.join("edge.at"),
         format!(
-            "AT_SETUP([edge case]){LF}# leading comment{LF}FOO_AT_BAR=1{LF}FOOAT_BAR=1{LF}AT_SKIP_IF(){LF}AT_DATA([only_one]){LF}AT_CHECK([false], [0], [], [], [# cmt_no_lf]){LF}AT_CHECK([false], [0], [], [], [true || AT_EOF]){LF}true || AT_BARE{LF}echo {dq}AT_CHECK([unclosed{dq} >/dev/null{LF}AT_CLEANUP{LF}"
+            "AT_SETUP([edge case]){LF}# leading comment{LF}FOO_AT_BAR=1{LF}FOOAT_BAR=1{LF}AT_SKIP_IF(){LF}AT_SKIP_IF([test {dq}$COB_ON_WINDOWS{dq} = {dq}yes{dq}]){LF}AT_DATA([only_one]){LF}AT_CHECK([false], [0], [], [], [# cmt_no_lf]){LF}AT_CHECK([false], [0], [], [], [true || AT_EOF]){LF}true || AT_BARE{LF}echo {dq}AT_CHECK([unclosed{dq} >/dev/null{LF}AT_CLEANUP{LF}"
         ),
     )?;
     assert_eq!(
@@ -704,7 +758,52 @@ fn shell_driver_m4_comment_and_runtime_symlink_edges() -> Result<()> {
         try_execute_shell_driver_with_rt(&edge_m, &cfg, &bad_sbx, Some(&tmp.join("cache2")), None)
             .is_err()
     );
+    verify_cross_32bit_shell_driver(&edge_m, &cfg, &tmp)?;
 
     std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Verifies `try_execute_shell_driver_with_rt` under a 32-bit `InProcessCrossTarget` backend (`PointerByteWidth::Bytes4`).
+///
+/// # Arguments
+///
+/// * `edge_m` - Passing `.at` test manifest.
+/// * `cfg` - Base [`RunnerConfig`].
+/// * `tmp` - Temporary directory containing `cache2/`.
+///
+/// # Errors
+///
+/// Propagates filesystem or shell-driver execution errors.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+fn verify_cross_32bit_shell_driver(
+    edge_m: &TestManifest,
+    cfg: &RunnerConfig,
+    tmp: &std::path::Path,
+) -> Result<()> {
+    let cross_32_cfg = RunnerConfig {
+        backend: CompilerBackend::InProcessCrossTarget {
+            target_triple: String::from("i686-unknown-linux-gnu"),
+            wasm_runner: coblang_test_runner::engine::WasmRunnerMode::Auto,
+            wasm_sysroot: None,
+            runner_wrapper: None,
+        },
+        ..cfg.clone()
+    };
+    let sbx_32 = tmp.join("s_cross32");
+    std::fs::create_dir_all(&sbx_32)?;
+    assert_eq!(
+        try_execute_shell_driver_with_rt(
+            edge_m,
+            &cross_32_cfg,
+            &sbx_32,
+            Some(&tmp.join("cache2")),
+            None,
+        )?,
+        ShellDriverOutcome::Completed(RawStepDisposition::Passed)
+    );
     Ok(())
 }

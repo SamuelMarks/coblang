@@ -23,14 +23,26 @@ use coblang_sort::{
 /// # Arguments
 ///
 /// * `tag` - Test `&str` tag argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_scratch_dir(tag: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("coblang-sort-test-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// Verifies `AlphabetTable` native, EBCDIC CP037, slice decoding, and custom `THRU` / `ALSO` builders.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn alphabet_table_native_ebcdic_and_custom_specs() -> Result<()> {
     let native = AlphabetTable::default();
@@ -78,6 +90,14 @@ fn alphabet_table_native_ebcdic_and_custom_specs() -> Result<()> {
 }
 
 /// Verifies `KeyDirection`, `DuplicatesOrder`, and `SortKeySpec` / `SortComparator` validation errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn comparator_key_spec_validation_errors() -> Result<()> {
     assert_eq!(KeyDirection::Ascending.reverse(), KeyDirection::Descending);
@@ -186,6 +206,14 @@ fn comparator_key_spec_validation_errors() -> Result<()> {
 }
 
 /// Verifies `Alphanumeric` (with EBCDIC collation and short-record padding) and `NationalUtf16Be` sort keys.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn comparator_alphanumeric_and_national_keys() -> Result<()> {
     let k_alpha = SortKeySpec::try_new(
@@ -255,6 +283,14 @@ fn comparator_alphanumeric_and_national_keys() -> Result<()> {
 }
 
 /// Verifies algebraic `Zoned` sort keys and malformed-slice total-order fallback branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn comparator_zoned_keys_and_malformed_fallback() -> Result<()> {
     let zoned_layout = ZonedLayout {
@@ -307,6 +343,14 @@ fn comparator_zoned_keys_and_malformed_fallback() -> Result<()> {
 }
 
 /// Verifies algebraic `Packed` (`COMP-3`) and `Binary` (`COMP`) sort keys.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn comparator_packed_and_binary_keys() -> Result<()> {
     let packed_layout = PackedLayout {
@@ -385,6 +429,14 @@ fn comparator_packed_and_binary_keys() -> Result<()> {
 }
 
 /// Verifies algebraic `FloatShort`, `FloatLong`, `FloatExtended`, `FloatDecimal16`, and `FloatDecimal34` keys.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn comparator_binary_and_decimal_float_keys() -> Result<()> {
     let neg_v = FixedDecimal::parse_str("-12.34")?;
@@ -457,6 +509,14 @@ fn comparator_binary_and_decimal_float_keys() -> Result<()> {
 }
 
 /// Verifies algebraic `FloatDecimal16` (`BID64`) and `FloatDecimal34` (`BID128`) sort keys.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn comparator_decimal_float_keys() -> Result<()> {
     let neg_v = FixedDecimal::parse_str("-12.34")?;
@@ -513,6 +573,14 @@ fn comparator_decimal_float_keys() -> Result<()> {
 }
 
 /// Verifies multi-key cascading tie-breaking and `sort_fixed_stride_table` (both stable and unstable).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn multi_key_cascading_and_fixed_stride_table_sort() -> Result<()> {
     // Major key: bytes 0..2 ASCENDING; Minor key: bytes 2..4 DESCENDING; Payload: byte 4.
@@ -570,6 +638,14 @@ fn multi_key_cascading_and_fixed_stride_table_sort() -> Result<()> {
 }
 
 /// Verifies `SortMemoryLimit`, `RecordLengthBounds`, `SortReturnStatus`, and `SortSessionConfig` parsing/validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn memory_limit_record_bounds_and_config_validation() -> Result<()> {
     assert_eq!(SortMemoryLimit::default(), SortMemoryLimit::DEFAULT);
@@ -608,7 +684,7 @@ fn memory_limit_record_bounds_and_config_validation() -> Result<()> {
         8192
     );
     assert!(SortMemoryLimit::from_env_value(Some("bad")).is_err());
-    let _ = SortMemoryLimit::from_env()?;
+    let _ignored = SortMemoryLimit::from_env()?;
 
     assert!(RecordLengthBounds::try_new(0, 10).is_err());
     assert!(RecordLengthBounds::try_new(12, 10).is_err());
@@ -643,11 +719,19 @@ fn memory_limit_record_bounds_and_config_validation() -> Result<()> {
             .is_err()
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies pure in-memory `SortSession` (both `InOrder` and `Arbitrary`), `SORT-RETURN`, and state guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sort_session_in_memory_and_lifecycle_guards() -> Result<()> {
     let dir = make_scratch_dir("inmem")?;
@@ -729,11 +813,19 @@ fn sort_session_in_memory_and_lifecycle_guards() -> Result<()> {
     s_arb.close();
     assert_eq!(s_arb.state(), SortSessionState::Aborted);
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies external spill-file sorting, multi-pass compaction (`fan_in = 2`), and global `WITH DUPLICATES IN ORDER`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sort_session_external_spill_multi_pass_compaction_and_stability() -> Result<()> {
     let dir = make_scratch_dir("spill")?;
@@ -821,11 +913,19 @@ fn sort_session_external_spill_multi_pass_compaction_and_stability() -> Result<(
         ]
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `MERGE` sessions across multiple pre-sorted streams (including empty streams and ISO `USING` tie precedence).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn merge_session_multi_stream_tie_precedence_and_empty_runs() -> Result<()> {
     let dir = make_scratch_dir("merge")?;
@@ -887,11 +987,19 @@ fn merge_session_multi_stream_tie_precedence_and_empty_runs() -> Result<()> {
         ]
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Exercises 4-way and 6-way non-empty merges so `MergeHeap::pop_min` covers both `right_smaller` and interior `break` branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn merge_heap_sift_down_right_child_and_interior_stop() -> Result<()> {
     let dir = make_scratch_dir("heap-sift")?;
@@ -942,11 +1050,19 @@ fn merge_heap_sift_down_right_child_and_interior_stop() -> Result<()> {
         ]
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies deterministic directory-creation and spill-file write error handling in `SortSession`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn spill_directory_and_write_fault_detection() -> Result<()> {
     let dir = make_scratch_dir("write-faults")?;
@@ -997,11 +1113,19 @@ fn spill_directory_and_write_fault_detection() -> Result<()> {
     fs::create_dir_all(s_fin_err.next_spill_file_path())?;
     assert!(s_fin_err.finish_input().is_err());
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies missing-file, bad-magic, out-of-bounds length, truncated-frame, and compaction read fault detection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn spill_corrupt_frame_and_compaction_fault_detection() -> Result<()> {
     let dir = make_scratch_dir("read-faults")?;
@@ -1078,11 +1202,19 @@ fn spill_corrupt_frame_and_compaction_fault_detection() -> Result<()> {
     fs::write(&corrupt_second_rec_run, &bad_second_frame)?;
     assert!(m_comp_next_err.finish_input().is_err());
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }
 
 /// Verifies `PrimaryKeyFastPrefix`, `ArenaRecordEntry`, `RecordArena` growth/reservation, and `Arbitrary` vs `InOrder` ties.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn record_arena_and_primary_key_fast_prefix_cover_all_branches() -> Result<()> {
     assert_eq!(size_of::<ArenaRecordEntry>(), 20);
@@ -1119,6 +1251,14 @@ fn record_arena_and_primary_key_fast_prefix_cover_all_branches() -> Result<()> {
 }
 
 /// Exercises `UnsignedAsciiZoned`, `Unsupported`, `>8`-byte prefixes, short records, non-digit fallbacks, and `reserve_for_input_bytes`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `release` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_fast_prefix_zoned_unsupported_and_ties() -> Result<()> {
     let uz_layout = ZonedLayout {
         digits: DigitCount::try_new(4)?,
@@ -1176,7 +1316,7 @@ fn exercise_fast_prefix_zoned_unsupported_and_ties() -> Result<()> {
         PrimaryKeyFastPrefix::Unsupported.extract(b"ABCD"),
         (FastPrefixValidity::Fallback, 0)
     );
-    let _ = fp_unsup;
+    _ = fp_unsup;
 
     // Exhaustive Valid-Valid tie with DuplicatesOrder::Arbitrary AND non-digit Fallback mixed with Valid!
     let cmp_uz_arb = SortComparator::try_new(
@@ -1231,6 +1371,14 @@ fn exercise_fast_prefix_zoned_unsupported_and_ties() -> Result<()> {
 }
 
 /// Covers `try_decode_packed_i64` and `try_decode_binary_ord_u64` across all layouts and malformed inputs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_fast_packed_and_binary_decoders_cover_all_branches() -> Result<()> {
     use coblang_sort::{PackedPrefixWidth, try_decode_binary_ord_u64, try_decode_packed_i64};
@@ -1303,6 +1451,14 @@ fn phase5_fast_packed_and_binary_decoders_cover_all_branches() -> Result<()> {
 }
 
 /// Covers 128-bit `CompositeKeyFastPrefix` compilation, extraction, `secondary_prefixes` growth, and fallback paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase5_composite_multikey_prefix_and_arena_sorting() -> Result<()> {
     use coblang_sort::CompositeKeyFastPrefix;
@@ -1398,7 +1554,8 @@ fn phase5_composite_multikey_prefix_and_arena_sorting() -> Result<()> {
         cp_trunc.extract(b"ABCD", &AlphabetTable::ebcdic_cp037()).0,
         FastPrefixValidity::Valid
     );
-    let _ = CompositeKeyFastPrefix::compile(&[z12_key, a14_key], &AlphabetTable::native_ascii());
+    let _ignored =
+        CompositeKeyFastPrefix::compile(&[z12_key, a14_key], &AlphabetTable::native_ascii());
     exercise_uncompiled_wide_and_signed_keys(z4_layout)?;
     exercise_composite_3key_sort_and_growth(p4_layout, p11_layout, b4_layout, z4_layout)
 }
@@ -1408,6 +1565,14 @@ fn phase5_composite_multikey_prefix_and_arena_sorting() -> Result<()> {
 /// # Arguments
 ///
 /// * `z4_layout` - Base unsigned zoned layout cloned for signed test.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_uncompiled_wide_and_signed_keys(z4_layout: ZonedLayout) -> Result<()> {
     use coblang_sort::CompositeKeyFastPrefix;
 
@@ -1492,6 +1657,14 @@ fn exercise_uncompiled_wide_and_signed_keys(z4_layout: ZonedLayout) -> Result<()
 /// * `p11_layout` - 11-digit `COMP-3` layout (`8`-byte normalized prefix).
 /// * `b4_layout` - 4-byte unsigned binary layout.
 /// * `z4_layout` - 4-digit unsigned ASCII zoned layout.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_composite_3key_sort_and_growth(
     p4_layout: PackedLayout,
     p11_layout: PackedLayout,
@@ -1606,6 +1779,14 @@ fn exercise_composite_3key_sort_and_growth(
 /// # Arguments
 ///
 /// * `cmp4` - 4-key comparator whose first 3 keys occupy 12 prefix bytes and 4th key spills to payload comparison.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_composite_arena_growth_and_primary_ties(cmp4: &SortComparator) -> Result<()> {
     let prefix_plan = cmp4.composite_fast_prefix();
     let mut arena = RecordArena::new();

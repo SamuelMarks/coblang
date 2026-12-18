@@ -19,6 +19,14 @@ use coblang_pp::{
 };
 
 /// Exercises Fixed, Free, and Auto reference formats, tabs, debug lines, and continuations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_normalizer_fixed_free_auto_and_continuations() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Default);
@@ -86,7 +94,7 @@ fn format_normalizer_fixed_free_auto_and_continuations() -> Result<()> {
     );
     let fid_bad = sm.add_file(String::from("badc.cob"), String::from(bad_cont_src))?;
     let mut sink_bad = DiagnosticSink::new(pol, 50);
-    let _ = normalize_file(
+    let _ignored = normalize_file(
         sm.get_file(fid_bad)?,
         SourceFormat::Fixed,
         &cfg,
@@ -99,6 +107,14 @@ fn format_normalizer_fixed_free_auto_and_continuations() -> Result<()> {
 }
 
 /// Exercises Free format, Auto format heuristics, and inline `>>SOURCE` / `$SET SOURCEFORMAT` switches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn format_free_and_inline_directive_switching_coverage() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Default);
@@ -117,7 +133,7 @@ fn format_free_and_inline_directive_switching_coverage() -> Result<()> {
     ] {
         let id = sm.add_file(String::from("auto.cob"), String::from(auto_free_sample))?;
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 10);
-        let _ = normalize_file(
+        let _ignored = normalize_file(
             sm.get_file(id)?,
             SourceFormat::Auto,
             &cfg,
@@ -160,6 +176,14 @@ fn format_free_and_inline_directive_switching_coverage() -> Result<()> {
 }
 
 /// Exercises `pseudo_text.rs` tokenization, literal prefixes, quotes, and `REPLACING` rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pseudo_text_tokenizer_and_replacing_engine_coverage() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Default);
@@ -244,6 +268,14 @@ fn pseudo_text_tokenizer_and_replacing_engine_coverage() -> Result<()> {
 }
 
 /// Exercises error paths in `parse_replacing_clauses`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pseudo_text_replacing_error_branches() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Default);
@@ -273,13 +305,21 @@ fn pseudo_text_replacing_error_branches() -> Result<()> {
                 message: String::from("empty"),
             }
         })?;
-        let _ = parse_replacing_clauses(&etoks, sp, &mut esink);
+        let _ignored = parse_replacing_clauses(&etoks, sp, &mut esink);
         assert!(esink.error_count() >= 1);
     }
     Ok(())
 }
 
 /// Exercises `COPY` resolution (`FilesystemCopybookResolver` + `InMemoryCopybookResolver`), nesting, cycles, and `REPLACE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn copy_and_replace_engine_full_branch_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-pp-cpy-{}", std::process::id()));
@@ -294,7 +334,7 @@ fn copy_and_replace_engine_full_branch_coverage() -> Result<()> {
     std::fs::write(env_dir.join("fromenv.cpy"), "01 ENV-VAR PIC 9.\u{000a}")?;
 
     let mut lib_map = BTreeMap::new();
-    lib_map.insert(String::from("MAPPED"), sub_dir.clone());
+    lib_map.insert(String::from("MAPPED"), sub_dir);
     let fs_res = FilesystemCopybookResolver {
         include_dirs: vec![inc_dir],
         extra_extensions: vec![String::from("custom"), String::from(".cpy")],
@@ -319,6 +359,14 @@ fn copy_and_replace_engine_full_branch_coverage() -> Result<()> {
 }
 
 /// Exercises recursive `COPY`, `SUPPRESS`, `REPLACE` / `REPLACE ALSO` / `REPLACE LAST OFF`, and error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn copy_and_replace_in_memory_coverage() -> Result<()> {
     let mut mem = InMemoryCopybookResolver::new();
@@ -383,7 +431,7 @@ fn copy_and_replace_in_memory_coverage() -> Result<()> {
     ] {
         let mut esm = SourceMap::new();
         let mut esink = DiagnosticSink::new(WarningPolicy::new(), 50);
-        let _ = preprocess_source_file(
+        let _ignored = preprocess_source_file(
             "e.cob",
             Path::new("."),
             err_prog,
@@ -403,6 +451,14 @@ fn copy_and_replace_in_memory_coverage() -> Result<()> {
 }
 
 /// Exercises ISO CDF directives (`>>DEFINE`, `>>IF`/`>>ELIF`/`>>ELSE`, `>>EVALUATE`, `>>TURN`, `>>PUSH`/`>>POP`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_directives_and_listing_generator_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -497,6 +553,14 @@ fn cdf_directives_and_listing_generator_coverage() -> Result<()> {
 }
 
 /// Exercises `-t` / `-T` compiler listing generation across narrow/wide, pagination, and visibility flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn listing_generator_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -559,6 +623,14 @@ fn listing_generator_coverage() -> Result<()> {
 }
 
 /// Exercises all CDF error diagnostics (`>>END-IF`, `>>ELIF`, `>>ELSE`, `>>WHEN`, `>>POP`, `>>DEFINE`, `>>TURN`, unknown).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_error_branches_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -585,7 +657,7 @@ fn cdf_error_branches_coverage() -> Result<()> {
     );
     let mut sm = SourceMap::new();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "bad_cdf.cob",
         Path::new("."),
         bad_cdf,
@@ -594,11 +666,15 @@ fn cdf_error_branches_coverage() -> Result<()> {
         &mut sink,
     )?;
     assert_eq!(sink.error_count(), 11);
-    let _ = CdfEnv::new();
+    let _ignored = CdfEnv::new();
     Ok(())
 }
 
 /// Exercises remaining edge branches (`OF`, `SourceMap` caps, invalid UTF-8 copybook, CDF/format/replace edges).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn remaining_edge_and_capacity_branches_coverage() -> Result<()> {
     let mut mem = InMemoryCopybookResolver::new();
@@ -618,7 +694,7 @@ fn remaining_edge_and_capacity_branches_coverage() -> Result<()> {
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
     let empty_u =
         preprocess_source_file("mt.cob", Path::new("."), "", &pp_cfg, &mut sm, &mut sink)?;
-    let _ = render_compiler_listing(
+    let _ignored = render_compiler_listing(
         "mt.cob",
         &empty_u.root_lines,
         &[],
@@ -662,7 +738,7 @@ fn remaining_edge_and_capacity_branches_coverage() -> Result<()> {
         &mut sm,
         &mut sink,
     )?;
-    let _ = render_compiler_listing(
+    let _ignored = render_compiler_listing(
         "ed.cob",
         &u2.root_lines,
         &[],
@@ -676,7 +752,7 @@ fn remaining_edge_and_capacity_branches_coverage() -> Result<()> {
         coblang_pp::ReplacementPatternKind::LeadingWordPrefix,
         coblang_pp::ReplacementPatternKind::TrailingWordSuffix,
     ] {
-        let _ = apply_replacement_rules(
+        let _ignored = apply_replacement_rules(
             &u2.tokens,
             &[coblang_pp::ReplacementRule {
                 kind: rk,
@@ -689,6 +765,10 @@ fn remaining_edge_and_capacity_branches_coverage() -> Result<()> {
 }
 
 /// Exercises `SourceMap` capacity error propagation across root files, `COPY`, and `REPLACE`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sourcemap_capacity_and_utf8_error_coverage() {
     let mut mem = InMemoryCopybookResolver::new();
@@ -772,6 +852,14 @@ fn sourcemap_capacity_and_utf8_error_coverage() {
 }
 
 /// Exercises invalid UTF-8 copybooks, canonical self-cycles, and empty `expand_copy_tokens` input.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn filesystem_utf8_and_self_cycle_coverage() -> Result<()> {
     // Invalid UTF-8 copybook file triggers `fs::read_to_string` error in `FilesystemCopybookResolver`.
@@ -793,7 +881,7 @@ fn filesystem_utf8_and_self_cycle_coverage() -> Result<()> {
     };
     let mut sm_cyc = SourceMap::new();
     let mut sink_cyc = DiagnosticSink::new(WarningPolicy::new(), 10);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "self.cpy",
         &tmp,
         "COPY \"./self.cpy\".",
@@ -821,6 +909,14 @@ fn filesystem_utf8_and_self_cycle_coverage() -> Result<()> {
 }
 
 /// Exercises `PreprocessLimits` copy-depth / token caps and empty `ReplacementRule::pattern` safeguards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn preprocess_limits_and_empty_rule_safeguard_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-pp-limits-{}", std::process::id()));
@@ -925,6 +1021,14 @@ fn preprocess_limits_and_empty_rule_safeguard_coverage() -> Result<()> {
 }
 
 /// Exercises `*CONTROL`/`*CBL`, free-format `/` & `*>` comments, and `AUTHOR.` unclosed quotes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m8_cbl_control_free_comments_and_author_quote_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -973,7 +1077,7 @@ fn m8_cbl_control_free_comments_and_author_quote_coverage() -> Result<()> {
         "           O'Brien unclosed quote in comment paragraph.\n",
         "       DATA DIVISION.\n",
     );
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "id.cob",
         Path::new("."),
         id_src,
@@ -986,6 +1090,14 @@ fn m8_cbl_control_free_comments_and_author_quote_coverage() -> Result<()> {
 }
 
 /// Exercises M9 `$SET BOUND`/`NOBOUND`/`NOSSRANGE` in free and fixed formats, continuations across `$SET`, and inactive `>>IF` blocks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_vendor_set_bound_free_and_continuation_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -1062,6 +1174,14 @@ fn m9_vendor_set_bound_free_and_continuation_coverage() -> Result<()> {
 
 /// Exercises `*<< ... *>>` block comments, `>>PUSH/POP SOURCE FORMAT`, `VARIABLE` format,
 /// fixed-form leading `*>`/`>>`, `$SET SSRANGE` validation, and `<builtin:xfhfcd3.cpy>`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn block_comments_push_pop_variable_format_ssrange_and_xfhfcd3_coverage() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
@@ -1096,7 +1216,7 @@ fn block_comments_push_pop_variable_format_ssrange_and_xfhfcd3_coverage() -> Res
         "       01 FCD PIC X.\n",
         "      >>POP SOURCE FORMAT\n",
     );
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "var_fmt.cob",
         Path::new("."),
         src,
@@ -1131,7 +1251,7 @@ fn block_comments_push_pop_variable_format_ssrange_and_xfhfcd3_coverage() -> Res
         "*<<\n",
         "unclosed at eof\n",
     );
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "bad_ssrange.cob",
         Path::new("."),
         bad_src,
@@ -1145,6 +1265,14 @@ fn block_comments_push_pop_variable_format_ssrange_and_xfhfcd3_coverage() -> Res
 
 /// Covers free-format `>>D`/`>>d` debug lines (`StripDebugLines` & `CompileDebugLines`), `$SET DPC-IN-DATA`
 /// edge cases, `<builtin:gcwindow.cpy>` / `<builtin:screenio.cpy>`, and `MarginZone::AreaB` newline emission.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn free_debug_lines_dpc_in_data_builtin_copybooks_and_area_b_listing_coverage() -> Result<()> {
     let fs_res = FilesystemCopybookResolver::default();
@@ -1208,6 +1336,14 @@ fn free_debug_lines_dpc_in_data_builtin_copybooks_and_area_b_listing_coverage() 
 
 /// Covers `MarginZone::AreaA`/`AreaB` newline emission, `SourceFormat::Auto` fixed detection,
 /// and free-format `AUTHOR.` comment paragraph termination.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn area_a_area_b_newline_and_auto_author_format_coverage() -> Result<()> {
     let fs_res = FilesystemCopybookResolver::default();
@@ -1246,7 +1382,7 @@ fn area_a_area_b_newline_and_auto_author_format_coverage() -> Result<()> {
         initial_defines: &[],
         copybook_resolver: &fs_res,
     };
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "auto_fixed.cob",
         Path::new("."),
         "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. AF1.\n",
@@ -1261,7 +1397,7 @@ fn area_a_area_b_newline_and_auto_author_format_coverage() -> Result<()> {
         initial_defines: &[],
         copybook_resolver: &fs_res,
     };
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "free_author.cob",
         Path::new("."),
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. FA1.\nAUTHOR.\nwritten in free format\nDATE-WRITTEN. today.\nDATA DIVISION.\n01 DEBUGGING PIC X.\n",
@@ -1273,6 +1409,14 @@ fn area_a_area_b_newline_and_auto_author_format_coverage() -> Result<()> {
 }
 
 /// Exercises fixed >528 continuation overrun, free-format literal length overflow, and `NC`/`L` prefixes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1292,7 +1436,7 @@ fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
         initial_defines: &[],
         copybook_resolver: &fs_res,
     };
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "many_cont.cob",
         Path::new("."),
         &many_fixed,
@@ -1313,7 +1457,7 @@ fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
         copybook_resolver: &fs_res,
     };
     let mut free_sink1 = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "free_mid.cob",
         Path::new("."),
         "DISPLAY 'abcd'-\n'efgh'-\n'ij'.\nDISPLAY 'abcdefgh'-\n'ij'.\nDISPLAY NC'ab' L'cd'.\n",
@@ -1324,7 +1468,7 @@ fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
     assert!(free_sink1.has_errors());
 
     let mut free_sink2 = DiagnosticSink::new(WarningPolicy::new(), 50);
-    let _ = preprocess_source_file(
+    let _ignored = preprocess_source_file(
         "free_end.cob",
         Path::new("."),
         "DISPLAY 'abcd'-\n'efgh'.\n",
@@ -1337,6 +1481,10 @@ fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
 }
 
 /// Verifies Windows drive-letter-aware `COB_COPY_DIR` path list splitting (`;` and `:`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cob_copy_dir_drive_letter_and_semicolon_splitting() {
     use coblang_pp::split_cob_copy_dir_segments;
@@ -1357,6 +1505,14 @@ fn cob_copy_dir_drive_letter_and_semicolon_splitting() {
 }
 
 /// Verifies target-derived CDF symbols (`P64` vs `P32`/`ILP32`/`WASM`/`WASM32`/`WASM64`/`WASI`) and `-D` overrides.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cdf_target_wasm32_wasm64_and_user_override_parity() -> Result<()> {
     let fs_res = FilesystemCopybookResolver::default();
@@ -1442,5 +1598,101 @@ fn cdf_target_wasm32_wasm64_and_user_override_parity() -> Result<()> {
     assert!(wasm64_text.contains(&"'HAS_WASM64'"));
     assert!(!wasm64_text.contains(&"'HAS_WASM32'"));
     assert!(!wasm64_text.contains(&"'HAS_WASI'"));
+    Ok(())
+}
+
+/// Covers Micro Focus `$IF` / `$ELIF` / `$ELSE` / `$END` conditional compilation and `$SET SSRANGE"1"|"2"|"3"` levels.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn mf_dollar_if_elif_else_end_and_ssrange_levels_coverage() -> Result<()> {
+    let fs_res = FilesystemCopybookResolver::default();
+    let cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let defs = [(String::from("FLAG-B"), CdfValue::Integer(1))];
+    let pp = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &defs,
+        copybook_resolver: &fs_res,
+    };
+    let src = concat!(
+        "      $SET SSRANGE\"1\" NOSSRANGE SSRANGE\"2\" SSRANGE\"3\"\n",
+        "      $IF FLAG-A DEFINED\n",
+        "      $DISPLAY \"inactive-a\"\n",
+        "      $SET SSRANGE\n",
+        "           DISPLAY \"BAD-A\".\n",
+        "      $ELIF FLAG-B DEFINED\n",
+        "      $DISPLAY \"active-b\"\n",
+        "           DISPLAY \"OK-B\".\n",
+        "      $ELSE\n",
+        "           DISPLAY \"BAD-ELSE\".\n",
+        "      $END\n",
+        "      $END\n",
+    );
+    let unit = preprocess_source_file("mf_if.cob", Path::new("."), src, &pp, &mut sm, &mut sink)?;
+    let toks: Vec<&str> = unit.tokens.iter().map(|t| t.text.as_str()).collect();
+    assert!(toks.contains(&"\"OK-B\""));
+    assert!(!toks.contains(&"\"BAD-A\""));
+    assert!(!toks.contains(&"\"BAD-ELSE\""));
+    assert_eq!(
+        unit.cdf_env.display_messages,
+        vec![String::from("active-b")]
+    );
+    assert!(
+        sink.diagnostics()
+            .iter()
+            .any(|d| d.message.contains("unmatched `$END`"))
+    );
+    Ok(())
+}
+
+/// Verifies [`FilesystemCopybookResolver`] exact-case extension probing across filesystems.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary directory setup or expected copybook resolution fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn filesystem_copybook_resolver_enforces_exact_extension_casing() -> Result<()> {
+    let dir = coblang_common::temp_dir_or_wasi_fallback().join(format!(
+        "coblang-pp-copy-case-{}",
+        coblang_common::current_process_id_or_sandbox()
+    ));
+    let _ignored = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let exact = dir.join("SampleBook.CPY");
+    std::fs::write(&exact, b"       01 X PIC X.\n")?;
+
+    let resolver = FilesystemCopybookResolver::default();
+    let (resolved_exact, _) = resolver.resolve_copybook("SampleBook.CPY", None, &dir)?;
+    assert_eq!(resolved_exact, exact);
+
+    let (resolved_probed, _) = resolver.resolve_copybook("SampleBook", None, &dir)?;
+    assert_eq!(resolved_probed, exact);
+
+    assert!(
+        resolver
+            .resolve_copybook("SampleBook.cpy", None, Path::new("."))
+            .is_err()
+    );
+    assert!(
+        resolver
+            .resolve_copybook("MissingBook", None, &dir)
+            .is_err()
+    );
+
+    let _ignored = std::fs::remove_dir_all(&dir);
     Ok(())
 }

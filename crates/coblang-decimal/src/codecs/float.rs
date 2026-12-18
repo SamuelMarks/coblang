@@ -77,6 +77,37 @@ pub fn decode_comp2_ne(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FloatBinary128([u8; 16]);
 
+/// Tracks whether bits shifted off below bit `0` of an intermediate `binary128` significand were non-zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardedBitsSticky {
+    /// All discarded bits below bit `0` were zero.
+    Clean,
+    /// At least one discarded bit below bit `0` was non-zero.
+    HasNonZeroBits,
+}
+
+impl DiscardedBitsSticky {
+    /// Classifies a boolean remainder/sticky predicate into [`DiscardedBitsSticky`].
+    ///
+    /// # Arguments
+    ///
+    /// * `has_nonzero` - `true` when discarded low-order bits were non-zero.
+    #[must_use]
+    const fn from_nonzero(has_nonzero: bool) -> Self {
+        if has_nonzero {
+            Self::HasNonZeroBits
+        } else {
+            Self::Clean
+        }
+    }
+
+    /// Returns `true` when at least one discarded bit was non-zero.
+    #[must_use]
+    const fn is_nonzero(self) -> bool {
+        matches!(self, Self::HasNonZeroBits)
+    }
+}
+
 impl FloatBinary128 {
     /// IEEE 754 binary128 exponent bias (`16383`).
     const EXP_BIAS: i32 = 16_383;
@@ -109,7 +140,7 @@ impl FloatBinary128 {
     pub fn from_f64(val: f64) -> Result<Self> {
         if !val.is_finite() {
             return Err(CoblangError::DecimalDomain {
-                operation: "FloatBinary128::from_f64",
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: format!("non-finite f64 `{val}`"),
             });
         }
@@ -165,7 +196,7 @@ impl FloatBinary128 {
 
         if exp128 == 0x7FFF {
             return Err(CoblangError::DecimalDomain {
-                operation: "FloatBinary128::to_f64",
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: String::from("non-finite binary128 value"),
             });
         }
@@ -268,13 +299,13 @@ impl FloatBinary128 {
     /// * `is_neg` - Sign bit (`true` for negative).
     /// * `exp2` - Unbiased binary exponent of bit 0 of `mag`.
     /// * `mag` - Non-zero 256-bit unsigned significand.
-    /// * `extra_sticky` - `true` if any discarded bit below bit 0 of `mag` was non-zero.
+    /// * `extra_sticky` - Sticky classification for bits discarded below bit 0 of `mag`.
     #[must_use]
     fn pack_rounded(
         is_neg: bool,
         mut exp2: i32,
         mut mag: Uint256,
-        mut extra_sticky: bool,
+        mut extra_sticky: DiscardedBitsSticky,
     ) -> (Self, SizeErrorStatus) {
         let sign_mask = if is_neg { 1_u128 << 127 } else { 0 };
         let bit_len = u256_bit_len(mag);
@@ -284,7 +315,7 @@ impl FloatBinary128 {
             let odd = (q.to_u128().unwrap_or(0) & 1) != 0;
             mag = q;
             exp2 += i32::from(drop);
-            if round_bit && (low_sticky || extra_sticky || odd) {
+            if round_bit && (low_sticky || extra_sticky.is_nonzero() || odd) {
                 mag = mag.checked_add(Uint256::ONE).unwrap_or(mag);
                 if u256_bit_len(mag) > 113 {
                     let (q2, _, _) = u256_shr_round_sticky(mag, 1);
@@ -292,13 +323,13 @@ impl FloatBinary128 {
                     exp2 += 1;
                 }
             }
-            extra_sticky = false;
+            extra_sticky = DiscardedBitsSticky::Clean;
         } else if bit_len < 113 {
             let boost = 113 - bit_len;
             mag = u256_shl(mag, boost);
             exp2 -= i32::from(boost);
         }
-        let _ = extra_sticky;
+        _ = extra_sticky;
         let unbiased_top = exp2 + 112;
         let biased = unbiased_top + Self::EXP_BIAS;
         if biased >= 0x7FFF {
@@ -340,14 +371,15 @@ impl FloatBinary128 {
     ///
     /// Returns [`CoblangError::DecimalDomain`] if `text` is syntactically invalid or overflows `binary128`.
     pub fn parse_str(text: &str) -> Result<Self> {
-        let (is_neg, digits, exp10) = parse_scientific_parts(text, "FloatBinary128::parse_str")?;
+        let (is_neg, digits, exp10) =
+            parse_scientific_parts(text, coblang_common::DecimalOpKind::FloatBinaryCodec)?;
         let sign_mask = if is_neg { 1_u128 << 127 } else { 0 };
         if digits.is_empty() {
             return Ok(Self(sign_mask.to_ne_bytes()));
         }
         if exp10 > 4960 {
             return Err(CoblangError::DecimalDomain {
-                operation: "FloatBinary128::parse_str",
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: format!("exponent {exp10} overflows binary128"),
             });
         }
@@ -373,10 +405,15 @@ impl FloatBinary128 {
             let exp2_q = exp10 - i32::try_from(shl).unwrap_or(0);
             (q, exp2_q, rem_nz)
         };
-        let (res, st) = Self::pack_rounded(is_neg, exp2, top256, sticky);
+        let (res, st) = Self::pack_rounded(
+            is_neg,
+            exp2,
+            top256,
+            DiscardedBitsSticky::from_nonzero(sticky),
+        );
         if st.is_error() {
             return Err(CoblangError::DecimalDomain {
-                operation: "FloatBinary128::parse_str",
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: String::from("value overflows IEEE binary128"),
             });
         }
@@ -413,7 +450,7 @@ impl FloatBinary128 {
     ) -> Result<(FixedDecimal, SizeErrorStatus)> {
         let Some((is_neg, exp2, sig)) = self.unpack_finite() else {
             return Err(CoblangError::DecimalDomain {
-                operation: "FloatBinary128::to_fixed_decimal",
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: String::from("non-finite binary128 value"),
             });
         };
@@ -437,7 +474,7 @@ impl FloatBinary128 {
             DecimalSign::Positive
         };
         let shift10 = exp10 + i32::from(target_scale);
-        let _ = exp2;
+        _ = exp2;
         if shift10 >= 0 {
             let Some(scaled_mag) = u8::try_from(shift10)
                 .ok()
@@ -500,7 +537,12 @@ impl FloatBinary128 {
         };
         if big_neg == small_neg {
             let sum = hi_shifted.checked_add(lo_aligned).unwrap_or(hi_shifted);
-            Self::pack_rounded(big_neg, big_exp - i32::from(guard), sum, sticky)
+            Self::pack_rounded(
+                big_neg,
+                big_exp - i32::from(guard),
+                sum,
+                DiscardedBitsSticky::from_nonzero(sticky),
+            )
         } else {
             let mut sub = hi_shifted.checked_sub(lo_aligned).unwrap_or(Uint256::ZERO);
             if sticky {
@@ -509,7 +551,12 @@ impl FloatBinary128 {
             if sub.is_zero() {
                 return (Self::ZERO, SizeErrorStatus::Exact);
             }
-            Self::pack_rounded(big_neg, big_exp - i32::from(guard), sub, sticky)
+            Self::pack_rounded(
+                big_neg,
+                big_exp - i32::from(guard),
+                sub,
+                DiscardedBitsSticky::from_nonzero(sticky),
+            )
         }
     }
 
@@ -543,7 +590,7 @@ impl FloatBinary128 {
         let prod = Uint256::from_u128(la_s)
             .checked_mul(Uint256::from_u128(rb_s))
             .unwrap_or(Uint256::MAX);
-        Self::pack_rounded(is_neg, la_e + rb_e, prod, false)
+        Self::pack_rounded(is_neg, la_e + rb_e, prod, DiscardedBitsSticky::Clean)
     }
 
     /// IEEE 754 `binary128` division (`self / rhs`).
@@ -571,7 +618,12 @@ impl FloatBinary128 {
         let (q, rem) = num
             .checked_div_rem(den)
             .unwrap_or((Uint256::ZERO, Uint256::ZERO));
-        Self::pack_rounded(is_neg, la_e - rb_e - 115, q, !rem.is_zero())
+        Self::pack_rounded(
+            is_neg,
+            la_e - rb_e - 115,
+            q,
+            DiscardedBitsSticky::from_nonzero(!rem.is_zero()),
+        )
     }
 
     /// Compares two finite `FloatBinary128` values (`-0.0 == +0.0`).
@@ -630,7 +682,7 @@ impl FloatBinary128 {
     ) -> Result<Vec<u8>> {
         let Some((is_neg, exp2, sig)) = self.unpack_finite() else {
             return Err(CoblangError::DecimalDomain {
-                operation: "FloatBinary128::format_general",
+                operation: coblang_common::DecimalOpKind::FloatBinaryCodec,
                 message: String::from("non-finite binary128 value"),
             });
         };
@@ -757,7 +809,7 @@ impl Decimal64Bid {
         let top2 = (bits >> 61) & 0b11;
         if top2 == 0b11 && ((bits >> 59) & 0b11) == 0b11 {
             return Err(CoblangError::DecimalDomain {
-                operation: "Decimal64Bid::to_fixed_decimal",
+                operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
                 message: String::from("non-finite BID64 value"),
             });
         }
@@ -865,7 +917,7 @@ impl Decimal128Bid {
         let top2 = (bits >> 125) & 0b11;
         if top2 == 0b11 && ((bits >> 123) & 0b11) == 0b11 {
             return Err(CoblangError::DecimalDomain {
-                operation: "Decimal128Bid::to_fixed_decimal",
+                operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
                 message: String::from("non-finite BID128 value"),
             });
         }
@@ -910,7 +962,7 @@ impl Decimal128Bid {
         let top2 = (bits >> 125) & 0b11;
         if top2 == 0b11 && ((bits >> 123) & 0b11) == 0b11 {
             return Err(CoblangError::DecimalDomain {
-                operation: "Decimal128Bid::unpack_parts",
+                operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
                 message: String::from("non-finite BID128 value"),
             });
         }
@@ -1039,7 +1091,8 @@ impl Decimal128Bid {
     ///
     /// Returns [`CoblangError::DecimalDomain`] if `text` is syntactically invalid.
     pub fn parse_str(text: &str, mode: RoundingMode) -> Result<(Self, SizeErrorStatus)> {
-        let (is_neg, digits, exp10) = parse_scientific_parts(text, "Decimal128Bid::parse_str")?;
+        let (is_neg, digits, exp10) =
+            parse_scientific_parts(text, coblang_common::DecimalOpKind::FloatDecimalCodec)?;
         if digits.is_empty() {
             return Ok(Self::pack_parts(is_neg, 0, Uint256::ZERO, mode));
         }
@@ -1302,7 +1355,7 @@ impl Decimal64Bid {
         let top2 = (bits >> 61) & 0b11;
         if top2 == 0b11 && ((bits >> 59) & 0b11) == 0b11 {
             return Err(CoblangError::DecimalDomain {
-                operation: "Decimal64Bid::unpack_parts",
+                operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
                 message: String::from("non-finite BID64 value"),
             });
         }
@@ -1581,10 +1634,9 @@ fn format_rust_sci_to_general(sci: &str, min_exp_digits: usize, dec_char: u8) ->
 /// * `sci` - Rust lowercase `'e'` scientific string.
 #[must_use]
 fn extract_rust_sci_parts(sci: &str) -> (bool, Vec<u8>, i32) {
-    let (is_neg, body) = match sci.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, sci),
-    };
+    let (is_neg, body) = sci
+        .strip_prefix('-')
+        .map_or((false, sci), |rest| (true, rest));
     let (mant_s, exp_s) = body.split_once('e').unwrap_or((body, "0"));
     let digits: Vec<u8> = mant_s.bytes().filter(u8::is_ascii_digit).collect();
     let exp10 = exp_s.parse::<i32>().unwrap_or(0);
@@ -1762,7 +1814,14 @@ fn round_decimal_digits_even(raw: &[u8], sci_exp10: i32, prec: usize) -> (Vec<u8
 ///
 /// * `text` - Input decimal/scientific string (supports `.` or `,` decimal point and `E`/`e` exponent).
 /// * `op` - Operation name for [`CoblangError::DecimalDomain`].
-fn parse_scientific_parts(text: &str, op: &'static str) -> Result<(bool, Vec<u8>, i32)> {
+///
+/// # Errors
+///
+/// Returns `CoblangError::DecimalDomain` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
+fn parse_scientific_parts(
+    text: &str,
+    op: coblang_common::DecimalOpKind,
+) -> Result<(bool, Vec<u8>, i32)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(CoblangError::DecimalDomain {
@@ -1770,25 +1829,25 @@ fn parse_scientific_parts(text: &str, op: &'static str) -> Result<(bool, Vec<u8>
             message: String::from("empty floating-point literal"),
         });
     }
-    let (is_neg, rest) = if let Some(s) = trimmed.strip_prefix('-') {
-        (true, s)
-    } else if let Some(s) = trimmed.strip_prefix('+') {
-        (false, s)
-    } else {
-        (false, trimmed)
-    };
-    let (mant_part, exp_part) = match rest.find(['E', 'e']) {
-        Some(idx) => (
+    let (is_neg, rest) = trimmed.strip_prefix('-').map_or_else(
+        || {
+            trimmed
+                .strip_prefix('+')
+                .map_or((false, trimmed), |s| (false, s))
+        },
+        |s| (true, s),
+    );
+    let (mant_part, exp_part) = rest.find(['E', 'e']).map_or((rest, None), |idx| {
+        (
             rest.get(..idx).unwrap_or(""),
             Some(rest.get(idx + 1..).unwrap_or("")),
-        ),
-        None => (rest, None),
-    };
+        )
+    });
     let exp_val = match exp_part {
         Some(es) => es
             .trim()
             .parse::<i32>()
-            .map_err(|_| CoblangError::DecimalDomain {
+            .map_err(|_err| CoblangError::DecimalDomain {
                 operation: op,
                 message: format!("invalid scientific exponent in `{text}`"),
             })?,
@@ -1965,7 +2024,7 @@ impl BigPos {
     /// * `limbs` - Mutable limb vector.
     fn trim(limbs: &mut Vec<u32>) {
         while limbs.last() == Some(&0) {
-            let _ = limbs.pop();
+            let _ignored = limbs.pop();
         }
     }
 
@@ -2057,18 +2116,15 @@ impl BigPos {
         let drop = total - keep_bits;
         let word_drop = (drop / 32) as usize;
         let bit_drop = drop % 32;
-        let mut sticky = self
+        let sticky = self
             .limbs
             .get(..word_drop)
-            .is_some_and(|s| s.iter().any(|&w| w != 0));
-        if bit_drop > 0
-            && self
-                .limbs
-                .get(word_drop)
-                .is_some_and(|&w| (w & ((1_u32 << bit_drop) - 1)) != 0)
-        {
-            sticky = true;
-        }
+            .is_some_and(|s| s.iter().any(|&w| w != 0))
+            || (bit_drop > 0
+                && self
+                    .limbs
+                    .get(word_drop)
+                    .is_some_and(|&w| (w & ((1_u32 << bit_drop) - 1)) != 0));
         let mut acc = [0_u64; 4];
         let extract_w32 = |idx: usize| -> u32 {
             let lo = self.limbs.get(word_drop + idx).copied().unwrap_or(0);
@@ -2232,7 +2288,7 @@ pub fn pack_dpd_declet(digits: [u8; 3]) -> Result<u16> {
     let [d2, d1, d0] = digits;
     if d2 > 9 || d1 > 9 || d0 > 9 {
         return Err(CoblangError::DecimalDomain {
-            operation: "pack_dpd_declet",
+            operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
             message: format!("DPD digit out of 0..=9: [{d2}, {d1}, {d0}]"),
         });
     }
@@ -2324,7 +2380,7 @@ pub fn pack_dpd_declet(digits: [u8; 3]) -> Result<u16> {
 pub fn unpack_dpd_declet(declet: u16) -> Result<[u8; 3]> {
     if declet > 0x03FF {
         return Err(CoblangError::DecimalDomain {
-            operation: "unpack_dpd_declet",
+            operation: coblang_common::DecimalOpKind::FloatDecimalCodec,
             message: format!("DPD declet 0x{declet:04X} exceeds 10 bits"),
         });
     }

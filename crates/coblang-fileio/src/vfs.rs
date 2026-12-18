@@ -132,6 +132,26 @@ pub trait VirtualFsBackend: Send + Sync + std::fmt::Debug {
     fn reset_all(&self);
 }
 
+/// Host-directory filesystem delegate installed on [`MemoryVfs`] when a freestanding WebAssembly
+/// guest (`wasm32-unknown-unknown` / `wasm64-unknown-unknown`) runs with preopened host directories.
+pub trait HostFsDelegate: VirtualFsBackend {
+    /// Opens a random-access stream on the delegated host filesystem matching `request`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target file path.
+    /// * `request` - Low-level open disposition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] if opening the delegated stream fails.
+    fn open_host_stream(
+        &self,
+        path: &Path,
+        request: StorageOpenRequest,
+    ) -> Result<Box<dyn RandomAccessStream>>;
+}
+
 /// Normalizes a virtual path by stripping redundant `.` components and resolving `..` lexically.
 ///
 /// # Arguments
@@ -144,7 +164,7 @@ pub fn normalize_vfs_path(path: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                let _ = out.pop();
+                let _ignored = out.pop();
             }
             Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
                 out.push(comp.as_os_str());
@@ -159,15 +179,37 @@ pub fn normalize_vfs_path(path: &Path) -> PathBuf {
 }
 
 /// Paged 4096-byte file buffer stored inside [`MemoryVfs`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct PagedVfsFile {
     /// Ordered 4096-byte physical page frames.
     pages: Vec<[u8; VFS_PAGE_BYTES]>,
     /// Logical byte length (`<= pages.len() * VFS_PAGE_BYTES`).
     logical_len: u64,
+    /// Per-file byte ceiling (`MAX_VFS_FILE_BYTES` by default).
+    max_file_bytes: u64,
 }
 
 impl PagedVfsFile {
+    /// Constructs an empty [`PagedVfsFile`] with an explicit byte ceiling.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_file_bytes` - Maximum logical byte length permitted for this file.
+    #[must_use]
+    const fn with_max_file_bytes(max_file_bytes: u64) -> Self {
+        Self {
+            pages: Vec::new(),
+            logical_len: 0,
+            max_file_bytes,
+        }
+    }
+
+    /// Resets the file to zero length and releases all allocated pages infallibly.
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.logical_len = 0;
+    }
+
     /// Replaces the entire file contents with `bytes`.
     ///
     /// # Arguments
@@ -218,7 +260,7 @@ impl PagedVfsFile {
             let page_idx = cur / VFS_PAGE_BYTES;
             let page_off = cur % VFS_PAGE_BYTES;
             let chunk_len = (to_read - copied).min(VFS_PAGE_BYTES - page_off);
-            let _ = self
+            let _ignored = self
                 .pages
                 .get(page_idx)
                 .and_then(|p| p.get(page_off..page_off + chunk_len))
@@ -248,8 +290,12 @@ impl PagedVfsFile {
     ///
     /// * `offset` - Zero-based byte offset.
     /// * `src` - Source bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<()> {
-        let (start, end) = validate_vfs_span(offset, src.len())?;
+        let (start, end) = validate_vfs_span(offset, src.len(), self.max_file_bytes)?;
         self.ensure_capacity_for(end);
         let mut cur = start;
         let mut written = 0_usize;
@@ -257,7 +303,7 @@ impl PagedVfsFile {
             let page_idx = cur / VFS_PAGE_BYTES;
             let page_off = cur % VFS_PAGE_BYTES;
             let chunk_len = (src.len() - written).min(VFS_PAGE_BYTES - page_off);
-            let _ = self
+            let _ignored = self
                 .pages
                 .get_mut(page_idx)
                 .and_then(|p| p.get_mut(page_off..page_off + chunk_len))
@@ -278,14 +324,18 @@ impl PagedVfsFile {
     /// # Arguments
     ///
     /// * `new_len` - Target logical byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `validate_vfs_span` or a downstream fallible operation fails.
     fn truncate(&mut self, new_len: u64) -> Result<()> {
-        let (target, _) = validate_vfs_span(new_len, 0)?;
+        let (target, _) = validate_vfs_span(new_len, 0, self.max_file_bytes)?;
         let keep_pages = target.div_ceil(VFS_PAGE_BYTES);
         if target < usize::try_from(self.logical_len).unwrap_or(usize::MAX) {
             self.pages.truncate(keep_pages);
             let tail_off = target % VFS_PAGE_BYTES;
             if tail_off != 0 {
-                let _ = self
+                let _ignored = self
                     .pages
                     .last_mut()
                     .and_then(|p| p.get_mut(tail_off..))
@@ -302,20 +352,21 @@ impl PagedVfsFile {
 /// Maximum byte size of a single virtual file in [`MemoryVfs`] (`2 GiB - 1`, portable across 32-bit WASM and 64-bit hosts).
 const MAX_VFS_FILE_BYTES: u64 = 0x7FFF_FFFF;
 
-/// Validates that `[offset .. offset + add_len]` does not overflow `u64` or exceed [`MAX_VFS_FILE_BYTES`].
+/// Validates that `[offset .. offset + add_len]` does not overflow `u64` or exceed `max_file_bytes`.
 ///
 /// # Arguments
 ///
 /// * `offset` - Starting byte offset.
 /// * `add_len` - Byte count added to `offset`.
+/// * `max_file_bytes` - Per-file byte ceiling.
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::Io`] (`ErrorKind::FileTooLarge`) if the span exceeds [`MAX_VFS_FILE_BYTES`].
-fn validate_vfs_span(offset: u64, add_len: usize) -> Result<(usize, usize)> {
+/// Returns [`CoblangError::Io`] (`ErrorKind::FileTooLarge`) if the span exceeds `max_file_bytes`.
+fn validate_vfs_span(offset: u64, add_len: usize, max_file_bytes: u64) -> Result<(usize, usize)> {
     let end_u64 = offset
         .checked_add(add_len as u64)
-        .filter(|&end| end <= MAX_VFS_FILE_BYTES)
+        .filter(|&end| end <= max_file_bytes)
         .ok_or_else(|| {
             CoblangError::Io(io::Error::new(
                 ErrorKind::FileTooLarge,
@@ -328,10 +379,21 @@ fn validate_vfs_span(offset: u64, add_len: usize) -> Result<(usize, usize)> {
 }
 
 /// Thread-safe 4096-byte paged in-memory virtual file system shared across cloned handles.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MemoryVfs {
     /// Synchronized map of normalized virtual file paths to paged buffers.
     files: Arc<Mutex<ArcMap>>,
+    /// Optional host-directory delegate shared across all cloned [`MemoryVfs`] handles.
+    host_delegate: Arc<Mutex<Option<Arc<dyn HostFsDelegate>>>>,
+    /// Per-file byte ceiling applied to newly created in-memory entries.
+    max_file_bytes: u64,
+}
+
+impl Default for MemoryVfs {
+    /// Creates an empty [`MemoryVfs`] bounded by `MAX_VFS_FILE_BYTES`.
+    fn default() -> Self {
+        Self::with_max_file_bytes(MAX_VFS_FILE_BYTES)
+    }
 }
 
 impl PartialEq for MemoryVfs {
@@ -357,6 +419,42 @@ impl MemoryVfs {
         Self::default()
     }
 
+    /// Creates an empty [`MemoryVfs`] with a custom per-file byte ceiling.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_file_bytes` - Maximum logical byte size permitted per in-memory virtual file.
+    #[must_use]
+    pub fn with_max_file_bytes(max_file_bytes: u64) -> Self {
+        Self {
+            files: Arc::new(Mutex::new(BTreeMap::new())),
+            host_delegate: Arc::new(Mutex::new(None)),
+            max_file_bytes: max_file_bytes.min(MAX_VFS_FILE_BYTES),
+        }
+    }
+
+    /// Installs or clears an optional [`HostFsDelegate`] shared across all cloned handles of `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `delegate` - `Some(delegate)` to forward VFS and stream operations to a preopened host filesystem, or `None` for pure in-memory paging.
+    pub fn install_host_delegate(&self, delegate: Option<Arc<dyn HostFsDelegate>>) {
+        let mut guard = self
+            .host_delegate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = delegate;
+    }
+
+    /// Returns a cloned handle to the installed [`HostFsDelegate`], if active.
+    #[must_use]
+    pub fn host_delegate(&self) -> Option<Arc<dyn HostFsDelegate>> {
+        self.host_delegate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Locks the virtual directory map, recovering cleanly if poisoned.
     ///
     /// # Arguments
@@ -380,6 +478,37 @@ impl MemoryVfs {
         self.with_map(|map| map.get(&key).cloned())
     }
 
+    /// Rejects creating or opening `path` when any ancestor prefix of `path` is already mounted
+    /// as a regular virtual file in pure in-memory [`MemoryVfs`].
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Candidate virtual file path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] (`ErrorKind::NotADirectory`) if any ancestor exists as a regular file.
+    fn ensure_no_regular_file_ancestor(&self, path: &Path) -> Result<()> {
+        let key = normalize_vfs_path(path);
+        let mut anc = key.parent();
+        let has_conflict = self.with_map(|map| {
+            while let Some(p) = anc {
+                if !p.as_os_str().is_empty() && p != Path::new("/") && map.contains_key(p) {
+                    return true;
+                }
+                anc = p.parent();
+            }
+            false
+        });
+        if has_conflict {
+            return Err(CoblangError::Io(io::Error::new(
+                ErrorKind::NotADirectory,
+                format!("ancestor of `{}` is a regular virtual file", path.display()),
+            )));
+        }
+        Ok(())
+    }
+
     /// Looks up or inserts a [`PagedVfsFile`] handle for `path`.
     ///
     /// # Arguments
@@ -387,9 +516,10 @@ impl MemoryVfs {
     /// * `path` - Virtual file path.
     fn get_or_create_entry(&self, path: &Path) -> Arc<Mutex<PagedVfsFile>> {
         let key = normalize_vfs_path(path);
+        let ceiling = self.max_file_bytes;
         self.with_map(|map| {
             map.entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(PagedVfsFile::default())))
+                .or_insert_with(|| Arc::new(Mutex::new(PagedVfsFile::with_max_file_bytes(ceiling))))
                 .clone()
         })
     }
@@ -403,6 +533,10 @@ impl VirtualFsBackend for MemoryVfs {
     /// * `path` - Virtual file path.
     /// * `bytes` - File payload bytes.
     fn mount_file(&self, path: &Path, bytes: &[u8]) {
+        if let Some(d) = self.host_delegate() {
+            d.mount_file(path, bytes);
+            return;
+        }
         let entry = self.get_or_create_entry(path);
         let mut guard = entry
             .lock()
@@ -416,6 +550,9 @@ impl VirtualFsBackend for MemoryVfs {
     ///
     /// * `path` - Virtual file path.
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
+        if let Some(d) = self.host_delegate() {
+            return d.read_file(path);
+        }
         let entry = self.lookup_entry(path)?;
         let guard = entry
             .lock()
@@ -429,6 +566,9 @@ impl VirtualFsBackend for MemoryVfs {
     ///
     /// * `path` - Virtual file path.
     fn file_exists(&self, path: &Path) -> bool {
+        if let Some(d) = self.host_delegate() {
+            return d.file_exists(path);
+        }
         let key = normalize_vfs_path(path);
         self.with_map(|map| map.contains_key(&key))
     }
@@ -439,6 +579,9 @@ impl VirtualFsBackend for MemoryVfs {
     ///
     /// * `path` - Virtual file path.
     fn file_len(&self, path: &Path) -> Option<u64> {
+        if let Some(d) = self.host_delegate() {
+            return d.file_len(path);
+        }
         let entry = self.lookup_entry(path)?;
         let guard = entry
             .lock()
@@ -454,6 +597,9 @@ impl VirtualFsBackend for MemoryVfs {
     /// * `offset` - Zero-based byte offset.
     /// * `dst` - Destination buffer.
     fn read_at(&self, path: &Path, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if let Some(d) = self.host_delegate() {
+            return d.read_at(path, offset, dst);
+        }
         let entry = self.lookup_entry(path).ok_or_else(|| {
             CoblangError::Io(io::Error::new(
                 ErrorKind::NotFound,
@@ -474,6 +620,10 @@ impl VirtualFsBackend for MemoryVfs {
     /// * `offset` - Zero-based byte offset.
     /// * `src` - Source bytes.
     fn write_at(&self, path: &Path, offset: u64, src: &[u8]) -> Result<()> {
+        if let Some(d) = self.host_delegate() {
+            return d.write_at(path, offset, src);
+        }
+        self.ensure_no_regular_file_ancestor(path)?;
         let entry = self.get_or_create_entry(path);
         let mut guard = entry
             .lock()
@@ -488,6 +638,10 @@ impl VirtualFsBackend for MemoryVfs {
     /// * `path` - Virtual file path.
     /// * `src` - Bytes to append.
     fn append_bytes(&self, path: &Path, src: &[u8]) -> Result<u64> {
+        if let Some(d) = self.host_delegate() {
+            return d.append_bytes(path, src);
+        }
+        self.ensure_no_regular_file_ancestor(path)?;
         let entry = self.get_or_create_entry(path);
         let mut guard = entry
             .lock()
@@ -504,6 +658,10 @@ impl VirtualFsBackend for MemoryVfs {
     /// * `path` - Virtual file path.
     /// * `new_len` - Desired logical byte length.
     fn truncate_file(&self, path: &Path, new_len: u64) -> Result<()> {
+        if let Some(d) = self.host_delegate() {
+            return d.truncate_file(path, new_len);
+        }
+        self.ensure_no_regular_file_ancestor(path)?;
         let entry = self.get_or_create_entry(path);
         let mut guard = entry
             .lock()
@@ -517,6 +675,9 @@ impl VirtualFsBackend for MemoryVfs {
     ///
     /// * `path` - Virtual file path.
     fn unlink_file(&self, path: &Path) -> Result<()> {
+        if let Some(d) = self.host_delegate() {
+            return d.unlink_file(path);
+        }
         let key = normalize_vfs_path(path);
         let removed = self.with_map(|map| map.remove(&key));
         if removed.is_some() {
@@ -536,6 +697,9 @@ impl VirtualFsBackend for MemoryVfs {
     /// * `from` - Source virtual file path.
     /// * `to` - Destination virtual file path.
     fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        if let Some(d) = self.host_delegate() {
+            return d.rename_file(from, to);
+        }
         let from_key = normalize_vfs_path(from);
         let to_key = normalize_vfs_path(to);
         self.with_map(|map| {
@@ -556,6 +720,9 @@ impl VirtualFsBackend for MemoryVfs {
     ///
     /// * `dir` - Directory prefix (`""` or `"."` returns all relative entries).
     fn list_dir(&self, dir: &Path) -> Vec<PathBuf> {
+        if let Some(d) = self.host_delegate() {
+            return d.list_dir(dir);
+        }
         let norm_dir = normalize_vfs_path(dir);
         let match_all_relative = norm_dir == Path::new(".");
         self.with_map(|map| {
@@ -574,6 +741,10 @@ impl VirtualFsBackend for MemoryVfs {
 
     /// Removes every entry from this [`MemoryVfs`].
     fn reset_all(&self) {
+        if let Some(d) = self.host_delegate() {
+            d.reset_all();
+            return;
+        }
         self.with_map(BTreeMap::clear);
     }
 }
@@ -607,11 +778,11 @@ impl RandomAccessStream for MemoryVfsStream {
     ///
     /// * `buf` - Destination buffer.
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let guard = self
+        let n = self
             .file
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = guard.read_at(self.cursor, buf);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_at(self.cursor, buf);
         self.cursor = self.cursor.saturating_add(n as u64);
         Ok(n)
     }
@@ -635,6 +806,7 @@ impl RandomAccessStream for MemoryVfsStream {
                 let end = guard.logical_len;
                 guard.write_at(end, buf)?;
                 self.cursor = guard.logical_len;
+                drop(guard);
                 Ok(())
             }
             VfsStreamMode::PositionedWrite => {
@@ -643,6 +815,7 @@ impl RandomAccessStream for MemoryVfsStream {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.write_at(self.cursor, buf)?;
+                drop(guard);
                 self.cursor = self.cursor.saturating_add(buf.len() as u64);
                 Ok(())
             }
@@ -695,12 +868,16 @@ impl StorageBackend for MemoryVfs {
         }
     }
 
-    /// Selects direct per-record writes (no kernel syscall overhead in memory).
+    /// Selects 64 KiB slab write batching when backed by a host delegate, or direct per-record writes in memory.
     fn default_write_buffering(&self) -> BackendWriteBuffering {
-        BackendWriteBuffering::DirectPerRecord
+        if self.host_delegate().is_some() {
+            BackendWriteBuffering::SlabBuffered
+        } else {
+            BackendWriteBuffering::DirectPerRecord
+        }
     }
 
-    /// Opens a [`MemoryVfsStream`] for `path` matching `request`.
+    /// Opens a [`MemoryVfsStream`] (or delegated host stream) for `path` matching `request`.
     ///
     /// # Arguments
     ///
@@ -711,6 +888,10 @@ impl StorageBackend for MemoryVfs {
         path: &Path,
         request: StorageOpenRequest,
     ) -> Result<Box<dyn RandomAccessStream>> {
+        if let Some(d) = self.host_delegate() {
+            return d.open_host_stream(path, request);
+        }
+        self.ensure_no_regular_file_ancestor(path)?;
         let not_found = || {
             CoblangError::Io(io::Error::new(
                 ErrorKind::NotFound,
@@ -728,7 +909,7 @@ impl StorageBackend for MemoryVfs {
                 entry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .truncate(0)?;
+                    .clear();
                 (entry, 0, VfsStreamMode::PositionedWrite)
             }
             StorageOpenRequest::ReadWriteExisting => {

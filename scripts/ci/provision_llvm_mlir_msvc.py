@@ -172,17 +172,20 @@ class ProvisionSpec:
     dry_run: bool
 
 
-def default_prefix_for(llvm_version: str, arch: str) -> pathlib.Path:
+def default_prefix_for(
+    llvm_version: str, arch: str, is_windows: bool = os.name == "nt"
+) -> pathlib.Path:
     """Computes the canonical installation prefix for `(llvm_version, arch)`.
 
     Args:
         llvm_version: Major LLVM version (`"20"` or `"23"`).
         arch: Architecture token (`"x64"` or `"arm64"`).
+        is_windows: Whether Windows `C:/llvm-mlir-...` path convention is used.
 
     Returns:
         `C:/llvm-mlir-<ver>-<arch>` on Windows or `<temp>/llvm-mlir-<ver>-<arch>` on POSIX.
     """
-    if os.name == "nt":
+    if is_windows:
         return pathlib.Path(f"C:/llvm-mlir-{llvm_version}-{arch}")
     return pathlib.Path(tempfile.gettempdir()) / f"llvm-mlir-{llvm_version}-{arch}"
 
@@ -340,6 +343,41 @@ def write_github_actions_exports(spec: ProvisionSpec) -> None:
     print(f"  prepend PATH += {bin_dir}")
 
 
+from typing import Literal, Protocol
+
+
+class _TarSdkExtractable(Protocol):
+    """Protocol for `TarFile`-like objects supporting `extractall`."""
+
+    def extractall(
+        self, path: pathlib.Path, *, filter: Literal["data"] | None = None
+    ) -> None:
+        """Extracts archive contents into `path`.
+
+        Args:
+            path: Destination directory.
+            filter: Optional Python 3.12+ extraction safety filter (`"data"`).
+        """
+
+
+def _extract_tar_sdk(
+    tf: _TarSdkExtractable,
+    prefix: pathlib.Path,
+    use_data_filter: bool = sys.version_info >= (3, 12),
+) -> None:
+    """Extracts `tf` into `prefix`, passing `filter="data"` on Python 3.12+.
+
+    Args:
+        tf: Open `TarFile`-compatible archive object.
+        prefix: Destination SDK directory.
+        use_data_filter: Whether `extractall` supports `filter="data"`.
+    """
+    if use_data_filter:
+        tf.extractall(prefix, filter="data")
+    else:
+        tf.extractall(prefix)
+
+
 def download_and_extract_sdk(
     url: str,
     expected_sha256: str | None,
@@ -384,16 +422,19 @@ def download_and_extract_sdk(
                 zf.extractall(prefix)
         elif lower_name.endswith((".tar.gz", ".tgz")):
             with tarfile.open(archive_path, "r:gz") as tf:
-                tf.extractall(prefix, filter="data")
+                _extract_tar_sdk(tf, prefix)
         else:
             raise RuntimeError(f"unsupported SDK archive format: {archive_name}")
 
 
-def build_and_stage_from_source(spec: ProvisionSpec) -> None:
+def build_and_stage_from_source(
+    spec: ProvisionSpec, is_windows: bool = os.name == "nt"
+) -> None:
     """Clones `llvm-project`, builds minimal LLVM + MLIR with Ninja, and stages compact artifacts.
 
     Args:
         spec: Provisioning specification (`llvm_version`, `arch`, `prefix`).
+        is_windows: Whether post-build `llvm-config.exe` execution checks run.
 
     Raises:
         RuntimeError: If `git`, `cmake`, or `ninja` fails or staged SDK validation fails.
@@ -449,7 +490,7 @@ def build_and_stage_from_source(spec: ProvisionSpec) -> None:
         raise RuntimeError(
             f"staged MSVC LLVM/MLIR SDK at {spec.prefix} failed post-build validation"
         )
-    if os.name == "nt":
+    if is_windows:
         llvm_cfg_exe = str(spec.prefix / "bin" / "llvm-config.exe")
         ver_out = subprocess.check_output(
             [llvm_cfg_exe, "--version"], text=True
@@ -607,6 +648,7 @@ def run_self_test() -> int:
         (bld_dir / "lib" / "MLIRCAPITarget.lib").write_bytes(b"LIB")
         (bld_dir / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
         (bld_dir / "lib" / "LLVMWebAssemblyCodeGen.lib").write_bytes(b"LIB")
+        (bld_dir / "lib" / "unrelated.lib").write_bytes(b"LIB")
         (raw_inst / "include" / "mlir-c").mkdir(parents=True)
         (raw_inst / "include" / "llvm-c").mkdir(parents=True)
         (raw_inst / "include" / "mlir-c" / "IR.h").write_text(
@@ -616,11 +658,191 @@ def run_self_test() -> int:
             "/* core */\n", encoding="utf-8"
         )
         staged_out = tmp / "staged-out"
+        staged_out.mkdir()
         stage_compact_sdk(raw_inst, bld_dir, staged_out)
         assert is_valid_staged_sdk(staged_out)
         assert (staged_out / "bin" / "lld-link.exe").is_file()
         assert (staged_out / "bin" / "wasm-ld.exe").is_file()
         assert (staged_out / "bin" / "llvm-ar.exe").is_file()
+
+        import contextlib
+        import io
+        import unittest
+        import unittest.mock
+
+        tc = unittest.TestCase()
+        assert "llvm-mlir-20-x64" in str(
+            default_prefix_for("20", "x64", is_windows=True)
+        )
+        assert "llvm-mlir-20-x64" in str(
+            default_prefix_for("20", "x64", is_windows=False)
+        )
+
+        cmake_clang_no_lld = build_cmake_configure_args(
+            tmp / "src",
+            tmp / "build",
+            fake_prefix,
+            which_fn=lambda name: (
+                "C:/LLVM/clang-cl.exe" if name == "clang-cl" else None
+            ),
+        )
+        assert not any(a.startswith("-DCMAKE_LINKER=") for a in cmake_clang_no_lld)
+        cmake_none = build_cmake_configure_args(
+            tmp / "src", tmp / "build", fake_prefix, which_fn=lambda _name: None
+        )
+        assert not any(a.startswith("-DCMAKE_C_COMPILER=") for a in cmake_none)
+
+        gh_env = tmp / "gh_env.txt"
+        gh_path = tmp / "gh_path.txt"
+        with contextlib.redirect_stdout(io.StringIO()):
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                write_github_actions_exports(spec)
+            with unittest.mock.patch.dict(
+                os.environ,
+                {"GITHUB_ENV": str(gh_env), "GITHUB_PATH": str(gh_path)},
+                clear=True,
+            ):
+                write_github_actions_exports(spec)
+        assert "MLIR_SYS_200_PREFIX=" in gh_env.read_text(encoding="utf-8")
+        assert str(fake_prefix / "bin") in gh_path.read_text(encoding="utf-8")
+
+        # `download_and_extract_sdk` across `.zip`, `.tar.gz`, SHA mismatch, and unsupported ext:
+        sdk_zip = tmp / "sdk.zip"
+        with zipfile.ZipFile(sdk_zip, "w") as zf:
+            for item in staged_out.rglob("*"):
+                if item.is_file():
+                    zf.write(item, arcname=item.relative_to(staged_out).as_posix())
+        sdk_zip_bytes = sdk_zip.read_bytes()
+        sdk_zip_sha = hashlib.sha256(sdk_zip_bytes).hexdigest()
+
+        zip_dst = tmp / "zip-dst"
+        zip_dst.mkdir()
+        with unittest.mock.patch(
+            "urllib.request.urlopen",
+            return_value=contextlib.closing(io.BytesIO(sdk_zip_bytes)),
+        ):
+            download_and_extract_sdk("https://x.invalid/sdk.zip", sdk_zip_sha, zip_dst)
+        assert is_valid_staged_sdk(zip_dst)
+
+        with (
+            unittest.mock.patch(
+                "urllib.request.urlopen",
+                return_value=contextlib.closing(io.BytesIO(sdk_zip_bytes)),
+            ),
+            tc.assertRaises(RuntimeError),
+        ):
+            download_and_extract_sdk(
+                "https://x.invalid/sdk.zip", "0" * 64, tmp / "bad-sha"
+            )
+
+        sdk_tar = tmp / "sdk.tar.gz"
+        with tarfile.open(sdk_tar, "w:gz") as tf:
+            tf.add(
+                staged_out / "bin" / "llvm-config.exe", arcname="bin/llvm-config.exe"
+            )
+        sdk_tar_bytes = sdk_tar.read_bytes()
+        with unittest.mock.patch(
+            "urllib.request.urlopen",
+            return_value=contextlib.closing(io.BytesIO(sdk_tar_bytes)),
+        ):
+            download_and_extract_sdk(
+                "https://x.invalid/sdk.tar.gz", None, tmp / "tar-dst"
+            )
+        assert (tmp / "tar-dst" / "bin" / "llvm-config.exe").is_file()
+
+        with (
+            unittest.mock.patch(
+                "urllib.request.urlopen",
+                return_value=contextlib.closing(io.BytesIO(b"7z")),
+            ),
+            tc.assertRaises(RuntimeError),
+        ):
+            download_and_extract_sdk("https://x.invalid/sdk.7z", None, tmp / "7z-dst")
+
+        # `build_and_stage_from_source` across pre-existing work_root, invalid output, version mismatch, and success:
+        src_dest = tmp / "from-src"
+        (tmp / "_build_llvm_20_x64").mkdir()
+        src_spec = ProvisionSpec("20", "x64", src_dest, None, None, False)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            unittest.mock.patch("subprocess.run"),
+            tc.assertRaises(RuntimeError),
+        ):
+            build_and_stage_from_source(src_spec, is_windows=False)
+
+        def populate_stage(
+            _raw: pathlib.Path, _bld: pathlib.Path, dst: pathlib.Path
+        ) -> None:
+            """Populates `dst` with `staged_out` for `build_and_stage_from_source` tests.
+
+            Args:
+                _raw: Ignored raw install dir.
+                _bld: Ignored build dir.
+                dst: Destination SDK prefix.
+            """
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(staged_out, dst)
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            unittest.mock.patch("subprocess.run"),
+            unittest.mock.patch.object(
+                sys.modules[__name__], "stage_compact_sdk", populate_stage
+            ),
+        ):
+            build_and_stage_from_source(src_spec, is_windows=False)
+            with (
+                unittest.mock.patch("subprocess.check_output", return_value="19.0.0\n"),
+                tc.assertRaises(RuntimeError),
+            ):
+                build_and_stage_from_source(src_spec, is_windows=True)
+            with unittest.mock.patch(
+                "subprocess.check_output", return_value="20.1.8\n"
+            ):
+                build_and_stage_from_source(src_spec, is_windows=True)
+
+        # `main()` across cache hit, dry-run, sdk_url ok, sdk_url bad layout, and source build:
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            assert main(["--prefix", str(staged_out)]) == 0
+            assert main(["--dry-run"]) == 0
+            fake_tf = unittest.mock.Mock()
+            _extract_tar_sdk(fake_tf, tmp, use_data_filter=True)
+            _extract_tar_sdk(fake_tf, tmp, use_data_filter=False)
+            assert fake_tf.extractall.call_count == 2
+
+            with (
+                unittest.mock.patch.dict(
+                    os.environ,
+                    {"COBLANG_MSVC_LLVM_SDK_URL": "https://x.invalid/sdk.zip"},
+                ),
+                unittest.mock.patch(
+                    "urllib.request.urlopen",
+                    return_value=contextlib.closing(io.BytesIO(sdk_zip_bytes)),
+                ),
+            ):
+                assert main(["--prefix", str(tmp / "cli-url-ok")]) == 0
+            with (
+                unittest.mock.patch.dict(
+                    os.environ,
+                    {"COBLANG_MSVC_LLVM_SDK_URL": "https://x.invalid/sdk.tar.gz"},
+                ),
+                unittest.mock.patch(
+                    "urllib.request.urlopen",
+                    return_value=contextlib.closing(io.BytesIO(sdk_tar_bytes)),
+                ),
+            ):
+                assert main(["--prefix", str(tmp / "cli-url-bad")]) == 1
+            with unittest.mock.patch.object(
+                sys.modules[__name__],
+                "build_and_stage_from_source",
+                lambda s: populate_stage(raw_inst, bld_dir, s.prefix),
+            ):
+                assert main(["--prefix", str(tmp / "cli-src-ok")]) == 0
 
     print("provision_llvm_mlir_msvc.py: self-test passed.")
     return 0
@@ -634,6 +856,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Returns:
         Exit code (`0` on success, `1` on failure).
+
+    Raises:
+        RuntimeError: If provisioning or SDK layout verification fails.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(

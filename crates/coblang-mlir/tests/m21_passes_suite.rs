@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use coblang_common::{CoblangError, Dialect, OptimizationLevel, Result, SourceFormat};
+use coblang_common::{
+    CoblangError, Dialect, OptimizationLevel, Result, SourceFormat, TargetEndianness,
+};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_mlir::ops::{
     BoundsCheckMode, CobolAlterOp, CobolFieldViewOp, CobolGobackOp, CobolMoveOp, CobolOpKind,
@@ -12,8 +14,8 @@ use coblang_mlir::ops::{
     RtDispatchTarget, StorageKind,
 };
 use coblang_mlir::passes::{
-    analyze_promotable_performs, run_cobol_opt_passes, run_const_fold_move_pass,
-    run_fuse_decimal_pass, run_promote_perform_pass,
+    analyze_promotable_performs, run_cobol_opt_passes, run_cobol_opt_passes_for_target,
+    run_const_fold_move_pass, run_fuse_decimal_pass, run_promote_perform_pass,
 };
 use coblang_mlir::{
     CobolMlirContext, MainEntryMode, VerifiedCobolMlirModule, lower_cobol_to_llvm_mlir,
@@ -85,14 +87,22 @@ fn to_val<'c, 'a>(
     res: core::result::Result<melior::ir::operation::OperationResult<'c, 'a>, melior::Error>,
 ) -> Result<Value<'c, 'a>> {
     res.map(Value::from)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "m21_test",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::from("missing SSA result"),
         })
 }
 
 /// Tests static single-exit `PERFORM` -> structured `func.call` promotion and COBOL hazard rejection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn promote_perform_single_exit_and_hazard_rejection() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -164,7 +174,7 @@ P-SUB.
     CONTINUE.
 ",
     )?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &top_pfm,
         OptimizationLevel::O2,
@@ -190,6 +200,10 @@ STOP RUN.
 }
 
 /// Tests synthetic `promote_perform` edge cases (`ALTER` op & slot global, `target_prog`, `start_proc < 0`, malformed helper names).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn promote_perform_synthetic_edge_cases() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -204,7 +218,7 @@ fn promote_perform_synthetic_edge_cases() -> Result<()> {
             init_bytes: &[0, 0, 0, 0],
         }
         .build(&ctx, loc)?;
-        let _ = synth_mod.body().append_operation(g);
+        let _ignored = synth_mod.body().append_operation(g);
     }
 
     let i64_ty: Type<'_> = IntegerType::new(ctx.raw(), 64).into();
@@ -243,19 +257,19 @@ fn promote_perform_synthetic_edge_cases() -> Result<()> {
                 new_target: 5,
             }
             .build(&ctx, loc)?;
-            let _ = blk.append_operation(alt);
+            let _ignored = blk.append_operation(alt);
         } else if sym != "__cobol_proc_SYN_5" {
             let pfm = OperationBuilder::new(CobolOpKind::PerformRange.op_name(), loc)
                 .add_attributes(&attrs)
                 .build()
-                .map_err(|_| CoblangError::MlirVerification {
-                    stage: "m21_test",
+                .map_err(|_err| CoblangError::MlirVerification {
+                    stage: coblang_common::MlirVerifyStage::PassInvariant,
                     ir_snippet: String::new(),
                     message: String::new(),
                 })?;
-            let _ = blk.append_operation(pfm);
+            let _ignored = blk.append_operation(pfm);
         }
-        let _ = blk.append_operation(
+        let _ignored = blk.append_operation(
             CobolGobackOp {
                 mode: GobackMode::Goback,
             }
@@ -271,11 +285,11 @@ fn promote_perform_synthetic_edge_cases() -> Result<()> {
             body: reg,
         }
         .build(&ctx, loc)?;
-        let _ = synth_mod.body().append_operation(prog);
+        let _ignored = synth_mod.body().append_operation(prog);
     }
     let v_synth = verify_cobol_module(synth_mod)?;
     let promoted = run_promote_perform_pass(&ctx, v_synth)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &promoted,
         OptimizationLevel::O2,
@@ -285,6 +299,14 @@ fn promote_perform_synthetic_edge_cases() -> Result<()> {
 }
 
 /// Tests compile-time constant `MOVE` & `PICTURE` formatting fold pass and edge-case rejections.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn const_fold_move_picture_packed_and_edge_cases() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -347,9 +369,21 @@ STOP RUN.
 
     let synth = build_synthetic_move_edge_module(&ctx)?;
     let synth_for_fuse = build_synthetic_move_edge_module(&ctx)?;
-    let _ = run_fuse_decimal_pass(&ctx, synth_for_fuse)?;
+    let _ignored = run_fuse_decimal_pass(&ctx, synth_for_fuse)?;
     let folded_edge = run_const_fold_move_pass(&ctx, synth)?;
     assert!(folded_edge.to_mlir_text().contains("__cobol_const_move_1"));
+
+    let v_be_float = compile_cobol_mlir(
+        &ctx,
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. BEFLT.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 F COMP-1.\nPROCEDURE DIVISION.\nMOVE 1.5 TO F.\nSTOP RUN.\n",
+    )?;
+    let folded_be = run_cobol_opt_passes_for_target(
+        &ctx,
+        v_be_float,
+        OptimizationLevel::O2,
+        TargetEndianness::Big,
+    )?;
+    assert!(folded_be.to_mlir_text().contains("3FC00000"));
     Ok(())
 }
 
@@ -406,7 +440,7 @@ fn build_synthetic_move_edge_module(ctx: &CobolMlirContext) -> Result<VerifiedCo
             init_bytes: bytes,
         }
         .build(ctx, loc)?;
-        let _ = m.body().append_operation(st);
+        let _ignored = m.body().append_operation(st);
     }
 
     let reg = Region::new();
@@ -422,7 +456,7 @@ fn build_synthetic_move_edge_module(ctx: &CobolMlirContext) -> Result<VerifiedCo
         body: reg,
     }
     .build(ctx, loc)?;
-    let _ = m.body().append_operation(prog);
+    let _ignored = m.body().append_operation(prog);
     verify_cobol_module(m)
 }
 
@@ -514,7 +548,7 @@ fn emit_move_desc<'c>(
         operands: ops,
     }
     .build(ctx, ctx.unknown_location())?;
-    let _ = blk.append_operation(md);
+    let _ignored = blk.append_operation(md);
     Ok(())
 }
 
@@ -574,6 +608,17 @@ fn populate_synthetic_move_edge_ops<'c>(
         [k_sp, fv_ws, c2, fv_ro, c0, fv_ws, c2, fv_ro, c2],
         [k_sp, sub_ptr, c2, fv_ro, c0, sub_ptr, c2, fv_ro, c2],
         [k_sp, fv_ro, c0, fv_ro, c0, fv_ws, c2, fv_ro, c2],
+        [
+            k_dec,
+            fv_ro,
+            c0,
+            fv_ro,
+            c0,
+            fv_ws,
+            c2,
+            fv_bcd_desc,
+            bcd_desc_len,
+        ],
         [k_sp, fv_ro, c0, fv_ro, c0, fv_ws, c2, fv_spec, c_spec_len],
     ] {
         emit_move_desc(ctx, blk, &ops)?;
@@ -599,7 +644,7 @@ fn populate_synthetic_move_edge_ops<'c>(
             dst_byte_len: 2,
         }
         .build(ctx, loc)?;
-        let _ = blk.append_operation(mv);
+        let _ignored = blk.append_operation(mv);
     }
     emit_move_desc(ctx, blk, &pack_ops)?;
     let dyn_ds = CobolRtDispatchOp {
@@ -607,8 +652,8 @@ fn populate_synthetic_move_edge_ops<'c>(
         operands: &[sub_ptr, c2, fv_bcd_desc, bcd_desc_len, k_sp, k_sp],
     }
     .build(ctx, loc)?;
-    let _ = blk.append_operation(dyn_ds);
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(dyn_ds);
+    let _ignored = blk.append_operation(
         CobolGobackOp {
             mode: GobackMode::Goback,
         }
@@ -709,6 +754,14 @@ PROCEDURE DIVISION.
 ";
 
 /// Tests redundant pack/unpack decimal round-trip fusion and alias invalidation across both fast-inline (`<=37` digits) and runtime-descriptor (`38` digits) widths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fuse_decimal_pack_unpack_forwarding_and_invalidation() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -834,6 +887,14 @@ P-THRU-B.
 
 /// Verifies `-O0`..`-Os` full pipeline and all pairwise/triple combinations of `promote_perform`,
 /// `const_fold_move`, `fuse_decimal`, and `opt_fastpath`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -876,7 +937,7 @@ fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
         &ctx,
         run_const_fold_move_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
     )?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &v_cf_fd,
         OptimizationLevel::O0,
@@ -887,7 +948,7 @@ fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
         &ctx,
         run_const_fold_move_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
     )?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &v_cf_pp,
         OptimizationLevel::O0,
@@ -898,7 +959,7 @@ fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
         &ctx,
         run_fuse_decimal_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
     )?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &v_fd_pp,
         OptimizationLevel::O0,
@@ -912,7 +973,7 @@ fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
             run_promote_perform_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
         )?,
     )?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &v_pp_cf_fd,
         OptimizationLevel::O2,
@@ -922,6 +983,10 @@ fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
 }
 
 /// Verifies [`coblang_mlir::lower_to_llvm::classify_storage_linkage_scope`] across single-image and shared configurations.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn storage_linkage_scope_classification() {
     assert_eq!(
@@ -1107,6 +1172,14 @@ LEAF-PARA.
 ";
 
 /// Verifies loop-carried decimal hoisting, leaf `willreturn` promotion, and `fuse_decimal` region clobber tracking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn loop_hoist_leaf_willreturn_and_region_fuse_parity() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -1125,6 +1198,14 @@ fn loop_hoist_leaf_willreturn_and_region_fuse_parity() -> Result<()> {
 }
 
 /// Verifies `fuse_decimal` loop-invariant carrier preservation and dialect/marker loop-hoist guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn region_fuse_and_dialect_loop_hoist_guards() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -1192,13 +1273,17 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies loop-hoist eligibility guards for `move-ibm`, `arith-osvs`, and numeric/compare debug markers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn dialect_loop_hoist_guards() -> Result<()> {
     let ctx = CobolMlirContext::new();
     let resolver = InMemoryCopybookResolver::new();
     let mut ibm_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = ibm_dcfg.feature_rules.insert(
-        String::from("move-ibm"),
+    let _ignored = ibm_dcfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::MoveIbm,
         coblang_diag::FeatureDisposition::Ok,
     );
     let ibm_pp_cfg = PreprocessConfig {
@@ -1222,7 +1307,7 @@ fn dialect_loop_hoist_guards() -> Result<()> {
     )?;
     let grp2 = parse_preprocessed_unit(&pp2, &ibm_dcfg, &mut int2, &mut sink2)?;
     let hir2 = lower_compilation_group(&grp2, &ibm_dcfg, &mut int2, &mut sink2)?;
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir2, &sm2, &int2)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir2, &sm2, &int2)?;
 
     let osvs_dcfg = DialectConfig::for_dialect(Dialect::Ibm);
     let osvs_pp_cfg = PreprocessConfig {
@@ -1245,11 +1330,15 @@ fn dialect_loop_hoist_guards() -> Result<()> {
     )?;
     let grp3 = parse_preprocessed_unit(&pp3, &osvs_dcfg, &mut int3, &mut sink3)?;
     let hir3 = lower_compilation_group(&grp3, &osvs_dcfg, &mut int3, &mut sink3)?;
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir3, &sm3, &int3)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir3, &sm3, &int3)?;
     Ok(())
 }
 
 /// Verifies loop-hoist eligibility guards under bounds-checking and `__no_fast_compare` dialect flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn bounds_and_no_fast_compare_loop_hoist_guards() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -1278,13 +1367,10 @@ fn bounds_and_no_fast_compare_loop_hoist_guards() -> Result<()> {
     )?;
     let grp4 = parse_preprocessed_unit(&pp4, &dbg_dcfg, &mut int4, &mut sink4)?;
     let hir4 = lower_compilation_group(&grp4, &dbg_dcfg, &mut int4, &mut sink4)?;
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir4, &sm4, &int4)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir4, &sm4, &int4)?;
 
     let mut nfc_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = nfc_dcfg.feature_rules.insert(
-        String::from("__no_fast_compare"),
-        coblang_diag::FeatureDisposition::Ok,
-    );
+    nfc_dcfg.fast_compare_policy = coblang_diag::FastComparePolicy::Disabled;
     let nfc_pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
         dialect_config: &nfc_dcfg,
@@ -1305,7 +1391,7 @@ fn bounds_and_no_fast_compare_loop_hoist_guards() -> Result<()> {
     )?;
     let grp5 = parse_preprocessed_unit(&pp5, &nfc_dcfg, &mut int5, &mut sink5)?;
     let hir5 = lower_compilation_group(&grp5, &nfc_dcfg, &mut int5, &mut sink5)?;
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir5, &sm5, &int5)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir5, &sm5, &int5)?;
     Ok(())
 }
 
@@ -1346,17 +1432,17 @@ fn append_osvs_be_move_ops<'c>(
     ));
     let dst_v: Value<'_, '_> = fv
         .result(0)
-        .map_err(|_| CoblangError::InvalidCli {
+        .map_err(|_err| CoblangError::InvalidCli {
             message: String::from("fv result"),
         })?
         .into();
     let src_v: Value<'_, '_> = c42
         .result(0)
-        .map_err(|_| CoblangError::InvalidCli {
+        .map_err(|_err| CoblangError::InvalidCli {
             message: String::from("c42 result"),
         })?
         .into();
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolMoveOp {
             src: src_v,
             dst_view: dst_v,
@@ -1371,6 +1457,14 @@ fn append_osvs_be_move_ops<'c>(
 
 /// Covers OS/VS continuation-slot `promote_perform` guards, nested range bound rejections,
 /// `__coblang_alt_` raw alias registration, top-level non-func skips, and big-endian `i32_to_be` lowering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn promote_perform_osvs_and_llvm_lowering_synthetic_edge_coverage() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -1389,7 +1483,7 @@ fn promote_perform_osvs_and_llvm_lowering_synthetic_edge_coverage() -> Result<()
             init_bytes: &[0, 0, 0, 0],
         }
         .build(&ctx, loc)?;
-        let _ = synth_mod.body().append_operation(g);
+        let _ignored = synth_mod.body().append_operation(g);
     }
     let i64_ty: Type<'_> = IntegerType::new(ctx.raw(), 64).into();
     for (sym, alias, range_opt, emit_be_move) in [
@@ -1423,12 +1517,12 @@ fn promote_perform_osvs_and_llvm_lowering_synthetic_edge_coverage() -> Result<()
                     ),
                 ])
                 .build()
-                .map_err(|_| CoblangError::InvalidCli {
+                .map_err(|_err| CoblangError::InvalidCli {
                     message: String::from("perform_range"),
                 })?;
-            let _ = blk.append_operation(pfm);
+            let _ignored = blk.append_operation(pfm);
         }
-        let _ = blk.append_operation(
+        let _ignored = blk.append_operation(
             CobolGobackOp {
                 mode: GobackMode::Goback,
             }
@@ -1444,14 +1538,14 @@ fn promote_perform_osvs_and_llvm_lowering_synthetic_edge_coverage() -> Result<()
             body: reg,
         }
         .build(&ctx, loc)?;
-        let _ = synth_mod.body().append_operation(prog);
+        let _ignored = synth_mod.body().append_operation(prog);
     }
     let top_yield = OperationBuilder::new(CobolOpKind::Yield.op_name(), loc)
         .build()
-        .map_err(|_| CoblangError::InvalidCli {
+        .map_err(|_err| CoblangError::InvalidCli {
             message: String::from("yield"),
         })?;
-    let _ = synth_mod.body().append_operation(top_yield);
+    let _ignored = synth_mod.body().append_operation(top_yield);
     let verified = verify_cobol_module(synth_mod)?;
     let plan = analyze_promotable_performs(verified.as_module());
     assert!(plan.uses_osvs_slots("OSVS"));

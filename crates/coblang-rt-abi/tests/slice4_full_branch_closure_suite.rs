@@ -130,7 +130,7 @@ fn unset_suite_env(key: &str) {
 fn make_suite_dir() -> Result<PathBuf> {
     let id = SUITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-slice4-{}-{id}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -174,7 +174,7 @@ fn zoned4_spec() -> Result<Vec<u8>> {
 }
 
 /// Dummy static TU entry callback returning `0`.
-extern "C" fn dummy_static_entry() -> i32 {
+const extern "C" fn dummy_static_entry() -> i32 {
     0
 }
 
@@ -255,6 +255,10 @@ fn build_file_wire(
 ///
 /// * `spec` - Serialized connector wire spec.
 /// * `mode` - Open mode code.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn open_ok(spec: &[u8], mode: i32) {
     let mut st = [0_u8; 2];
     assert_eq!(
@@ -271,7 +275,7 @@ fn open_ok(spec: &[u8], mode: i32) {
 /// * `mode` - Open mode code.
 fn try_open(spec: &[u8], mode: i32) {
     let mut st = [0_u8; 2];
-    let _ = fio::file_open(Some(spec), None, (mode, 0), (-1, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = fio::file_open(Some(spec), None, (mode, 0), (-1, 0, 0, 0), Some(&mut st), 0);
 }
 
 /// Writes `rec` to `spec` with `rel_key` and asserts success.
@@ -281,6 +285,10 @@ fn try_open(spec: &[u8], mode: i32) {
 /// * `spec` - Serialized connector wire spec.
 /// * `rec` - 8-byte record payload.
 /// * `rel_key` - 1-based `RELATIVE KEY` (`-1` when unused).
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn write_ok(spec: &[u8], rec: &[u8], rel_key: i64) {
     let mut st = [0_u8; 2];
     assert_eq!(
@@ -301,6 +309,10 @@ fn write_ok(spec: &[u8], rec: &[u8], rel_key: i64) {
 /// # Arguments
 ///
 /// * `spec` - Serialized connector wire spec.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn close_ok(spec: &[u8]) {
     let mut st = [0_u8; 2];
     assert_eq!(fio::file_close(Some(spec), 0, Some(&mut st), 0), 0);
@@ -340,6 +352,10 @@ fn read_with(
 /// # Arguments
 ///
 /// * `lit` - Decimal literal text.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn stage_m12_dec(lit: &str) {
     let val = FixedDecimal::parse_str(lit).unwrap_or(FixedDecimal::ZERO);
     with_global_runtime(|rt| rt.decimal_stack_mut().push_decimal(val));
@@ -347,6 +363,10 @@ fn stage_m12_dec(lit: &str) {
 }
 
 /// Covers `COBLANG_SLEEP_SCALE_MS`, `CBL_GC_NANOSLEEP`, and `thunk_builtin_cob_getenv` null-word guard.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -385,12 +405,21 @@ fn builtins_sleep_scale_gc_nanosleep_and_getenv_thunk() {
         assert_eq!(CBL_GC_NANOSLEEP(b"00001000".as_ptr()), 0);
     }
 
-    assert_eq!(thunk_builtin_cob_getenv(1, ptr::null()), 0);
+    // SAFETY: Null pointer exercises `thunk_builtin_cob_getenv` null-word guard.
+    assert_eq!(unsafe { thunk_builtin_cob_getenv(1, ptr::null()) }, 0);
     unset_suite_env("COBLANG_FAST_SLEEP");
     unset_suite_env("COBLANG_SLEEP_SCALE_MS");
 }
 
 /// Covers `parse_posix_tz_spec` digit delimiter and `coblang_rt_dec_store` with `EC-SIZE-OVERFLOW` enabled.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -440,6 +469,10 @@ fn probe_and_tag_tls_epoch(tls: &mut CAbiThreadState) -> (u64, bool) {
 }
 
 /// Covers `CAbiThreadState::drop` with zero `fallback_module_addr`, `with_c_abi_thread_state`, and epoch resets.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -465,32 +498,36 @@ fn lifecycle_thread_epoch_reset_and_drop_zero_fallback() {
     let handle = thread::spawn(move || {
         let (ep0, empty0) = with_c_abi_thread_state(probe_and_tag_tls_epoch);
         assert!(empty0);
-        let _ = tx_ack.send(ep0);
+        let _ignored = tx_ack.send(ep0);
         if rx_step.recv().is_ok() {
             let (ep1, empty1) = with_c_abi_thread_state(probe_and_tag_tls_epoch);
             assert!(empty1);
-            let _ = tx_ack.send(ep1);
+            let _ignored = tx_ack.send(ep1);
         }
         if rx_step.recv().is_ok() {
             with_c_abi_state(|st| {
                 assert_eq!(st.last_unresolved_call, "");
             });
-            let _ = tx_ack.send(1);
+            let _ignored = tx_ack.send(1);
         }
     });
 
     let ep0 = rx_ack.recv().unwrap_or(0);
     cob_tidy();
-    let _ = tx_step.send(1);
+    let _ignored = tx_step.send(1);
     let ep1 = rx_ack.recv().unwrap_or(0);
     assert!(ep1 > ep0);
     cob_tidy();
-    let _ = tx_step.send(2);
-    let _ = rx_ack.recv();
-    let _ = handle.join();
+    let _ignored = tx_step.send(2);
+    let _ignored = rx_ack.recv();
+    let _ignored = handle.join();
 }
 
 /// Covers `extract_field_module_cstr`, selectors `-2`/`-10`/`-11`, `m13_abi::stage_turn_file_scope`, and static TU flags.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -558,19 +595,19 @@ fn lifecycle_field_extract_special_ops_m13_turn_and_static_tu() {
     let sel_m11 = (-11_i64).cast_unsigned();
     // SAFETY: Packets and aligned C-string buffers match negative-selector contracts of `coblang_rt_get_call_param`.
     unsafe {
-        let _ = coblang_rt_get_call_param(sel_m2, empty_ret_pkt.as_mut_ptr());
+        let _ignored = coblang_rt_get_call_param(sel_m2, empty_ret_pkt.as_mut_ptr());
         with_c_abi_state(|st| st.last_cobol_return = None);
-        let _ = coblang_rt_get_call_param(sel_m10, ptr::null_mut());
-        let _ = coblang_rt_get_call_param(sel_m10, &raw mut out_len);
+        let _ignored = coblang_rt_get_call_param(sel_m10, ptr::null_mut());
+        let _ignored = coblang_rt_get_call_param(sel_m10, &raw mut out_len);
         assert_eq!(out_len, 99);
 
-        let _ = coblang_rt_get_call_param(sel_m2, full_ret_pkt.as_mut_ptr());
-        let _ = coblang_rt_get_call_param(sel_m10, &raw mut out_len);
+        let _ignored = coblang_rt_get_call_param(sel_m2, full_ret_pkt.as_mut_ptr());
+        let _ignored = coblang_rt_get_call_param(sel_m10, &raw mut out_len);
         assert_eq!(out_len, 3);
 
-        let _ = coblang_rt_get_call_param(sel_m11, aligned_cstr_words.as_mut_ptr());
+        let _ignored = coblang_rt_get_call_param(sel_m11, aligned_cstr_words.as_mut_ptr());
         assert_eq!(coblang_rt_m13_set_turn(0, 1), 0);
-        let _ = coblang_rt_get_call_param(sel_m11, ptr::null_mut());
+        let _ignored = coblang_rt_get_call_param(sel_m11, ptr::null_mut());
 
         for name in [
             b"SLICE4_COMP_C\t4".as_slice(),
@@ -590,6 +627,10 @@ fn lifecycle_field_extract_special_ops_m13_turn_and_static_tu() {
 }
 
 /// Covers `m12_abi` `FindString` (`AFTER`, `__EBCDIC_EXEC__`, `LAST`), `DisplayOf` CCSID, and `NationalOf` branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -676,6 +717,14 @@ fn m12_find_string_display_of_and_national_of_branches() {
 }
 
 /// Covers `coblang_rt_xml_parse_validated`, `load_external_xml_schema` (VFS, `DD_`, disk), and CCSID feeds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -744,6 +793,14 @@ fn xml_parse_validated_schemas_vfs_ddname_and_encodings() -> Result<()> {
 }
 
 /// Covers `COMBINED_COLOR_TAG` `fg`/`bg` display, SGR-1006 live mouse packets, and `> 4`-byte `CRT STATUS`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 #[expect(
     unsafe_code,
@@ -800,7 +857,7 @@ fn screen_sgr1006_mouse_combined_colors_and_wide_crt_status() -> Result<()> {
     coblang_rt_screen_begin_stmt();
     // SAFETY: `crt6_digits` spans 6 writable bytes and `cob_crt` spans 4 writable bytes.
     unsafe {
-        let _ = coblang_rt_screen_execute_accept(
+        let _ignored = coblang_rt_screen_execute_accept(
             0,
             0,
             ptr::null_mut(),
@@ -831,7 +888,7 @@ fn screen_sgr1006_mouse_combined_colors_and_wide_crt_status() -> Result<()> {
         coblang_rt_screen_begin_stmt();
         // SAFETY: Valid register buffers.
         unsafe {
-            let _ = coblang_rt_screen_execute_accept(
+            let _ignored = coblang_rt_screen_execute_accept(
                 0,
                 0,
                 ptr::null_mut(),
@@ -890,7 +947,7 @@ fn screen_x10_mouse_terminating_editable_field() {
             sp4.as_ptr(),
             sp4.len(),
         );
-        let _ = coblang_rt_screen_execute_accept(
+        let _ignored = coblang_rt_screen_execute_accept(
             0,
             0,
             ptr::null_mut(),
@@ -906,6 +963,14 @@ fn screen_x10_mouse_terminating_editable_field() {
 }
 
 /// Covers `OsByteRangeLockAdapter` shared locks, cached sidecars, missing `lock_dir`, and pipe `F_SETLK` errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_os_byte_lock_adapter_branches_and_pipe_faults() -> Result<()> {
     let _g = lock_clean_suite();
@@ -976,6 +1041,10 @@ fn fileio_os_byte_lock_adapter_branches_and_pipe_faults() -> Result<()> {
 }
 
 /// Covers `MemoryVfs` ISAM/Relative WAL checkpoints, `COMMIT`, `capture_pre_truncate_checkpoint`, and exit cleanup.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_vfs_wal_commit_reopen_and_relative_checkpoints() {
     let _g = lock_clean_suite();
@@ -1024,6 +1093,14 @@ fn fileio_vfs_wal_commit_reopen_and_relative_checkpoints() {
 }
 
 /// Covers disk ISAM orphan `.wal` / `.wal.own` recovery and corrupt/missing `replay_closed_isam_wal`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_disk_isam_orphan_wal_recovery_branches() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1063,6 +1140,14 @@ fn fileio_disk_isam_orphan_wal_recovery_branches() -> Result<()> {
 }
 
 /// Covers closed-dirty ISAM WAL `ROLLBACK` (`I-O` and `EXTEND`), co-open sequential connectors, and contended `.wal.own`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_disk_isam_closed_dirty_rollback_io_and_extend() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1166,6 +1251,14 @@ fn fileio_disk_isam_closed_dirty_rollback_io_and_extend() -> Result<()> {
 }
 
 /// Covers `no_rollback` ISAM open/commit/rollback, batch hints (`MassUpdate`/`BulkAddition`), and `UNLOCK`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_isam_no_rollback_batch_hints_and_unlock() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1221,7 +1314,7 @@ fn fileio_isam_no_rollback_batch_hints_and_unlock() -> Result<()> {
         ),
     );
     open_ok(&share_w, 1);
-    let _ = fs::remove_file(&isam_p);
+    let _ignored = fs::remove_file(&isam_p);
     assert_eq!(CBL_OC_COMMIT(), 0);
     close_all_open_connectors();
 
@@ -1230,6 +1323,14 @@ fn fileio_isam_no_rollback_batch_hints_and_unlock() -> Result<()> {
 }
 
 /// Covers Relative direct `I-O` baseline, Sequential `TruncateToByteLen` commit paths, and `EXTFH` `UNLOCK`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_relative_seq_truncate_checkpoints_and_extfh_unlock() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1250,7 +1351,7 @@ fn fileio_relative_seq_truncate_checkpoints_and_extfh_unlock() -> Result<()> {
     open_ok(&rel_w, 2);
     close_all_open_connectors();
     open_ok(&rel_w, 1);
-    let _ = fs::remove_file(&rel_p);
+    let _ignored = fs::remove_file(&rel_p);
     assert_eq!(CBL_OC_COMMIT(), 0);
     close_all_open_connectors();
 
@@ -1278,7 +1379,7 @@ fn fileio_relative_seq_truncate_checkpoints_and_extfh_unlock() -> Result<()> {
     close_all_open_connectors();
 
     open_ok(&seq_w, 3);
-    let _ = fs::remove_file(&seq_p);
+    let _ignored = fs::remove_file(&seq_p);
     assert_eq!(CBL_OC_COMMIT(), 0);
     close_all_open_connectors();
 
@@ -1293,6 +1394,14 @@ fn fileio_relative_seq_truncate_checkpoints_and_extfh_unlock() -> Result<()> {
 }
 
 /// Covers `Sequential` and `Relative` `ADVANCING ON LOCK` reads and `REWRITE ... WITH NO LOCK` variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_seq_and_relative_advancing_lock_and_rewrite_no_lock() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1311,7 +1420,7 @@ fn fileio_seq_and_relative_advancing_lock_and_rewrite_no_lock() -> Result<()> {
         ),
         (HirFileLockMode::Default, None, FileLockBatchHint::None),
     );
-    let _ = fio::file_rewrite(Some(&seq_w), Some(b"FAIL0000"), -1, 0x4, Some(&mut st), 0);
+    let _ignored = fio::file_rewrite(Some(&seq_w), Some(b"FAIL0000"), -1, 0x4, Some(&mut st), 0);
     open_ok(&seq_w, 1);
     write_ok(&seq_w, b"SREC0001", -1);
     close_ok(&seq_w);
@@ -1354,13 +1463,13 @@ fn fileio_seq_and_relative_advancing_lock_and_rewrite_no_lock() -> Result<()> {
     open_ok(&rel_a, 2);
     open_ok(&rel_b, 2);
     assert_eq!(read_with(&rel_b, &mut rec, (2, 1), None, 0, &mut st), 0);
-    let _ = read_with(&rel_a, &mut rec, (2, 2), None, 5, &mut st);
+    let _ignored = read_with(&rel_a, &mut rec, (2, 2), None, 5, &mut st);
     close_ok(&rel_a);
     open_ok(&rel_a, 2);
     assert_eq!(read_with(&rel_a, &mut rec, (0, -1), None, 5, &mut st), 0);
     assert_eq!(&rec, b"RSLOT002");
-    let _ = read_with(&rel_a, &mut rec, (0, -1), None, 5, &mut st);
-    let _ = read_with(&rel_a, &mut rec, (1, -1), None, 5, &mut st);
+    let _ignored = read_with(&rel_a, &mut rec, (0, -1), None, 5, &mut st);
+    let _ignored = read_with(&rel_a, &mut rec, (1, -1), None, 5, &mut st);
     assert_eq!(
         fio::file_rewrite(Some(&rel_b), Some(b"RSLOT01B"), 1, 0x4, Some(&mut st), 0),
         0
@@ -1392,6 +1501,14 @@ fn fileio_seq_and_relative_advancing_lock_and_rewrite_no_lock() -> Result<()> {
 }
 
 /// Covers Indexed `ADVANCING ON LOCK` (skip/EOF/`Previous`/corrupt page) and `REWRITE WITH NO LOCK`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_indexed_advancing_on_lock_and_corrupt_leaf() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1435,8 +1552,8 @@ fn fileio_indexed_advancing_on_lock_and_corrupt_leaf() -> Result<()> {
     );
     assert_eq!(read_with(&ia, &mut rec, (0, -1), None, 5, &mut st), 0);
     assert_eq!(&rec, b"K002BBBB");
-    let _ = read_with(&ia, &mut rec, (0, -1), None, 5, &mut st);
-    let _ = read_with(&ia, &mut rec, (1, -1), None, 5, &mut st);
+    let _ignored = read_with(&ia, &mut rec, (0, -1), None, 5, &mut st);
+    let _ignored = read_with(&ia, &mut rec, (1, -1), None, 5, &mut st);
     assert_eq!(
         fio::file_rewrite(Some(&ib), Some(b"K001AAAB"), -1, 0x4, Some(&mut st), 0),
         0
@@ -1448,7 +1565,7 @@ fn fileio_indexed_advancing_on_lock_and_corrupt_leaf() -> Result<()> {
         .write(true)
         .open(&isam_p)?
         .set_len(4096)?;
-    let _ = read_with(&ia, &mut rec, (0, -1), None, 5, &mut st);
+    let _ignored = read_with(&ia, &mut rec, (0, -1), None, 5, &mut st);
     assert_eq!(&st, b"30");
     close_all_open_connectors();
 
@@ -1457,6 +1574,14 @@ fn fileio_indexed_advancing_on_lock_and_corrupt_leaf() -> Result<()> {
 }
 
 /// Covers `run_with_lock_retry` (`Times`, `Seconds`, and `Forever`) for both timeout and mid-retry unlock.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_indexed_lock_retry_timeout_and_mid_retry_grant() -> Result<()> {
     let _g = lock_clean_suite();
@@ -1506,7 +1631,7 @@ fn fileio_indexed_lock_retry_timeout_and_mid_retry_grant() -> Result<()> {
         HirFileRetrySpec::Forever,
     ] {
         let lcode = 1 | retry_spec.encode_abi_bits();
-        let _ = read_with(&ia, &mut rec, (2, -1), Some(b"K001"), lcode, &mut st);
+        let _ignored = read_with(&ia, &mut rec, (2, -1), Some(b"K001"), lcode, &mut st);
         assert_eq!(&st, FileStatusKind::RecordLocked51.code().as_bytes());
     }
     assert_eq!(fio::file_unlock(Some(&ib), Some(&mut st), 0), 0);
@@ -1523,16 +1648,16 @@ fn fileio_indexed_lock_retry_timeout_and_mid_retry_grant() -> Result<()> {
             let mut w_st = [0_u8; 2];
             let mut w_rec = [0_u8; 8];
             open_ok(&ib_cl, 2);
-            let _ = read_with(&ib_cl, &mut w_rec, (2, -1), Some(b"K001"), 1, &mut w_st);
-            let _ = tx_locked.send(());
+            let _ignored = read_with(&ib_cl, &mut w_rec, (2, -1), Some(b"K001"), 1, &mut w_st);
+            let _ignored = tx_locked.send(());
             thread::sleep(Duration::from_millis(8));
-            let _ = fio::file_unlock(Some(&ib_cl), Some(&mut w_st), 0);
+            let _ignored = fio::file_unlock(Some(&ib_cl), Some(&mut w_st), 0);
             close_ok(&ib_cl);
         });
-        let _ = rx_locked.recv();
+        let _ignored = rx_locked.recv();
         let lcode = 1 | retry_spec.encode_abi_bits();
-        let _ = read_with(&ia, &mut rec, (2, -1), Some(b"K001"), lcode, &mut st);
-        let _ = unlocker.join();
+        let _ignored = read_with(&ia, &mut rec, (2, -1), Some(b"K001"), lcode, &mut st);
+        let _ignored = unlocker.join();
         assert_eq!(&st, b"00");
         assert_eq!(fio::file_unlock(Some(&ia), Some(&mut st), 0), 0);
     }

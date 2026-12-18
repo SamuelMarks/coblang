@@ -48,6 +48,10 @@ use melior::ir::{Block, Identifier, Module, Region, RegionLike};
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if preprocessing, parsing, or semantic lowering fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_to_hir(
     src: &str,
     dialect: Dialect,
@@ -80,6 +84,14 @@ fn compile_to_hir(
 }
 
 /// Verifies `CobolMlirContext::default`, `span_to_location` success/error, and hex codec helpers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn context_locations_and_hex_helpers() -> Result<()> {
     let ctx = CobolMlirContext::default();
@@ -122,6 +134,14 @@ fn context_locations_and_hex_helpers() -> Result<()> {
 }
 
 /// Exercises all enum string mappings and all 31 `Cobol*Op` builders inside a verified `cobol.program`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn all_thirty_one_cobol_op_builders_and_verifier_pass() -> Result<()> {
     let all_kinds = [
@@ -169,6 +189,10 @@ fn all_thirty_one_cobol_op_builders_and_verifier_pass() -> Result<()> {
 }
 
 /// Verifies `as_str` methods on every policy enum in `coblang_mlir::ops`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn check_enum_string_tags() {
     assert_eq!(InitialStateMode::Initial.as_str(), "initial");
     assert_eq!(RecursivityMode::Recursive.as_str(), "recursive");
@@ -235,6 +259,10 @@ fn check_enum_string_tags() {
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if synthetic operation building, verification, or LLVM lowering fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
     let ctx = CobolMlirContext::new();
     let loc = ctx.unknown_location();
@@ -248,7 +276,7 @@ fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
         init_bytes: &[0; 8],
     }
     .build(&ctx, loc)?;
-    let _ = module.body().append_operation(st);
+    let _ignored = module.body().append_operation(st);
 
     let region = Region::new();
     let blk = region.append_block(Block::new(&[]));
@@ -261,8 +289,8 @@ fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
             loc,
         ))
         .result(0)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "test",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::new(),
         })?
@@ -274,8 +302,8 @@ fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
             loc,
         ))
         .result(0)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "test",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::new(),
         })?
@@ -296,8 +324,8 @@ fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
     );
     let ptr = fv
         .result(0)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "test",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::new(),
         })?
@@ -316,7 +344,7 @@ fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
         body: region,
     }
     .build(&ctx, loc)?;
-    let _ = module.body().append_operation(prog);
+    let _ignored = module.body().append_operation(prog);
 
     let verified = verify_cobol_module(module)?;
     assert!(verified.to_mlir_text().contains("cobol.program"));
@@ -352,7 +380,7 @@ fn append_remaining_ops_part1<'c, 'b>(
     c1_64: melior::ir::Value<'c, 'b>,
     loc: melior::ir::Location<'c>,
 ) -> Result<()> {
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolSubscriptOp {
             base_ptr: ptr,
             indices: &[c1_64],
@@ -362,7 +390,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolSubscriptOp {
             base_ptr: ptr,
             indices: &[c0],
@@ -372,7 +400,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolRefModOp {
             view_ptr: ptr,
             base_len: c1_64,
@@ -383,7 +411,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolRefModOp {
             view_ptr: ptr,
             base_len: c1_64,
@@ -400,7 +428,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         (MoveEncodingKind::Int32ToBigEndian, 4),
         (MoveEncodingKind::Int32ToBigEndian, 1),
     ] {
-        let _ = blk.append_operation(
+        let _ignored = blk.append_operation(
             CobolMoveOp {
                 src: c0,
                 dst_view: ptr,
@@ -411,7 +439,7 @@ fn append_remaining_ops_part1<'c, 'b>(
             .build(ctx, loc)?,
         );
     }
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolInitOp {
             dst_view: ptr,
             policy: InitPolicy::DefaultCategory,
@@ -420,7 +448,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolDivRemOp {
             dividend: c0,
             divisor: c0,
@@ -431,7 +459,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolClassCheckOp {
             class_kind: ClassConditionKind::Numeric,
             view: ptr,
@@ -439,7 +467,7 @@ fn append_remaining_ops_part1<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolSignCheckOp {
             sign_kind: SignConditionKind::Positive,
             view: c0,
@@ -471,22 +499,22 @@ fn append_remaining_ops_part2<'c, 'b>(
     c1_64: melior::ir::Value<'c, 'b>,
     loc: melior::ir::Location<'c>,
 ) -> Result<()> {
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolPerformRangeOp {
             start_proc: 0,
             end_proc: 1,
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolAlterOp {
             altered_para: 0,
             new_target: 1,
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(CobolCancelOp { target: ptr }.build(ctx, loc)?);
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(CobolCancelOp { target: ptr }.build(ctx, loc)?);
+    let _ignored = blk.append_operation(
         CobolAcceptOp {
             dst: ptr,
             source: AcceptSourceKind::Date,
@@ -494,10 +522,10 @@ fn append_remaining_ops_part2<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(CobolStringOp { operands: &[ptr] }.build(ctx, loc)?);
-    let _ = blk.append_operation(CobolUnstringOp { operands: &[ptr] }.build(ctx, loc)?);
-    let _ = blk.append_operation(CobolInspectOp { operands: &[ptr] }.build(ctx, loc)?);
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(CobolStringOp { operands: &[ptr] }.build(ctx, loc)?);
+    let _ignored = blk.append_operation(CobolUnstringOp { operands: &[ptr] }.build(ctx, loc)?);
+    let _ignored = blk.append_operation(CobolInspectOp { operands: &[ptr] }.build(ctx, loc)?);
+    let _ignored = blk.append_operation(
         CobolFileOp {
             verb: FileVerbKind::Open,
             connector_id: 0,
@@ -505,28 +533,28 @@ fn append_remaining_ops_part2<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolSortMergeOp {
             connector_id: 0,
             operands: &[ptr],
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolReportOp {
             report_id: 0,
             action: "initiate",
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolScreenOp {
             action: "display",
             operands: &[ptr],
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolXmlJsonOp {
             action: "json_parse",
             operands: &[ptr],
@@ -550,6 +578,10 @@ fn append_remaining_ops_part2<'c, 'b>(
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if any `cobol.*` operation builder fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn append_remaining_ops_part3<'c, 'b>(
     ctx: &'c CobolMlirContext,
     blk: &'b Block<'c>,
@@ -558,7 +590,7 @@ fn append_remaining_ops_part3<'c, 'b>(
     c1_64: melior::ir::Value<'c, 'b>,
     loc: melior::ir::Location<'c>,
 ) -> Result<()> {
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolTrimOp {
             src_ptr: ptr,
             src_len: c1_64,
@@ -566,7 +598,7 @@ fn append_remaining_ops_part3<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolDisplayOp {
             ptr_len_pairs: &[ptr, c1_64],
             item_kinds: &[0],
@@ -581,8 +613,8 @@ fn append_remaining_ops_part3<'c, 'b>(
         coblang_mlir::ops::RtDispatchTarget::CmpAlpha.symbol_name(),
         "coblang_rt_cmp_alpha"
     );
-    let _ = blk.append_operation(CobolSetReturnCodeOp { code: c0 }.build(ctx, loc)?);
-    let _ = blk.append_operation(CobolGetReturnCodeOp.build(ctx, loc)?);
+    let _ignored = blk.append_operation(CobolSetReturnCodeOp { code: c0 }.build(ctx, loc)?);
+    let _ignored = blk.append_operation(CobolGetReturnCodeOp.build(ctx, loc)?);
     for kind in [
         ArithKind::Add,
         ArithKind::Sub,
@@ -590,7 +622,7 @@ fn append_remaining_ops_part3<'c, 'b>(
         ArithKind::Div,
         ArithKind::Pow,
     ] {
-        let _ = blk.append_operation(
+        let _ignored = blk.append_operation(
             CobolArithOp {
                 kind,
                 lhs: c0,
@@ -609,7 +641,7 @@ fn append_remaining_ops_part3<'c, 'b>(
         RelOp::Gt,
         RelOp::Ge,
     ] {
-        let _ = blk.append_operation(
+        let _ignored = blk.append_operation(
             CobolCmpOp {
                 rel_op,
                 lhs: c0,
@@ -619,7 +651,7 @@ fn append_remaining_ops_part3<'c, 'b>(
             .build(ctx, loc)?,
         );
     }
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolCallOp {
             dispatch: CallDispatchKind::DynamicLiteral,
             callee: "",
@@ -628,17 +660,25 @@ fn append_remaining_ops_part3<'c, 'b>(
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolGobackOp {
             mode: GobackMode::Goback,
         }
         .build(ctx, loc)?,
     );
-    let _ = blk.append_operation(CobolStopRunOp { status: c0 }.build(ctx, loc)?);
+    let _ignored = blk.append_operation(CobolStopRunOp { status: c0 }.build(ctx, loc)?);
     Ok(())
 }
 
 /// Exercises every negative rejection branch in `verifier.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -649,19 +689,19 @@ fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
     // 1. Builtin MLIR verifier failure (`arith.addi` with 0 operands).
     let m_builtin = Module::new(loc);
     let bad_builtin = finish_op_build(OperationBuilder::new("arith.addi", loc), "arith.addi")?;
-    let _ = m_builtin.body().append_operation(bad_builtin);
+    let _ignored = m_builtin.body().append_operation(bad_builtin);
     assert!(verify_cobol_module(m_builtin).is_err());
 
     // 2. Unknown `cobol.*` op name.
     let m_unk = Module::new(loc);
     let unk_op = finish_op_build(OperationBuilder::new("cobol.no_such_op", loc), "unk")?;
-    let _ = m_unk.body().append_operation(unk_op);
+    let _ignored = m_unk.body().append_operation(unk_op);
     assert!(verify_cobol_module(m_unk).is_err());
 
     // 3. Missing attribute on `cobol.goback`.
     let m_attr = Module::new(loc);
     let no_attr = finish_op_build(OperationBuilder::new("cobol.goback", loc), "goback")?;
-    let _ = m_attr.body().append_operation(no_attr);
+    let _ignored = m_attr.body().append_operation(no_attr);
     assert!(verify_cobol_module(m_attr).is_err());
 
     // 4. Wrong operand count + wrong result count on `cobol.get_return_code`.
@@ -670,7 +710,7 @@ fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
         OperationBuilder::new("cobol.get_return_code", loc),
         "get_rc",
     )?;
-    let _ = m_res.body().append_operation(bad_res);
+    let _ignored = m_res.body().append_operation(bad_res);
     assert!(verify_cobol_module(m_res).is_err());
 
     let m_ops = Module::new(loc);
@@ -679,8 +719,8 @@ fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
         .body()
         .append_operation(c0_op)
         .result(0)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "t",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::new(),
         })?
@@ -691,7 +731,7 @@ fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
             .add_results(&[i64_ty]),
         "get_rc",
     )?;
-    let _ = m_ops.body().append_operation(bad_ops);
+    let _ignored = m_ops.body().append_operation(bad_ops);
     assert!(verify_cobol_module(m_ops).is_err());
 
     verify_special_op_arity_errors(&ctx, ptr_ty, loc)
@@ -708,6 +748,10 @@ fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if synthetic operation construction fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_special_op_arity_errors<'c>(
     ctx: &'c CobolMlirContext,
     ptr_ty: melior::ir::Type<'c>,
@@ -719,21 +763,21 @@ fn verify_special_op_arity_errors<'c>(
         OperationBuilder::new("cobol.subscript", loc).add_results(&[ptr_ty]),
         "sub",
     )?;
-    let _ = m_sub.body().append_operation(sub_bad);
+    let _ignored = m_sub.body().append_operation(sub_bad);
     assert!(verify_cobol_module(m_sub).is_err());
 
     // `cobol.refmod` with 0 operands (< 3) and 5 operands (> 4).
     let m_ref0 = Module::new(loc);
     let ref_bad0 = finish_op_build(OperationBuilder::new("cobol.refmod", loc), "refmod")?;
-    let _ = m_ref0.body().append_operation(ref_bad0);
+    let _ignored = m_ref0.body().append_operation(ref_bad0);
     assert!(verify_cobol_module(m_ref0).is_err());
 
     let m_ref5 = Module::new(loc);
     let z = m_ref5.body().append_operation(llvm::zero(ptr_ty, loc));
     let zv: melior::ir::Value<'_, '_> = z
         .result(0)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "t",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::new(),
         })?
@@ -742,7 +786,7 @@ fn verify_special_op_arity_errors<'c>(
         OperationBuilder::new("cobol.refmod", loc).add_operands(&[zv, zv, zv, zv, zv]),
         "refmod",
     )?;
-    let _ = m_ref5.body().append_operation(ref_bad5);
+    let _ignored = m_ref5.body().append_operation(ref_bad5);
     assert!(verify_cobol_module(m_ref5).is_err());
 
     // `cobol.display` with odd (1) operand count.
@@ -750,8 +794,8 @@ fn verify_special_op_arity_errors<'c>(
     let z2 = m_disp.body().append_operation(llvm::zero(ptr_ty, loc));
     let zv2: melior::ir::Value<'_, '_> = z2
         .result(0)
-        .map_err(|_| CoblangError::MlirVerification {
-            stage: "t",
+        .map_err(|_err| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::new(),
         })?
@@ -760,7 +804,7 @@ fn verify_special_op_arity_errors<'c>(
         OperationBuilder::new("cobol.display", loc).add_operands(&[zv2]),
         "disp",
     )?;
-    let _ = m_disp.body().append_operation(disp_bad);
+    let _ignored = m_disp.body().append_operation(disp_bad);
     assert!(verify_cobol_module(m_disp).is_err());
 
     // `cobol.rt_dispatch` with 2 results (`result_count() > 1`).
@@ -774,7 +818,7 @@ fn verify_special_op_arity_errors<'c>(
             .add_results(&[ptr_ty, ptr_ty]),
         "rt_dispatch",
     )?;
-    let _ = m_rtd.body().append_operation(rtd_bad);
+    let _ignored = m_rtd.body().append_operation(rtd_bad);
     assert!(verify_cobol_module(m_rtd).is_err());
 
     verify_program_and_storage_errors(ctx, loc)
@@ -790,6 +834,10 @@ fn verify_special_op_arity_errors<'c>(
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if synthetic operation construction fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_program_and_storage_errors<'c>(
     ctx: &'c CobolMlirContext,
     loc: melior::ir::Location<'c>,
@@ -829,7 +877,7 @@ fn verify_program_and_storage_errors<'c>(
         OperationBuilder::new("cobol.program", loc).add_attributes(&prog_attrs()),
         "p0",
     )?;
-    let _ = m_p0.body().append_operation(p0);
+    let _ignored = m_p0.body().append_operation(p0);
     assert!(verify_cobol_module(m_p0).is_err());
 
     // Program with 0 blocks in region.
@@ -840,20 +888,20 @@ fn verify_program_and_storage_errors<'c>(
             .add_regions([Region::new()]),
         "p1",
     )?;
-    let _ = m_p1.body().append_operation(p1);
+    let _ignored = m_p1.body().append_operation(p1);
     assert!(verify_cobol_module(m_p1).is_err());
 
     // Program with empty entry block.
     let m_p2 = Module::new(loc);
     let empty_reg = Region::new();
-    let _ = empty_reg.append_block(Block::new(&[]));
+    let _ignored = empty_reg.append_block(Block::new(&[]));
     let p2 = finish_op_build(
         OperationBuilder::new("cobol.program", loc)
             .add_attributes(&prog_attrs())
             .add_regions([empty_reg]),
         "p2",
     )?;
-    let _ = m_p2.body().append_operation(p2);
+    let _ignored = m_p2.body().append_operation(p2);
     assert!(verify_cobol_module(m_p2).is_err());
 
     // Storage with empty `init_hex` (`""`) and non-string `init_hex`.
@@ -866,7 +914,7 @@ fn verify_program_and_storage_errors<'c>(
         init_bytes: &[],
     }
     .build(ctx, loc)?;
-    let _ = m_st_empty.body().append_operation(st_empty);
+    let _ignored = m_st_empty.body().append_operation(st_empty);
     assert!(verify_cobol_module(m_st_empty).is_err());
 
     let i64_ty = IntegerType::new(ctx.raw(), 64).into();
@@ -896,12 +944,20 @@ fn verify_program_and_storage_errors<'c>(
         ]),
         "st_int",
     )?;
-    let _ = m_st_int.body().append_operation(st_int);
+    let _ignored = m_st_int.body().append_operation(st_int);
     assert!(verify_cobol_module(m_st_int).is_err());
     Ok(())
 }
 
 /// Exercises full HIR -> `cobol` MLIR -> `llvm` MLIR lowering across types, expressions, conditions, and opt levels.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn hir_to_llvm_mlir_comprehensive_features() -> Result<()> {
     let src = r#"
@@ -1010,16 +1066,24 @@ END PROGRAM SIBLING-THREE.
 }
 
 /// Returns remaining unimplemented ISO 2023 Data Division COBOL test snippets.
-fn unimplemented_data_snippets() -> &'static [&'static str] {
+const fn unimplemented_data_snippets() -> &'static [&'static str] {
     &[]
 }
 
 /// Returns remaining unimplemented Procedure Division COBOL test snippets.
-fn unimplemented_proc_snippets() -> &'static [&'static str] {
+const fn unimplemented_proc_snippets() -> &'static [&'static str] {
     &[]
 }
 
 /// Verifies that newly-implemented Part 5 & M8 Data Division, `MOVE`, `INITIALIZE`, `PICTURE`, arithmetic, and control-flow constructs lower cleanly through `llvm` MLIR!
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_data_move_init_and_arithmetic_lower_cleanly() -> Result<()> {
     let snippets: &[&str] = &[
@@ -1043,6 +1107,14 @@ fn part5_data_move_init_and_arithmetic_lower_cleanly() -> Result<()> {
 }
 
 /// Verifies that every unimplemented M5–M20 construct returns `CoblangError::UnimplementedFeature` cleanly.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn unimplemented_hir_constructs_return_clean_feature_errors() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -1061,6 +1133,14 @@ fn unimplemented_hir_constructs_return_clean_feature_errors() -> Result<()> {
 }
 
 /// Exercises synthetic HIR and `lower_to_llvm` edge branches (`empty HirModule`, `PassManager` failure, unterminated `cobol.program`, empty `DISPLAY`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -1077,7 +1157,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
     // 2. Storage-only `VerifiedCobolMlirModule` (`primary_prog_sym == None`) + unterminated `cobol.program` + empty `cobol.display`.
     let loc = ctx.unknown_location();
     let st_only = Module::new(loc);
-    let _ = st_only.body().append_operation(melior::dialect::func::func(
+    let _ignored = st_only.body().append_operation(melior::dialect::func::func(
         ctx.raw(),
         StringAttribute::new(ctx.raw(), "__ext_noop"),
         melior::ir::attribute::TypeAttribute::new(
@@ -1090,7 +1170,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
         )],
         loc,
     ));
-    let _ = st_only.body().append_operation(
+    let _ignored = st_only.body().append_operation(
         CobolStorageOp {
             sym_name: "__rc_edge",
             storage_kind: StorageKind::Working,
@@ -1101,7 +1181,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
         .build(&ctx, loc)?,
     );
     let verified_st = verify_cobol_module(st_only)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified_st,
         OptimizationLevel::O0,
@@ -1109,7 +1189,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
     )?;
 
     let m_unterm = Module::new(loc);
-    let _ = m_unterm.body().append_operation(
+    let _ignored = m_unterm.body().append_operation(
         CobolStorageOp {
             sym_name: "__rc_u",
             storage_kind: StorageKind::Working,
@@ -1121,7 +1201,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
     );
     let reg = Region::new();
     let blk = reg.append_block(Block::new(&[]));
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolDisplayOp {
             ptr_len_pairs: &[],
             item_kinds: &[],
@@ -1131,14 +1211,14 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
         }
         .build(&ctx, loc)?,
     );
-    let _ = blk.append_operation(
+    let _ignored = blk.append_operation(
         CobolPerformRangeOp {
             start_proc: 99,
             end_proc: 99,
         }
         .build(&ctx, loc)?,
     );
-    let _ = m_unterm.body().append_operation(
+    let _ignored = m_unterm.body().append_operation(
         CobolProgramOp {
             sym_name: String::from("__cobol_proc_U_0"),
             raw_c_alias: String::new(),
@@ -1151,7 +1231,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
         .build(&ctx, loc)?,
     );
     let verified_u = verify_cobol_module(m_unterm)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified_u,
         OptimizationLevel::O0,
@@ -1162,13 +1242,21 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
 }
 
 /// Verifies `run_llvm_lowering_pipeline` returns `CoblangError::MlirPassExecution` on invalid ops.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn llvm_lowering_pipeline_pass_failure_coverage() -> Result<()> {
     let ctx = CobolMlirContext::new();
     let loc = ctx.unknown_location();
     let mut bad_pm_mod = Module::new(loc);
     let broken = finish_op_build(OperationBuilder::new("arith.addi", loc), "arith.addi")?;
-    let _ = bad_pm_mod.body().append_operation(broken);
+    let _ignored = bad_pm_mod.body().append_operation(broken);
     let pm_err = coblang_mlir::lower_to_llvm::run_llvm_lowering_pipeline(
         &ctx,
         &mut bad_pm_mod,
@@ -1204,33 +1292,22 @@ fn single_prog_mod(prog: coblang_hir::HirProgram) -> ResolvedHirModule {
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if symbol interning or valid synthetic lowering fails.
-fn synthetic_hir_remaining_unimpl_edges(
-    ctx: &CobolMlirContext,
-    sm: &SourceMap,
-    interner: &mut SymbolInterner,
-) -> Result<()> {
-    use coblang_common::{ProgramUnitId, ReportId, ScaleFactor, ScopeId};
-    use coblang_hir::{
-        HirAdvancing, HirConstValue, HirDecimalSign, HirDisplayDevice, HirExpr, HirProgram, HirStmt,
-    };
-
-    let bad_span = SourceSpan::new(
-        FileId::new(42),
-        ByteOffset::ZERO,
-        ByteLength::ZERO,
-        ExpansionId::ROOT,
-    );
-    let mut sm_real = SourceMap::new();
-    let fid = sm_real.add_file(String::from("s.cob"), String::from("X\u{000a}"))?;
-    let ok_span = SourceSpan::new(fid, ByteOffset::ZERO, ByteLength::new(1), ExpansionId::ROOT);
-
-    let p_sym = interner.intern("SYNTH")?;
-    let neg_num = interner.intern("50")?;
-    let bad_prog = HirProgram {
-        id: ProgramUnitId::new(0),
-        scope: ScopeId::new(0),
-        name: p_sym,
+/// Builds a minimal empty [`coblang_hir::HirProgram`] stamped with `name` and `span`.
+///
+/// # Arguments
+///
+/// * `name` - Program name [`SymbolId`].
+/// * `span` - Program [`SourceSpan`].
+fn build_empty_synth_program(
+    name: coblang_common::SymbolId,
+    span: SourceSpan,
+) -> coblang_hir::HirProgram {
+    coblang_hir::HirProgram {
+        id: coblang_common::ProgramUnitId::new(0),
+        scope: coblang_common::ScopeId::new(0),
+        name,
         formatting: coblang_hir::HirProgramFormatting::default(),
+        arithmetic_mode: coblang_hir::HirArithmeticMode::Native,
         perform_style: coblang_hir::HirPerformStyle::IsoStack,
         segment_limit: 50,
         odo_slide: coblang_hir::HirOdoSlideMode::FixedOffsets,
@@ -1246,6 +1323,7 @@ fn synthetic_hir_remaining_unimpl_edges(
         pic_l_depending: std::collections::BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
+        comm_cds: Vec::new(),
         report_plans: Vec::new(),
         screen_plans: Vec::new(),
         screen_special_regs: coblang_hir::HirScreenSpecialRegs::default(),
@@ -1256,8 +1334,48 @@ fn synthetic_hir_remaining_unimpl_edges(
         fallthrough_limit_pid: None,
         declaratives: Vec::new(),
         nested: Vec::new(),
-        span: bad_span,
+        span,
+    }
+}
+
+/// Exercises synthetic HIR program, report, and negative-scale decimal constant lowering edges.
+///
+/// # Arguments
+///
+/// * `ctx` - Active [`CobolMlirContext`].
+/// * `sm` - Empty [`SourceMap`] used to verify out-of-bounds file-ID diagnostics.
+/// * `interner` - Mutable [`SymbolInterner`].
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if symbol interning or valid synthetic HIR lowering fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+fn synthetic_hir_remaining_unimpl_edges(
+    ctx: &CobolMlirContext,
+    sm: &SourceMap,
+    interner: &mut SymbolInterner,
+) -> Result<()> {
+    use coblang_common::{ReportId, ScaleFactor};
+    use coblang_hir::{
+        HirAdvancing, HirConstValue, HirDecimalSign, HirDisplayDevice, HirExpr, HirStmt,
     };
+
+    let bad_span = SourceSpan::new(
+        FileId::new(42),
+        ByteOffset::ZERO,
+        ByteLength::ZERO,
+        ExpansionId::ROOT,
+    );
+    let mut sm_real = SourceMap::new();
+    let fid = sm_real.add_file(String::from("s.cob"), String::from("X\u{000a}"))?;
+    let ok_span = SourceSpan::new(fid, ByteOffset::ZERO, ByteLength::new(1), ExpansionId::ROOT);
+
+    let p_sym = interner.intern("SYNTH")?;
+    let neg_num = interner.intern("50")?;
+    let bad_prog = build_empty_synth_program(p_sym, bad_span);
     assert!(
         lower_hir_to_cobol_mlir(ctx, &single_prog_mod(bad_prog.clone()), sm, interner).is_err()
     );
@@ -1310,7 +1428,7 @@ fn synthetic_hir_remaining_unimpl_edges(
             span: ok_span,
         },
     ];
-    let _ = lower_hir_to_cobol_mlir(ctx, &single_prog_mod(p_scale), &sm_real, interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(ctx, &single_prog_mod(p_scale), &sm_real, interner)?;
 
     synthetic_hir_data_item_edges(ctx, &sm_real, interner, &base_prog, ok_span)?;
     synthetic_hir_place_and_verb_edges(ctx, &sm_real, interner, &base_prog, (ok_span, bad_span))
@@ -1329,6 +1447,10 @@ fn synthetic_hir_remaining_unimpl_edges(
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if bounded type creation or valid synthetic lowering fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn synthetic_hir_data_item_edges(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -1359,6 +1481,7 @@ fn synthetic_hir_data_item_edges(
         total_byte_size: 2,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: Some(HirConstValue::Float(flt_sym)),
         span: ok_span,
     };
@@ -1380,7 +1503,7 @@ fn synthetic_hir_data_item_edges(
     const_item.section = HirStorageSection::CompileTimeConstant;
     let mut ok_prog = base_prog.clone();
     ok_prog.data_items = vec![base_item.clone(), bin_item.clone(), const_item];
-    let _ = lower_hir_to_cobol_mlir(ctx, &single_prog_mod(ok_prog.clone()), sm, interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(ctx, &single_prog_mod(ok_prog.clone()), sm, interner)?;
 
     // Malformed non-numeric `VALUE "X"` on `BinaryInt` -> `PictureCodec` error.
     let mut bad_val_item = bin_item;
@@ -1432,6 +1555,10 @@ fn synthetic_hir_data_item_edges(
 /// * `interner` - Symbol interner.
 /// * `base_prog` - Template `HirProgram`.
 /// * `base_item` - Template `HirDataItem`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_synthetic_sections(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -1501,6 +1628,10 @@ fn assert_synthetic_sections(
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if symbol interning fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn synthetic_hir_place_and_verb_edges(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -1560,7 +1691,7 @@ fn synthetic_hir_place_and_verb_edges(
         },
         HirStmt::AssignArith {
             targets: vec![(unknown_place.clone(), HirRounding::Truncate)],
-            expr: zero_expr.clone(),
+            expr: zero_expr,
             on_size_error: Vec::new(),
             not_on_size_error: Vec::new(),
             span: ok_span,
@@ -1649,6 +1780,14 @@ fn mk_fast_bin_place(
 }
 
 /// Exercises all `opt_fastpath::try_classify_fast_move` branches (`FigurativeFill`, `DirectCopyPad`, overlap, subscripts, refmod, `Justified::Right`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn opt_fastpath_move_matrix_coverage() -> Result<()> {
     use coblang_common::{DataItemId, DigitCount, ScaleFactor};
@@ -1695,7 +1834,7 @@ fn opt_fastpath_move_matrix_coverage() -> Result<()> {
     };
     let dst_rm = HirPlace {
         refmod: Some(coblang_hir::HirRefMod {
-            offset: Box::new(z_expr.clone()),
+            offset: Box::new(z_expr),
             length: None,
         }),
         ..dst_a4.clone()
@@ -1744,6 +1883,14 @@ fn opt_fastpath_move_matrix_coverage() -> Result<()> {
 }
 
 /// Exercises `opt_fastpath::try_classify_fast_move` figurative and non-literal source branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn opt_fastpath_move_figurative_coverage() -> Result<()> {
     use coblang_common::{DataItemId, ScaleFactor};
@@ -1812,6 +1959,14 @@ fn opt_fastpath_move_figurative_coverage() -> Result<()> {
 }
 
 /// Exercises `opt_fastpath` destination target rules, scaling, and `hardware_bounds`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn opt_fastpath_int_targets_and_scaling_coverage() -> Result<()> {
     use coblang_common::ScaleFactor;
@@ -1923,7 +2078,7 @@ fn opt_fastpath_int_targets_and_scaling_coverage() -> Result<()> {
 /// * `text` - Interned symbol ID.
 /// * `scale` - Scale factor.
 /// * `sp` - Source span.
-fn mk_dec_expr(
+const fn mk_dec_expr(
     text: coblang_common::SymbolId,
     scale: coblang_common::ScaleFactor,
     sp: SourceSpan,
@@ -1939,6 +2094,14 @@ fn mk_dec_expr(
 }
 
 /// Exercises `opt_fastpath::lower_fast_int_expr` expression & 63-bit multiplication rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn opt_fastpath_int_expr_and_mul_coverage() -> Result<()> {
     use coblang_common::ScaleFactor;
@@ -2013,6 +2176,14 @@ fn opt_fastpath_int_expr_and_mul_coverage() -> Result<()> {
 }
 
 /// Exercises `opt_fastpath` 63-bit leaf multiplication safety rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn opt_fastpath_int_63bit_mul_coverage() -> Result<()> {
     use coblang_common::ScaleFactor;
@@ -2098,6 +2269,14 @@ fn opt_fastpath_int_63bit_mul_coverage() -> Result<()> {
 }
 
 /// Exercises `storage_init` formatting conventions, type alignments, scientific parsing, and `format_hir_decimal_ascii`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn storage_init_helpers_and_scientific_coverage() -> Result<()> {
     use coblang_common::{DigitCount, ScaleFactor};
@@ -2120,7 +2299,7 @@ fn storage_init_helpers_and_scientific_coverage() -> Result<()> {
             sign_convention: sc,
             ..HirProgramFormatting::default()
         };
-        let _ = make_runtime_field_spec(HirType::Pointer, fmt);
+        let _ignored = make_runtime_field_spec(HirType::Pointer, fmt);
     }
 
     assert_eq!(required_type_alignment(&HirType::Bit { bit_len: 4 }), 1);
@@ -2190,6 +2369,14 @@ fn storage_init_helpers_and_scientific_coverage() -> Result<()> {
 }
 
 /// Exercises `.bss` > 64 KiB, `INITIALIZE TO VALUE` with inherited group `VALUE`, `RefMod` init, and fast `i128` arithmetic.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part5_full_pipeline_fast_int_bss_and_cond_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -2258,6 +2445,10 @@ MAIN-P.
 }
 
 /// Exercises `COMP-5` inline `i128` fast-path arithmetic, all 8 rounding modes, `DIVIDE ... REMAINDER ... ON SIZE ERROR`, 2D `OCCURS`, and `JUSTIFIED RIGHT` moves.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn fast_int_comp5_rounding_and_cond_pipeline_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -2337,7 +2528,7 @@ MAIN-P.
     let ctx = CobolMlirContext::new();
     let (sm, interner, hir) = compile_to_hir(src, Dialect::Gnu)?;
     let cobol_mod = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &cobol_mod,
         OptimizationLevel::O0,
@@ -2362,7 +2553,7 @@ fn empty_hir_template() -> Result<(SourceMap, SymbolInterner, coblang_hir::HirPr
         .first()
         .cloned()
         .ok_or(CoblangError::HirLowering {
-            construct: "test",
+            construct: coblang_common::HirConstructKind::ProgramUnit,
             location: String::new(),
             message: String::new(),
         })?;
@@ -2370,6 +2561,10 @@ fn empty_hir_template() -> Result<(SourceMap, SymbolInterner, coblang_hir::HirPr
 }
 
 /// Exercises native-endian `PicModulo` fast-int bounds, 128-bit `emit_i128_const`, and synthetic HIR `storage_init` / `lower_from_hir` edges.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn synthetic_hir_128bit_cycles_and_unimpl_coverage() -> Result<()> {
     use coblang_common::{DataItemId, DigitCount, LevelNumber, ScaleFactor, ScopeId};
@@ -2413,6 +2608,7 @@ fn synthetic_hir_128bit_cycles_and_unimpl_coverage() -> Result<()> {
         total_byte_size: 80_000,
         dimensions: vec![dim10k],
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: ok_sp,
     };
@@ -2438,7 +2634,7 @@ fn synthetic_hir_128bit_cycles_and_unimpl_coverage() -> Result<()> {
         scale: ScaleFactor::ZERO,
         sign: coblang_hir::HirDecimalSign::UnsignedOrEmbedded,
     };
-    let mut p_ok = base_prog.clone();
+    let mut p_ok = base_prog;
     p_ok.data_items = vec![item0, sr_item];
     p_ok.entry_statements = vec![
         HirStmt::AssignArith {
@@ -2470,11 +2666,19 @@ fn synthetic_hir_128bit_cycles_and_unimpl_coverage() -> Result<()> {
             span: ok_sp,
         },
     ];
-    let _ = lower_hir_to_cobol_mlir(&ctx, &single_prog_mod(p_ok), &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &single_prog_mod(p_ok), &sm, &interner)?;
     Ok(())
 }
 
 /// Exercises `is_item_under_redefines` (`Renames66`, `stop_parent`, cycles, missing parent), `hardware_bounds`, and ODO `validate_item_flags`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn storage_init_redefines_cycles_and_odo_coverage() -> Result<()> {
     use coblang_common::{DataItemId, LevelNumber, ScopeId};
@@ -2498,7 +2702,7 @@ fn storage_init_redefines_cycles_and_odo_coverage() -> Result<()> {
         .first()
         .cloned()
         .ok_or(CoblangError::HirLowering {
-            construct: "test",
+            construct: coblang_common::HirConstructKind::ProgramUnit,
             location: String::new(),
             message: String::new(),
         })?;
@@ -2521,6 +2725,7 @@ fn storage_init_redefines_cycles_and_odo_coverage() -> Result<()> {
         total_byte_size: 8,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: bad_sp,
     };
@@ -2573,6 +2778,10 @@ fn storage_init_redefines_cycles_and_odo_coverage() -> Result<()> {
 }
 
 /// Exercises `LevelNumber::Renames66` inside a `Group` during `build_program_storage_plan` and `build_serialized_init_plan`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn storage_init_renames_in_group_coverage() -> Result<()> {
     use coblang_common::{DataItemId, LevelNumber, ScopeId};
@@ -2597,6 +2806,7 @@ fn storage_init_renames_in_group_coverage() -> Result<()> {
         total_byte_size: 8,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp,
     };
@@ -2608,7 +2818,7 @@ fn storage_init_renames_in_group_coverage() -> Result<()> {
         ..grp_root.clone()
     };
     p_ren.data_items = vec![grp_root, ren_in_grp];
-    let _ = build_program_storage_plan(&p_ren, "P", &sm, &interner)?;
+    let _ignored = build_program_storage_plan(&p_ren, "P", &sm, &interner)?;
     let grp_pl = coblang_hir::HirPlace {
         item: DataItemId::new(0),
         static_offset: ByteOffset::ZERO,
@@ -2618,7 +2828,7 @@ fn storage_init_renames_in_group_coverage() -> Result<()> {
         check_mask: coblang_hir::ExceptionCheckMask::default(),
         span: sp,
     };
-    let _ = build_serialized_init_plan(
+    let _ignored = build_serialized_init_plan(
         &grp_pl,
         coblang_hir::HirInitFiller::IncludeFiller,
         coblang_hir::HirInitValueMode::DefaultCategory,
@@ -2629,6 +2839,14 @@ fn storage_init_renames_in_group_coverage() -> Result<()> {
 }
 
 /// Exercises remaining unimplemented `Move`, `AssignArith`, and `HirCondition` arms in `lower_from_hir.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_hir_cond_and_expr_errors_coverage() -> Result<()> {
     use coblang_common::{DataItemId, LevelNumber, ScopeId};
@@ -2663,6 +2881,7 @@ fn synthetic_hir_cond_and_expr_errors_coverage() -> Result<()> {
         total_byte_size: 4,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: ok_sp,
     };
@@ -2733,6 +2952,14 @@ fn synthetic_hir_cond_and_expr_errors_coverage() -> Result<()> {
 }
 
 /// Exercises remaining unimplemented `Loop` (`WITH TEST AFTER`) and `AssignArith` (`CallFunction`, `Space`, `Concat`) arms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn synthetic_hir_arith_and_loop_errors_coverage() -> Result<()> {
     use coblang_common::{DataItemId, LevelNumber, ScopeId};
@@ -2762,6 +2989,7 @@ fn synthetic_hir_arith_and_loop_errors_coverage() -> Result<()> {
         total_byte_size: 4,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: ok_sp,
     };
@@ -2809,10 +3037,10 @@ fn synthetic_hir_arith_and_loop_errors_coverage() -> Result<()> {
     p_emp.data_items = vec![a_item.clone()];
     p_emp.entry_statements = vec![HirStmt::Move {
         src: empty_dec,
-        dst: a_pl.clone(),
+        dst: a_pl,
         span: ok_sp,
     }];
-    let _ = lower_hir_to_cobol_mlir(&ctx, &single_prog_mod(p_emp), &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &single_prog_mod(p_emp), &sm, &interner)?;
     let mut p_loop = base_prog;
     p_loop.data_items = vec![a_item];
     p_loop.entry_statements = vec![HirStmt::Loop {
@@ -2824,7 +3052,7 @@ fn synthetic_hir_arith_and_loop_errors_coverage() -> Result<()> {
         span: ok_sp,
     }];
     let verified = lower_hir_to_cobol_mlir(&ctx, &single_prog_mod(p_loop), &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified,
         OptimizationLevel::O0,
@@ -2835,6 +3063,14 @@ fn synthetic_hir_arith_and_loop_errors_coverage() -> Result<()> {
 
 /// Exercises M8 MLIR & CFG lowering across `IsoStack`, `OsVsContinuation`, `ALTER`, `GO TO DEPENDING ON`,
 /// `EXIT PERFORM [CYCLE]`, `EXIT SECTION`, custom `ALPHABET`/`CLASS`/`SWITCH`, and `fast_expr_has_div`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn part6_m8_cfg_perform_osvs_alter_goto_and_special_names_coverage() -> Result<()> {
     let m8_src = concat!(
@@ -2944,7 +3180,7 @@ fn synthetic_m8_cfg_defensive_branches(ctx: &CobolMlirContext) -> Result<()> {
     let i32_ty = IntegerType::new(ctx.raw(), 32).into();
     let m = Module::new(loc);
     for (sym, sz) in [("__rc_top", 4_u32), ("__cobol_pfm_stk_TOP", 1028)] {
-        let _ = m.body().append_operation(
+        let _ignored = m.body().append_operation(
             CobolStorageOp {
                 sym_name: sym,
                 storage_kind: StorageKind::Working,
@@ -2957,7 +3193,7 @@ fn synthetic_m8_cfg_defensive_branches(ctx: &CobolMlirContext) -> Result<()> {
     }
 
     let top_reg = build_synthetic_top_region(ctx, loc)?;
-    let _ = m.body().append_operation(
+    let _ignored = m.body().append_operation(
         CobolProgramOp {
             sym_name: String::from("TOP"),
             raw_c_alias: String::new(),
@@ -2973,7 +3209,7 @@ fn synthetic_m8_cfg_defensive_branches(ctx: &CobolMlirContext) -> Result<()> {
     append_synthetic_m8_helper_programs(ctx, &m, loc, i32_ty)?;
 
     let verified = verify_cobol_module(m)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         ctx,
         &verified,
         OptimizationLevel::O0,
@@ -3003,7 +3239,7 @@ fn build_synthetic_top_region<'c>(
 
     let top_reg = Region::new();
     let top_blk = top_reg.append_block(Block::new(&[]));
-    let _ = top_blk.append_operation(
+    let _ignored = top_blk.append_operation(
         CobolGotoOp {
             selector: None,
             targets: &[0],
@@ -3011,7 +3247,7 @@ fn build_synthetic_top_region<'c>(
         }
         .build(ctx, loc)?,
     );
-    let _ = top_blk.append_operation(
+    let _ignored = top_blk.append_operation(
         CobolAlterOp {
             altered_para: 99,
             new_target: 0,
@@ -3019,7 +3255,7 @@ fn build_synthetic_top_region<'c>(
         .build(ctx, loc)?,
     );
     for ek in ["perform_break", "perform_cycle", "section"] {
-        let _ = top_blk.append_operation(
+        let _ignored = top_blk.append_operation(
             CobolFlowExitOp {
                 exit_kind: ek,
                 section_end: 0,
@@ -3027,7 +3263,7 @@ fn build_synthetic_top_region<'c>(
             .build(ctx, loc)?,
         );
     }
-    let _ = top_blk.append_operation(
+    let _ignored = top_blk.append_operation(
         CobolLoopOp {
             loop_kind: "after_tier",
             test_pos: "before",
@@ -3039,8 +3275,8 @@ fn build_synthetic_top_region<'c>(
     );
     let cr = Region::new();
     let cb = cr.append_block(Block::new(&[]));
-    let _ = cb.append_operation(CobolYieldOp { value: None }.build(ctx, loc)?);
-    let _ = top_blk.append_operation(
+    let _ignored = cb.append_operation(CobolYieldOp { value: None }.build(ctx, loc)?);
+    let _ignored = top_blk.append_operation(
         CobolLoopOp {
             loop_kind: "user_perform",
             test_pos: "before",
@@ -3050,20 +3286,20 @@ fn build_synthetic_top_region<'c>(
         }
         .build(ctx, loc)?,
     );
-    let _ = top_blk.append_operation(
+    let _ignored = top_blk.append_operation(
         CobolSentenceOp {
             body_region: Region::new(),
         }
         .build(ctx, loc)?,
     );
-    let _ = top_blk.append_operation(
+    let _ignored = top_blk.append_operation(
         CobolPerformRangeOp {
             start_proc: u32::MAX,
             end_proc: 0,
         }
         .build(ctx, loc)?,
     );
-    let _ = top_blk.append_operation(
+    let _ignored = top_blk.append_operation(
         CobolGobackOp {
             mode: GobackMode::ExitProgram,
         }
@@ -3102,7 +3338,7 @@ fn append_synthetic_m8_helper_programs<'c>(
         loc,
     ));
     if let Ok(sel_v) = c0_op.result(0) {
-        let _ = p0_blk.append_operation(
+        let _ignored = p0_blk.append_operation(
             CobolGotoOp {
                 selector: Some(sel_v.into()),
                 targets: &[],
@@ -3111,7 +3347,7 @@ fn append_synthetic_m8_helper_programs<'c>(
             .build(ctx, loc)?,
         );
     }
-    let _ = p0_blk.append_operation(
+    let _ignored = p0_blk.append_operation(
         CobolGotoOp {
             selector: None,
             targets: &[],
@@ -3119,13 +3355,13 @@ fn append_synthetic_m8_helper_programs<'c>(
         }
         .build(ctx, loc)?,
     );
-    let _ = p0_blk.append_operation(
+    let _ignored = p0_blk.append_operation(
         CobolGobackOp {
             mode: GobackMode::ParaFallthrough,
         }
         .build(ctx, loc)?,
     );
-    let _ = m.body().append_operation(
+    let _ignored = m.body().append_operation(
         CobolProgramOp {
             sym_name: String::from("__cobol_proc_TOP_0"),
             raw_c_alias: String::new(),
@@ -3141,13 +3377,13 @@ fn append_synthetic_m8_helper_programs<'c>(
     for bad_sym in ["__cobol_proc_nounderscore", "__cobol_proc_TOP_bad"] {
         let br = Region::new();
         let bb = br.append_block(Block::new(&[]));
-        let _ = bb.append_operation(
+        let _ignored = bb.append_operation(
             CobolGobackOp {
                 mode: GobackMode::ExitProgram,
             }
             .build(ctx, loc)?,
         );
-        let _ = m.body().append_operation(
+        let _ignored = m.body().append_operation(
             CobolProgramOp {
                 sym_name: String::from(bad_sym),
                 raw_c_alias: String::new(),
@@ -3164,6 +3400,14 @@ fn append_synthetic_m8_helper_programs<'c>(
 }
 
 /// Exercises M9 `FixedMaxOffsets` ODO groups, `INITIALIZE`, `EC-BOUND-*` runtime checks, and `SORT` lowering to LLVM MLIR.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_fixed_odo_bounds_and_sort_table_mlir_coverage() -> Result<()> {
     use coblang_diag::BoundCheckToggle;
@@ -3236,6 +3480,10 @@ fn m9_fixed_odo_bounds_and_sort_table_mlir_coverage() -> Result<()> {
 }
 
 /// Exercises M9 `ODOSLIDE` (`SlideVariablyLocated`) dynamic sibling offsets and outer ODO group subscripting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m9_odoslide_mlir_coverage() -> Result<()> {
     use coblang_diag::OdoSlidePolicy;
@@ -3297,11 +3545,20 @@ fn m9_odoslide_mlir_coverage() -> Result<()> {
     let grp2 = parse_preprocessed_unit(&u2, &d_slide, &mut int2, &mut sink2)?;
     let hir2 = lower_compilation_group(&grp2, &d_slide, &mut int2, &mut sink2)?;
     let cob2 = lower_hir_to_cobol_mlir(&ctx, &hir2, &sm2, &int2)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob2, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob2, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
     Ok(())
 }
 
 /// Exercises `build_serialized_table_sort_plan` with short `collating_ranks` and scalar `SortTable` lowering.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m9_synthetic_sort_plan_mlir_coverage() -> Result<()> {
     use coblang_common::DataItemId;
@@ -3355,11 +3612,16 @@ fn m9_synthetic_sort_plan_mlir_coverage() -> Result<()> {
             .push(HirStmt::SortTable(Box::new(short_spec)));
     }
     let cob = lower_hir_to_cobol_mlir(&ctx, &ResolvedHirModule(syn_hir), &sm, &int)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
     Ok(())
 }
 
 /// Exercises synthetic M9 HIR edge branches (unmapped spans, childless ODO, unbounded tables, broken `SlideOffsets` parent).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m9_synthetic_hir_edges_mlir_coverage() -> Result<()> {
     use coblang_common::{DataItemId, ScaleFactor};
@@ -3451,11 +3713,20 @@ fn m9_synthetic_hir_edges_mlir_coverage() -> Result<()> {
         });
     }
     let cob3 = lower_hir_to_cobol_mlir(&ctx, &ResolvedHirModule(syn_hir), &sm2, &int2)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob3, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob3, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
     Ok(())
 }
 
 /// Exercises M10 `DisplayEnv`, `Accept`, `StringVerb`, `Unstring`, and `Inspect` MLIR/LLVM lowering across all standard forms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_mlir_and_llvm_lowering_full_coverage() -> Result<()> {
     let m10_src = concat!(
@@ -3519,6 +3790,14 @@ fn m10_mlir_and_llvm_lowering_full_coverage() -> Result<()> {
 }
 
 /// Exercises M10 synthetic ACU `TimeAcu12`, empty operand slices, `"ACCEPT-SCREEN"` tag, and unsupported operand error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10_synthetic_hir_and_acu_lowering_coverage() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -3572,12 +3851,14 @@ fn m10_synthetic_hir_and_acu_lowering_coverage() -> Result<()> {
         );
     }
     let cob_a = lower_hir_to_cobol_mlir(&ctx, &hir_a, &sm_a, &int_a)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob_a, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob_a, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
 
     let scr_src = "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. PS.\u{000a}DATA DIVISION.\u{000a}WORKING-STORAGE SECTION.\u{000a}01 T PIC X(4).\u{000a}PROCEDURE DIVISION.\u{000a}ACCEPT T FROM CRT.\u{000a}STOP RUN.\u{000a}";
     let (sm_s, int_s, hir_s) = compile_to_hir(scr_src, Dialect::Gnu)?;
     let cob_s = lower_hir_to_cobol_mlir(&ctx, &hir_s, &sm_s, &int_s)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob_s, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob_s, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
 
     if let Some(prog) = hir_a.0.programs.first_mut() {
         let sp = prog.span;
@@ -3617,6 +3898,14 @@ fn m10_synthetic_hir_and_acu_lowering_coverage() -> Result<()> {
 
 /// Exercises M11 `POINTER`, `BASED`, `ADDRESS OF`, `SET`, `ALLOCATE`, `FREE`, `GLOBAL`, `EXTERNAL`,
 /// `defaultbyte`, and `DeferredBss` `BASED` records across `coblang-mlir`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_mlir_and_llvm_lowering_full_coverage() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -3722,6 +4011,14 @@ fn m11_mlir_and_llvm_lowering_full_coverage() -> Result<()> {
 
 /// Exercises M11 synthetic HIR error/fallback branches (`AddressOf` in decimal expr, unresolved roots,
 /// `default_byte = None` `BASED` alloc, `DeferredBss::static_image_slice`, and invalid spans).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_synthetic_hir_and_storage_init_edge_coverage() -> Result<()> {
     use coblang_mlir::storage_init::{RootInitStrategy, build_program_storage_plan};
@@ -3760,11 +4057,11 @@ fn m11_synthetic_hir_and_storage_init_edge_coverage() -> Result<()> {
             it.span = bad_sp;
         }
         prog.formatting.default_byte = Some(b' ');
-        let _ = build_program_storage_plan(prog, "P", &sm, &interner)?;
+        let _ignored = build_program_storage_plan(prog, "P", &sm, &interner)?;
         prog.formatting.default_byte = None;
     }
     let cob_ok = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &cob_ok,
         OptimizationLevel::O0,
@@ -3797,6 +4094,14 @@ fn m11_synthetic_hir_and_storage_init_edge_coverage() -> Result<()> {
 }
 
 /// Exercises M11 synthetic HIR error branches in `lower_from_hir` and `lower_m11`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m11_synthetic_hir_lowering_error_branches_coverage() -> Result<()> {
     use coblang_hir::{
@@ -3848,11 +4153,11 @@ fn m11_synthetic_hir_lowering_error_branches_coverage() -> Result<()> {
         },
         HirStmt::Move {
             src: HirExpr::Neg(Box::new(HirExpr::AddressOf(bogus_pl.clone()))),
-            dst: ok_pl.clone(),
+            dst: ok_pl,
             span: sp,
         },
         HirStmt::SetPointer(Box::new(HirSetPointerSpec {
-            targets: vec![HirPointerTarget::PointerPlace(ptr_pl.clone())],
+            targets: vec![HirPointerTarget::PointerPlace(ptr_pl)],
             value: HirPointerValue::Entry(HirExpr::LengthOf(bogus_pl)),
             span: sp,
         })),
@@ -3898,6 +4203,7 @@ fn m11_synthetic_hir_lowering_error_branches_coverage() -> Result<()> {
 }
 
 /// Exercises all Milestone M11 `CALL` (`BY REFERENCE` / `BY CONTENT` / `BY VALUE` / `OMITTED` /
+///
 /// `RETURNING` / `ON EXCEPTION`), `PROCEDURE DIVISION USING / CHAINING / RETURNING`, `IS INITIAL`,
 /// `LOCAL-STORAGE`, `NUMBER-OF-CALL-PARAMETERS`, `IS OMITTED`, `CANCEL`, `EXIT PROGRAM RETURNING`,
 /// and `STOP RUN expr` lowering paths.
@@ -3909,6 +4215,10 @@ fn m11_synthetic_hir_lowering_error_branches_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if M11 compilation, MLIR verification, or LLVM lowering fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_m11_subprogram_call_cancel_chaining_coverage(ctx: &CobolMlirContext) -> Result<()> {
     let full_m11_src = "\
 IDENTIFICATION DIVISION.
@@ -4001,6 +4311,10 @@ END PROGRAM CALLER-MAIN.
 /// # Errors
 ///
 /// Propagates [`CoblangError`] if ghost-parameter HIR lowering fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_m11_synthetic_call_and_cancel_guards(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -4066,7 +4380,7 @@ fn verify_m11_synthetic_call_and_cancel_guards(
             });
         }
         p.returning_item = Some(DataItemId::new(999));
-        let _ = HirCallArg::Omitted;
+        _ = HirCallArg::Omitted;
     }
     assert!(lower_hir_to_cobol_mlir(ctx, &h_ghost, sm, int).is_ok());
     verify_dynamic_literal_call_op_llvm_lowering(ctx)
@@ -4084,7 +4398,7 @@ fn verify_m11_synthetic_call_and_cancel_guards(
 fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Result<()> {
     let loc = ctx.unknown_location();
     let dyn_mod = Module::new(loc);
-    let _ = dyn_mod.body().append_operation(
+    let _ignored = dyn_mod.body().append_operation(
         CobolStorageOp {
             sym_name: "__rc_dyn",
             storage_kind: StorageKind::Working,
@@ -4096,7 +4410,7 @@ fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Resul
     );
     let body_reg = Region::new();
     let body_blk = body_reg.append_block(Block::new(&[]));
-    let _ = body_blk.append_operation(
+    let _ignored = body_blk.append_operation(
         CobolCallOp {
             dispatch: CallDispatchKind::DynamicLiteral,
             callee: "EXT_TARGET",
@@ -4105,13 +4419,13 @@ fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Resul
         }
         .build(ctx, loc)?,
     );
-    let _ = body_blk.append_operation(
+    let _ignored = body_blk.append_operation(
         CobolGobackOp {
             mode: GobackMode::ExitProgram,
         }
         .build(ctx, loc)?,
     );
-    let _ = dyn_mod.body().append_operation(
+    let _ignored = dyn_mod.body().append_operation(
         CobolProgramOp {
             sym_name: String::from("__coblang_prog_DYNTEST"),
             raw_c_alias: String::new(),
@@ -4124,7 +4438,7 @@ fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Resul
         .build(ctx, loc)?,
     );
     let verified_dyn = verify_cobol_module(dyn_mod)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         ctx,
         &verified_dyn,
         OptimizationLevel::O0,
@@ -4135,6 +4449,14 @@ fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Resul
 
 /// Covers `find_para_alt_entry` inside `HirStmt::Sentence` (`NEXT SENTENCE`), hyphenated `ENTRY`
 /// raw-alias suppression, and duplicate `ENTRY` symbol disambiguation across compilation units.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn alt_entry_sentence_and_duplicate_hyphen_symbol_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -4173,6 +4495,14 @@ END PROGRAM ENTM2.
 }
 
 /// Exercises 64-byte inline wide alphanumeric comparisons, figurative constants, `> 64B` fallback, and `I128` fast int comparison.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wide_alpha_figurative_cmp_and_i128_fast_cmp_coverage() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.

@@ -21,6 +21,10 @@ use coblang_syntax::parse_preprocessed_unit;
 /// * `src` - COBOL source text.
 /// * `dcfg` - [`DialectConfig`] settings.
 /// * `wpol` - [`WarningPolicy`] settings.
+///
+/// # Errors
+///
+/// Returns `CoblangError::InvalidCli` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn run_sema_clean(
     file_name: &str,
     format: SourceFormat,
@@ -69,6 +73,10 @@ fn run_sema_clean(
 /// * `src` - COBOL source text.
 /// * `dcfg` - [`DialectConfig`] settings.
 /// * `wpol` - [`WarningPolicy`] settings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit` or a downstream fallible operation fails.
 fn run_sema_any(
     file_name: &str,
     format: SourceFormat,
@@ -96,16 +104,22 @@ fn run_sema_any(
         &mut sink,
     )?;
     let grp = parse_preprocessed_unit(&unit, dcfg, &mut interner, &mut sink)?;
-    let _ = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
     Ok(())
 }
 
 /// Exercises `m8_flow` `TEST AFTER` trace hooks, `EVALUATE ANY`/condition, `SET ENVIRONMENT`, and const-numlit warnings.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m8_flow_set_evaluate_and_const_cond_branches() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    cfg.feature_rules
-        .insert(String::from("traceall"), FeatureDisposition::Ok);
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Traceall,
+        FeatureDisposition::Ok,
+    );
     let mut wpol = WarningPolicy::new();
     wpol.apply_cli_flag("-Wall")?;
     wpol.apply_cli_flag("-Wextra")?;
@@ -188,6 +202,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises negative `SET` diagnostics across incompatible `INDEX`, `NATIONAL`, and level-`88` operands.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m8_flow_negative_set_diagnostics() -> Result<()> {
     let cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -222,6 +240,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises `intrinsics` `LOCALE` EBCDIC, `REPOSITORY`, `MODULE-ID`, `SUBSTITUTE`, `CONTENT-OF`, `LENGTH` multi-dim/ODO, and `NATIONAL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn intrinsics_locale_repository_and_multidim_length_branches() -> Result<()> {
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -305,6 +327,10 @@ END PROGRAM INTRP1.
 }
 
 /// Exercises ISO 2023 negative `REPOSITORY` unseen symbols and unimported bare intrinsics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn intrinsics_iso_unseen_repository_and_bare_error() -> Result<()> {
     let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -333,9 +359,14 @@ fn intrinsics_iso_unseen_repository_and_bare_error() -> Result<()> {
 }
 
 /// Exercises `m13_exceptions` `Cobol2023` `USE FOR DEBUGGING` ODO remapping and `ALL REFERENCES OF` qualified dref walks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_cobol2023_debugging_odo_and_qualified_drefs() -> Result<()> {
-    let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    iso_cfg.enable_gcobol_flavor();
     let src = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. DBG23.
@@ -391,6 +422,10 @@ SUB-P.
 }
 
 /// Exercises `m13_exceptions` `Cobol2023` `EC-I-O` file status sync (`OPEN`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`, `CLOSE`, `RESUME`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_cobol2023_io_status_sync_and_resume_next_stmt() -> Result<()> {
     let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -446,19 +481,32 @@ MAIN-PAR.
 }
 
 /// Exercises `m13_exceptions` `-fprof` section-entry statements, top-level-only programs, dynamic `CALL`, `77`/`FD` `-fdump`, and `-ftrace`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_prof_section_entry_dynamic_call_fdump_77_and_ftrace() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    cfg.dump_divisions_mask.enable_all();
+    cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::AllStorage;
     for (k, d) in [
-        ("prof", FeatureDisposition::Ok),
-        ("fdump", FeatureDisposition::Ok),
-        ("memory-check", FeatureDisposition::Ok),
-        ("trace", FeatureDisposition::Ok),
-        ("section-exit-check", FeatureDisposition::Ok),
-        ("implicit-goback-check", FeatureDisposition::Ok),
-        ("ec-size-overflow", FeatureDisposition::Ignore),
+        (coblang_diag::FeatureRuleKey::Prof, FeatureDisposition::Ok),
+        (coblang_diag::FeatureRuleKey::Trace, FeatureDisposition::Ok),
+        (
+            coblang_diag::FeatureRuleKey::SectionExitCheck,
+            FeatureDisposition::Ok,
+        ),
+        (
+            coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
+            FeatureDisposition::Ok,
+        ),
+        (
+            coblang_diag::FeatureRuleKey::EcSizeOverflow,
+            FeatureDisposition::Ignore,
+        ),
     ] {
-        cfg.feature_rules.insert(String::from(k), d);
+        cfg.feature_rules.insert(k, d);
     }
 
     let src1 = "
@@ -521,6 +569,10 @@ fn m13_prof_section_entry_dynamic_call_fdump_77_and_ftrace() -> Result<()> {
 }
 
 /// Exercises `intrinsics` UDF return layouts, bare `PI`/UDF, `TEST-FORMATTED-DATETIME`, `ABS`, and dynamic refmod.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn intrinsics_udf_return_repo_and_refmod_edge_branches() -> Result<()> {
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -588,6 +640,10 @@ END PROGRAM INTREDG1.
 }
 
 /// Exercises negative `REPOSITORY`, UDF `OCCURS` return, refmod diagnostic, and unimported bare-intrinsic branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn intrinsics_negative_repo_refmod_and_bare_unimported() -> Result<()> {
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -651,6 +707,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises `is_bare_repository_function` on `Expr::Data` AST nodes and unimported `BareRepository` calls.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit` or a downstream fallible operation fails.
 fn intrinsics_bare_data_ref_and_unimported_ast_edges() -> Result<()> {
     let parse_src = "\
 IDENTIFICATION DIVISION.
@@ -727,15 +787,20 @@ PROCEDURE DIVISION.
             p2.environment.configuration.repository = saved_repo;
         }
     }
-    let _ = lower_compilation_group(&grp1, &iso_cfg, &mut interner, &mut sink);
-    let _ = lower_compilation_group(&grp2, &iso_cfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp1, &iso_cfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp2, &iso_cfg, &mut interner, &mut sink);
     Ok(())
 }
 
 /// Exercises standalone `Cobol2023` `DEBUG-ITEM` ODO, `BASED`/file `USE FOR DEBUGGING`, and `EC-SIZE` loop/display hoisting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_standalone_debug_odo_based_file_and_hoist_edges() -> Result<()> {
-    let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    iso_cfg.enable_gcobol_flavor();
     let standalone_dbg = "\
 IDENTIFICATION DIVISION.
 PROGRAM-ID. STADBG23.
@@ -823,6 +888,10 @@ MAIN-P.
 }
 
 /// Exercises negative `>>TURN` and `USE FOR DEBUGGING` diagnostics in `m13_exceptions`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_negative_turn_and_declarative_diagnostics() -> Result<()> {
     let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -863,9 +932,14 @@ MAIN-P.
 }
 
 /// Exercises qualified procedure `USE FOR DEBUGGING`, float/refmod hoisting, `ALTER`/`GO TO` unhooked, and `STRING`/`UNSTRING`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_qualified_proc_debug_and_verb_hooks() -> Result<()> {
-    let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    iso_cfg.enable_gcobol_flavor();
     let src = "\
 >>TURN EC-ALL CHECKING ON
 IDENTIFICATION DIVISION.
@@ -955,6 +1029,10 @@ DONE-P.
 }
 
 /// Exercises `Cobol2023` file-status sync in an unsectioned `PROCEDURE DIVISION` paragraph.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_unsectioned_iso2023_file_status_sync() -> Result<()> {
     let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -987,18 +1065,21 @@ P-UNSEC.
 }
 
 /// Exercises `-ftraceall` verbs, `set-notrace`, prefix `>>TURN TRACE`/`NOTRACE`, `-fprof` `ENTRY`, and `-fdump` declaratives.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_traceall_verbs_and_entry_prof() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    cfg.dump_divisions_mask.enable_all();
     for k in [
-        "prof",
-        "traceall",
-        "fdump",
-        "section-exit-check",
-        "implicit-goback-check",
+        coblang_diag::FeatureRuleKey::Prof,
+        coblang_diag::FeatureRuleKey::Traceall,
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
     ] {
-        cfg.feature_rules
-            .insert(String::from(k), FeatureDisposition::Ok);
+        cfg.feature_rules.insert(k, FeatureDisposition::Ok);
     }
     let src = "\
 >>TURN TRACE CHECKING OFF
@@ -1054,8 +1135,10 @@ END PROGRAM ENTPROF.
         &cfg,
         WarningPolicy::new(),
     )?;
-    cfg.feature_rules
-        .insert(String::from("set-notrace"), FeatureDisposition::Ok);
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SetNotrace,
+        FeatureDisposition::Ok,
+    );
     run_sema_clean(
         "entprof_ntr.cob",
         SourceFormat::Free,
@@ -1066,6 +1149,10 @@ END PROGRAM ENTPROF.
 }
 
 /// Exercises CLI bare intrinsics, `FUNCTION-ID` importing UDFs, 78-level date format constants, and `RAISE` errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn intrinsics_cli_bare_udf_caller_and_bad_raise() -> Result<()> {
     let mut bare_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -1089,7 +1176,7 @@ REPOSITORY.
     FUNCTION F-CALLEE.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
-78 C-DT VALUE '20260101'.
+01 C-DT CONSTANT AS '20260101'.
 01 WS-X   PIC X(8) VALUE '20260101'.
 01 WS-N   PIC S9(8).
 01 TBL-I.
@@ -1152,6 +1239,10 @@ END DECLARATIVES.
 }
 
 /// Exercises `m13_exceptions` duplicate paragraph `USE FOR DEBUGGING`, `ClassCheck`/`Not`/88, and nested subscript hoisting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_dup_paragraph_debug_and_nested_subscript_hoist() -> Result<()> {
     let dbg_src = "\
@@ -1251,6 +1342,10 @@ END PROGRAM DBGFULL1.
 }
 
 /// Exercises `ALL PROCEDURES` with `EC-ALL` declarative and data-only `USE FOR DEBUGGING` with `GO TO`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_all_procedures_ec_and_data_only_debug() -> Result<()> {
     let dbg_src = "\
@@ -1315,13 +1410,22 @@ END PROGRAM DBGFULL3.
 }
 
 /// Exercises consecutive `ENTRY` under `-fprof`, `-fdump` + `-fmemory-check` special items, and cross-file `COPY` `>>TURN`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_consecutive_entry_prof_fdump_and_copy_turn() -> Result<()> {
     let mut prof_dump_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    for k in ["prof", "traceall", "fdump", "memory-check"] {
+    prof_dump_cfg.dump_divisions_mask.enable_all();
+    prof_dump_cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::AllStorage;
+    for k in [
+        coblang_diag::FeatureRuleKey::Prof,
+        coblang_diag::FeatureRuleKey::Traceall,
+    ] {
         prof_dump_cfg
             .feature_rules
-            .insert(String::from(k), FeatureDisposition::Ok);
+            .insert(k, FeatureDisposition::Ok);
     }
     let mut resolver = InMemoryCopybookResolver::new();
     resolver.insert(
@@ -1392,9 +1496,10 @@ END PROGRAM ALTENT.
     let _hir = lower_compilation_group(&grp, &prof_dump_cfg, &mut interner, &mut sink)?;
 
     let mut set_ntr_only_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    set_ntr_only_cfg
-        .feature_rules
-        .insert(String::from("set-notrace"), FeatureDisposition::Ok);
+    set_ntr_only_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SetNotrace,
+        FeatureDisposition::Ok,
+    );
     run_sema_clean(
         "set_ntr_only.cob",
         SourceFormat::Free,
@@ -1405,6 +1510,10 @@ END PROGRAM ALTENT.
 }
 
 /// Exercises `m09a_verbs` `EXHIBIT`, `m8_flow` `traceall`, and `m9_tables` `SEARCH` / `SEARCH ALL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn sema_exhibit_traceall_search_perform_evaluate_and_bounds() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1413,9 +1522,12 @@ fn sema_exhibit_traceall_search_perform_evaluate_and_bounds() -> Result<()> {
     cfg.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.ref_mod_zero_length = RefModZeroLengthPolicy::Allowed;
-    for k in ["traceall", "section-exit-check", "implicit-goback-check"] {
-        cfg.feature_rules
-            .insert(String::from(k), FeatureDisposition::Ok);
+    for k in [
+        coblang_diag::FeatureRuleKey::Traceall,
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
+    ] {
+        cfg.feature_rules.insert(k, FeatureDisposition::Ok);
     }
 
     let src = "
@@ -1486,24 +1598,27 @@ SUB-PAR.
 }
 
 /// Exercises `m13_exceptions` `-fprof`, `-fdump`, `-fmemory-check`, and `EC-SIZE-*` hoisting across divisions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn sema_prof_fdump_memcheck_and_ec_size_hoisting() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cfg.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     cfg.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
+    cfg.dump_divisions_mask.enable_all();
+    cfg.memory_check_policy = coblang_diag::MemoryCheckPolicy::AllStorage;
     for key in [
-        "prof",
-        "fdump",
-        "memory-check",
-        "stack-check",
-        "ec-size-overflow",
-        "ec-size-truncation",
-        "ec-size-zero-divide",
-        "ec-size-exponentiation",
+        coblang_diag::FeatureRuleKey::Prof,
+        coblang_diag::FeatureRuleKey::StackCheck,
+        coblang_diag::FeatureRuleKey::EcSizeOverflow,
+        coblang_diag::FeatureRuleKey::EcSizeTruncation,
+        coblang_diag::FeatureRuleKey::EcSizeZeroDivide,
+        coblang_diag::FeatureRuleKey::EcSizeExponentiation,
     ] {
-        cfg.feature_rules
-            .insert(String::from(key), FeatureDisposition::Ok);
+        cfg.feature_rules.insert(key, FeatureDisposition::Ok);
     }
 
     let src = "
@@ -1554,7 +1669,7 @@ END PROGRAM PROFDMP1.
     let mut no_data_ec_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     no_data_ec_cfg.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     no_data_ec_cfg.feature_rules.insert(
-        String::from("ec-data-incompatible"),
+        coblang_diag::FeatureRuleKey::EcDataIncompatible,
         FeatureDisposition::Ignore,
     );
     run_sema_clean(

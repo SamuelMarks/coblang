@@ -340,7 +340,7 @@ pub fn intr_bswap<'c>(
     r#type: Type<'c>,
     location: Location<'c>,
 ) -> Operation<'c> {
-    let _ = value.r#type();
+    let _ignored = value.r#type();
     OperationBuilder::new("llvm.intr.bswap", location)
         .add_operands(&[value])
         .add_results(&[r#type])

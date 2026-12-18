@@ -807,6 +807,10 @@ enum Utf16Endian {
 /// * `table` - 256-entry BMP codepoint table.
 /// * `codepage` - Source [`Codepage`] for error reporting.
 /// * `policy` - [`UnmappedCharPolicy`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::EncodingConversion` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_sbcs(
     src: &[u8],
     table: &[u16; 256],
@@ -843,6 +847,10 @@ fn decode_sbcs(
 ///
 /// * `src` - Input UTF-8 bytes.
 /// * `policy` - [`UnmappedCharPolicy`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::EncodingConversion` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_utf8(src: &[u8], policy: UnmappedCharPolicy) -> Result<Vec<char>> {
     let mut out = Vec::with_capacity(src.len());
     let mut offset = 0_usize;
@@ -878,6 +886,10 @@ fn decode_utf8(src: &[u8], policy: UnmappedCharPolicy) -> Result<Vec<char>> {
 /// * `endian` - [`Utf16Endian`] byte order.
 /// * `codepage` - [`Codepage`] tag for error diagnostics.
 /// * `policy` - [`UnmappedCharPolicy`].
+///
+/// # Errors
+///
+/// Returns `CoblangError::EncodingConversion` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_utf16(
     src: &[u8],
     endian: Utf16Endian,
@@ -1171,7 +1183,6 @@ pub fn fill_figurative_bytes(
     match codepage.figurative_unit(fig) {
         FigurativeUnit::SingleByte(b) => {
             dst.fill(b);
-            Ok(())
         }
         FigurativeUnit::DoubleByte(pair) => {
             let (chunks, rem) = dst.as_chunks_mut::<2>();
@@ -1187,9 +1198,9 @@ pub fn fill_figurative_bytes(
             for slot in chunks {
                 *slot = pair;
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Compares two ASCII / Latin-1 alphanumeric slices under `ebcdic` collation with COBOL space padding.

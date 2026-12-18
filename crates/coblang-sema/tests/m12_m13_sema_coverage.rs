@@ -21,6 +21,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Test `&str` src argument.
 /// * `cfg` - Test `&DialectConfig` cfg argument.
+///
+/// # Errors
+///
+/// Returns `Err(Option<ResolvedHirModule>))` when validation, decoding, or execution fails.
 fn lower_with_config(
     src: &str,
     cfg: &DialectConfig,
@@ -57,6 +61,14 @@ fn lower_with_config(
 ///
 /// * `src` - Test `&str` src argument.
 /// * `dialect` - Test `Dialect` dialect argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError::HirLowering` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_clean_hir(src: &str, dialect: Dialect) -> Result<ResolvedHirModule> {
     let (sink, hir_opt) = lower_with_config(src, &DialectConfig::for_dialect(dialect))?;
     assert_eq!(
@@ -66,7 +78,7 @@ fn assert_clean_hir(src: &str, dialect: Dialect) -> Result<ResolvedHirModule> {
         sink.diagnostics()
     );
     hir_opt.ok_or_else(|| coblang_common::CoblangError::HirLowering {
-        construct: "lower_compilation_group",
+        construct: coblang_common::HirConstructKind::CompilationGroup,
         location: String::from("test.cob:1:1"),
         message: String::from("expected Ok(ResolvedHirModule)"),
     })
@@ -204,8 +216,17 @@ END PROGRAM M12-POS-MAIN.
 "#;
 
 /// Covers M12 `FUNCTION-ID` group/currency/alias/recursive signatures, `REPOSITORY` imports,
+///
 /// algebraic probes, `ODO` length probes, `ALL` slices, `MAX`/`MIN` categories, `CHAR`/`ORD` alphabets,
 /// `FORMATTED-*` validation modes, and reference modification.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_positive_udf_repository_slices_probes_and_datetime_formats() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -297,8 +318,17 @@ END PROGRAM M12-NEG-MAIN.
 "#;
 
 /// Covers M12 negative diagnostics across `FUNCTION-ID` headers, `REPOSITORY` collisions,
+///
 /// disabled/unimported intrinsics, invalid arity/categories, `ALL` errors, `DECIMAL-POINT IS COMMA`
 /// format checks, and invalid reference modifications.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_negative_udf_repository_and_intrinsic_diagnostics() -> Result<()> {
     let udf_errs = r"
@@ -506,8 +536,13 @@ END PROGRAM DB-FULL.
 "#;
 
 /// Covers M13 `>>TURN`, `RAISE`/`RESUME`, `GLOBAL` `DECLARATIVES`, and full NIST `DB` instrumentation
+///
 /// across file I/O (`OPEN`, `CLOSE`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`), `SORT`/`MERGE`,
 /// `STRING`/`UNSTRING`/`INSPECT`, `DIVIDE`, `PERFORM UNTIL`, `ALTER`, `GO TO DEPENDING`, and `>76`-byte widening.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_positive_declaratives_and_full_nist_db_instrumentation() -> Result<()> {
     let no_hooks_src = r#"
@@ -520,13 +555,22 @@ PROCEDURE DIVISION.
     DISPLAY "OK".
     STOP RUN.
 "#;
-    let _ = assert_clean_hir(no_hooks_src, Dialect::Gnu)?;
-    let _ = assert_clean_hir(M13_FULL_DB_SRC, Dialect::Gnu)?;
+    let _ignored = assert_clean_hir(no_hooks_src, Dialect::Gnu)?;
+    let _ignored = assert_clean_hir(M13_FULL_DB_SRC, Dialect::Gnu)?;
     Ok(())
 }
 
 /// Covers M13 negative diagnostics (`>>TURN` bad files/names, duplicate/subscripted/refmodded/`DEBUG-ITEM`
+///
 /// debug targets, `RESUME` outside/into `DECLARATIVES` in Strict & Relaxed modes, and cross-declarative `PERFORM`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_negative_turn_declarative_and_debug_diagnostics() -> Result<()> {
     let neg_src = r#"
@@ -686,11 +730,20 @@ END PROGRAM EXPLICIT-CALLER.
 "#;
 
 /// Covers remaining `intrinsics.rs` and `m13_exceptions.rs` branches including `ExplicitKeyword` UDF calls,
+///
 /// duplicate `REPOSITORY` entries, `ALL INTRINSIC` bare non-zero-arg lookups, `FORMATTED-*` offset combinations,
 /// `MERGE`/`REPORT`/`SCREEN`/`XML` debug instrumentation spans, and synthetic AST fallbacks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_m13_remaining_edge_and_synthetic_ast_coverage() -> Result<()> {
-    let _ = assert_clean_hir(M12_M13_POS_EDGES_SRC, Dialect::Gnu)?;
+    let _ignored = assert_clean_hir(M12_M13_POS_EDGES_SRC, Dialect::Gnu)?;
 
     let neg_edges = r#"
 IDENTIFICATION DIVISION.
@@ -724,6 +777,10 @@ END PROGRAM EDGE-NEG.
 }
 
 /// Mutates a parsed AST to exercise defensive `OCCURS UNBOUNDED`, `RETURNING OMITTED`, and `AllWildcard` fallbacks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `intern` or a downstream fallible operation fails.
 fn exercise_synthetic_ast_edges() -> Result<()> {
     let base_src = r#"
 IDENTIFICATION DIVISION.
@@ -813,6 +870,313 @@ END PROGRAM SYN-P.
             span: sp,
         });
     }
-    let _ = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink);
+    Ok(())
+}
+
+/// Covers `validate_any_length_formal_params`, `collect_alt_entry_formal_items`, `BY VALUE` `ANY LENGTH` errors,
+/// and ACUCOBOL `LENGTH OF` table/level-78 zero-padded folding.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn any_length_formal_params_and_acu_length_of_coverage() -> Result<()> {
+    let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let valid_any_src = r#"
+FUNCTION-ID. ANY-RET-FN.
+DATA DIVISION.
+LINKAGE SECTION.
+01 RET-STR PIC X ANY LENGTH.
+PROCEDURE DIVISION RETURNING RET-STR.
+    GOBACK.
+END FUNCTION ANY-RET-FN.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. ANY-OK.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 FLAG PIC 9 VALUE 1.
+LINKAGE SECTION.
+01 P-MAIN PIC X ANY LENGTH.
+01 P-IF   PIC X ANY LENGTH.
+01 P-ELSE PIC X ANY LENGTH.
+01 P-LOOP PIC X ANY LENGTH.
+01 P-PARA PIC X ANY LENGTH.
+01 P-MISS PIC X ANY LENGTH.
+01 P-VAL  PIC X ANY LENGTH.
+PROCEDURE DIVISION USING P-MAIN, BY VALUE P-VAL.
+    IF FLAG = 1
+        ENTRY "E-IF" USING P-IF
+    ELSE
+        ENTRY "E-ELSE" USING P-ELSE
+    END-IF.
+    PERFORM 1 TIMES
+        ENTRY "E-LOOP" USING P-LOOP
+    END-PERFORM.
+    GOBACK.
+P1.
+    ENTRY "E-PARA" USING P-PARA.
+    GOBACK.
+END PROGRAM ANY-OK.
+"#;
+    let (sink, _) = lower_with_config(valid_any_src, &gnu_cfg)?;
+    assert!(sink.diagnostics().iter().any(|d| {
+        d.message
+            .contains("'P-MISS' ANY LENGTH item must be a formal parameter")
+    }));
+    assert!(sink.diagnostics().iter().any(|d| {
+        d.message
+            .contains("ANY LENGTH items may only be BY REFERENCE")
+    }));
+
+    let acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
+    let acu_src = r"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. ACU-LEN.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 S-GRP.
+   05 S-ELEM PIC X(10) OCCURS 20 TIMES.
+78 C-SGRP VALUE LENGTH OF S-GRP.
+78 C-NEG VALUE -1 - 2.
+78 C-OTHER VALUE C-SGRP + 1.
+01 CNT PIC 99 VALUE 2.
+01 TBL.
+   05 ELEM PIC X(10) OCCURS 1 TO 4 TIMES DEPENDING ON CNT.
+PROCEDURE DIVISION.
+    DISPLAY C-SGRP LENGTH OF S-ELEM LENGTH OF TBL LENGTH OF ELEM LENGTH OF ELEM(1).
+    STOP RUN.
+";
+    let (acu_sink, acu_hir) = lower_with_config(acu_src, &acu_cfg)?;
+    assert!(!acu_sink.has_errors());
+    assert!(acu_hir.is_some());
+    Ok(())
+}
+
+/// Covers `DisplayGuarded`, `PRINTER`/`SYSPUNCH` `resolve_upon_stream`, `collect_root_indexed_by_dump_vars`,
+/// `allocate_unit_init_call_guard`, `ast_stmts_have_call`, and `SSRANGE-*` `>>TURN` directives.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn display_guarded_dump_indices_and_init_call_guard_coverage() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::StackCheck,
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    cfg.dump_divisions_mask.enable_all();
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::RefModGroupBounds,
+        coblang_diag::FeatureDisposition::Ok,
+    );
+
+    let src = r#"
+>>TURN SSRANGE-ZERO-LENGTH SSRANGE-GROUP-BOUNDS CHECKING ON
+IDENTIFICATION DIVISION.
+PROGRAM-ID. DUMP-DISP-GUARD.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SOURCE-COMPUTER. X WITH DEBUGGING MODE.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO "f1.dat".
+DATA DIVISION.
+FILE SECTION.
+FD F1.
+01 F-REC.
+   05 F-ARR PIC X(4) OCCURS 2 TIMES INDEXED BY F-IDX.
+WORKING-STORAGE SECTION.
+01 WS-A PIC 99 VALUE 2.
+01 WS-B PIC 99 VALUE 1.
+01 WS-ODO.
+   05 WS-ITEM PIC X(2) OCCURS 1 TO 3 TIMES DEPENDING ON WS-A INDEXED BY W-IDX.
+LOCAL-STORAGE SECTION.
+01 LO-GRP.
+   05 LO-ARR PIC X(2) OCCURS 2 TIMES INDEXED BY LO-IDX.
+LINKAGE SECTION.
+01 LK-GRP.
+   05 LK-ARR PIC X(2) OCCURS 2 TIMES INDEXED BY LK-IDX.
+SCREEN SECTION.
+01 SCR-LINE LINE 1 COL 1 VALUE "HI".
+PROCEDURE DIVISION.
+DECLARATIVES.
+DBG-SEC SECTION.
+    USE FOR DEBUGGING ON ALL PROCEDURES ALL REFERENCES OF WS-A.
+DBG-P.
+    DISPLAY DEBUG-ITEM.
+EC-SEC SECTION.
+    USE AFTER STANDARD EXCEPTION PROCEDURE ON EC-ALL.
+EC-P.
+    RESUME AT NEXT STATEMENT.
+END DECLARATIVES.
+MAIN-SEC SECTION.
+    EXHIBIT NAMED WS-A UPON PRINTER.
+    EXHIBIT NAMED WS-A UPON SYSPUNCH.
+    DISPLAY WS-A / WS-B WS-ITEM(1) UPON PRINTER
+        ON EXCEPTION DISPLAY "ERR" UPON SYSPUNCH
+        NOT ON EXCEPTION DISPLAY "OK" UPON SYSLST
+    END-DISPLAY.
+    EVALUATE WS-A
+        WHEN 1 DISPLAY "ONE"
+        WHEN OTHER
+            PERFORM 1 TIMES
+                IF WS-B = 9
+                    DISPLAY "NO"
+                ELSE
+                    CALL "SUBP"
+                END-IF
+            END-PERFORM
+    END-EVALUATE.
+    EVALUATE WS-B
+        WHEN 1 CALL "SUB1"
+        WHEN OTHER DISPLAY "OTH"
+    END-EVALUATE.
+    STOP RUN.
+END PROGRAM DUMP-DISP-GUARD.
+"#;
+    let (sink, hir) = lower_with_config(src, &cfg)?;
+    assert!(!sink.has_errors());
+    assert!(hir.is_some());
+
+    let mut ws_only_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    ws_only_cfg
+        .dump_divisions_mask
+        .enable_scope(coblang_diag::DumpDivisionScope::WorkingStorage);
+    ws_only_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::StackCheck,
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    let (sink2, hir2) = lower_with_config(src, &ws_only_cfg)?;
+    assert!(!sink2.has_errors());
+    assert!(hir2.is_some());
+    Ok(())
+}
+
+/// Covers `HirStmt::DisplayGuarded` ODO `DEBUG-ITEM` remapping under `Dialect::Cobol2023`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn cobol2023_debug_odo_display_guarded_remapping_coverage() -> Result<()> {
+    let mut cob23_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cob23_cfg.enable_gcobol_flavor();
+    let cob23_dbg_src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. COB23-DBG-DISP.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SOURCE-COMPUTER. X WITH DEBUGGING MODE.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-CNT PIC 99 VALUE 1.
+PROCEDURE DIVISION.
+MAIN-SEC SECTION.
+P1.
+    DISPLAY DEBUG-ITEM UPON PRINTER
+        ON EXCEPTION DISPLAY "E"
+        NOT ON EXCEPTION DISPLAY "O"
+    END-DISPLAY.
+    DISPLAY WS-CNT.
+    STOP RUN.
+END PROGRAM COB23-DBG-DISP.
+"#;
+    let (sink23, hir23) = lower_with_config(cob23_dbg_src, &cob23_cfg)?;
+    assert!(!sink23.has_errors());
+    assert!(hir23.is_some());
+    Ok(())
+}
+
+/// Covers early-return paths in `allocate_unit_init_call_guard` (no `LINKAGE`/`BASED`, no `CALL`, or no `WORKING-STORAGE` root).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn init_call_guard_early_return_branches_coverage() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::StackCheck,
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    let src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. NO-PTR-PROG.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 W PIC X.
+PROCEDURE DIVISION.
+    CALL "X".
+END PROGRAM NO-PTR-PROG.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. NO-CALL-PROG.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 W PIC X.
+LINKAGE SECTION.
+01 L PIC X.
+PROCEDURE DIVISION USING L.
+    DISPLAY L.
+END PROGRAM NO-CALL-PROG.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. NO-WS-PROG.
+DATA DIVISION.
+LINKAGE SECTION.
+01 L PIC X.
+PROCEDURE DIVISION USING L.
+P1.
+    IF L = "A" CALL "Y" END-IF.
+END PROGRAM NO-WS-PROG.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. INIT-SENT-CALL.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 W PIC X.
+LINKAGE SECTION.
+01 L PIC X.
+PROCEDURE DIVISION USING L.
+    CALL "Z".
+END PROGRAM INIT-SENT-CALL.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SEC-PARA-CALL.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 W PIC X.
+LINKAGE SECTION.
+01 L PIC X.
+PROCEDURE DIVISION USING L.
+S1 SECTION.
+P1.
+    EVALUATE L
+        WHEN "A" CALL "Z"
+    END-EVALUATE.
+END PROGRAM SEC-PARA-CALL.
+"#;
+    let (sink, hir) = lower_with_config(src, &cfg)?;
+    assert!(!sink.has_errors());
+    assert!(hir.is_some());
     Ok(())
 }

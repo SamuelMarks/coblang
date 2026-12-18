@@ -28,7 +28,8 @@ use coblang_syntax::ast::{
 };
 
 use crate::lower_hir::{
-    UnitLowerCtx, lower_event_handlers, lower_expr_with_cat, resolve_place, simple_place_for_item,
+    UnitLowerCtx, lower_event_handlers, lower_expr_with_cat, resolve_place,
+    resolve_place_allow_table, simple_place_for_item,
 };
 use crate::picture::{ElementaryClauses, PictureContext, compile_elementary_type};
 use crate::symbols::ResolvedSymbol;
@@ -384,7 +385,7 @@ fn lower_screen_subtree(
                     | ATTR_BELL));
         let children = lower_screen_group_children(entries, j, end, next_inherited, env, ctx);
         HirScreenNodePlan::Group(Box::new(HirScreenGroupPlan {
-            name: opt_up_name.clone(),
+            name: opt_up_name,
             line: line_spec,
             col: col_spec,
             attr_bits: unpacked.attr_bits,
@@ -398,9 +399,9 @@ fn lower_screen_subtree(
         let width = binding_display_width(&binding);
         env.cur_col = env.cur_col.saturating_add(width);
         HirScreenNodePlan::Field(Box::new(HirScreenFieldPlan {
-            name: opt_up_name.clone(),
-            line: line_spec,
-            col: col_spec,
+            name: opt_up_name,
+            line: line_spec.clone(),
+            col: col_spec.clone(),
             attr_bits: unpacked.attr_bits,
             fg_color: unpacked.fg_color,
             bg_color: unpacked.bg_color,
@@ -409,6 +410,7 @@ fn lower_screen_subtree(
             binding,
         }))
     };
+    let node = expand_screen_node_occurs(node, unpacked.occurs_spec, env, ctx);
 
     if idx > 0
         && let DataEntryName::Named(sym) = entry.name
@@ -431,6 +433,141 @@ fn lower_screen_subtree(
     }
 
     node
+}
+
+/// Expands an `OCCURS n` screen node into `n` repeated nodes with 1-based table subscript bindings.
+///
+/// # Arguments
+///
+/// * `base_node` - Lowered single-occurrence [`HirScreenNodePlan`].
+/// * `occurs_spec` - Optional `(count, span)` from `ScreenClauseAst::Occurs`.
+/// * `env` - Mutable [`ScreenSubtreeWalkEnv`] cursor tracker.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn expand_screen_node_occurs(
+    base_node: HirScreenNodePlan,
+    occurs_spec: Option<(u32, SourceSpan)>,
+    env: &mut ScreenSubtreeWalkEnv<'_>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirScreenNodePlan {
+    let Some((count, occ_sp)) = occurs_spec else {
+        return base_node;
+    };
+    if count <= 1 {
+        let mut single = base_node;
+        bind_screen_node_occurrence(&mut single, 1, occ_sp, ctx);
+        return single;
+    }
+    let mut reps = Vec::with_capacity(count as usize);
+    for idx_1based in 1..=count {
+        let mut clone_node = base_node.clone();
+        bind_screen_node_occurrence(&mut clone_node, idx_1based, occ_sp, ctx);
+        if idx_1based >= 2 {
+            match &clone_node {
+                HirScreenNodePlan::Field(f) => {
+                    advance_static_cursor_on_entry(
+                        &f.line,
+                        &f.col,
+                        &mut env.cur_row,
+                        &mut env.cur_col,
+                    );
+                    env.cur_col = env
+                        .cur_col
+                        .saturating_add(binding_display_width(&f.binding));
+                }
+                HirScreenNodePlan::Group(g) => {
+                    advance_static_cursor_on_entry(
+                        &g.line,
+                        &g.col,
+                        &mut env.cur_row,
+                        &mut env.cur_col,
+                    );
+                }
+            }
+        }
+        reps.push(clone_node);
+    }
+    let grp_name = match &base_node {
+        HirScreenNodePlan::Field(f) => f.name.clone(),
+        HirScreenNodePlan::Group(g) => g.name.clone(),
+    };
+    HirScreenNodePlan::Group(Box::new(HirScreenGroupPlan {
+        name: grp_name,
+        line: HirScreenCoordSpec::Omitted,
+        col: HirScreenCoordSpec::Omitted,
+        attr_bits: 0,
+        fg_color: HirScreenColorSpec::Default,
+        bg_color: HirScreenColorSpec::Default,
+        children: reps,
+    }))
+}
+
+/// Appends 1-based subscript `occ_1based` onto any unsubscripted table [`HirPlace`] inside `node`.
+///
+/// # Arguments
+///
+/// * `node` - Screen node updated in place.
+/// * `occ_1based` - 1-based occurrence index (`1..=count`).
+/// * `span` - `OCCURS` clause span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn bind_screen_node_occurrence(
+    node: &mut HirScreenNodePlan,
+    occ_1based: u32,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    match node {
+        HirScreenNodePlan::Group(g) => {
+            for ch in &mut g.children {
+                bind_screen_node_occurrence(ch, occ_1based, span, ctx);
+            }
+        }
+        HirScreenNodePlan::Field(f) => {
+            let sub_sym = ctx
+                .interner
+                .intern(&occ_1based.to_string())
+                .unwrap_or(ctx.unit_name);
+            let sub_expr = HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: sub_sym,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+                span,
+            };
+            let attach = |pl: &mut HirPlace| {
+                for it in ctx
+                    .layout
+                    .items
+                    .iter()
+                    .skip(pl.item.as_u32() as usize)
+                    .take(1)
+                {
+                    if let Some(dim) = it.dimensions.get(pl.subscripts.len()) {
+                        pl.subscripts
+                            .push((sub_expr.clone(), dim.element_byte_stride));
+                    }
+                }
+            };
+            match &mut f.binding {
+                HirScreenBindingPlan::UsingPlace { target, .. } => attach(target),
+                HirScreenBindingPlan::ToPlace { dst, .. } => attach(dst),
+                HirScreenBindingPlan::FromAndTo { src, dst, .. } => {
+                    if let HirExpr::Place(pl) = src {
+                        attach(pl);
+                    }
+                    attach(dst);
+                }
+                HirScreenBindingPlan::FromExpr { src, .. } => {
+                    if let HirExpr::Place(pl) = src {
+                        attach(pl);
+                    }
+                }
+                HirScreenBindingPlan::None
+                | HirScreenBindingPlan::StaticValue(_)
+                | HirScreenBindingPlan::FigurativeAll { .. } => {}
+            }
+        }
+    }
 }
 
 /// Anchors a subordinate screen node at its statically resolved `(row, col)` with inherited parent attributes.
@@ -522,6 +659,15 @@ fn advance_static_cursor_on_entry(
     }
 }
 
+/// Whether the `TAB` clause was specified on a `SCREEN SECTION` or extended I/O item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenTabPresence {
+    /// `TAB` was not specified.
+    Absent,
+    /// `TAB` was explicitly specified.
+    Present,
+}
+
 /// Unpacked clause summary for a single `SCREEN SECTION` or extended I/O item.
 struct UnpackedScreenClauses {
     /// Optional lowered `LINE` coordinate.
@@ -554,14 +700,14 @@ struct UnpackedScreenClauses {
     has_bwz: Option<SourceSpan>,
     /// Span of `JUSTIFIED` when present.
     has_just: Option<SourceSpan>,
-    /// Span of `OCCURS` when present.
-    has_occurs: Option<SourceSpan>,
+    /// Optional `(occurrence_count, span)` of `OCCURS` when present.
+    occurs_spec: Option<(u32, SourceSpan)>,
     /// Bitmask of active `ATTR_*` flags.
     attr_bits: u32,
     /// `true` when explicit `NO UPDATE` overrides default `UPDATE`.
     force_no_update: bool,
-    /// `true` when `TAB` was specified.
-    has_tab: bool,
+    /// Whether `TAB` was specified.
+    tab_presence: ScreenTabPresence,
     /// Foreground color specification.
     fg_color: HirScreenColorSpec,
     /// Background color specification.
@@ -593,6 +739,8 @@ struct ClauseScanState {
     seen_update: Option<bool>,
     /// Deferred raw `PIC` symbol and span compiled after `SIGN`/`JUSTIFIED`/`BLANK WHEN ZERO`.
     raw_pic_pair: Option<(SymbolId, SourceSpan)>,
+    /// `true` when the clause slice contains an `OCCURS` clause (enabling unsubscripted table bindings).
+    has_occurs_clause: bool,
 }
 
 /// Unpacks, deduplicates, conflict-checks, and lowers a slice of [`ScreenClauseAst`]s.
@@ -682,6 +830,26 @@ fn apply_coord_or_data_clause(
         ScreenClauseAst::Picture { raw, span } => {
             scan.raw_pic_pair = Some((*raw, *span));
         }
+        _ => return apply_data_binding_clause(cl, u, scan.has_occurs_clause, ctx),
+    }
+    true
+}
+
+/// Applies `VALUE`, `FROM`, `TO`, and `USING` [`ScreenClauseAst`] variants onto `u`.
+///
+/// # Arguments
+///
+/// * `cl` - Screen clause AST node.
+/// * `u` - Mutable [`UnpackedScreenClauses`] accumulator.
+/// * `has_occurs_clause` - `true` when the owning screen entry declares `OCCURS`.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn apply_data_binding_clause(
+    cl: &ScreenClauseAst,
+    u: &mut UnpackedScreenClauses,
+    has_occurs_clause: bool,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> bool {
+    match cl {
         ScreenClauseAst::Value {
             atom,
             implicit_keyword,
@@ -703,24 +871,44 @@ fn apply_coord_or_data_clause(
             );
             if !is_dummy_reserved {
                 let inferred_w = infer_from_expr_width(expr, ctx);
-                let (he, _) = lower_expr_with_cat(expr, ctx);
+                let he = if has_occurs_clause
+                    && let Expr::Data(dref) = expr
+                    && dref.subscripts.is_empty()
+                    && let Some(pl) = resolve_place_allow_table(dref, ctx)
+                {
+                    HirExpr::Place(pl)
+                } else {
+                    lower_expr_with_cat(expr, ctx).0
+                };
                 u.from_expr = Some((he, inferred_w, *span));
             }
         }
         ScreenClauseAst::To { target, span } => {
             if ctx.interner.resolve_canonical(target.name.base).ok()
                 != Some("__INVALID_RESERVED_TARGET")
-                && let Some(pl) = resolve_place(target, ctx)
             {
-                u.to_place = Some((pl, *span));
+                let resolved = if has_occurs_clause && target.subscripts.is_empty() {
+                    resolve_place_allow_table(target, ctx)
+                } else {
+                    resolve_place(target, ctx)
+                };
+                if let Some(pl) = resolved {
+                    u.to_place = Some((pl, *span));
+                }
             }
         }
         ScreenClauseAst::Using { target, span } => {
             if ctx.interner.resolve_canonical(target.name.base).ok()
                 != Some("__INVALID_RESERVED_TARGET")
-                && let Some(pl) = resolve_place(target, ctx)
             {
-                u.using_place = Some((pl, *span));
+                let resolved = if has_occurs_clause && target.subscripts.is_empty() {
+                    resolve_place_allow_table(target, ctx)
+                } else {
+                    resolve_place(target, ctx)
+                };
+                if let Some(pl) = resolved {
+                    u.using_place = Some((pl, *span));
+                }
             }
         }
         _ => return false,
@@ -728,12 +916,35 @@ fn apply_coord_or_data_clause(
     true
 }
 
-/// Applies visual attribute, editing, color, scroll, and timeout [`ScreenClauseAst`] variants onto `u`.
+/// Records `OCCURS` bounds on `u` and emits the `cobc`-flavor unimplemented warning when applicable.
+///
+/// # Arguments
+///
+/// * `occ` - Parsed [`coblang_syntax::ast::OccursClause`].
+/// * `u` - Mutable [`UnpackedScreenClauses`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn apply_screen_occurs_clause(
+    occ: &coblang_syntax::ast::OccursClause,
+    u: &mut UnpackedScreenClauses,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let count = match occ.max {
+        coblang_syntax::ast::OccursUpperBound::Bounded(n) => n,
+        coblang_syntax::ast::OccursUpperBound::Unbounded => occ.min,
+    }
+    .max(1);
+    u.occurs_spec = Some((count, occ.span));
+    if ctx.dialect.is_cobc_flavor() {
+        emit_warn(occ.span, "`OCCURS` on screen items is not implemented", ctx);
+    }
+}
+
+/// Applies visual, cursor, attribute, and erasure [`ScreenClauseAst`] variants onto `u` and `scan`.
 ///
 /// # Arguments
 ///
 /// * `cl` - Screen clause AST node.
-/// * `in_screen_section` - `true` inside `SCREEN SECTION`.
+/// * `in_screen_section` - `true` for `SCREEN SECTION` items, `false` for extended statement I/O.
 /// * `u` - Mutable [`UnpackedScreenClauses`] accumulator.
 /// * `scan` - Mutable [`ClauseScanState`] tracking update/scroll conflicts.
 /// * `ctx` - Mutable [`UnitLowerCtx`].
@@ -768,10 +979,7 @@ fn apply_visual_or_runtime_clause(
             u.has_just = Some(*s);
             u.attr_bits |= ATTR_JUSTIFIED_RIGHT;
         }
-        ScreenClauseAst::Occurs(occ) => {
-            u.has_occurs = Some(occ.span);
-            emit_warn(occ.span, "`OCCURS` on screen items is not implemented", ctx);
-        }
+        ScreenClauseAst::Occurs(occ) => apply_screen_occurs_clause(occ, u, ctx),
         ScreenClauseAst::BlankScreen(s) => {
             if (u.attr_bits & ATTR_BLANK_LINE) != 0 {
                 emit_screen_conflict(
@@ -823,17 +1031,18 @@ fn apply_visual_or_runtime_clause(
             u.has_with_ext_clause = true;
         }
         ScreenClauseAst::Auto(s) => {
-            if u.has_tab {
+            if u.tab_presence == ScreenTabPresence::Present {
                 emit_screen_conflict("cannot specify both `AUTO` and `TAB`", *s, ctx);
             }
             u.attr_bits |= ATTR_AUTO;
             u.has_with_ext_clause = true;
         }
         ScreenClauseAst::Tab(s) => {
+            reject_vendor_screen_clause_in_strict_std("TAB", *s, ctx);
             if (u.attr_bits & ATTR_AUTO) != 0 {
                 emit_screen_conflict("cannot specify both `TAB` and `AUTO`", *s, ctx);
             }
-            u.has_tab = true;
+            u.tab_presence = ScreenTabPresence::Present;
             u.has_with_ext_clause = true;
         }
         _ => apply_misc_screen_clause(cl, in_screen_section, u, scan, ctx),
@@ -872,7 +1081,8 @@ fn apply_misc_screen_clause(
         ScreenClauseAst::Full(_) => u.attr_bits |= ATTR_FULL,
         ScreenClauseAst::ZeroFill(_) => u.attr_bits |= ATTR_ZERO_FILL,
         ScreenClauseAst::Initial(_) => u.attr_bits |= ATTR_INITIAL,
-        ScreenClauseAst::Prompt { char_expr, .. } => {
+        ScreenClauseAst::Prompt { char_expr, span } => {
+            reject_vendor_screen_clause_in_strict_std("PROMPT", *span, ctx);
             u.attr_bits |= ATTR_PROMPT;
             u.prompt = lower_prompt_spec(char_expr.as_ref(), ctx);
         }
@@ -896,7 +1106,8 @@ fn apply_misc_screen_clause(
         ScreenClauseAst::Size { expr, .. } => u.size_expr = Some(lower_expr_with_cat(expr, ctx).0),
         ScreenClauseAst::ForegroundColor { expr, .. } => u.fg_color = lower_color_spec(expr, ctx),
         ScreenClauseAst::BackgroundColor { expr, .. } => u.bg_color = lower_color_spec(expr, ctx),
-        ScreenClauseAst::Color { expr, .. } => {
+        ScreenClauseAst::Color { expr, span } => {
+            reject_vendor_screen_clause_in_strict_std("COLOR", *span, ctx);
             let comb = lower_expr_with_cat(expr, ctx).0;
             if u.fg_color == HirScreenColorSpec::Default {
                 u.fg_color = HirScreenColorSpec::CombinedBitmask(comb.clone());
@@ -905,12 +1116,32 @@ fn apply_misc_screen_clause(
                 u.bg_color = HirScreenColorSpec::CombinedBitmask(comb);
             }
         }
-        ScreenClauseAst::Control { expr, .. } => {
-            let _ = lower_expr_with_cat(expr, ctx);
+        ScreenClauseAst::Control { expr, span } => {
+            reject_vendor_screen_clause_in_strict_std("CONTROL", *span, ctx);
+            let _ignored = lower_expr_with_cat(expr, ctx);
         }
         ScreenClauseAst::Conversion(s) if !in_screen_section => {
             emit_warn(*s, "`WITH CONVERSION` is not implemented", ctx);
         }
+        _ => apply_scroll_timeout_or_cursor_clause(cl, u, scan, ctx),
+    }
+}
+
+/// Applies `SCROLL`, `TIME-OUT`, and `CURSOR` [`ScreenClauseAst`] variants onto `u`.
+///
+/// # Arguments
+///
+/// * `cl` - Screen clause AST node.
+/// * `u` - Mutable [`UnpackedScreenClauses`] accumulator.
+/// * `scan` - Mutable [`ClauseScanState`] tracking scroll conflicts.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn apply_scroll_timeout_or_cursor_clause(
+    cl: &ScreenClauseAst,
+    u: &mut UnpackedScreenClauses,
+    scan: &mut ClauseScanState,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    match cl {
         ScreenClauseAst::Scroll { down, lines, span } => {
             if scan.seen_scroll_down == Some(!*down) {
                 let msg = if *down {
@@ -939,7 +1170,12 @@ fn apply_misc_screen_clause(
                 base_e
             });
         }
-        ScreenClauseAst::Timeout { expr, unit_ms, .. } => {
+        ScreenClauseAst::Timeout {
+            expr,
+            unit_ms,
+            span,
+        } => {
+            reject_vendor_screen_clause_in_strict_std("TIME-OUT", *span, ctx);
             u.timeout_expr = Some(lower_expr_with_cat(expr, ctx).0);
             u.timeout_scale_ms = *unit_ms;
         }
@@ -986,10 +1222,10 @@ fn unpack_screen_clause_slice(
         sign: None,
         has_bwz: None,
         has_just: None,
-        has_occurs: None,
+        occurs_spec: None,
         attr_bits: 0,
         force_no_update: false,
-        has_tab: false,
+        tab_presence: ScreenTabPresence::Absent,
         fg_color: HirScreenColorSpec::Default,
         bg_color: HirScreenColorSpec::Default,
         prompt: HirScreenPromptSpec::Disabled,
@@ -1003,7 +1239,12 @@ fn unpack_screen_clause_slice(
     };
 
     let mut seen_tags: BTreeSet<&'static str> = BTreeSet::new();
-    let mut scan = ClauseScanState::default();
+    let mut scan = ClauseScanState {
+        has_occurs_clause: clauses
+            .iter()
+            .any(|c| matches!(c, ScreenClauseAst::Occurs(_))),
+        ..ClauseScanState::default()
+    };
 
     for cl in clauses {
         let sp = cl.span();
@@ -1021,7 +1262,7 @@ fn unpack_screen_clause_slice(
         }
     }
 
-    if let Some(occ_sp) = u.has_occurs
+    if let Some((_, occ_sp)) = u.occurs_spec
         && u.coord_rel_mask == 0
     {
         ctx.sink.emit(Diagnostic::error(
@@ -1329,7 +1570,7 @@ fn validate_mf_rules(
             ctx,
         );
     }
-    if (u.has_bwz.is_some() || u.has_just.is_some() || u.has_occurs.is_some() || u.sign.is_some())
+    if (u.has_bwz.is_some() || u.has_just.is_some() || u.occurs_spec.is_some() || u.sign.is_some())
         && !has(FACT_DATA_BINDING)
     {
         emit_err(
@@ -1609,6 +1850,35 @@ fn emit_err(sp: SourceSpan, msg: &str, ctx: &mut UnitLowerCtx<'_>) {
     ));
 }
 
+/// Emits `E0009DialectUnconformable` for vendor screen clauses under strict ISO `ScreenSectionRules::Std`.
+///
+/// # Arguments
+///
+/// * `clause_kw` - Vendor screen clause keyword (`"COLOR"`, `"CONTROL"`, `"PROMPT"`, `"TAB"`, `"TIME-OUT"`).
+/// * `span` - Offending clause span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn reject_vendor_screen_clause_in_strict_std(
+    clause_kw: &str,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if ctx.dialect.screen_section_rules == ScreenSectionRules::Std
+        && ctx.dialect.is_strict_standard_cobol()
+        && !ctx.dialect.is_cobc_flavor()
+        && ctx.dialect.explicit_relax_syntax
+            != coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            format!(
+                "`{clause_kw}` screen clause does not conform to {}",
+                ctx.dialect.base_dialect.display_label()
+            ),
+        ));
+    }
+}
+
 /// Emits a screen layout warning diagnostic.
 ///
 /// # Arguments
@@ -1775,7 +2045,7 @@ fn build_value_binding(
             HirScreenBindingPlan::StaticValue(vec![b; usize::from(w)])
         }
         ValueAtom::String { bytes, .. } => {
-            let _ = dialect;
+            _ = dialect;
             let mut out = bytes.clone();
             if let Some(w) = pic_w {
                 out.resize(usize::from(w), b' ');
@@ -1912,36 +2182,60 @@ fn lower_one_m19_display_item(
     }
 }
 
+/// Bundled AST inputs for [`try_lower_m19_display_stmt`].
+pub(crate) struct ScreenDisplayLowerReq<'a> {
+    /// Display operand expressions.
+    pub(crate) operands: &'a [Expr],
+    /// Optional `UPON` device symbol.
+    pub(crate) upon: Option<SymbolId>,
+    /// `WITH NO ADVANCING` mode.
+    pub(crate) advancing: DisplayAdvancing,
+    /// Optional extended screen `DISPLAY` clause AST.
+    pub(crate) screen_ext: Option<&'a ScreenDisplayStmtAst>,
+    /// `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
+    pub(crate) handlers: &'a EventHandlers,
+    /// Statement source span.
+    pub(crate) span: SourceSpan,
+}
+
+/// Bundled AST inputs for [`try_lower_m19_accept_stmt`].
+pub(crate) struct ScreenAcceptLowerReq<'a> {
+    /// `ACCEPT` target data or screen reference.
+    pub(crate) target: &'a coblang_syntax::ast::DataRef,
+    /// `ACCEPT` source classification (`Screen`, `InputDevice`, etc.).
+    pub(crate) source: &'a AcceptSource,
+    /// Optional extended screen `ACCEPT` clauses.
+    pub(crate) screen_ext: Option<&'a ScreenAcceptStmtAst>,
+    /// `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
+    pub(crate) handlers: &'a EventHandlers,
+    /// Statement source span.
+    pub(crate) span: SourceSpan,
+}
+
 /// Attempts to lower a `Stmt::Display` as a Milestone M19 screen `DISPLAY`, returning `true` if handled.
 ///
 /// # Arguments
 ///
-/// * `operands` - Display operand expressions.
-/// * `upon` - Optional `UPON` device symbol.
-/// * `advancing` - `WITH NO ADVANCING` mode.
-/// * `screen_ext` - Optional extended screen `DISPLAY` clause AST.
-/// * `handlers` - `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
-/// * `span` - Statement source span.
+/// * `req` - [`ScreenDisplayLowerReq`] AST operands, clauses, and event handlers.
 /// * `pic_ctx` - Active [`PictureContext`].
 /// * `catalog` - Pre-indexed [`UnitScreenCatalog`].
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Mutable [`UnitLowerCtx`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Inspects full AST DISPLAY parts + UnitScreenCatalog to disambiguate stream vs TUI DISPLAY."
-)]
 pub(crate) fn try_lower_m19_display_stmt(
-    operands: &[Expr],
-    upon: Option<SymbolId>,
-    advancing: DisplayAdvancing,
-    screen_ext: Option<&ScreenDisplayStmtAst>,
-    handlers: &EventHandlers,
-    span: SourceSpan,
+    req: &ScreenDisplayLowerReq<'_>,
     pic_ctx: PictureContext,
     catalog: &UnitScreenCatalog,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> bool {
+    let &ScreenDisplayLowerReq {
+        operands,
+        upon,
+        advancing,
+        screen_ext,
+        handlers,
+        span,
+    } = req;
     let any_screen_sym = operands
         .iter()
         .any(|op| expr_screen_id(op, catalog).is_some());
@@ -2032,30 +2326,25 @@ pub(crate) fn try_lower_m19_display_stmt(
 ///
 /// # Arguments
 ///
-/// * `target` - `ACCEPT` target data or screen reference.
-/// * `source` - `ACCEPT` source classification (`Screen`, `InputDevice`, etc.).
-/// * `screen_ext` - Optional extended screen `ACCEPT` clauses.
-/// * `handlers` - `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
-/// * `span` - Statement source span.
+/// * `req` - [`ScreenAcceptLowerReq`] AST target, source, clauses, and event handlers.
 /// * `pic_ctx` - Active [`PictureContext`].
 /// * `catalog` - Pre-indexed [`UnitScreenCatalog`].
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Mutable [`UnitLowerCtx`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Inspects full AST ACCEPT parts + UnitScreenCatalog to disambiguate console vs TUI ACCEPT."
-)]
 pub(crate) fn try_lower_m19_accept_stmt(
-    target: &coblang_syntax::ast::DataRef,
-    source: &AcceptSource,
-    screen_ext: Option<&ScreenAcceptStmtAst>,
-    handlers: &EventHandlers,
-    span: SourceSpan,
+    req: &ScreenAcceptLowerReq<'_>,
     pic_ctx: PictureContext,
     catalog: &UnitScreenCatalog,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> bool {
+    let &ScreenAcceptLowerReq {
+        target,
+        source,
+        screen_ext,
+        handlers,
+        span,
+    } = req;
     let sid_opt = if target.qualifiers_and_subscripts_empty_m19() {
         catalog.lookup_screen(target.name.base)
     } else {
@@ -2197,7 +2486,7 @@ pub(crate) fn lower_m19_set_screen_attributes(
             span,
         })));
     } else {
-        let _ = resolve_place(target, ctx);
+        let _ignored = resolve_place(target, ctx);
     }
 }
 
@@ -2221,7 +2510,11 @@ fn check_accept_display_extensions_on_display(
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let Some(&disp) = ctx.dialect.feature_rules.get("accept-display-extensions") else {
+    let Some(&disp) = ctx
+        .dialect
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::AcceptDisplayExtensions)
+    else {
         return;
     };
     if disp == FeatureDisposition::Ok {
@@ -2264,7 +2557,11 @@ fn check_accept_display_extensions_on_accept(
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let Some(&disp) = ctx.dialect.feature_rules.get("accept-display-extensions") else {
+    let Some(&disp) = ctx
+        .dialect
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::AcceptDisplayExtensions)
+    else {
         return;
     };
     if disp == FeatureDisposition::Ok {
@@ -2579,15 +2876,12 @@ fn lower_prompt_spec(char_expr: Option<&Expr>, ctx: &mut UnitLowerCtx<'_>) -> Hi
             atom: ValueAtom::Figurative(FigurativeValue::Space),
             ..
         } => HirScreenPromptSpec::StaticByte(b' '),
-        Expr::Data(dref) => {
-            if let Some(pl) = resolve_place(dref, ctx) {
-                HirScreenPromptSpec::Dynamic(pl)
-            } else {
-                HirScreenPromptSpec::StaticByte(b'_')
-            }
-        }
+        Expr::Data(dref) => resolve_place(dref, ctx).map_or(
+            HirScreenPromptSpec::StaticByte(b'_'),
+            HirScreenPromptSpec::Dynamic,
+        ),
         _ => {
-            let _ = lower_expr_with_cat(e, ctx);
+            let _ignored = lower_expr_with_cat(e, ctx);
             HirScreenPromptSpec::StaticByte(b'_')
         }
     }

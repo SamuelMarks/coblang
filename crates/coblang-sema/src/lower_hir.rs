@@ -29,7 +29,7 @@ use coblang_syntax::ast::{
     TruthValue, UnaryOp, ValueAtom,
 };
 
-use crate::layout::{SolvedDataLayout, solve_data_division_with_preload};
+use crate::layout::{DataLayoutEnv, SolvedDataLayout, solve_data_division_with_preload};
 use crate::m8_flow::{
     build_parent_place_with_subscripts, emit_flow_exit, emit_perform_control_loop,
     lower_alter_stmt, lower_evaluate_stmt, lower_sentence_list, lower_set_actions,
@@ -38,9 +38,9 @@ use crate::m8_flow::{
 use crate::picture::PictureContext;
 use crate::symbols::{ProcedureEntry, ResolvedSymbol, SymbolCandidate, SymbolTable};
 use crate::typecheck::{
-    EditedTargetPolicy, ElementaryRefModPolicy, ItemLengthBounds, RefModCheckOptions,
-    SubscriptArityPolicy, check_move_storage_overlap, eval_static_condition,
-    validate_arith_category, validate_place_subscripts_and_refmod,
+    DialectMoveCheckReq, EditedTargetPolicy, ElementaryRefModPolicy, ItemLengthBounds,
+    MoveOverlapOperands, RefModCheckOptions, SubscriptArityPolicy, check_move_storage_overlap,
+    eval_static_condition, validate_arith_category, validate_place_subscripts_and_refmod,
 };
 
 /// Canonical names pre-interned once per compilation group for HIR synthesis.
@@ -73,6 +73,7 @@ const BUILTIN_SYMBOL_NAMES: &[&str] = &[
     "DELETE",
     "ENTRY",
     "EVALUATE",
+    "EXCEPTION-OBJECT",
     "EXHIBIT",
     "EXIT",
     "FREE",
@@ -83,17 +84,20 @@ const BUILTIN_SYMBOL_NAMES: &[&str] = &[
     "INVOKE",
     "JSON-GENERATE",
     "JSON-PARSE",
+    "MCS-STATUS",
     "MERGE",
     "NEXT-SENTENCE",
     "OPEN",
     "RAISE",
     "READ",
+    "RECEIVE",
     "RELEASE",
     "RESUME",
     "RETURN",
     "REWRITE",
     "ROLLBACK",
     "SEARCH",
+    "SEND",
     "SORT-FILE",
     "SORT-TABLE",
     "START",
@@ -104,6 +108,7 @@ const BUILTIN_SYMBOL_NAMES: &[&str] = &[
     "UNLOCK",
     "UNSTRING",
     "VALIDATE",
+    "WAIT",
     "WRITE",
     "XML-GENERATE",
     "XML-PARSE",
@@ -123,6 +128,10 @@ impl BuiltinSymbols {
     /// # Arguments
     ///
     /// * `interner` - Mutable [`SymbolInterner`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `intern` or a downstream fallible operation fails.
     fn new(interner: &mut SymbolInterner) -> Result<Self> {
         let mut by_name = BTreeMap::new();
         let mut zero = SymbolId::new(0);
@@ -176,6 +185,8 @@ pub(crate) struct GroupLowerEnv<'a> {
     pub(crate) udf_sigs: BTreeMap<String, crate::intrinsics::UdfUnitSignature>,
     /// Pre-collected uppercase `PROGRAM-ID` external names across the compilation group.
     pub(crate) prog_keys: BTreeSet<String>,
+    /// Pre-collected `(param_strong_types, return_strong_type)` signatures keyed by uppercase `PROGRAM-ID` external name.
+    pub(crate) prog_strong_sigs: BTreeMap<String, (Vec<Option<String>>, Option<String>)>,
     /// Active compilation unit kind (`ProgramOrMethod` vs `FunctionUnit`).
     pub(crate) unit_role: ActiveUnitRole,
     /// Per-unit `EC-*` exception declaratives indexed by `ProgramUnitId` for nested `GLOBAL` inheritance.
@@ -202,6 +213,8 @@ pub(crate) struct UnitAstSlice<'a> {
     pub(crate) attrs: ProgramAttributes,
     /// Optional `OPTIONS. DEFAULT ROUNDED` mode symbol.
     pub(crate) default_rounded: Option<SymbolId>,
+    /// Optional `OPTIONS. ARITHMETIC IS ...` intermediate precision mode.
+    pub(crate) arithmetic_mode: Option<coblang_syntax::ast::ArithmeticMode>,
     /// Environment division.
     pub(crate) env: &'a EnvironmentDivision,
     /// Data division.
@@ -216,7 +229,7 @@ pub(crate) struct UnitAstSlice<'a> {
 ///
 /// # Arguments
 ///
-/// * `group` - Parsed AST compilation group.
+/// * `raw_group` - Parsed AST compilation group.
 /// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Shared [`SymbolInterner`].
 /// * `sink` - Diagnostic sink.
@@ -225,31 +238,35 @@ pub(crate) struct UnitAstSlice<'a> {
 ///
 /// Returns [`CoblangError::SemanticError`] if any lexical, syntactic, or semantic hard errors were recorded in `sink`.
 pub fn lower_compilation_group(
-    group: &CompilationGroup,
+    raw_group: &CompilationGroup,
     dialect: &DialectConfig,
     interner: &mut SymbolInterner,
     sink: &mut DiagnosticSink,
 ) -> Result<ResolvedHirModule> {
+    let expanded_group = if crate::m20_xml_json_oo::oo_supported_in_dialect(dialect) {
+        crate::oo_iso2002::preprocess_oo_compilation_group(raw_group, interner, sink)?
+    } else {
+        raw_group.clone()
+    };
+    let group = &expanded_group;
     let builtins = BuiltinSymbols::new(interner)?;
     validate_group_prototypes(group, dialect, interner, sink);
     crate::symbols::validate_program_group_definitions(group, dialect, interner, sink);
-    let oo_catalog = crate::m20_xml_json_oo::OoGroupCatalog::build(group, interner, sink);
-    let udf_sigs = crate::intrinsics::collect_group_udf_signatures(group, dialect, interner, sink)?;
+    let oo_catalog = crate::m20_xml_json_oo::OoGroupCatalog::build(group, dialect, interner, sink);
+    let udf_sigs = crate::intrinsics::collect_group_udf_signatures(group, dialect, interner, sink)
+        .unwrap_or_default();
     let mut prog_keys = BTreeSet::new();
+    let mut prog_strong_sigs = BTreeMap::new();
+    let mut global_strong = BTreeSet::new();
     for unit in &group.units {
         if let CompilationUnit::Program(pr) = unit {
-            let pid = &pr.identification.program_id;
-            let key = match pid.external_alias {
-                Some(al) => interner
-                    .resolve_original(al)
-                    .unwrap_or("")
-                    .to_ascii_uppercase(),
-                None => interner
-                    .resolve_canonical(pid.name)
-                    .unwrap_or("")
-                    .to_owned(),
-            };
-            let _ = prog_keys.insert(key);
+            collect_program_tree_strong_sigs(
+                pr,
+                &mut global_strong,
+                &mut prog_keys,
+                &mut prog_strong_sigs,
+                interner,
+            );
         }
     }
     let mut env = GroupLowerEnv {
@@ -262,6 +279,7 @@ pub fn lower_compilation_group(
         active_oo_method: None,
         udf_sigs,
         prog_keys,
+        prog_strong_sigs,
         unit_role: ActiveUnitRole::ProgramOrMethod,
         ec_decl_by_unit: BTreeMap::new(),
         report_cat_by_unit: BTreeMap::new(),
@@ -296,6 +314,62 @@ pub fn lower_compilation_group(
     }
 
     Ok(ResolvedHirModule(module))
+}
+
+/// Recursively collects uppercase program keys and `(param_strong_types, return_strong_type)` signatures across `pr` and its nested subprograms.
+///
+/// # Arguments
+///
+/// * `pr` - AST [`ProgramUnit`].
+/// * `inherited_strong` - Mutable set of `STRONG` `TYPEDEF` canonical names visible from enclosing scopes.
+/// * `prog_keys` - Output set of uppercase external program names.
+/// * `prog_strong_sigs` - Output map from uppercase external program name to formal `STRONG` signature.
+/// * `interner` - Shared [`SymbolInterner`].
+fn collect_program_tree_strong_sigs(
+    pr: &ProgramUnit,
+    inherited_strong: &mut BTreeSet<String>,
+    prog_keys: &mut BTreeSet<String>,
+    prog_strong_sigs: &mut BTreeMap<String, (Vec<Option<String>>, Option<String>)>,
+    interner: &SymbolInterner,
+) {
+    let pid = &pr.identification.program_id;
+    let key = pid.external_alias.map_or_else(
+        || {
+            interner
+                .resolve_canonical(pid.name)
+                .unwrap_or("")
+                .to_owned()
+        },
+        |al| {
+            interner
+                .resolve_original(al)
+                .unwrap_or("")
+                .to_ascii_uppercase()
+        },
+    );
+    let _ignored = prog_keys.insert(key.clone());
+    let local_strong = crate::typecheck::collect_data_division_strong_typedefs(
+        &pr.data,
+        inherited_strong,
+        interner,
+    );
+    let sig = crate::typecheck::collect_unit_formal_strong_sig(
+        &pr.data,
+        &pr.procedure.header,
+        &local_strong,
+        interner,
+    );
+    let _ignored = prog_strong_sigs.insert(key, sig);
+    *inherited_strong = local_strong;
+    for child in &pr.nested_programs {
+        collect_program_tree_strong_sigs(
+            child,
+            inherited_strong,
+            prog_keys,
+            prog_strong_sigs,
+            interner,
+        );
+    }
 }
 
 /// Validates top-level prototype ordering and prototype-vs-definition signature matching (`syn_misc/0080`).
@@ -337,7 +411,8 @@ fn validate_group_prototypes(
                             ),
                         ));
                     }
-                    let _ = prototypes.insert(ext_key, (ActiveUnitRole::ProgramOrMethod, sig));
+                    let _ignored =
+                        prototypes.insert(ext_key, (ActiveUnitRole::ProgramOrMethod, sig));
                 } else {
                     saw_concrete = true;
                     if let Some((proto_role, proto_sig)) = prototypes.get(&ext_key)
@@ -374,7 +449,7 @@ fn validate_group_prototypes(
                             ),
                         ));
                     }
-                    let _ = prototypes.insert(ext_key, (ActiveUnitRole::FunctionUnit, sig));
+                    let _ignored = prototypes.insert(ext_key, (ActiveUnitRole::FunctionUnit, sig));
                 } else {
                     saw_concrete = true;
                     if let Some((proto_role, proto_sig)) = prototypes.get(&ext_key)
@@ -408,14 +483,17 @@ fn resolve_unit_ext_key(
     alias: Option<SymbolId>,
     interner: &SymbolInterner,
 ) -> (String, String) {
-    if let Some(al) = alias {
-        let orig = interner.resolve_original(al).unwrap_or("").to_owned();
-        (orig.to_ascii_uppercase(), orig)
-    } else {
-        let orig = interner.resolve_original(name).unwrap_or("").to_owned();
-        let canon = interner.resolve_canonical(name).unwrap_or("").to_owned();
-        (canon, orig)
-    }
+    alias.map_or_else(
+        || {
+            let orig = interner.resolve_original(name).unwrap_or("").to_owned();
+            let canon = interner.resolve_canonical(name).unwrap_or("").to_owned();
+            (canon, orig)
+        },
+        |al| {
+            let orig = interner.resolve_original(al).unwrap_or("").to_owned();
+            (orig.to_ascii_uppercase(), orig)
+        },
+    )
 }
 
 /// Computes a deterministic signature fingerprint of `USING` and `RETURNING` linkage items for prototype matching.
@@ -444,10 +522,12 @@ fn build_unit_proto_sig_fingerprint(
         data,
         sc,
         pic_ctx,
-        dialect,
-        &mut tmp_symtab,
-        interner,
-        &mut dummy_sink,
+        DataLayoutEnv {
+            dialect,
+            symtab: &mut tmp_symtab,
+            interner,
+            sink: &mut dummy_sink,
+        },
     )
     .unwrap_or_default();
     let fmt_sym = |sym: SymbolId| -> String {
@@ -466,7 +546,7 @@ fn build_unit_proto_sig_fingerprint(
             .iter()
             .filter_map(|&cid| layout.items.get(cid.as_u32() as usize))
         {
-            let _ = write!(s, ";{:?}:{}", ch.ty, ch.total_byte_size);
+            let _ignored = write!(s, ";{:?}:{}", ch.ty, ch.total_byte_size);
         }
         s
     };
@@ -527,6 +607,10 @@ fn first_proc_stmt_span(proc_div: &ProcedureDivision) -> Option<SourceSpan> {
 /// * `unit` - Top-level AST compilation unit.
 /// * `module` - Output [`HirModule`].
 /// * `env` - Group lowering environment.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_program_tree_into`, `lower_unit_parts` or a downstream fallible operation fails.
 fn lower_top_unit(
     unit: &CompilationUnit,
     module: &mut HirModule,
@@ -543,12 +627,13 @@ fn lower_top_unit(
                     name: prog.identification.program_id.name,
                     attrs: prog.identification.program_id.attributes,
                     default_rounded: prog.identification.options.default_rounded,
+                    arithmetic_mode: prog.identification.options.arithmetic,
                     env: &prog.environment,
                     data: &prog.data,
                     proc_div: &prog.procedure,
                     span: prog.span,
                 };
-                let _ = lower_unit_parts(&parts, None, env)?;
+                let _ignored = lower_unit_parts(&parts, None, env)?;
             }
         }
         CompilationUnit::Function(func) => {
@@ -561,21 +646,16 @@ fn lower_top_unit(
                     prototype: func.function_id.prototype,
                 },
                 default_rounded: None,
+                arithmetic_mode: None,
                 env: &func.environment,
                 data: &func.data,
                 proc_div: &func.procedure,
                 span: func.span,
             };
-            let ext_name = if let Some(alias) = func.function_id.external_alias {
-                alias
-            } else {
-                let canon = env
-                    .interner
-                    .resolve_canonical(func.function_id.name)
-                    .unwrap_or("")
-                    .to_owned();
-                env.interner.intern(&canon)?
-            };
+            let ext_name = func
+                .function_id
+                .external_alias
+                .unwrap_or(func.function_id.name);
             env.unit_role = ActiveUnitRole::FunctionUnit;
             let body_res = lower_unit_parts(&parts, None, env);
             env.unit_role = ActiveUnitRole::ProgramOrMethod;
@@ -615,6 +695,10 @@ struct ProgramTreeFrame<'a> {
 /// * `root` - Top-level AST program unit.
 /// * `module` - Output [`HirModule`].
 /// * `env` - Group lowering environment.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_unit_parts` or a downstream fallible operation fails.
 fn lower_program_tree_into(
     root: &ProgramUnit,
     module: &mut HirModule,
@@ -657,6 +741,7 @@ fn lower_program_tree_into(
             name: cur.identification.program_id.name,
             attrs: cur.identification.program_id.attributes,
             default_rounded: cur.identification.options.default_rounded,
+            arithmetic_mode: cur.identification.options.arithmetic,
             env: eff_env,
             data: &cur.data,
             proc_div: &cur.procedure,
@@ -776,45 +861,41 @@ fn solve_unit_data_and_files(
             .into_iter()
             .for_each(|sc| sc.collating_extremes = Some(ext));
     }
-    let mut odoslide_dialect_storage: Option<DialectConfig> = None;
-    if env.turn_directives.iter().any(|d| {
-        d.span.file_id == parts.span.file_id
-            && d.state == coblang_pp::TurnCheckingState::Enabled
-            && d.exception_names.iter().any(|n| n == "ODOSLIDE")
-    }) {
-        let mut d = env.dialect.clone();
-        d.odo_slide = OdoSlidePolicy::SlideVariablyLocated;
-        d.complex_odo = coblang_diag::OdoComplexity::ComplexAllowed;
-        odoslide_dialect_storage = Some(d);
-    }
+    let odoslide_dialect_storage = build_odoslide_override_dialect(parts.span.file_id, env);
     let eff_dialect = odoslide_dialect_storage.as_ref().unwrap_or(env.dialect);
     let layout_res = solve_data_division_with_preload(
         preloaded,
         parts.data,
         scope,
         pic_ctx,
-        eff_dialect,
-        &mut env.symtab,
-        env.interner,
-        env.sink,
+        DataLayoutEnv {
+            dialect: eff_dialect,
+            symtab: &mut env.symtab,
+            interner: env.interner,
+            sink: env.sink,
+        },
     );
     let mut layout = layout_res?;
     apply_post_layout_unit_hooks(parts, unit_id, scope, eff_dialect, &mut layout, env)?;
     crate::special_names_hir::validate_special_names_division(
         parts.env,
-        scope,
-        &env.symtab,
         &layout.items,
         &layout.special_names_role_items,
-        eff_dialect,
-        env.interner,
+        crate::special_names_hir::SpecialNamesCheckEnv {
+            scope,
+            symtab: &env.symtab,
+            dialect: eff_dialect,
+            interner: env.interner,
+        },
         env.sink,
     );
     crate::m14_fileio::synthesize_implicit_file_vars(
-        parts.env,
-        parts.data,
-        parts.proc_div.span,
-        scope,
+        crate::m14_fileio::ImplicitFileVarUnit {
+            env_div: parts.env,
+            data_div: parts.data,
+            proc_div_span: parts.proc_div.span,
+            scope,
+        },
         eff_dialect,
         &mut layout.items,
         &mut env.symtab,
@@ -843,6 +924,31 @@ fn solve_unit_data_and_files(
     };
     layout.items = items_for_same;
     Ok((sn_tables, pic_ctx, layout, files))
+}
+
+/// Clones `env.dialect` with `ODOSLIDE` enabled when an active `>>TURN ODOSLIDE CHECKING ON` directive covers `file_id`.
+///
+/// # Arguments
+///
+/// * `file_id` - Source [`coblang_common::FileId`] of the unit.
+/// * `env` - Group lowering environment.
+fn build_odoslide_override_dialect(
+    file_id: coblang_common::FileId,
+    env: &GroupLowerEnv<'_>,
+) -> Option<DialectConfig> {
+    env.turn_directives
+        .iter()
+        .any(|d| {
+            d.span.file_id == file_id
+                && d.state == coblang_pp::TurnCheckingState::Enabled
+                && d.exception_names.iter().any(|n| n == "ODOSLIDE")
+        })
+        .then(|| {
+            let mut d = env.dialect.clone();
+            d.odo_slide = OdoSlidePolicy::SlideVariablyLocated;
+            d.complex_odo = coblang_diag::OdoComplexity::ComplexAllowed;
+            d
+        })
 }
 
 /// Applies conditional `DEBUG-ITEM` eviction, executable main `USING` validation, and `-farithmetic-osvs` tagging.
@@ -877,16 +983,18 @@ fn apply_post_layout_unit_hooks(
     });
     if !has_debug_mode
         && !has_use_for_debugging
-        && eff_dialect.feature_rules.get("__gcobol_flavor")
-            != Some(&coblang_diag::FeatureDisposition::Ok)
+        && !eff_dialect
+            .driver_flags
+            .contains(coblang_diag::DriverDialectFlag::GcobolFlavor)
     {
         env.symtab
             .evict_synthesized_debug_item_group(scope, &layout.items, env.interner);
     }
     if unit_id == ProgramUnitId::new(0)
         && env.unit_role != ActiveUnitRole::FunctionUnit
-        && eff_dialect.feature_rules.get("__executable_main")
-            == Some(&coblang_diag::FeatureDisposition::Ok)
+        && eff_dialect
+            .driver_flags
+            .contains(coblang_diag::DriverDialectFlag::ExecutableMain)
     {
         crate::symbols::validate_main_program_using_params(
             crate::symbols::ProgramEntryRole::ExecutableMain,
@@ -902,14 +1010,14 @@ fn apply_post_layout_unit_hooks(
         let osvs_sym = env.interner.intern("__COBLANG_ARITH_OSVS")?;
         push_unit_marker_item(&mut layout.items, scope, osvs_sym, parts.span);
     }
-    if eff_dialect.feature_rules.get("__no_fast_compare")
-        == Some(&coblang_diag::FeatureDisposition::Ok)
-    {
+    if eff_dialect.fast_compare_policy == coblang_diag::FastComparePolicy::Disabled {
         let nfc_sym = env.interner.intern("__COBLANG_NO_FAST_COMPARE")?;
         push_unit_marker_item(&mut layout.items, scope, nfc_sym, parts.span);
     }
     if eff_dialect.bounds_checks.subscript == coblang_diag::BoundCheckToggle::EnabledFatal
-        && eff_dialect.feature_rules.get("ec-data-incompatible")
+        && eff_dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::EcDataIncompatible)
             != Some(&coblang_diag::FeatureDisposition::Ignore)
         && matches!(
             eff_dialect.base_dialect,
@@ -957,6 +1065,7 @@ fn push_unit_marker_item(
         total_byte_size: 1,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span,
     });
@@ -1029,19 +1138,7 @@ pub(crate) fn lower_unit_parts(
             env.sink,
         ),
     };
-    let is_function_unit = env.unit_role == ActiveUnitRole::FunctionUnit;
-    let repo_res = crate::intrinsics::build_unit_repository_scope(
-        &parts.env.configuration.repository,
-        parts.name,
-        is_function_unit,
-        &parts.env.configuration.special_names,
-        &env.udf_sigs,
-        &env.prog_keys,
-        env.dialect,
-        env.interner,
-        env.sink,
-    );
-    let repo_scope = repo_res?;
+    let repo_scope = build_unit_repo_scope_for_parts(parts, env);
     let inherited_report_cat = parent_hir.and_then(|p| env.report_cat_by_unit.get(&p.id));
     let report_catalog = crate::m18_report::build_unit_report_catalog(
         parts.data,
@@ -1082,6 +1179,33 @@ pub(crate) fn lower_unit_parts(
         ),
         env,
     ))
+}
+
+/// Builds the unit [`crate::intrinsics::UnitRepositoryScope`] for `parts`.
+///
+/// # Arguments
+///
+/// * `parts` - Unit AST divisions.
+/// * `env` - Group lowering environment.
+fn build_unit_repo_scope_for_parts(
+    parts: &UnitAstSlice<'_>,
+    env: &mut GroupLowerEnv<'_>,
+) -> crate::intrinsics::UnitRepositoryScope {
+    let is_function_unit = env.unit_role == ActiveUnitRole::FunctionUnit;
+    crate::intrinsics::build_unit_repository_scope(
+        &parts.env.configuration.repository,
+        crate::intrinsics::RepositoryBuildEnv {
+            current_unit_name: parts.name,
+            is_function_unit,
+            special_names: &parts.env.configuration.special_names,
+            udf_sigs: &env.udf_sigs,
+            prog_keys: &env.prog_keys,
+            dialect: env.dialect,
+        },
+        env.interner,
+        env.sink,
+    )
+    .unwrap_or_default()
 }
 
 /// Counts non-declarative paragraphs and section headers in `proc_div`.
@@ -1169,7 +1293,7 @@ fn lower_unit_body_with_ctx(
                 env.interner,
             )
         });
-    let (r_plans, s_plans, s_regs, mut es, mut ps, spec, dplan) = {
+    let ((r_plans, s_plans, s_regs, mut es, mut ps), spec, dplan) = {
         let mut lctx = UnitLowerCtx {
             scope,
             unit_name: parts.name,
@@ -1188,6 +1312,7 @@ fn lower_unit_body_with_ctx(
             pic_ctx,
             decimal_point: pic_ctx.decimal_point,
             udf_sigs: &env.udf_sigs,
+            prog_strong_sigs: &env.prog_strong_sigs,
             repo_scope,
             oo_catalog: &env.oo_catalog,
             oo_repo: unit_oo_repo,
@@ -1212,33 +1337,15 @@ fn lower_unit_body_with_ctx(
             interner: env.interner,
             sink: env.sink,
         };
-        let r_plans =
-            crate::m18_report::lower_unit_report_plans(parts.data, &report_catalog, &mut lctx);
-        let (s_plans, s_regs) = crate::m19_screen::lower_unit_screen_plans(
-            parts.env,
-            parts.data,
-            pic_ctx,
-            screen_catalog,
-            &mut lctx,
-        );
-        lctx.unit_turns = crate::m13_exceptions::collect_unit_turn_directives(
-            env.turn_directives,
-            parts.span,
-            &mut lctx,
-        );
-        let rules_res = crate::m13_exceptions::build_m13_unit_rules(
+        run_unit_lowering_pipeline(
+            parts,
             unit_id,
-            parts.env.configuration.debugging_mode,
-            parts.proc_div,
             normal_proc_cnt,
+            pic_ctx,
             &inherited_ec_decls,
+            (&report_catalog, screen_catalog, env.turn_directives),
             &mut lctx,
-        );
-        let (spec, dplan) = rules_res?;
-        lctx.stmt_ec_policy = compute_stmt_ec_policy(parts.proc_div, &spec, &lctx);
-        let (es, ps) = lower_procedure_division(parts.proc_div, &mut lctx);
-        emit_dangling_linkage_warnings(parts.proc_div, &mut lctx);
-        (r_plans, s_plans, s_regs, es, ps, spec, dplan)
+        )?
     };
     crate::m13_exceptions::apply_nist_db_instrumentation(&mut es, &mut ps, normal_proc_cnt, &dplan);
     env.ec_decl_by_unit
@@ -1246,6 +1353,67 @@ fn lower_unit_body_with_ctx(
     env.report_cat_by_unit.insert(unit_id, report_catalog);
     env.m13_units.push(spec);
     Ok((r_plans, s_plans, s_regs, es, ps))
+}
+
+/// Runs report, screen, `M13` exception, and procedure-division HIR lowering over an initialized [`UnitLowerCtx`].
+///
+/// # Arguments
+///
+/// * `parts` - Parsed unit AST slice.
+/// * `unit_id` - Current [`ProgramUnitId`].
+/// * `normal_proc_cnt` - Number of non-declarative procedures.
+/// * `pic_ctx` - Active [`PictureContext`].
+/// * `inherited_ec_decls` - Inherited `GLOBAL` `EC-*` declarative bindings from enclosing parents.
+/// * `cats_and_turns` - `(report_catalog, screen_catalog, turn_directives)` tuple.
+/// * `lctx` - Initialized [`UnitLowerCtx`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `M13` exception rule interning fails.
+fn run_unit_lowering_pipeline(
+    parts: &UnitAstSlice<'_>,
+    unit_id: ProgramUnitId,
+    normal_proc_cnt: u32,
+    pic_ctx: PictureContext,
+    inherited_ec_decls: &[coblang_hir::HirEcDeclarativeRule],
+    cats_and_turns: (
+        &crate::m18_report::UnitReportCatalog,
+        &crate::m19_screen::UnitScreenCatalog,
+        &[coblang_pp::TurnDirectiveRecord],
+    ),
+    lctx: &mut UnitLowerCtx<'_>,
+) -> Result<(
+    LoweredUnitBodyArtifacts,
+    coblang_hir::HirM13UnitSpec,
+    crate::m13_exceptions::UnitDebugInstrumentationPlan,
+)> {
+    let (report_catalog, screen_catalog, turn_directives) = cats_and_turns;
+    let r_plans = crate::m18_report::lower_unit_report_plans(parts.data, report_catalog, lctx);
+    let (s_plans, s_regs) = crate::m19_screen::lower_unit_screen_plans(
+        parts.env,
+        parts.data,
+        pic_ctx,
+        screen_catalog,
+        lctx,
+    );
+    lctx.unit_turns =
+        crate::m13_exceptions::collect_unit_turn_directives(turn_directives, parts.span, lctx);
+    let (spec, dplan) = crate::m13_exceptions::build_m13_unit_rules(
+        unit_id,
+        parts.env.configuration.debugging_mode,
+        parts.proc_div,
+        normal_proc_cnt,
+        inherited_ec_decls,
+        lctx,
+    )?;
+    let raising_opt = crate::cobol2014::resolve_unit_raising_spec(&parts.proc_div.header, lctx);
+    lctx.stmt_ec_policy = compute_stmt_ec_policy(parts.proc_div, &spec, lctx);
+    let (mut es, mut ps) = lower_procedure_division(parts.proc_div, lctx);
+    crate::cobol2023::expand_unit_async_performs(&mut es, &mut ps);
+    crate::cobol2023::prepend_optional_apply_commit_scope(parts.env, &mut es, lctx);
+    crate::cobol2014::prepend_optional_raising_contract(raising_opt, &mut es);
+    emit_dangling_linkage_warnings(parts.proc_div, lctx);
+    Ok(((r_plans, s_plans, s_regs, es, ps), spec, dplan))
 }
 
 /// Collects file symbols declared with `WITH LOCK ON MULTIPLE RECORDS` in `env`.
@@ -1288,6 +1456,7 @@ fn compute_stmt_ec_policy(
         || !lctx.unit_turns.is_empty()
         || any_fatal_cli_ec
         || observes_nonfatal_ec
+        || proc_div.header.raising_span.is_some()
     {
         StmtExceptionCheckPolicy::EmitChecks
     } else {
@@ -1332,10 +1501,11 @@ fn finalize_hir_program(
         report_plans,
         screen_plans,
         screen_special_regs,
-        entry_statements,
-        procedures,
+        mut entry_statements,
+        mut procedures,
         declaratives,
     ) = collections;
+    crate::cobol2014::finalize_unit_dynamic_tables(&layout, &mut entry_statements, &mut procedures);
     let formatting = build_program_formatting(pic_ctx, env.dialect);
     let perform_style = match env.dialect.perform_style {
         PerformReturnStyle::IsoStack => HirPerformStyle::IsoStack,
@@ -1346,10 +1516,7 @@ fn finalize_hir_program(
         OdoSlidePolicy::SlideVariablyLocated => HirOdoSlideMode::SlideOffsets,
     };
     let recursivity = if parts.attrs.recursive == Recursivity::Recursive
-        || env
-            .dialect
-            .feature_rules
-            .contains_key("__no-recursive-check")
+        || env.dialect.recursive_check_policy == coblang_diag::RecursiveCheckPolicy::Disabled
     {
         HirRecursivity::Recursive
     } else {
@@ -1368,17 +1535,28 @@ fn finalize_hir_program(
         env.interner,
         env.sink,
     );
+    if parts.proc_div.span.is_some() {
+        validate_any_length_formal_params(
+            (&parts.data.linkage, &layout.items),
+            (&using_params, returning_item),
+            (&entry_statements, &procedures),
+            env.interner,
+            env.sink,
+        );
+    }
     let segment_limit = parts
         .env
         .configuration
         .segment_limit
         .unwrap_or(50)
         .clamp(1, 50);
+    let arithmetic_mode = map_ast_arithmetic_mode(parts.arithmetic_mode);
     HirProgram {
         id: unit_id,
         scope,
         name: parts.name,
         formatting,
+        arithmetic_mode,
         perform_style,
         segment_limit,
         odo_slide,
@@ -1394,6 +1572,7 @@ fn finalize_hir_program(
         pic_l_depending: layout.pic_l_depending,
         conditions_88: layout.conditions_88,
         reports,
+        comm_cds: layout.comm_cds,
         report_plans,
         screen_plans,
         screen_special_regs,
@@ -1406,6 +1585,166 @@ fn finalize_hir_program(
         nested: Vec::new(),
         span: parts.span,
     }
+}
+
+/// Maps an optional AST [`coblang_syntax::ast::ArithmeticMode`] to [`coblang_hir::HirArithmeticMode`].
+///
+/// # Arguments
+///
+/// * `mode` - Parsed `OPTIONS. ARITHMETIC IS ...` clause value.
+#[must_use]
+const fn map_ast_arithmetic_mode(
+    mode: Option<coblang_syntax::ast::ArithmeticMode>,
+) -> coblang_hir::HirArithmeticMode {
+    match mode {
+        None | Some(coblang_syntax::ast::ArithmeticMode::Native) => {
+            coblang_hir::HirArithmeticMode::Native
+        }
+        Some(coblang_syntax::ast::ArithmeticMode::Standard) => {
+            coblang_hir::HirArithmeticMode::Standard
+        }
+        Some(coblang_syntax::ast::ArithmeticMode::StandardBinary) => {
+            coblang_hir::HirArithmeticMode::StandardBinary
+        }
+        Some(coblang_syntax::ast::ArithmeticMode::StandardDecimal) => {
+            coblang_hir::HirArithmeticMode::StandardDecimal
+        }
+    }
+}
+
+/// Emits `E0008TypeMismatch` when a `MOVE` targets a read-only special register (`CURRENT-DATE`, `TIME-OF-DAY`).
+///
+/// # Arguments
+///
+/// * `dst_id` - Destination [`DataItemId`].
+/// * `span` - `MOVE` statement span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn reject_readonly_special_register_move_target(
+    dst_id: DataItemId,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if ctx
+        .layout
+        .items
+        .get(dst_id.as_u32() as usize)
+        .is_some_and(|it| {
+            it.section == coblang_hir::HirStorageSection::SpecialRegister
+                && it
+                    .name
+                    .and_then(|s| ctx.interner.resolve_canonical(s).ok())
+                    .is_some_and(|c| matches!(c, "CURRENT-DATE" | "TIME-OF-DAY"))
+        })
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("invalid MOVE statement: target is a read-only special register"),
+        ));
+    }
+}
+
+/// Emits `E0008TypeMismatch` if either binary arithmetic operand carries a `TYPEDEF IS STRONG` nominal type.
+///
+/// # Arguments
+///
+/// * `l_hir` - Lowered LHS [`HirExpr`].
+/// * `l_span` - LHS [`SourceSpan`].
+/// * `r_hir` - Lowered RHS [`HirExpr`].
+/// * `r_span` - RHS [`SourceSpan`].
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn reject_strong_typedef_arith_operands(
+    l_hir: &HirExpr,
+    l_span: SourceSpan,
+    r_hir: &HirExpr,
+    r_span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    for (h_op, sp_op) in [(l_hir, l_span), (r_hir, r_span)] {
+        if let Some(st) = crate::typecheck::resolve_hir_expr_strong_type(
+            h_op,
+            &ctx.layout.items,
+            ctx.udf_sigs,
+            ctx.interner,
+        ) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(sp_op),
+                format!("STRONG TYPEDEF '{st}' item is not permitted in arithmetic expression"),
+            ));
+        }
+    }
+}
+
+/// Constant-folds or lowers a `HirBinOp::Concat` (`&`) alphanumeric concatenation expression.
+///
+/// # Arguments
+///
+/// * `l_hir` - Lowered LHS [`HirExpr`].
+/// * `r_hir` - Lowered RHS [`HirExpr`].
+/// * `span` - Concatenation [`SourceSpan`].
+#[must_use]
+fn lower_concat_hir_expr(
+    l_hir: HirExpr,
+    r_hir: HirExpr,
+    span: SourceSpan,
+) -> (HirExpr, DataCategory) {
+    if let (
+        HirExpr::Const {
+            value: HirConstValue::Bytes(lb),
+            ..
+        },
+        HirExpr::Const {
+            value: HirConstValue::Bytes(rb),
+            ..
+        },
+    ) = (&l_hir, &r_hir)
+    {
+        let mut merged = Vec::with_capacity(lb.len() + rb.len());
+        merged.extend_from_slice(lb);
+        merged.extend_from_slice(rb);
+        return (
+            HirExpr::Const {
+                value: HirConstValue::Bytes(merged),
+                span,
+            },
+            DataCategory::Alphanumeric,
+        );
+    }
+    (
+        HirExpr::Binary {
+            op: HirBinOp::Concat,
+            lhs: Box::new(l_hir),
+            rhs: Box::new(r_hir),
+            span,
+        },
+        DataCategory::Alphanumeric,
+    )
+}
+
+/// Expands a bare `PIC 1(n)` (`USAGE BIT`) data-item reference used as a boolean condition (`bit_var != B"0"`).
+///
+/// # Arguments
+///
+/// * `dref` - Bit-item [`DataRef`].
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn expand_bit_item_condition_ref(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> HirCondition {
+    resolve_place(dref, ctx).map_or(HirCondition::BoolConst(HirTruthValue::False), |pl| {
+        let lhs = HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(
+            coblang_hir::HirBitExpr::Place(Box::new(pl)),
+        ))));
+        let rhs = HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(
+            coblang_hir::HirBitExpr::Literal {
+                bits: vec![b'0'],
+                span: dref.span,
+            },
+        ))));
+        HirCondition::Compare {
+            op: HirRelOp::Ne,
+            lhs,
+            rhs,
+        }
+    })
 }
 
 /// Resolves a slice of AST [`coblang_syntax::ast::UsingParam`]s against `linkage` and `symtab`.
@@ -1460,6 +1799,13 @@ pub(crate) fn resolve_using_param_slice(
                 ParamOptionality::Optional => HirParamOptionality::Optional,
             };
             let length_mode = if any_len_syms.contains(&up.name) {
+                if up.mode != PassingMode::ByReference {
+                    sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0008TypeMismatch,
+                        Some(up.span),
+                        String::from("ANY LENGTH items may only be BY REFERENCE formal parameters"),
+                    ));
+                }
                 HirParamLengthMode::AnyLength
             } else {
                 HirParamLengthMode::Fixed
@@ -1527,6 +1873,89 @@ fn resolve_proc_header_params(
         }
     });
     (using_out, ret_item)
+}
+
+/// Recursively collects [`DataItemId`]s bound by `HirStmt::AltEntry` (`ENTRY ... USING`) statements.
+///
+/// # Arguments
+///
+/// * `stmts` - Statement list to scan.
+/// * `out` - Accumulator set of formal parameter [`DataItemId`]s.
+fn collect_alt_entry_formal_items(stmts: &[HirStmt], out: &mut BTreeSet<DataItemId>) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::AltEntry(spec) => {
+                out.extend(spec.using_params.iter().map(|p| p.item));
+            }
+            HirStmt::Sentence { body, .. } => collect_alt_entry_formal_items(body, out),
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_alt_entry_formal_items(then_body, out);
+                collect_alt_entry_formal_items(else_body, out);
+            }
+            HirStmt::Loop {
+                body, cycle_step, ..
+            } => {
+                collect_alt_entry_formal_items(body, out);
+                collect_alt_entry_formal_items(cycle_step, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Validates that every `LINKAGE SECTION` `ANY LENGTH` / `ANY NUMERIC` item is a formal parameter (`syn_misc/0055`).
+///
+/// # Arguments
+///
+/// * `data` - `(linkage_entries, solved_hir_items)` pair.
+/// * `header_params` - `(using_params, returning_item)` pair from `PROCEDURE DIVISION`.
+/// * `proc_body` - `(entry_statements, procedures)` pair scanned for `ENTRY ... USING`.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_any_length_formal_params(
+    data: (&[coblang_syntax::ast::DataEntry], &[HirDataItem]),
+    header_params: (&[coblang_hir::HirUsingParam], Option<DataItemId>),
+    proc_body: (&[HirStmt], &[HirParagraph]),
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    use coblang_syntax::ast::{DataEntryName, LengthVariability};
+
+    let (linkage, items) = data;
+    let (using_params, returning_item) = header_params;
+    let (entry_statements, procedures) = proc_body;
+
+    let mut formal_items: BTreeSet<DataItemId> = using_params.iter().map(|p| p.item).collect();
+    if let Some(ret_id) = returning_item {
+        formal_items.insert(ret_id);
+    }
+    collect_alt_entry_formal_items(entry_statements, &mut formal_items);
+    for proc_def in procedures {
+        collect_alt_entry_formal_items(&proc_def.statements, &mut formal_items);
+    }
+    let formal_syms: BTreeSet<SymbolId> = formal_items
+        .into_iter()
+        .filter_map(|id| items.get(id.as_u32() as usize).and_then(|it| it.name))
+        .collect();
+    for entry in linkage {
+        if matches!(
+            entry.flags.length_mode,
+            LengthVariability::AnyLength | LengthVariability::AnyNumeric
+        ) && let DataEntryName::Named(sym) = entry.name
+            && !formal_syms.contains(&sym)
+        {
+            let orig = interner.resolve_original(sym).unwrap_or("item");
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(entry.span),
+                format!("'{orig}' ANY LENGTH item must be a formal parameter"),
+            ));
+        }
+    }
 }
 
 /// Derives [`HirProgramFormatting`] from `SPECIAL-NAMES` `PictureContext` and `DialectConfig`.
@@ -1812,6 +2241,7 @@ fn extract_picture_context(env: &EnvironmentDivision, interner: &SymbolInterner)
 }
 
 /// Registers all paragraphs and sections in `proc_div` into `symtab` in exact sequential `ProcedureId` order,
+///
 /// returning a parallel `Vec<ProcedureId>` mapping each `ProcedureId` to its `PERFORM`-expanded end procedure
 /// (`section_end` when naming a `SECTION`, or `id` itself when naming a `Paragraph`).
 ///
@@ -1931,6 +2361,8 @@ pub(crate) struct UnitLowerCtx<'a> {
     pub(crate) decimal_point: DecimalPointKind,
     /// Group-wide `FUNCTION-ID` signature table (`Milestone M12`).
     pub(crate) udf_sigs: &'a BTreeMap<String, crate::intrinsics::UdfUnitSignature>,
+    /// Group-wide `PROGRAM-ID` `(param_strong_types, return_strong_type)` table.
+    pub(crate) prog_strong_sigs: &'a BTreeMap<String, (Vec<Option<String>>, Option<String>)>,
     /// Unit `REPOSITORY` intrinsic/UDF resolution scope (`Milestone M12`).
     pub(crate) repo_scope: &'a crate::intrinsics::UnitRepositoryScope,
     /// Group-wide OO classes, interfaces, and functions catalog.
@@ -2196,6 +2628,14 @@ pub(crate) fn lower_stmt_slice(stmts: &[Stmt], out: &mut Vec<HirStmt>, ctx: &mut
 fn lower_one_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut UnitLowerCtx<'_>) {
     let stmt_sp = stmt.span();
     ctx.flush_turns_up_to(stmt_sp.start.as_u32(), out);
+    crate::typecheck::validate_stmt_constant_mutations(
+        stmt,
+        ctx.layout,
+        ctx.scope,
+        ctx.symtab,
+        ctx.interner,
+        ctx.sink,
+    );
     lower_arith_or_move_partition(stmt, out, ctx);
     lower_flow_or_display_partition(stmt, out, ctx);
     lower_checked_high_partition_a(stmt, out, ctx);
@@ -2222,7 +2662,7 @@ fn lower_one_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut UnitLowerCtx<'_
 ///
 /// * `stmt` - AST [`Stmt`].
 #[must_use]
-fn stmt_ec_check_verb_key(stmt: &Stmt) -> Option<&'static str> {
+const fn stmt_ec_check_verb_key(stmt: &Stmt) -> Option<&'static str> {
     match stmt {
         Stmt::Move { .. } => Some("MOVE"),
         Stmt::Compute { size_error, .. }
@@ -2268,8 +2708,35 @@ fn stmt_ec_check_verb_key(stmt: &Stmt) -> Option<&'static str> {
             Some("UNSTRING")
         }
         Stmt::Inspect { .. } => Some("INSPECT"),
+        Stmt::Invoke { .. } => Some("INVOKE"),
+        Stmt::Set { .. } => Some("SET"),
         Stmt::Allocate { .. } => Some("ALLOCATE"),
         Stmt::Free { .. } => Some("FREE"),
+        Stmt::Commit { .. } => Some("COMMIT"),
+        Stmt::Rollback { .. } => Some("ROLLBACK"),
+        Stmt::Cobol2023(spec) => match &**spec {
+            coblang_syntax::ast::Cobol2023StmtAst::AsyncCall(s)
+                if s.handlers.on_event.is_empty() && s.handlers.not_on_event.is_empty() =>
+            {
+                Some("CALL")
+            }
+            coblang_syntax::ast::Cobol2023StmtAst::AsyncWait(s)
+                if s.handlers.on_event.is_empty() && s.handlers.not_on_event.is_empty() =>
+            {
+                Some("WAIT")
+            }
+            coblang_syntax::ast::Cobol2023StmtAst::McsSend(s)
+                if s.handlers.on_event.is_empty() && s.handlers.not_on_event.is_empty() =>
+            {
+                Some("SEND")
+            }
+            coblang_syntax::ast::Cobol2023StmtAst::McsReceive(s)
+                if s.handlers.on_event.is_empty() && s.handlers.not_on_event.is_empty() =>
+            {
+                Some("RECEIVE")
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -2408,12 +2875,14 @@ fn lower_flow_or_display_partition(
             let p_ctx = ctx.pic_ctx;
             let s_cat = ctx.screen_catalog;
             if !crate::m19_screen::try_lower_m19_display_stmt(
-                operands,
-                *upon,
-                *advancing,
-                screen_ext.as_deref(),
-                handlers,
-                *span,
+                &crate::m19_screen::ScreenDisplayLowerReq {
+                    operands,
+                    upon: *upon,
+                    advancing: *advancing,
+                    screen_ext: screen_ext.as_deref(),
+                    handlers,
+                    span: *span,
+                },
                 p_ctx,
                 s_cat,
                 out,
@@ -2482,21 +2951,15 @@ fn lower_checked_high_partition_a(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
             handlers,
             span,
         } => {
-            let p_ctx = ctx.pic_ctx;
-            let s_cat = ctx.screen_catalog;
-            if !crate::m19_screen::try_lower_m19_accept_stmt(
+            lower_checked_accept_stmt(
                 target,
                 source,
                 screen_ext.as_deref(),
                 handlers,
                 *span,
-                p_ctx,
-                s_cat,
                 out,
                 ctx,
-            ) {
-                crate::m10_strings::lower_accept_stmt(target, source, handlers, *span, out, ctx);
-            }
+            );
         }
         Stmt::AcceptOmitted(spec) => {
             let p_ctx = ctx.pic_ctx;
@@ -2572,6 +3035,45 @@ fn lower_checked_high_partition_a(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
             crate::m10_strings::lower_inspect_stmt(target, operations, *span, out, ctx);
         }
         _ => {}
+    }
+}
+
+/// Dispatches a validated `ACCEPT` statement between Milestone M19 screen TUI `ACCEPT` and standard stream/environment `ACCEPT`.
+///
+/// # Arguments
+///
+/// * `target` - `ACCEPT` target data or screen reference.
+/// * `source` - `ACCEPT` source classification.
+/// * `screen_ext` - Optional extended screen `ACCEPT` clauses.
+/// * `handlers` - `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
+/// * `span` - Statement source span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn lower_checked_accept_stmt(
+    target: &DataRef,
+    source: &coblang_syntax::ast::AcceptSource,
+    screen_ext: Option<&coblang_syntax::ast::ScreenAcceptStmtAst>,
+    handlers: &EventHandlers,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let p_ctx = ctx.pic_ctx;
+    let s_cat = ctx.screen_catalog;
+    if !crate::m19_screen::try_lower_m19_accept_stmt(
+        &crate::m19_screen::ScreenAcceptLowerReq {
+            target,
+            source,
+            screen_ext,
+            handlers,
+            span,
+        },
+        p_ctx,
+        s_cat,
+        out,
+        ctx,
+    ) {
+        crate::m10_strings::lower_accept_stmt(target, source, handlers, span, out, ctx);
     }
 }
 
@@ -2703,6 +3205,9 @@ fn lower_checked_high_partition_c(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
         Stmt::Validate { targets, span } => {
             crate::m09a_verbs::lower_validate_stmt(targets, *span, out, ctx);
         }
+        Stmt::Cobol2023(spec) => {
+            crate::cobol2023::lower_cobol2023_stmt(spec, out, ctx);
+        }
         Stmt::Write {
             record,
             target_mode,
@@ -2742,6 +3247,7 @@ fn lower_pure_high_partition(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Unit
             dispositions,
             span,
         } => crate::m14_fileio::lower_close_stmt(files, dispositions, *span, out, ctx),
+        Stmt::Comm(spec) => crate::comm_sema::lower_comm_stmt(spec, out, ctx),
         Stmt::Commit { span } => crate::m09a_verbs::lower_tx_control_stmt(
             crate::m09a_verbs::TxControlKind::Commit,
             *span,
@@ -2758,6 +3264,9 @@ fn lower_pure_high_partition(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Unit
             handlers,
             span,
         } => crate::m14_fileio::lower_delete_stmt(files, *kind, handlers, *span, out, ctx),
+        Stmt::Enter { span, .. } => {
+            crate::m13_exceptions::emit_continue_trace_hook_if_needed(*span, out, ctx);
+        }
         Stmt::Entry {
             entry_name,
             using_params,
@@ -2955,6 +3464,9 @@ fn lower_pure_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
             out,
             ctx,
         ),
+        Stmt::Seek { file, span } => {
+            crate::m14_fileio::lower_seek_stmt(*file, *span, ctx);
+        }
         _ => lower_pure_high_partition_c(stmt, out, ctx),
     }
 }
@@ -3249,72 +3761,126 @@ pub(crate) fn lower_move_stmt(
     } else {
         src_hir.clone()
     };
+    let src_strong = crate::typecheck::resolve_hir_expr_strong_type(
+        &src_hir,
+        &ctx.layout.items,
+        ctx.udf_sigs,
+        ctx.interner,
+    );
+    let src_info = LoweredMoveSource {
+        source,
+        src_hir: &src_hir,
+        src_cat,
+        emit_src: &emit_src,
+        src_strong: src_strong.as_deref(),
+    };
     for dst_ref in targets {
-        if let Some(mut dst_place) = resolve_place(dst_ref, ctx) {
-            let dst_item_opt = ctx.layout.items.get(dst_place.item.as_u32() as usize);
-            if dst_item_opt.is_some_and(|it| {
-                it.section == coblang_hir::HirStorageSection::SpecialRegister
-                    && it
-                        .name
-                        .and_then(|s| ctx.interner.resolve_canonical(s).ok())
-                        .is_some_and(|c| matches!(c, "CURRENT-DATE" | "TIME-OF-DAY"))
-            }) {
-                ctx.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0008TypeMismatch,
-                    Some(span),
-                    String::from("invalid MOVE statement: target is a read-only special register"),
-                ));
-            }
-            let dst_cat = dst_place.effective_ty.category();
-            let dst_def = dst_item_opt.and_then(|it| {
-                let dname = it
-                    .name
-                    .and_then(|s| ctx.interner.resolve_original(s).ok())?;
-                Some((it.span, dname, it.total_byte_size))
-            });
-            crate::typecheck::validate_dialect_move_semantics_with_dst(
-                source,
-                &src_hir,
-                (src_cat, dst_cat),
-                dst_def,
-                Some(ctx.interner),
-                ctx.dialect,
-                span,
-                ctx.sink,
-            );
-            let is_move_ibm = ctx.dialect.feature_rules.get("move-ibm")
-                == Some(&coblang_diag::FeatureDisposition::Ok);
-            if is_move_ibm {
-                dst_place.check_mask = dst_place.check_mask.union(ExceptionCheckMask::MOVE_IBM);
-            } else {
-                check_move_storage_overlap(
-                    source,
-                    &src_hir,
-                    dst_ref,
-                    &dst_place,
-                    ctx.layout,
-                    Some((ctx.scope, ctx.symtab)),
-                    ctx.interner,
-                    ctx.dialect.constant_folding,
-                    span,
-                    ctx.sink,
-                );
-            }
-            let dst_src = adapt_dialect_figurative_move(
-                source,
-                &emit_src,
-                dst_cat,
-                &mut dst_place,
-                span,
-                ctx,
-            );
-            out.push(HirStmt::Move {
-                src: dst_src,
-                dst: dst_place,
-                span,
-            });
-        }
+        lower_single_move_target(&src_info, dst_ref, span, out, ctx);
     }
+}
+
+/// Pre-lowered source expression, category, temporary copy, and strong typedef tag shared across `MOVE` targets.
+struct LoweredMoveSource<'a> {
+    /// Original AST source expression.
+    source: &'a Expr,
+    /// Lowered HIR source expression.
+    src_hir: &'a HirExpr,
+    /// Source [`DataCategory`].
+    src_cat: DataCategory,
+    /// Emitted HIR source expression (aliased through a temp place for multi-target `MOVE`s).
+    emit_src: &'a HirExpr,
+    /// Optional strong typedef name on the source.
+    src_strong: Option<&'a str>,
+}
+
+/// Validates and emits a standard `MOVE` from `src_info` into a single destination `dst_ref`.
+///
+/// # Arguments
+///
+/// * `src_info` - Pre-lowered [`LoweredMoveSource`].
+/// * `dst_ref` - Destination AST [`DataRef`].
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn lower_single_move_target(
+    src_info: &LoweredMoveSource<'_>,
+    dst_ref: &DataRef,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let Some(mut dst_place) = resolve_place(dst_ref, ctx) else {
+        return;
+    };
+    let dst_strong =
+        crate::typecheck::resolve_item_strong_type(dst_place.item, &ctx.layout.items, ctx.interner);
+    crate::typecheck::validate_strong_typedef_pair(
+        src_info.src_strong,
+        dst_strong.as_deref(),
+        "MOVE",
+        span,
+        ctx.sink,
+    );
+    reject_readonly_special_register_move_target(dst_place.item, span, ctx);
+    let dst_cat = dst_place.effective_ty.category();
+    let dst_definition = ctx
+        .layout
+        .items
+        .get(dst_place.item.as_u32() as usize)
+        .and_then(|it| {
+            let dname = it
+                .name
+                .and_then(|s| ctx.interner.resolve_original(s).ok())?;
+            Some((it.span, dname, it.total_byte_size))
+        });
+    crate::typecheck::validate_dialect_move_semantics_with_dst(
+        &DialectMoveCheckReq {
+            src_expr: src_info.source,
+            src_hir: src_info.src_hir,
+            cats: (src_info.src_cat, dst_cat),
+            dst_def: dst_definition,
+        },
+        Some(ctx.interner),
+        ctx.dialect,
+        span,
+        ctx.sink,
+    );
+    let is_move_ibm = ctx
+        .dialect
+        .feature_rules
+        .get(&coblang_diag::FeatureRuleKey::MoveIbm)
+        == Some(&coblang_diag::FeatureDisposition::Ok);
+    if is_move_ibm {
+        dst_place.check_mask = dst_place.check_mask.union(ExceptionCheckMask::MOVE_IBM);
+    } else {
+        check_move_storage_overlap(
+            &MoveOverlapOperands {
+                src_expr: src_info.source,
+                src_hir: src_info.src_hir,
+                dst_ref,
+                dst_place: &dst_place,
+            },
+            ctx.layout,
+            Some((ctx.scope, ctx.symtab)),
+            ctx.interner,
+            ctx.dialect.constant_folding,
+            span,
+            ctx.sink,
+        );
+    }
+    let dst_src = adapt_dialect_figurative_move(
+        src_info.source,
+        src_info.emit_src,
+        dst_cat,
+        &mut dst_place,
+        span,
+        ctx,
+    );
+    out.push(HirStmt::Move {
+        src: dst_src,
+        dst: dst_place,
+        span,
+    });
 }
 
 /// Applies Micro Focus `ZERO`-substitution, `-fno-move-non-numeric-lit-to-numeric-is-zero` / ACUCOBOL-GT raw-byte fill,
@@ -3340,7 +3906,7 @@ fn adapt_dialect_figurative_move(
     let non_num_is_zero = ctx
         .dialect
         .feature_rules
-        .get("move-non-numeric-lit-to-numeric-is-zero")
+        .get(&coblang_diag::FeatureRuleKey::MoveNonNumericLitToNumericIsZero)
         != Some(&coblang_diag::FeatureDisposition::Error);
     if let HirExpr::Const {
         value: HirConstValue::Figurative(fig),
@@ -3538,17 +4104,18 @@ fn lower_display_stmt(
             span.expansion_id,
         );
     }
-    let _ = lower_event_handlers(handlers, ctx);
-    let mut device = HirDisplayDevice::Stdout;
-    if let Some(dev_sym) = upon {
+    let (on_exception, not_on_exception) = lower_event_handlers(handlers, ctx);
+    let device = if let Some(dev_sym) = upon {
         crate::special_names_hir::validate_accept_display_device(
             dev_sym,
             crate::special_names_hir::DeviceIoDirection::DisplayOutput,
-            ctx.scope,
-            ctx.symtab,
-            ctx.dialect,
-            ctx.interner,
             span,
+            crate::special_names_hir::SpecialNamesCheckEnv {
+                scope: ctx.scope,
+                symtab: ctx.symtab,
+                dialect: ctx.dialect,
+                interner: ctx.interner,
+            },
             ctx.sink,
         );
         let resolved_sym = ctx
@@ -3571,19 +4138,36 @@ fn lower_display_stmt(
             });
             return;
         }
-        if matches!(dev_name, "SYSERR" | "STDERR" | "SYSPUNCH") {
-            device = HirDisplayDevice::Stderr;
+        match dev_name {
+            "SYSERR" | "STDERR" => HirDisplayDevice::Stderr,
+            "PRINTER" | "SYSLST" => HirDisplayDevice::Printer,
+            "SYSPUNCH" | "SYSPCH" => HirDisplayDevice::Syspunch,
+            _ => HirDisplayDevice::Stdout,
         }
+    } else {
+        HirDisplayDevice::Stdout
+    };
+    let hir_adv = match advancing {
+        DisplayAdvancing::AdvanceLine => HirAdvancing::AdvanceLine,
+        DisplayAdvancing::NoAdvancing => HirAdvancing::NoAdvancing,
+    };
+    if on_exception.is_empty() && not_on_exception.is_empty() {
+        out.push(HirStmt::Display {
+            operands: ops,
+            device,
+            advancing: hir_adv,
+            span,
+        });
+    } else {
+        out.push(HirStmt::DisplayGuarded {
+            operands: ops,
+            device,
+            advancing: hir_adv,
+            on_exception,
+            not_on_exception,
+            span,
+        });
     }
-    out.push(HirStmt::Display {
-        operands: ops,
-        device,
-        advancing: match advancing {
-            DisplayAdvancing::AdvanceLine => HirAdvancing::AdvanceLine,
-            DisplayAdvancing::NoAdvancing => HirAdvancing::NoAdvancing,
-        },
-        span,
-    });
 }
 
 /// Lowers `IF ... THEN ... ELSE ...` statements.
@@ -3646,12 +4230,8 @@ fn lower_if_stmt(
 /// # Arguments
 ///
 /// * `ctx` - Unit lowering context.
-fn enter_dead_branch(ctx: &mut UnitLowerCtx<'_>) -> Option<(usize, bool)> {
-    if ctx
-        .dialect
-        .feature_rules
-        .contains_key("__no_remove_unreachable")
-    {
+fn enter_dead_branch(ctx: &UnitLowerCtx<'_>) -> Option<(usize, bool)> {
+    if ctx.dialect.dead_code_policy == coblang_diag::DeadCodePolicy::RetainUnreachable {
         return None;
     }
     let diag_idx = ctx.sink.diagnostics().len();
@@ -3674,7 +4254,7 @@ fn enter_dead_branch(ctx: &mut UnitLowerCtx<'_>) -> Option<(usize, bool)> {
 /// * `saved` - Saved `(diag_idx, prev_ignored)` state from [`enter_dead_branch`].
 fn leave_dead_branch(ctx: &mut UnitLowerCtx<'_>, saved: Option<(usize, bool)>) {
     if let Some((diag_idx, prev_ignored)) = saved {
-        let _ = ctx.symtab.set_in_ignored_branch(prev_ignored);
+        let _ignored = ctx.symtab.set_in_ignored_branch(prev_ignored);
         ctx.sink
             .downgrade_errors_since(diag_idx, WarningGroup::IgnoredError);
     }
@@ -3706,7 +4286,7 @@ pub(crate) fn run_in_dead_branch<F: FnOnce(&mut UnitLowerCtx<'_>)>(
 /// * `span` - Statement span.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
-fn lower_perform_out_of_line(
+pub(crate) fn lower_perform_out_of_line(
     start: &QualifiedName,
     thru: Option<&QualifiedName>,
     control: &PerformControl,
@@ -3765,12 +4345,14 @@ fn lower_goto_stmt(
     let mut pids = Vec::with_capacity(targets.len());
     for t in targets {
         if let Some(pid) = ctx.symtab.resolve_procedure_in_section(
-            ctx.scope,
-            t.base,
-            t.qualifiers.first().copied(),
-            cur_sec,
-            true,
-            t.span,
+            crate::symbols::SectionProcedureLookup {
+                scope: ctx.scope,
+                name: t.base,
+                section_qual: t.qualifiers.first().copied(),
+                current_section: cur_sec,
+                emit_goto_warnings: true,
+                span: t.span,
+            },
             ctx.interner,
             ctx.sink,
         ) {
@@ -3841,6 +4423,7 @@ fn register_goto_counter_items(
             total_byte_size: 4,
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: None,
             span: sp,
         });
@@ -3881,12 +4464,14 @@ fn lower_goto_entry_stmt(
             .intern(&format!("__COBLANG_ALT_ENTRY_GOTO_{raw}"))
             .unwrap_or(sym);
         if let Some(pid) = ctx.symtab.resolve_procedure_in_section(
-            ctx.scope,
-            p_sym,
-            None,
-            cur_sec,
-            true,
-            t_sp,
+            crate::symbols::SectionProcedureLookup {
+                scope: ctx.scope,
+                name: p_sym,
+                section_qual: None,
+                current_section: cur_sec,
+                emit_goto_warnings: true,
+                span: t_sp,
+            },
             ctx.interner,
             ctx.sink,
         ) {
@@ -4000,7 +4585,7 @@ pub(crate) fn is_arithmetic_osvs(dialect: &DialectConfig) -> bool {
     };
     dialect
         .feature_rules
-        .get("arithmetic-osvs")
+        .get(&coblang_diag::FeatureRuleKey::ArithmeticOsvs)
         .copied()
         .unwrap_or(default_disp)
         == coblang_diag::FeatureDisposition::Ok
@@ -5033,7 +5618,35 @@ pub(crate) fn lower_expr_with_cat(
         Expr::Literal { atom, span } => lower_literal_expr(atom, *span, ctx),
         Expr::Data(dref) => lower_data_expr(dref, ctx),
         Expr::Unary { op, operand, span } => {
+            if *op == UnaryOp::BitNot {
+                let (inner, cat) = lower_expr_with_cat(operand, ctx);
+                if cat == DataCategory::BooleanBit
+                    && let Some(bit_op) = coerce_to_hir_bit_expr(inner, *span, ctx.interner)
+                {
+                    return (
+                        HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(
+                            coblang_hir::HirBitExpr::Not {
+                                operand: Box::new(bit_op),
+                                span: *span,
+                            },
+                        )))),
+                        DataCategory::BooleanBit,
+                    );
+                }
+            }
             let (inner, cat) = lower_arith_operand_expr(operand, ctx);
+            if let Some(st) = crate::typecheck::resolve_hir_expr_strong_type(
+                &inner,
+                &ctx.layout.items,
+                ctx.udf_sigs,
+                ctx.interner,
+            ) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(operand.span()),
+                    format!("STRONG TYPEDEF '{st}' item is not permitted in arithmetic expression"),
+                ));
+            }
             validate_arith_category(
                 cat,
                 EditedTargetPolicy::StrictNumeric,
@@ -5106,6 +5719,20 @@ fn lower_literal_expr(
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> (HirExpr, DataCategory) {
+    if let ValueAtom::String {
+        bytes,
+        prefix:
+            prefix @ (coblang_syntax::StringPrefix::BitB | coblang_syntax::StringPrefix::BitHexBX),
+    } = atom
+    {
+        let bits = unpack_bit_literal_chars(bytes, *prefix, span);
+        return (
+            HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(
+                coblang_hir::HirBitExpr::Literal { bits, span },
+            )))),
+            DataCategory::BooleanBit,
+        );
+    }
     let cat = match atom {
         ValueAtom::Integer(_)
         | ValueAtom::Decimal { .. }
@@ -5240,11 +5867,10 @@ fn lower_length_of_place_expr(
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> (HirExpr, DataCategory) {
-    let is_non_linkage = ctx
-        .layout
-        .items
-        .get(pl.item.as_u32() as usize)
-        .is_some_and(|it| it.section != coblang_hir::HirStorageSection::Linkage);
+    let item_opt = ctx.layout.items.get(pl.item.as_u32() as usize);
+    let is_non_linkage =
+        item_opt.is_some_and(|it| it.section != coblang_hir::HirStorageSection::Linkage);
+    let is_acu = ctx.dialect.base_dialect == coblang_common::Dialect::Acu;
     if is_non_linkage
         && pl.refmod.is_none()
         && pl
@@ -5252,21 +5878,29 @@ fn lower_length_of_place_expr(
             .iter()
             .all(|(e, _)| matches!(e, HirExpr::Const { .. }))
         && !ctx.layout.pic_l_depending.contains_key(&pl.item)
-        && !matches!(
-            pl.effective_ty,
-            coblang_hir::HirType::Group {
-                odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
-                ..
-            }
-        )
+        && (is_acu
+            || !matches!(
+                pl.effective_ty,
+                coblang_hir::HirType::Group {
+                    odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+                    ..
+                }
+            ))
     {
-        let byte_sz = pl
+        let elem_sz = pl
             .effective_ty
             .static_byte_size_for_target(ctx.dialect.pointer_width);
-        let sym = ctx
-            .interner
-            .intern(&byte_sz.to_string())
-            .unwrap_or(ctx.builtins.zero);
+        let byte_sz = if is_acu && pl.subscripts.is_empty() {
+            item_opt.map_or(elem_sz, |it| it.total_byte_size.max(elem_sz))
+        } else {
+            elem_sz
+        };
+        let txt = if is_acu {
+            format!("{byte_sz:010}")
+        } else {
+            byte_sz.to_string()
+        };
+        let sym = ctx.interner.intern(&txt).unwrap_or(ctx.builtins.zero);
         (
             HirExpr::Const {
                 value: HirConstValue::Decimal {
@@ -5323,6 +5957,11 @@ fn lower_binary_expr(
             ctx.sink,
         );
     }
+    if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
+        && let Some(bit_res) = try_lower_iso_bit_binary(op, lhs, rhs, span, ctx)
+    {
+        return bit_res;
+    }
     let (l_hir, l_cat) = if op == BinaryOp::Concat {
         lower_expr_with_cat(lhs, ctx)
     } else {
@@ -5333,39 +5972,12 @@ fn lower_binary_expr(
     } else {
         lower_arith_operand_expr(rhs, ctx)
     };
+    if op != BinaryOp::Concat {
+        reject_strong_typedef_arith_operands(&l_hir, lhs.span(), &r_hir, rhs.span(), ctx);
+    }
     let hir_op = map_ast_bin_op(op);
     if hir_op == HirBinOp::Concat {
-        if let (
-            HirExpr::Const {
-                value: HirConstValue::Bytes(lb),
-                ..
-            },
-            HirExpr::Const {
-                value: HirConstValue::Bytes(rb),
-                ..
-            },
-        ) = (&l_hir, &r_hir)
-        {
-            let mut merged = Vec::with_capacity(lb.len() + rb.len());
-            merged.extend_from_slice(lb);
-            merged.extend_from_slice(rb);
-            return (
-                HirExpr::Const {
-                    value: HirConstValue::Bytes(merged),
-                    span,
-                },
-                DataCategory::Alphanumeric,
-            );
-        }
-        return (
-            HirExpr::Binary {
-                op: hir_op,
-                lhs: Box::new(l_hir),
-                rhs: Box::new(r_hir),
-                span,
-            },
-            DataCategory::Alphanumeric,
-        );
+        return lower_concat_hir_expr(l_hir, r_hir, span);
     }
     if l_cat != DataCategory::Index {
         validate_arith_category(
@@ -5684,6 +6296,10 @@ pub(crate) fn lower_condition(cond: &Condition, ctx: &mut UnitLowerCtx<'_>) -> H
             Box::new(lower_condition(lhs, ctx)),
             Box::new(lower_condition(rhs, ctx)),
         ),
+        Condition::Xor { lhs, rhs, .. } => HirCondition::Xor(
+            Box::new(lower_condition(lhs, ctx)),
+            Box::new(lower_condition(rhs, ctx)),
+        ),
         Condition::Or { lhs, rhs, .. } => HirCondition::Or(
             Box::new(lower_condition(lhs, ctx)),
             Box::new(lower_condition(rhs, ctx)),
@@ -5734,7 +6350,16 @@ pub(crate) fn lower_condition(cond: &Condition, ctx: &mut UnitLowerCtx<'_>) -> H
             let (sub_h, _) = lower_expr_with_cat(subject, ctx);
             let cls_sym = match class {
                 ClassCheckKind::Numeric => ctx.builtins.get("NUMERIC"),
-                ClassCheckKind::Alphabetic => ctx.builtins.get("ALPHABETIC"),
+                ClassCheckKind::Alphabetic => {
+                    if ctx.dialect.base_dialect.is_pre_cobol85() {
+                        let fallback_sym = ctx.builtins.get("ALPHABETIC-UPPER");
+                        ctx.interner
+                            .intern("ALPHABETIC-PRE85")
+                            .unwrap_or(fallback_sym)
+                    } else {
+                        ctx.builtins.get("ALPHABETIC")
+                    }
+                }
                 ClassCheckKind::AlphabeticLower => ctx.builtins.get("ALPHABETIC-LOWER"),
                 ClassCheckKind::AlphabeticUpper => ctx.builtins.get("ALPHABETIC-UPPER"),
                 ClassCheckKind::Kanji => ctx.builtins.get("KANJI"),
@@ -5792,10 +6417,12 @@ fn expand_abbrev_rhs(
             }
             let (obj_h, _) = lower_expr_with_cat(object, ctx);
             maybe_warn_osvs_arith_expr(&obj_h, object.span(), ctx);
+            let (norm_lhs, norm_rhs) =
+                normalize_bit_relation_operands(subject, obj_h, object.span(), ctx.interner);
             let cmp = HirCondition::Compare {
                 op: *inherited_op,
-                lhs: subject.clone(),
-                rhs: obj_h,
+                lhs: norm_lhs,
+                rhs: norm_rhs,
             };
             apply_polarity(cmp, *negated)
         }
@@ -5804,6 +6431,7 @@ fn expand_abbrev_rhs(
             let r = expand_abbrev_rhs(subject, inherited_op, rhs, ctx);
             match logic {
                 AbbrevLogicOp::And => HirCondition::And(Box::new(l), Box::new(r)),
+                AbbrevLogicOp::Xor => HirCondition::Xor(Box::new(l), Box::new(r)),
                 AbbrevLogicOp::Or => HirCondition::Or(Box::new(l), Box::new(r)),
             }
         }
@@ -5889,6 +6517,15 @@ pub(crate) fn expand_condition_ref(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -
             switch_index,
             expected,
         },
+        ResolvedSymbol::DataItem(item_id)
+            if ctx
+                .layout
+                .items
+                .get(item_id.as_u32() as usize)
+                .is_some_and(|it| matches!(it.ty, coblang_hir::HirType::Bit { .. })) =>
+        {
+            expand_bit_item_condition_ref(dref, ctx)
+        }
         _ => {
             ctx.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0008TypeMismatch,
@@ -5900,6 +6537,248 @@ pub(crate) fn expand_condition_ref(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -
             HirCondition::BoolConst(HirTruthValue::False)
         }
     }
+}
+
+/// Unpacks a `B"..."` or `BX"..."` packed byte slice into left-to-right `'0'`/`'1'` ASCII bit characters.
+///
+/// # Arguments
+///
+/// * `bytes` - Packed big-endian byte slice produced by `coblang-syntax` lexer.
+/// * `prefix` - `StringPrefix::BitB` or `StringPrefix::BitHexBX`.
+/// * `span` - Literal token span (used to recover exact bit/nibble count).
+#[must_use]
+pub(crate) fn unpack_bit_literal_chars(
+    bytes: &[u8],
+    prefix: coblang_syntax::StringPrefix,
+    span: SourceSpan,
+) -> Vec<u8> {
+    if bytes.is_empty() {
+        return vec![b'0'];
+    }
+    let max_bits = bytes.len().saturating_mul(8);
+    let min_bits = match prefix {
+        coblang_syntax::StringPrefix::BitHexBX => max_bits.saturating_sub(4).max(1),
+        _ => max_bits.saturating_sub(7).max(1),
+    };
+    let raw_span_len = span.len.as_u32() as usize;
+    let est_bits = match prefix {
+        coblang_syntax::StringPrefix::BitHexBX => raw_span_len.saturating_sub(4).saturating_mul(4),
+        _ => raw_span_len.saturating_sub(3),
+    };
+    let bit_count = if (min_bits..=max_bits).contains(&est_bits) {
+        est_bits
+    } else {
+        max_bits
+    };
+    let pad = max_bits.saturating_sub(bit_count);
+    let mut out = Vec::with_capacity(bit_count);
+    for idx in 0..bit_count {
+        let pos = pad + idx;
+        let b = bytes.get(pos / 8).copied().unwrap_or(0);
+        let shift = 7 - (pos % 8);
+        out.push(b'0' + ((b >> shift) & 1));
+    }
+    out
+}
+
+/// Packs left-to-right `'0'`/`'1'` ASCII bit characters into right-justified big-endian `HirType::Bit` storage bytes.
+///
+/// # Arguments
+///
+/// * `bits` - `'0'`/`'1'` ASCII bit slice (`len == bit_len`).
+#[must_use]
+pub(crate) fn pack_bit_chars_to_bytes(bits: &[u8]) -> Vec<u8> {
+    let byte_len = bits.len().div_ceil(8).max(1);
+    let pad = (byte_len * 8).saturating_sub(bits.len());
+    let mut out = vec![0_u8; byte_len];
+    for (idx, &ch) in bits.iter().enumerate() {
+        if ch == b'1' {
+            let pos = pad + idx;
+            for slot in out.iter_mut().skip(pos / 8).take(1) {
+                *slot |= 1_u8 << (7 - (pos % 8));
+            }
+        }
+    }
+    out
+}
+
+/// Attempts to coerce `expr` into a [`coblang_hir::HirBitExpr`] for ISO-2002 bit-string algebra.
+///
+/// # Arguments
+///
+/// * `expr` - Lowered [`HirExpr`].
+/// * `span` - Fallback [`SourceSpan`].
+/// * `interner` - Shared [`SymbolInterner`].
+fn coerce_to_hir_bit_expr(
+    expr: HirExpr,
+    span: SourceSpan,
+    interner: &SymbolInterner,
+) -> Option<coblang_hir::HirBitExpr> {
+    match expr {
+        HirExpr::M20(m) => match *m {
+            coblang_hir::HirM20Expr::Bit(b) => Some(*b),
+            _ => None,
+        },
+        HirExpr::Place(pl) if matches!(pl.effective_ty, coblang_hir::HirType::Bit { .. }) => {
+            Some(coblang_hir::HirBitExpr::Place(Box::new(pl)))
+        }
+        HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Zero),
+            span: c_sp,
+        } => Some(coblang_hir::HirBitExpr::Literal {
+            bits: vec![b'0'],
+            span: c_sp,
+        }),
+        HirExpr::Const {
+            value:
+                HirConstValue::Decimal {
+                    text,
+                    scale,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+            span: c_sp,
+        } if scale.get() == 0
+            && interner
+                .resolve_original(text)
+                .is_ok_and(|s| matches!(s.trim(), "0" | "1")) =>
+        {
+            let bit_ch = if interner.resolve_original(text).ok() == Some("1") {
+                b'1'
+            } else {
+                b'0'
+            };
+            Some(coblang_hir::HirBitExpr::Literal {
+                bits: vec![bit_ch],
+                span: c_sp,
+            })
+        }
+        _ => {
+            let _ignored = core::hint::black_box(&(span));
+            None
+        }
+    }
+}
+
+/// Lowers `B-AND`, `B-OR`, or `B-XOR` to [`coblang_hir::HirM20Expr::Bit`] when either operand has [`DataCategory::BooleanBit`].
+///
+/// # Arguments
+///
+/// * `op` - Binary bitwise AST operator.
+/// * `lhs` - Left AST operand.
+/// * `rhs` - Right AST operand.
+/// * `span` - Expression span.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn try_lower_iso_bit_binary(
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<(HirExpr, DataCategory)> {
+    let l_is_bit = expr_is_boolean_bit_silent(lhs, ctx);
+    let r_is_bit = expr_is_boolean_bit_silent(rhs, ctx);
+    if !l_is_bit && !r_is_bit {
+        return None;
+    }
+    let (l_hir, _) = lower_expr_with_cat(lhs, ctx);
+    let (r_hir, _) = lower_expr_with_cat(rhs, ctx);
+    let l_bit = coerce_to_hir_bit_expr(l_hir, lhs.span(), ctx.interner)?;
+    let r_bit = coerce_to_hir_bit_expr(r_hir, rhs.span(), ctx.interner)?;
+    let bit_op = match op {
+        BinaryOp::BitAnd => coblang_hir::HirBitBinOp::And,
+        BinaryOp::BitOr => coblang_hir::HirBitBinOp::Or,
+        _ => coblang_hir::HirBitBinOp::Xor,
+    };
+    Some((
+        HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(
+            coblang_hir::HirBitExpr::Binary {
+                op: bit_op,
+                lhs: Box::new(l_bit),
+                rhs: Box::new(r_bit),
+                span,
+            },
+        )))),
+        DataCategory::BooleanBit,
+    ))
+}
+
+/// Checks without emitting diagnostics whether `expr` evaluates to [`DataCategory::BooleanBit`].
+///
+/// # Arguments
+///
+/// * `expr` - Candidate AST [`Expr`].
+/// * `ctx` - Shared [`UnitLowerCtx`].
+#[must_use]
+fn expr_is_boolean_bit_silent(expr: &Expr, ctx: &UnitLowerCtx<'_>) -> bool {
+    match expr {
+        Expr::Literal {
+            atom:
+                ValueAtom::String {
+                    prefix:
+                        coblang_syntax::StringPrefix::BitB | coblang_syntax::StringPrefix::BitHexBX,
+                    ..
+                },
+            ..
+        } => true,
+        Expr::Data(dref) => ctx
+            .symtab
+            .resolve_symbol_silent(ctx.scope, dref.name.base, &dref.name.qualifiers)
+            .is_some_and(|res| match res {
+                ResolvedSymbol::DataItem(id) => ctx
+                    .layout
+                    .items
+                    .get(id.as_u32() as usize)
+                    .is_some_and(|it| matches!(it.ty, coblang_hir::HirType::Bit { .. })),
+                _ => false,
+            }),
+        Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand,
+            ..
+        } => expr_is_boolean_bit_silent(operand, ctx),
+        Expr::Binary {
+            op: BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor,
+            lhs,
+            rhs,
+            ..
+        } => expr_is_boolean_bit_silent(lhs, ctx) || expr_is_boolean_bit_silent(rhs, ctx),
+        _ => false,
+    }
+}
+
+/// Promotes `HirType::Bit` places and `ZERO`/`0` comparands to [`coblang_hir::HirM20Expr::Bit`] when either side of a relation is a bit-string.
+///
+/// # Arguments
+///
+/// * `lhs` - Lowered subject [`HirExpr`].
+/// * `rhs` - Lowered object [`HirExpr`].
+/// * `span` - Relation span.
+/// * `interner` - Shared [`SymbolInterner`].
+#[must_use]
+pub(crate) fn normalize_bit_relation_operands(
+    lhs: &HirExpr,
+    rhs: HirExpr,
+    span: SourceSpan,
+    interner: &SymbolInterner,
+) -> (HirExpr, HirExpr) {
+    let is_bit_hir = |e: &HirExpr| match e {
+        HirExpr::M20(m) => matches!(m.as_ref(), coblang_hir::HirM20Expr::Bit(_)),
+        HirExpr::Place(pl) => matches!(pl.effective_ty, coblang_hir::HirType::Bit { .. }),
+        _ => false,
+    };
+    if !is_bit_hir(lhs) && !is_bit_hir(&rhs) {
+        return (lhs.clone(), rhs);
+    }
+    if let (Some(lb), Some(rb)) = (
+        coerce_to_hir_bit_expr(lhs.clone(), span, interner),
+        coerce_to_hir_bit_expr(rhs.clone(), span, interner),
+    ) {
+        return (
+            HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(lb)))),
+            HirExpr::M20(Box::new(coblang_hir::HirM20Expr::Bit(Box::new(rb)))),
+        );
+    }
+    (lhs.clone(), rhs)
 }
 
 /// Checks without emitting diagnostics if `dref` resolves to a `78` / `01 CONSTANT`.
@@ -6067,7 +6946,7 @@ fn fold_arith_operands(
             },
         });
     }
-    acc.unwrap_or(HirExpr::Const {
+    acc.unwrap_or_else(|| HirExpr::Const {
         value: HirConstValue::Decimal {
             text: ctx.builtins.get("0"),
             scale: ScaleFactor::ZERO,

@@ -17,6 +17,10 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 /// # Arguments
 ///
 /// * `tag` - Test `&str` tag argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
     let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang_m20_{tag}_{}_{n}", std::process::id()));
@@ -37,6 +41,14 @@ fn find_rt_lib_dir() -> Option<PathBuf> {
 /// * `tag` - Test `&str` tag argument.
 /// * `src` - Test `&str` src argument.
 /// * `extra_flags` - Test `&[&str]` extra flags argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `make_tmp_dir`, `write` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_and_run_cobol(tag: &str, src: &str, extra_flags: &[&str]) -> Result<String> {
     let dir = make_tmp_dir(tag)?;
     let cob_path = dir.join("prog.cob");
@@ -87,7 +99,7 @@ fn compile_and_run_cobol(tag: &str, src: &str, extra_flags: &[&str]) -> Result<S
         }
     }
     let run = cmd.output()?;
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     assert!(
         run.status.success(),
         "binary exited with {:?}: {}",
@@ -98,6 +110,14 @@ fn compile_and_run_cobol(tag: &str, src: &str, extra_flags: &[&str]) -> Result<S
 }
 
 /// Verifies end-to-end OO COBOL inheritance, `FACTORY` `new`, instance state, `SUPER`, `SELF`, and inline `::`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_oo_inheritance_vtable_and_inline_invoke_e2e() -> Result<()> {
     let src = r#"
@@ -176,6 +196,14 @@ END PROGRAM MAIN-OO.
 }
 
 /// Verifies end-to-end `JSON GENERATE` -> `JSON PARSE INTO` roundtrip including booleans and `WITH DETAIL`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_json_generate_and_parse_roundtrip_e2e() -> Result<()> {
     let src = r#"

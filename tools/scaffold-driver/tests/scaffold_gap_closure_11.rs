@@ -32,10 +32,18 @@ fn svec(items: &[&str]) -> Vec<String> {
 
 /// Closes remaining CLI flag (`--debug`, `-fec=data`, `-fdump=*`, `-ffast-compare`) and codegen
 /// `frontend_source_to_hir` `?` error propagation branches in `pipeline.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn close_pipeline_fdump_fast_compare_and_codegen_frontend_err() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-scaf-gap11-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let src = format!(
@@ -109,10 +117,18 @@ fn run_cobc(args: &[&str], cwd: &Path) -> (u8, String) {
 
 /// Closes all `cobc` missing-newline (`-Wmissing-newline` / `-Wno-missing-newline` / `-Werror`)
 /// and `W0005SourceLayout` non-missing-newline CLI diagnostic branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn close_cobc_missing_newline_and_caret_window_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-scaf-nl11-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let nonl_prog = format!(
@@ -197,10 +213,18 @@ fn close_cobc_missing_newline_and_caret_window_branches() -> Result<()> {
 
 /// Closes direct `render_diagnostics_with_caret` empty-`SourceMap` and multi-diagnostic `min_start`
 /// (`start <= end` and `start > end`) caret window branches in `cli_features.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn close_caret_window_and_empty_sourcemap_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-scaf-cw11-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let parsed_caret = parse_driver_args(
@@ -233,7 +257,7 @@ fn close_caret_window_and_empty_sourcemap_branches() -> Result<()> {
     let mut ten_sm = SourceMap::with_limits(8, 4096, 8);
     let mut ten_src = String::new();
     for n in 1..=10 {
-        let _ = write!(ten_src, "line{n:02}{LF}");
+        let _ignored = write!(ten_src, "line{n:02}{LF}");
     }
     let ten_fid = ten_sm.add_file(String::from("ten.cob"), ten_src)?;
     let mut ten_sink = DiagnosticSink::new(WarningPolicy::new(), 16);
@@ -296,10 +320,18 @@ fn close_caret_window_and_empty_sourcemap_branches() -> Result<()> {
 
 /// Closes `CONTINUE AFTER` table emission and `-fcallfh` / `-fno-callfh` reset branches in
 /// `stage_runtime_ctor_shim_if_needed`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn close_ctor_shim_continue_after_and_callfh_reset_branches() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-scaf-ctor11-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let ca_src = format!(

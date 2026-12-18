@@ -33,7 +33,7 @@ const MIN_COBOL_SRC: &str = concat!(
 fn make_temp_dir() -> Result<PathBuf> {
     let id = COV100_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-scaf-100-{}-{id}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -58,6 +58,10 @@ fn svec(items: &[&str]) -> Vec<String> {
 /// # Errors
 ///
 /// Propagates I/O errors when writing source or invoking `rustc`.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn build_fake_clang_stub(scratch_dir: &Path, bin_path: &Path) -> Result<()> {
     if let Some(parent) = bin_path.parent() {
         fs::create_dir_all(parent)?;
@@ -93,6 +97,14 @@ fn build_fake_clang_stub(scratch_dir: &Path, bin_path: &Path) -> Result<()> {
 
 /// Covers `sysroot_override`, `fuse_ld_override`, `--sysroot=` passthrough, `-fno-sanitize=`,
 /// and multi-unit `-c -main` (`*cobol_idx == 0` false arm).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn parsed_sysroot_fuse_ld_and_multi_unit_force_main_branches() -> Result<()> {
     let p_some = parse_driver_args(
@@ -150,6 +162,14 @@ fn parsed_sysroot_fuse_ld_and_multi_unit_force_main_branches() -> Result<()> {
 
 /// Covers `apply_invocation_encoding` EBCDIC codepage presets and non-UTF-8/non-ASCII
 /// `-finput-charset=` decoding in `decode_source_bytes_for_codepage`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn encoding_ebcdic_or_else_and_non_utf8_input_charset_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -177,6 +197,10 @@ fn encoding_ebcdic_or_else_and_non_utf8_input_charset_branches() -> Result<()> {
 
 /// Covers all remaining lexer, parameter-classifier, nested-brace/paren, and filter branches in
 /// [`synthesize_wasm_c_companion_registration_tail`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_c_companion_tail_lexer_and_signature_edge_branches() {
     assert_eq!(
@@ -236,6 +260,14 @@ fn wasm_c_companion_tail_lexer_and_signature_edge_branches() {
 
 /// Covers [`resolve_wasi_c_sysroot_with_headers_from`] with `current_exe = None` and bare-filename
 /// missing `.c` input (`c_path.parent()` empty + `maybe_write_augmented_wasm_c_companion` `Err` path).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasi_sysroot_none_exe_and_bare_wasm_c_companion_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -250,7 +282,7 @@ fn wasi_sysroot_none_exe_and_bare_wasm_c_companion_branches() -> Result<()> {
         DriverFlavor::Coblang,
         &svec(&["-c", "--wasm-sysroot=no_such_sysroot", "a.cob"]),
     )?;
-    let _ = resolve_wasi_c_sysroot_with_headers_from(&parsed, &tmp, &|_| None, None);
+    let _ignored = resolve_wasi_c_sysroot_with_headers_from(&parsed, &tmp, &|_| None, None);
 
     let abs_sys_flag = format!(
         "--wasm-sysroot={}",
@@ -309,6 +341,14 @@ fn wasi_sysroot_none_exe_and_bare_wasm_c_companion_branches() -> Result<()> {
 
 /// Covers Unix `compile_c_companion_object` LLVM-clang selection (`sanitizers`, `LtoMode::Thin`,
 /// `LtoMode::Fat`, `--target=`, `--sysroot=`, `-pthread`, and `env_lookup` `.map`/`.or_else`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(not(windows))]
 #[test]
 fn unix_c_companion_llvm_clang_sanitizers_lto_and_target_branches() -> Result<()> {
@@ -381,6 +421,14 @@ fn unix_c_companion_llvm_clang_sanitizers_lto_and_target_branches() -> Result<()
 
 /// Covers `stage_c_companion_input` `--save-temps` (`Ok` and `Err` directory creation) and
 /// `link_compiled_objects` LLVM-clang selection across sanitizer, LTO, and `--target=` arms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(not(windows))]
 #[test]
 fn unix_c_companion_save_temps_and_link_llvm_clang_branches() -> Result<()> {
@@ -449,6 +497,172 @@ fn unix_c_companion_save_temps_and_link_llvm_clang_branches() -> Result<()> {
         &mut err,
     );
     assert!(err_st.is_err());
+    fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Covers [`coblang_scaffold_driver::pipeline::resolve_unix_cross_cc`] and
+/// [`coblang_scaffold_driver::pipeline::wrap_command_with_runner_wrapper`] across all branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[cfg(not(windows))]
+#[test]
+fn cross_isa_cc_resolution_and_runner_wrapper_branches() {
+    use coblang_common::LtoMode;
+    use coblang_scaffold_driver::pipeline::{
+        resolve_unix_cross_cc, wrap_command_with_runner_wrapper,
+    };
+
+    assert_eq!(
+        resolve_unix_cross_cc(None, false, LtoMode::Disabled, &|_| None).bin,
+        PathBuf::from("cc")
+    );
+    assert_eq!(
+        resolve_unix_cross_cc(None, true, LtoMode::Disabled, &|k| {
+            (k == "COBLANG_CLANG").then(|| String::from("/opt/clang"))
+        })
+        .bin,
+        PathBuf::from("/opt/clang")
+    );
+    let gcc_cc = resolve_unix_cross_cc(
+        Some("s390x-unknown-linux-gnu"),
+        false,
+        LtoMode::Thin,
+        &|k| (k == "COBLANG_TARGET_CC").then(|| String::from("s390x-linux-gnu-gcc")),
+    );
+    assert_eq!(gcc_cc.bin, PathBuf::from("s390x-linux-gnu-gcc"));
+    assert_eq!(gcc_cc.clang_target, None);
+    assert_eq!(gcc_cc.effective_lto, LtoMode::Disabled);
+
+    let clang_cc = resolve_unix_cross_cc(Some("x86_64-apple-darwin"), false, LtoMode::Fat, &|k| {
+        (k == "COBLANG_TARGET_CC").then(|| String::from("/usr/bin/clang-20"))
+    });
+    assert_eq!(
+        clang_cc.clang_target,
+        Some(String::from("x86_64-apple-darwin"))
+    );
+    assert_eq!(clang_cc.effective_lto, LtoMode::Fat);
+    assert_eq!(
+        resolve_unix_cross_cc(
+            Some("riscv64gc-unknown-linux-gnu"),
+            false,
+            LtoMode::Disabled,
+            &|k| (k == "COBLANG_TARGET_CC").then(|| String::from("   ")),
+        )
+        .clang_target,
+        Some(String::from("riscv64-unknown-linux-gnu"))
+    );
+
+    let gbin = Path::new("./guest");
+    let gargs = svec(&["a1"]);
+    assert_eq!(
+        wrap_command_with_runner_wrapper(None, gbin, &gargs),
+        (gbin.to_path_buf(), gargs.clone(), None)
+    );
+    assert_eq!(
+        wrap_command_with_runner_wrapper(Some("   "), gbin, &gargs),
+        (gbin.to_path_buf(), gargs.clone(), None)
+    );
+    assert_eq!(
+        wrap_command_with_runner_wrapper(Some("qemu-s390x -L /usr/s390x"), gbin, &gargs).2,
+        Some(String::from("/usr/s390x"))
+    );
+    assert_eq!(
+        wrap_command_with_runner_wrapper(Some("qemu-s390x -L"), gbin, &gargs).2,
+        None
+    );
+    assert_eq!(
+        wrap_command_with_runner_wrapper(Some("qemu-s390x -L/usr/ppc64 -cpu max"), gbin, &gargs).2,
+        Some(String::from("/usr/ppc64"))
+    );
+}
+
+/// Covers out-of-process `COBLANG_TARGET_COBCRUN_SESSION` and `COBLANG_RUNNER_WRAPPER` execution
+/// across `execute_cobcrun_driver` and `-j` `run_compiled_job`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary setup or compilation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[cfg(not(windows))]
+#[test]
+fn cross_isa_session_delegation_and_wrapped_job_branches() -> Result<()> {
+    use coblang_scaffold_driver::execute_cobcrun_driver;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = make_temp_dir()?;
+    fs::write(tmp.join("libcoblang_rt.so"), b"stub")?;
+    let wrap_sh = tmp.join("wrap.sh");
+    fs::write(&wrap_sh, "#!/bin/sh\nshift 2\nexec \"$@\"\n")?;
+    fs::set_permissions(&wrap_sh, fs::Permissions::from_mode(0o755))?;
+    let sess_sh = tmp.join("sess.sh");
+    fs::write(&sess_sh, "#!/bin/sh\nprintf 'SESS_OUT'\nexit 7\n")?;
+    fs::set_permissions(&sess_sh, fs::Permissions::from_mode(0o755))?;
+
+    let env_ok = vec![
+        (
+            String::from("COBLANG_RT_LIB_DIR"),
+            tmp.display().to_string(),
+        ),
+        (
+            String::from("COBLANG_TARGET_COBCRUN_SESSION"),
+            sess_sh.display().to_string(),
+        ),
+        (
+            String::from("COBLANG_RUNNER_WRAPPER"),
+            format!("{} -L /tmp", wrap_sh.display()),
+        ),
+        (String::from("LD_LIBRARY_PATH"), String::from("/existing")),
+    ];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        execute_cobcrun_driver(&svec(&["PROG"]), &env_ok, &tmp, &mut out, &mut err),
+        7
+    );
+    assert_eq!(String::from_utf8_lossy(&out), "SESS_OUT");
+
+    let env_bad = vec![
+        (
+            String::from("COBLANG_RT_LIB_DIR"),
+            tmp.display().to_string(),
+        ),
+        (
+            String::from("COBLANG_TARGET_COBCRUN_SESSION"),
+            tmp.join("missing_sess_bin").display().to_string(),
+        ),
+    ];
+    let (mut out2, mut err2) = (Vec::new(), Vec::new());
+    assert_eq!(
+        execute_cobcrun_driver(&svec(&["PROG"]), &env_bad, &tmp, &mut out2, &mut err2),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err2).contains("libcob: error:"));
+
+    fs::write(
+        tmp.join("job.cob"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. JOBP.\n       PROCEDURE DIVISION.\n           DISPLAY 'JOB_OK'.\n           STOP RUN.\n",
+    )?;
+    let job_env = vec![(
+        String::from("COBLANG_RUNNER_WRAPPER"),
+        format!("{} -L /tmp", wrap_sh.display()),
+    )];
+    let (mut jout, mut jerr) = (Vec::new(), Vec::new());
+    let jrc = execute_compiler_driver_typed(
+        DriverFlavor::Cobc,
+        &svec(&["-x", "-j", "job.cob"]),
+        &job_env,
+        &tmp,
+        &mut jout,
+        &mut jerr,
+    )?;
+    assert_eq!(jrc, CobolExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&jout).contains("JOB_OK"));
+
     fs::remove_dir_all(&tmp)?;
     Ok(())
 }

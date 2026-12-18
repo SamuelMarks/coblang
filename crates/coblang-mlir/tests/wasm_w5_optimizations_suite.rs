@@ -40,8 +40,25 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// Propagates [`CoblangError`] if preprocessing, parsing, or semantic lowering fails.
 fn lower_wasm32_hir(src: &str) -> Result<(ResolvedHirModule, SourceMap, SymbolInterner)> {
+    lower_hir_for_ptr_width(src, PointerByteWidth::Bytes4)
+}
+
+/// Lowers free-form COBOL `src` for `ptr_width` into `(ResolvedHirModule, SourceMap, SymbolInterner)`.
+///
+/// # Arguments
+///
+/// * `src` - Free-form COBOL-2023 source text.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if preprocessing, parsing, or semantic lowering fails.
+fn lower_hir_for_ptr_width(
+    src: &str,
+    ptr_width: PointerByteWidth,
+) -> Result<(ResolvedHirModule, SourceMap, SymbolInterner)> {
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
-    dcfg.pointer_width = PointerByteWidth::Bytes4;
+    dcfg.pointer_width = ptr_width;
     dcfg.max_pic_digits = 38;
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -66,7 +83,7 @@ fn lower_wasm32_hir(src: &str) -> Result<(ResolvedHirModule, SourceMap, SymbolIn
     let hir = lower_compilation_group(&parsed, &dcfg, &mut interner, &mut sink)?;
     if sink.has_errors() {
         return Err(CoblangError::MlirVerification {
-            stage: "lower_wasm32_hir",
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: format!("unexpected sema errors: {:?}", sink.diagnostics()),
         });
@@ -94,6 +111,14 @@ fn compile_wasm32_cobol_mlir<'c>(
 
 /// Verifies `udiv_rem_u128_by_pow10_split64` across `exp = 0..=39` and differential equivalence
 /// against `SignedInt256` across all 8 ISO-2023 `RoundingMode`s.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn w5_1_split64_pow10_div_rem_and_all_8_iso_rounding_modes_differential() -> Result<()> {
     let sample_numerators: [u128; 14] = [
@@ -175,6 +200,14 @@ fn w5_1_split64_pow10_div_rem_and_all_8_iso_rounding_modes_differential() -> Res
 
 /// Verifies W5.1 (`Bits64` <= 18 digits & `Bits128` 31-digit split-`i64` MLIR lowering across all 8
 /// `ROUNDED MODE`s) and W5.2 (`vector<8xi8>` & `vector<16xi8>` Zoned SIMD + 64-byte `bswap` alpha compare).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn w5_1_and_w5_2_mlir_fast_decimal_simd_and_64_byte_alpha_cmp_lowering() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -288,6 +321,14 @@ END PROGRAM W5BSS.
 
 /// Verifies W5.3 `.bss` `RootInitStrategy::UniformFillBss` across `1 KiB..=64 KiB`, `> 64 KiB`
 /// (`50,000`-row `PIC X(80) VALUE SPACES`), mixed/redefined non-uniform fallbacks, `CANCEL`, and OO templates.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn w5_3_uniform_fill_bss_storage_plan_and_cancel_oo_lowering() -> Result<()> {
     assert_eq!(MIN_UNIFORM_FILL_BSS_BYTES, 1_024);
@@ -297,8 +338,8 @@ fn w5_3_uniform_fill_bss_storage_plan_and_cancel_oo_lowering() -> Result<()> {
         .programs
         .iter()
         .find(|p| interner.resolve_canonical(p.name).ok() == Some("W5BSS"))
-        .ok_or(CoblangError::MlirVerification {
-            stage: "w5_3_find_prog",
+        .ok_or_else(|| CoblangError::MlirVerification {
+            stage: coblang_common::MlirVerifyStage::PassInvariant,
             ir_snippet: String::new(),
             message: String::from("W5BSS not found"),
         })?;
@@ -368,6 +409,14 @@ fn w5_3_uniform_fill_bss_storage_plan_and_cancel_oo_lowering() -> Result<()> {
 
 /// Verifies W5.4 `tail_perform = "true"` tagging on tail-position `PERFORM`s (including inside
 /// conditional `IF` branches) while keeping non-tail `PERFORM`s on standard continuation checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn w5_4_tail_perform_attribute_and_direct_return_lowering() -> Result<()> {
     let ctx = CobolMlirContext::new();
@@ -410,5 +459,36 @@ P-ALT.
             .to_mlir_text()
             .contains("__cobol_proc___coblang_prog_W5TAIL")
     );
+    Ok(())
+}
+
+/// Verifies `encode_program_c_abi_params` emits `"val_u32"` on 32-bit `ILP32` (`Bytes4`) and
+/// `"val_i64"` on 64-bit (`Bytes8`) for `PROCEDURE DIVISION USING BY VALUE` pointer parameters.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if HIR or MLIR lowering fails.
+///
+/// # Panics
+///
+/// Panics if either target's C-ABI wrapper parameter signature does not match pointer width.
+#[test]
+fn w5_by_value_pointer_c_abi_param_width_ilp32_vs_lp64() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+    let src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CBPTR.
+DATA DIVISION.
+LINKAGE SECTION.
+01 L-PTR USAGE POINTER.
+PROCEDURE DIVISION USING BY VALUE L-PTR.
+    GOBACK.
+";
+    let (hir32, sm32, int32) = lower_hir_for_ptr_width(src, PointerByteWidth::Bytes4)?;
+    let mlir32 = lower_hir_to_cobol_mlir(&ctx, &hir32, &sm32, &int32)?;
+    assert!(mlir32.to_mlir_text().contains("c_abi_params = \"val_u32\""));
+    let (hir64, sm64, int64) = lower_hir_for_ptr_width(src, PointerByteWidth::Bytes8)?;
+    let mlir64 = lower_hir_to_cobol_mlir(&ctx, &hir64, &sm64, &int64)?;
+    assert!(mlir64.to_mlir_text().contains("c_abi_params = \"val_i64\""));
     Ok(())
 }

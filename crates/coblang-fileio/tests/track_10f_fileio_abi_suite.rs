@@ -57,14 +57,14 @@ static FILEIO_ABI_LOCK: Mutex<()> = Mutex::new(());
 fn set_test_path_mode(path: &Path, unix_mode: u32) {
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(unix_mode));
+        let _ignored = fs::set_permissions(path, fs::Permissions::from_mode(unix_mode));
     }
     #[cfg(not(unix))]
     {
         if let Ok(meta) = fs::metadata(path) {
             let mut perms = meta.permissions();
             perms.set_readonly((unix_mode & 0o200) == 0);
-            let _ = fs::set_permissions(path, perms);
+            let _ignored = fs::set_permissions(path, perms);
         }
     }
 }
@@ -106,8 +106,8 @@ fn unset_rt_env(key: &str) {
 /// * `tag` - Subdirectory suffix.
 fn make_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("coblang_10f_abi_{}_{tag}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::create_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
+    let _ignored = fs::create_dir_all(&dir);
     dir
 }
 
@@ -221,6 +221,10 @@ fn put_ptr64(buf: &mut [u8], offset: usize, addr: usize) {
 }
 
 /// Exercises null/corrupt wire guards, staging registers, declarative re-entrancy, and status descriptions.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn abi_null_guards_staging_declaratives_and_status_descriptions() {
     let _g = lock_clean();
@@ -316,6 +320,10 @@ fn abi_null_guards_staging_declaratives_and_status_descriptions() {
 }
 
 /// Exercises invalid `RecordByteLen` and `RecordBounds` wire specs.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_invalid_seq_and_bounds_specs() {
     let mut s_min0 = base_spec(
         (9, 1),
@@ -397,6 +405,10 @@ fn exercise_invalid_seq_and_bounds_specs() {
 }
 
 /// Exercises invalid `KeySegmentSpec` and out-of-bounds `IsamSchema` wire specs.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_invalid_key_specs() {
     let mut s_pk0 = base_spec(
         (9, 5),
@@ -477,6 +489,10 @@ fn exercise_invalid_key_specs() {
 }
 
 /// Exercises `Sequential` `LINAGE`, advancing modes, `write_report_line`, `COB_SYNC`, and `LockSharingMode`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn abi_sequential_linage_advancing_report_and_sync() {
     let _g = lock_clean();
@@ -535,6 +551,10 @@ fn abi_sequential_linage_advancing_report_and_sync() {
 ///
 /// * `wire` - Test `&[u8]` wire argument.
 /// * `st` - Test `&mut [u8; 2]` st argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_seq_linage_and_report_writes(wire: &[u8], st: &mut [u8; 2]) {
     assert_eq!(file_set_linage(Some(wire), (4, 9, 0, 0)), 0);
     assert_eq!(file_set_linage(Some(wire), (6, 0, 1, 1)), 0);
@@ -571,7 +591,7 @@ fn exercise_seq_linage_and_report_writes(wire: &[u8], st: &mut [u8; 2]) {
         ),
         POST_IO_FIRE_AT_EOP
     );
-    let _ = file_write(Some(wire), Some(b"LINE03"), (3, 0), (0, 0, 0), Some(st), 0);
+    let _ignored = file_write(Some(wire), Some(b"LINE03"), (3, 0), (0, 0, 0), Some(st), 0);
     assert_eq!(
         file_write(
             Some(wire),
@@ -594,8 +614,8 @@ fn exercise_seq_linage_and_report_writes(wire: &[u8], st: &mut [u8; 2]) {
         ),
         POST_IO_CONTINUE
     );
-    let _ = file_write(Some(wire), Some(b"LINE04"), (4, 0), (0, 0, 0), Some(st), 0);
-    let _ = file_close(Some(wire), 2, Some(st), 0);
+    let _ignored = file_write(Some(wire), Some(b"LINE04"), (4, 0), (0, 0, 0), Some(st), 0);
+    let _ignored = file_close(Some(wire), 2, Some(st), 0);
 }
 
 /// Exercises `Varying` `Sequential`, `IO_<NAME>` overrides, `COB_SYNC`, and `SHARING` modes.
@@ -603,6 +623,10 @@ fn exercise_seq_linage_and_report_writes(wire: &[u8], st: &mut [u8; 2]) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
     let vpath = dir.join("vseq.dat");
     let mut sp = base_spec(
@@ -622,12 +646,12 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
     let wire = enc_default(&sp);
     let mut st = [0_u8; 2];
 
-    let _ = file_open(Some(&wire), None, (1, 4), (4, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&wire), None, (1, 4), (4, 0, 0, 0), Some(&mut st), 0);
     write_report_line("FVSEQ", b"AB", 2, 1);
     write_report_line("FVSEQ", b"ABCD", 2, 1);
     write_report_line("FVSEQ", b"ABCDEFGHIJ", 4, 1);
     set_rt_env("COB_SYNC", "S");
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&wire),
         Some(b"ABCD"),
         (0, 0),
@@ -635,11 +659,11 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_unlock(Some(&wire), Some(&mut st), 0);
-    let _ = file_close(Some(&wire), 0, Some(&mut st), 0);
-    let _ = file_unlock(Some(&wire), Some(&mut st), 0);
+    let _ignored = file_unlock(Some(&wire), Some(&mut st), 0);
+    let _ignored = file_close(Some(&wire), 0, Some(&mut st), 0);
+    let _ignored = file_unlock(Some(&wire), Some(&mut st), 0);
 
-    let _ = file_open(Some(&wire), None, (2, 5), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&wire), None, (2, 5), (0, 0, 0, 0), Some(&mut st), 0);
     let mut rbuf = [0_u8; 8];
     assert_eq!(
         file_read(
@@ -654,7 +678,7 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
         POST_IO_CONTINUE
     );
     assert_eq!(&st, b"47");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&wire),
         None,
         0,
@@ -663,7 +687,7 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&wire),
         Some(&mut rbuf),
         0,
@@ -672,13 +696,13 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_rewrite(Some(&wire), Some(b"WXYZ"), 0, 0, Some(&mut st), 0);
-    let _ = file_delete(Some(&wire), None, 0, 0, Some(&mut st), 0);
+    let _ignored = file_rewrite(Some(&wire), Some(b"WXYZ"), 0, 0, Some(&mut st), 0);
+    let _ignored = file_delete(Some(&wire), None, 0, 0, Some(&mut st), 0);
     assert_eq!(&st, b"49");
-    let _ = file_start(Some(&wire), None, (0, 0, 0), None, 0, (0, 0), Some(&mut st));
+    let _ignored = file_start(Some(&wire), None, (0, 0, 0), None, 0, (0, 0), Some(&mut st));
     assert_eq!(&st, b"47");
-    let _ = file_close(Some(&wire), 1, Some(&mut st), 0);
-    let _ = file_open(Some(&wire), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&wire), 1, Some(&mut st), 0);
+    let _ignored = file_open(Some(&wire), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"38");
 
     exercise_seq_sharing_modes(dir, &mut st);
@@ -693,6 +717,10 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
 ///
 /// * `dir` - Test `&Path` dir argument.
 /// * `st` - Test `&mut [u8; 2]` st argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_seq_sharing_modes(dir: &Path, st: &mut [u8; 2]) {
     let mut sp_ro = base_spec(
         (1, 2),
@@ -704,9 +732,9 @@ fn exercise_seq_sharing_modes(dir: &Path, st: &mut [u8; 2]) {
     sp_ro.lock_mode = HirFileLockMode::Exclusive;
     sp_ro.sharing_mode = Some(HirFileSharingMode::ReadOnly);
     let w_ro = enc_default(&sp_ro);
-    let _ = file_open(Some(&w_ro), None, (1, 6), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_open(Some(&w_ro), None, (1, 6), (0, 0, 0, 0), Some(st), 0);
     assert_eq!(st, b"37");
-    let _ = file_open(Some(&w_ro), None, (0, 6), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_open(Some(&w_ro), None, (0, 6), (0, 0, 0, 0), Some(st), 0);
     assert_eq!(st, b"35");
 
     let mut spec_no_other = sp_ro;
@@ -716,7 +744,7 @@ fn exercise_seq_sharing_modes(dir: &Path, st: &mut [u8; 2]) {
     };
     spec_no_other.lock_mode = HirFileLockMode::Automatic;
     spec_no_other.sharing_mode = Some(HirFileSharingMode::NoOther);
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&spec_no_other)),
         None,
         (1, 0),
@@ -731,6 +759,10 @@ fn exercise_seq_sharing_modes(dir: &Path, st: &mut [u8; 2]) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_seq_advancing_and_root_stem(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_adv = base_spec(
@@ -742,8 +774,8 @@ fn exercise_seq_advancing_and_root_stem(dir: &Path) {
     );
     set_rt_env("IO_FADV", "type=sa");
     let w_adv = enc_default(&sp_adv);
-    let _ = file_open(Some(&w_adv), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_adv), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_adv),
         Some(b"ADV1"),
         (0, 0),
@@ -751,11 +783,11 @@ fn exercise_seq_advancing_and_root_stem(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_adv), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_adv), 0, Some(&mut st), 0);
 
     set_rt_env("IO_FADV", "format=mf");
-    let _ = file_open(Some(&w_adv), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_adv), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_adv),
         Some(b"RAW1"),
         (0, 0),
@@ -763,7 +795,7 @@ fn exercise_seq_advancing_and_root_stem(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_adv), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_adv), 0, Some(&mut st), 0);
     unset_rt_env("IO_FADV");
 
     let sp_root = base_spec(
@@ -773,7 +805,7 @@ fn exercise_seq_advancing_and_root_stem(dir: &Path) {
         WireAssignKind::Literal(String::from("/")),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_root)),
         None,
         (0, 0),
@@ -789,7 +821,7 @@ fn exercise_seq_advancing_and_root_stem(dir: &Path) {
         WireAssignKind::Literal(String::new()),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_empty)),
         None,
         (0, 0),
@@ -802,6 +834,10 @@ fn exercise_seq_advancing_and_root_stem(dir: &Path) {
 }
 
 /// Exercises `LineSequential`, `ASSIGN` variants, `UnsetImplicit`, concatenation, and standard streams.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn abi_line_sequential_assign_concat_and_streams() {
     let _g = lock_clean();
@@ -825,11 +861,11 @@ fn abi_line_sequential_assign_concat_and_streams() {
 
     set_rt_env("COB_SYNC", "1");
     assert_eq!(file_set_linage(Some(&mf_wire), (5, 0, 0, 0)), 0);
-    let _ = file_open(Some(&mf_wire), None, (1, 0), (5, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&mf_wire), None, (1, 0), (5, 0, 0, 0), Some(&mut st), 0);
     write_report_line("FLS", b"RPT1", 2, 1);
     write_report_line("FLS", b"RPT2", 2, 2);
     write_report_line("FLS", b"RPT3", 4, 1);
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&mf_wire),
         Some(b"LINEA   "),
         (0, 0),
@@ -837,7 +873,7 @@ fn abi_line_sequential_assign_concat_and_streams() {
         Some(&mut st),
         0,
     );
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&mf_wire),
         Some(b"LINEB   "),
         (2, 1),
@@ -845,10 +881,10 @@ fn abi_line_sequential_assign_concat_and_streams() {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&mf_wire), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&mf_wire), 0, Some(&mut st), 0);
 
     set_rt_env("COB_LS_SPLIT", "0");
-    let _ = file_open(Some(&mf_wire), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&mf_wire), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
     let mut rbuf = [0_u8; 8];
     assert_eq!(
         file_read(
@@ -863,7 +899,7 @@ fn abi_line_sequential_assign_concat_and_streams() {
         POST_IO_CONTINUE
     );
     assert_eq!(&st, b"47");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&mf_wire),
         Some(&mut rbuf),
         0,
@@ -872,14 +908,14 @@ fn abi_line_sequential_assign_concat_and_streams() {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_rewrite(Some(&mf_wire), Some(b"RPTX    "), 0, 0, Some(&mut st), 0);
-    let _ = file_close(Some(&mf_wire), 0, Some(&mut st), 0);
+    let _ignored = file_rewrite(Some(&mf_wire), Some(b"RPTX    "), 0, 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&mf_wire), 0, Some(&mut st), 0);
     unset_rt_env("COB_LS_SPLIT");
 
     set_rt_env("COB_LS_TRUNCATE", "1");
-    let _ = file_open(Some(&mf_wire), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&mf_wire), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     while st != *b"10" {
-        let _ = file_read(
+        let _ignored = file_read(
             Some(&mf_wire),
             Some(&mut rbuf),
             0,
@@ -890,7 +926,7 @@ fn abi_line_sequential_assign_concat_and_streams() {
         );
     }
     assert_eq!(&st, b"10");
-    let _ = file_close(Some(&mf_wire), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&mf_wire), 0, Some(&mut st), 0);
     unset_rt_env("COB_LS_TRUNCATE");
     unset_rt_env("COB_SYNC");
 
@@ -903,6 +939,10 @@ fn abi_line_sequential_assign_concat_and_streams() {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_assign_devices_and_dynamic(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_disp = base_spec(
@@ -913,10 +953,10 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
         6,
     );
     let w_disp = enc_default(&sp_disp);
-    let _ = file_open(Some(&w_disp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_disp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"37");
-    let _ = file_open(Some(&w_disp), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_disp), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_disp),
         Some(b"OUT!  "),
         (0, 0),
@@ -924,7 +964,7 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_disp), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_disp), 0, Some(&mut st), 0);
 
     let sp_rel_disp = base_spec(
         (2, 2),
@@ -933,7 +973,7 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
         WireAssignKind::DisplayDevice,
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_rel_disp)),
         None,
         (1, 0),
@@ -951,11 +991,11 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
         6,
     );
     let w_kbd = enc_default(&sp_kbd);
-    let _ = file_open(Some(&w_kbd), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_kbd), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"37");
-    let _ = file_open(Some(&w_kbd), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_kbd), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     let mut rbuf = [0_u8; 6];
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_kbd),
         Some(&mut rbuf),
         0,
@@ -966,7 +1006,7 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
     );
     assert_eq!(&st, b"47");
     with_stdin_bytes(b"KEYBD\r\n", || {
-        let _ = file_read(
+        let _ignored = file_read(
             Some(&w_kbd),
             Some(&mut rbuf),
             0,
@@ -978,7 +1018,7 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
     });
     assert_eq!(&st, b"00");
     assert_eq!(&rbuf, b"KEYBD ");
-    let _ = file_close(Some(&w_kbd), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_kbd), 0, Some(&mut st), 0);
 
     let sp_err = base_spec(
         (2, 4),
@@ -988,8 +1028,8 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
         6,
     );
     let w_err = enc_default(&sp_err);
-    let _ = file_open(Some(&w_err), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_err), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_err),
         Some(b"ERR!  "),
         (0, 0),
@@ -997,7 +1037,7 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_err), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_err), 0, Some(&mut st), 0);
 
     exercise_dynamic_and_implicit_assign(dir);
 }
@@ -1007,6 +1047,10 @@ fn exercise_assign_devices_and_dynamic(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_dynamic_and_implicit_assign(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_dyn = base_spec(
@@ -1017,9 +1061,9 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
         4,
     );
     let w_dyn = enc_default(&sp_dyn);
-    let _ = file_open(Some(&w_dyn), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_dyn), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"31");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_dyn),
         Some(b""),
         (1, 0),
@@ -1028,7 +1072,7 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"31");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_dyn),
         Some(b"   "),
         (1, 0),
@@ -1037,7 +1081,7 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"31");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_dyn),
         Some(b"\0abc"),
         (1, 0),
@@ -1049,7 +1093,7 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
 
     set_rt_env("COB_FILE_MAPPING", "0");
     set_rt_env("COB_FILE_PATH", &dir.to_string_lossy());
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_dyn),
         Some(b"dyn1.txt\0   "),
         (1, 0),
@@ -1058,7 +1102,7 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_dyn), 0, Some(&mut st), 0);
     unset_rt_env("COB_FILE_MAPPING");
     unset_rt_env("COB_FILE_PATH");
 
@@ -1077,18 +1121,18 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
     };
     let w_imp = encode_file_connector_spec_with_ext(&sp_imp, &imp_ext);
     set_rt_env("DD_IMP_VAR_1", "   ");
-    let _ = file_open(Some(&w_imp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_imp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"35");
 
     let p_imp = dir.join("imp.txt");
-    let _ = fs::write(&p_imp, b"1234\n");
+    let _ignored = fs::write(&p_imp, b"1234\n");
     set_rt_env("DD_IMP_VAR_1", &p_imp.to_string_lossy());
-    let _ = file_open(Some(&w_imp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_imp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&w_imp), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_imp), 0, Some(&mut st), 0);
 
     set_rt_env("DD_IMP_VAR_1", "IMP_VAR-1");
-    let _ = file_open(Some(&w_imp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_imp), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
     unset_rt_env("DD_IMP_VAR_1");
 
     let mut sp_imp_none = sp_dyn;
@@ -1104,7 +1148,7 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
             ..imp_ext
         },
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_imp_none),
         None,
         (0, 0),
@@ -1121,10 +1165,14 @@ fn exercise_dynamic_and_implicit_assign(dir: &Path) {
 ///
 /// * `dir` - Temporary directory.
 /// * `p_imp` - Existing sample file path.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
     let mut st = [0_u8; 2];
     let empty_sub = dir.join("empty_sub");
-    let _ = fs::create_dir_all(&empty_sub);
+    let _ignored = fs::create_dir_all(&empty_sub);
     set_rt_env(
         "COB_FILE_PATH",
         &format!("{}:{}", empty_sub.display(), dir.display()),
@@ -1136,7 +1184,7 @@ fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
         WireAssignKind::Literal(String::from("imp.txt")),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_probe)),
         None,
         (0, 0),
@@ -1145,7 +1193,7 @@ fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&enc_default(&sp_probe)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_probe)), 0, Some(&mut st), 0);
     unset_rt_env("COB_FILE_PATH");
 
     set_rt_env("DD_SAME", "SAME");
@@ -1156,7 +1204,7 @@ fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
         WireAssignKind::EnvOrLiteral(String::from("SAME")),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_same)),
         None,
         (0, 0),
@@ -1174,7 +1222,7 @@ fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
         4,
     );
     set_rt_env("DD_MYENVF", &p_imp.to_string_lossy());
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_env)),
         None,
         (0, 0),
@@ -1183,7 +1231,7 @@ fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&enc_default(&sp_env)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_env)), 0, Some(&mut st), 0);
     unset_rt_env("DD_MYENVF");
 }
 
@@ -1192,12 +1240,16 @@ fn exercise_cob_file_path_and_env_mapping(dir: &Path, p_imp: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_concat_and_pipes(dir: &Path) {
     let mut st = [0_u8; 2];
     let p_a = dir.join("ca.txt");
     let p_b = dir.join("cb.txt");
-    let _ = fs::write(&p_a, b"AAAA\n");
-    let _ = fs::write(&p_b, b"BBBB\n");
+    let _ignored = fs::write(&p_a, b"AAAA\n");
+    let _ignored = fs::write(&p_b, b"BBBB\n");
     set_rt_env("COB_SEQ_CONCAT_NAME", "1");
 
     let cat_ok = format!("{}+{}", p_a.display(), p_b.display());
@@ -1225,7 +1277,7 @@ fn exercise_concat_and_pipes(dir: &Path) {
         WireAssignKind::EnvOrLiteral(String::from("CATMAP")),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_cat_env)),
         None,
         (0, 0),
@@ -1234,11 +1286,11 @@ fn exercise_concat_and_pipes(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&enc_default(&sp_cat_env)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_cat_env)), 0, Some(&mut st), 0);
     unset_rt_env("DD_CATMAP");
 
     let miss_cat = format!("{}+{}", p_a.display(), dir.join("missing.txt").display());
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_cat),
         Some(miss_cat.as_bytes()),
         (0, 0),
@@ -1247,7 +1299,7 @@ fn exercise_concat_and_pipes(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"35");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_cat_opt),
         Some(miss_cat.as_bytes()),
         (0, 0),
@@ -1256,10 +1308,10 @@ fn exercise_concat_and_pipes(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&w_cat_opt), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_cat_opt), 0, Some(&mut st), 0);
 
     let dir_cat = format!("{}+{}", p_a.display(), dir.display());
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&w_cat),
         Some(dir_cat.as_bytes()),
         (0, 0),
@@ -1270,7 +1322,7 @@ fn exercise_concat_and_pipes(dir: &Path) {
     assert_eq!(&st, b"30");
 
     let empty_sub = dir.join("empty_sub");
-    let _ = fs::create_dir_all(&empty_sub);
+    let _ignored = fs::create_dir_all(&empty_sub);
     set_rt_env(
         "COB_FILE_PATH",
         &format!("{}:{}", empty_sub.display(), dir.display()),
@@ -1282,7 +1334,7 @@ fn exercise_concat_and_pipes(dir: &Path) {
         WireAssignKind::Literal(String::from("ca.txt+cb.txt")),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_cat_lit)),
         None,
         (0, 0),
@@ -1291,7 +1343,7 @@ fn exercise_concat_and_pipes(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(&enc_default(&sp_cat_lit)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_cat_lit)), 0, Some(&mut st), 0);
     unset_rt_env("COB_FILE_PATH");
     unset_rt_env("COB_SEQ_CONCAT_NAME");
 
@@ -1304,6 +1356,10 @@ fn exercise_concat_and_pipes(dir: &Path) {
 /// # Arguments
 ///
 /// * `w_dyn` - Dynamic `LineSequential` wire spec.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_shell_pipes(w_dyn: &[u8]) {
     let mut st = [0_u8; 2];
     let mut rbuf = [0_u8; 4];
@@ -1315,7 +1371,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         WireAssignKind::Literal(String::from("< echo hi")),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_rel_p)),
         None,
         (0, 0),
@@ -1325,7 +1381,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
     );
     assert_eq!(&st, b"37");
 
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(b"< echo HI"),
         (1, 0),
@@ -1338,7 +1394,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
     let in_pipe_cmd: &[u8] = b"< echo P1";
     #[cfg(not(windows))]
     let in_pipe_cmd: &[u8] = b"< printf 'P1\\n'";
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(in_pipe_cmd),
         (0, 0),
@@ -1347,7 +1403,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_dyn),
         Some(&mut rbuf),
         0,
@@ -1356,13 +1412,13 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 
     #[cfg(windows)]
     let out_pipe_cmd: &[u8] = b"> more >NUL";
     #[cfg(not(windows))]
     let out_pipe_cmd: &[u8] = b"> cat >/dev/null";
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(out_pipe_cmd),
         (0, 0),
@@ -1371,7 +1427,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"37");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(b"> /nonexistent_coblang_dir/cmd"),
         (1, 0),
@@ -1380,7 +1436,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"37");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(b">>>   "),
         (1, 0),
@@ -1389,7 +1445,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"37");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(out_pipe_cmd),
         (1, 0),
@@ -1398,7 +1454,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_write(
+    let _ignored = file_write(
         Some(w_dyn),
         Some(b"PIPE"),
         (0, 0),
@@ -1406,7 +1462,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(w_dyn), 0, Some(&mut st), 0);
     exercise_bidirectional_shell_pipes(w_dyn);
 }
 
@@ -1415,10 +1471,14 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
 /// # Arguments
 ///
 /// * `w_dyn` - Test `&[u8]` w dyn argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
     let mut st = [0_u8; 2];
     let mut rbuf = [0_u8; 4];
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(b"| echo BIDI"),
         (0, 0),
@@ -1427,13 +1487,13 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 
     #[cfg(windows)]
     let bidi_out_cmd: &[u8] = b"| more >NUL";
     #[cfg(not(windows))]
     let bidi_out_cmd: &[u8] = b"| cat >/dev/null";
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(bidi_out_cmd),
         (1, 0),
@@ -1442,13 +1502,13 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 
     #[cfg(windows)]
     let bidi_io_cmd: &[u8] = b"| findstr .";
     #[cfg(not(windows))]
     let bidi_io_cmd: &[u8] = b"| cat";
-    let _ = file_open(
+    let _ignored = file_open(
         Some(w_dyn),
         Some(bidi_io_cmd),
         (2, 0),
@@ -1457,7 +1517,7 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"00");
-    let _ = file_write(
+    let _ignored = file_write(
         Some(w_dyn),
         Some(b"BD\r "),
         (0, 0),
@@ -1465,7 +1525,7 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         Some(&mut st),
         0,
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_dyn),
         Some(&mut rbuf),
         0,
@@ -1475,7 +1535,7 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         Some(&mut st),
     );
     assert_eq!(&st, b"47");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_dyn),
         Some(&mut rbuf),
         0,
@@ -1485,7 +1545,7 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         Some(&mut st),
     );
     assert_eq!(&st, b"00");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_dyn),
         Some(&mut rbuf),
         0,
@@ -1495,7 +1555,7 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         Some(&mut st),
     );
     assert_eq!(&st, b"10");
-    let _ = file_write(
+    let _ignored = file_write(
         Some(w_dyn),
         Some(b"AFTER"),
         (0, 0),
@@ -1503,7 +1563,7 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 }
 
 /// Exercises `TMPDIR` and `PATH` fault-injection error branches for pipe/stream staging.
@@ -1519,7 +1579,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
         with_os_env_override("TMP", bad_tmp, &mut || {
             with_os_env_override("TEMP", bad_tmp, &mut || {
                 let mut s = [0_u8; 2];
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(w_dyn),
                     Some(b"< exit 0"),
                     (0, 0),
@@ -1527,7 +1587,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
                     Some(&mut s),
                     0,
                 );
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(w_dyn),
                     Some(b"> exit 0"),
                     (1, 0),
@@ -1535,7 +1595,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
                     Some(&mut s),
                     0,
                 );
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(w_dyn),
                     Some(b"| exit 0"),
                     (0, 0),
@@ -1543,7 +1603,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
                     Some(&mut s),
                     0,
                 );
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(w_dyn),
                     Some(b"| exit 0"),
                     (2, 0),
@@ -1558,7 +1618,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
                     WireAssignKind::DisplayDevice,
                     4,
                 );
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(&enc_default(&sp_d)),
                     None,
                     (1, 0),
@@ -1573,7 +1633,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
                     WireAssignKind::KeyboardDevice,
                     4,
                 );
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(&enc_default(&sp_k)),
                     None,
                     (0, 0),
@@ -1582,7 +1642,7 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
                     0,
                 );
                 set_rt_env("COB_SEQ_CONCAT_NAME", "1");
-                let _ = file_open(
+                let _ignored = file_open(
                     Some(w_dyn),
                     Some(cat_ok.as_bytes()),
                     (0, 0),
@@ -1602,6 +1662,10 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
 /// # Arguments
 ///
 /// * `w_dyn` - Test `&[u8]` w dyn argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_pipe_empty_path_faults(w_dyn: &[u8]) {
     #[cfg(not(windows))]
     with_os_env_override("PATH", "", &mut || {
@@ -1612,7 +1676,7 @@ fn exercise_pipe_empty_path_faults(w_dyn: &[u8]) {
             (&b"| sh"[..], (2, 0)),
         ] {
             let mut s = [0_u8; 2];
-            let _ = file_open(
+            let _ignored = file_open(
                 Some(w_dyn),
                 Some(cmd),
                 mode_opt,
@@ -1629,7 +1693,7 @@ fn exercise_pipe_empty_path_faults(w_dyn: &[u8]) {
         for (prefix, mode_opt) in [("<", (0, 0)), (">", (1, 0)), ("|", (0, 0)), ("|", (2, 0))] {
             let cmd = format!("{prefix} {overlong}");
             let mut s = [0_u8; 2];
-            let _ = file_open(
+            let _ignored = file_open(
                 Some(w_dyn),
                 Some(cmd.as_bytes()),
                 mode_opt,
@@ -1658,6 +1722,10 @@ fn abi_relative_and_indexed_verbs_collation_locks_and_corruption() {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_relative_connector(dir: &Path) {
     let rpath = dir.join("rel.dat");
     let mut sp_seq = base_spec(
@@ -1672,8 +1740,8 @@ fn exercise_relative_connector(dir: &Path) {
     let mut st = [0_u8; 2];
 
     set_rt_env("COB_SYNC", "1");
-    let _ = file_open(Some(&w_seq), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_seq), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_seq),
         Some(b"R001"),
         (0, 0),
@@ -1682,7 +1750,7 @@ fn exercise_relative_connector(dir: &Path) {
         0,
     );
     assert_eq!(coblang_rt_file_last_rel_key(), 1);
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&w_seq),
         Some(b"R002"),
         (0, 0),
@@ -1690,11 +1758,11 @@ fn exercise_relative_connector(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_seq), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_seq), 0, Some(&mut st), 0);
 
-    let _ = file_open(Some(&w_seq), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_seq), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
     let mut rbuf = [0_u8; 4];
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_seq),
         Some(&mut rbuf),
         0,
@@ -1703,12 +1771,12 @@ fn exercise_relative_connector(dir: &Path) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_rewrite(Some(&w_seq), Some(b"R01U"), 0, 0, Some(&mut st), 0);
-    let _ = file_delete(Some(&w_seq), Some(&rbuf), 0, 0, Some(&mut st), 0);
-    let _ = file_close(Some(&w_seq), 0, Some(&mut st), 0);
+    let _ignored = file_rewrite(Some(&w_seq), Some(b"R01U"), 0, 0, Some(&mut st), 0);
+    let _ignored = file_delete(Some(&w_seq), Some(&rbuf), 0, 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_seq), 0, Some(&mut st), 0);
 
-    let _ = file_open(Some(&w_seq), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_seq), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_seq),
         Some(b"FAIL"),
         (0, 0),
@@ -1718,7 +1786,7 @@ fn exercise_relative_connector(dir: &Path) {
     );
     assert_eq!(&st, b"48");
     for _ in 0..3 {
-        let _ = file_read(
+        let _ignored = file_read(
             Some(&w_seq),
             Some(&mut rbuf),
             0,
@@ -1729,7 +1797,7 @@ fn exercise_relative_connector(dir: &Path) {
         );
     }
     assert_eq!(&st, b"10");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_seq),
         Some(&mut rbuf),
         0,
@@ -1739,7 +1807,7 @@ fn exercise_relative_connector(dir: &Path) {
         Some(&mut st),
     );
     assert_eq!(&st, b"46");
-    let _ = file_close(Some(&w_seq), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_seq), 0, Some(&mut st), 0);
     exercise_relative_dynamic_and_random(sp_seq);
     unset_rt_env("COB_SYNC");
 }
@@ -1759,8 +1827,8 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
     };
     sp_dyn.access_mode = HirFileAccessMode::Dynamic;
     let w_dyn = enc_default(&sp_dyn);
-    let _ = file_open(Some(&w_dyn), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_dyn), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_dyn),
         Some(b"R003"),
         (0, 0),
@@ -1769,7 +1837,7 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
         0,
     );
     for sk in 0..=6 {
-        let _ = file_start(
+        let _ignored = file_start(
             Some(&w_dyn),
             Some(&rbuf),
             (sk, 0, 2),
@@ -1780,7 +1848,7 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
         );
     }
     for lk in 0..=4 {
-        let _ = file_read(
+        let _ignored = file_read(
             Some(&w_dyn),
             Some(&mut rbuf),
             0,
@@ -1790,7 +1858,7 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
             Some(&mut st),
         );
     }
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_dyn),
         Some(&mut rbuf),
         0,
@@ -1799,10 +1867,10 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_rewrite(Some(&w_dyn), Some(b"R02U"), 2, 0, Some(&mut st), 0);
-    let _ = file_unlock(Some(&w_dyn), Some(&mut st), 0);
-    let _ = file_delete(Some(&w_dyn), Some(&rbuf), 3, 0, Some(&mut st), 0);
-    let _ = file_close(Some(&w_dyn), 0, Some(&mut st), 0);
+    let _ignored = file_rewrite(Some(&w_dyn), Some(b"R02U"), 2, 0, Some(&mut st), 0);
+    let _ignored = file_unlock(Some(&w_dyn), Some(&mut st), 0);
+    let _ignored = file_delete(Some(&w_dyn), Some(&rbuf), 3, 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_dyn), 0, Some(&mut st), 0);
 
     let mut sp_rnd = sp_dyn;
     sp_rnd.identity = WireConnectorIdentity::UnitOwned {
@@ -1810,7 +1878,7 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
         owner_fc: 2,
     };
     sp_rnd.access_mode = HirFileAccessMode::Random;
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_rnd)),
         None,
         (0, 0),
@@ -1818,7 +1886,7 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&enc_default(&sp_rnd)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_rnd)), 0, Some(&mut st), 0);
 }
 
 /// Exercises `Indexed` sequential/random/dynamic verbs, custom collation, and sparse `SUPPRESS WHEN`.
@@ -1826,6 +1894,10 @@ fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_connector(dir: &Path) {
     let ipath = dir.join("isam1.idx");
     let mut ranks = [0_u8; 256];
@@ -1880,8 +1952,8 @@ fn exercise_indexed_connector(dir: &Path) {
 
     set_rt_env("IX_OPTIONS", "keycheck=0");
     set_rt_env("COB_SYNC", "1");
-    let _ = file_open(Some(&w_ix), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_ix), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_ix),
         Some(b"K001A001XXXX"),
         (0, 0),
@@ -1889,7 +1961,7 @@ fn exercise_indexed_connector(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&w_ix),
         Some(b"K002    B002"),
         (0, 0),
@@ -1897,9 +1969,9 @@ fn exercise_indexed_connector(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_ix), 3, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_ix), 3, Some(&mut st), 0);
     assert_eq!(&st, b"07");
-    let _ = file_close(Some(&w_ix), 2, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_ix), 2, Some(&mut st), 0);
     assert_eq!(&st, b"07");
 
     exercise_indexed_reads_starts_and_updates(&w_ix);
@@ -1913,11 +1985,15 @@ fn exercise_indexed_connector(dir: &Path) {
 /// # Arguments
 ///
 /// * `w_ix` - Encoded `Indexed` connector wire spec.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
     let mut st = [0_u8; 2];
-    let _ = file_open(Some(w_ix), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(w_ix), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
     let mut rbuf = *b"K001        ";
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(&mut rbuf),
         0,
@@ -1926,7 +2002,7 @@ fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(&mut rbuf),
         0,
@@ -1959,7 +2035,7 @@ fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
         ),
         POST_IO_FIRE_INVALID_KEY
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(&mut rbuf),
         0,
@@ -1968,7 +2044,7 @@ fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(&mut rbuf),
         0,
@@ -1978,7 +2054,7 @@ fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
         Some(&mut st),
     );
     assert_eq!(&st, b"23");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(&mut rbuf),
         0,
@@ -1997,9 +2073,13 @@ fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
 /// * `w_ix` - Test `&[u8]` w ix argument.
 /// * `rbuf` - Test `&mut [u8; 12]` rbuf argument.
 /// * `st` - Test `&mut [u8; 2]` st argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &mut [u8; 2]) {
     for sk in 0..=6 {
-        let _ = file_start(
+        let _ignored = file_start(
             Some(w_ix),
             Some(rbuf),
             (sk, 0, 0),
@@ -2009,7 +2089,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
             Some(st),
         );
     }
-    let _ = file_start(
+    let _ignored = file_start(
         Some(w_ix),
         Some(rbuf),
         (0, 0, 0),
@@ -2018,7 +2098,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         (0, 0),
         Some(st),
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(w_ix),
         Some(rbuf),
         (1, 0, 0),
@@ -2028,7 +2108,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         Some(st),
     );
     assert_eq!(st, b"23");
-    let _ = file_start(
+    let _ignored = file_start(
         Some(w_ix),
         Some(rbuf),
         (2, 0, 0),
@@ -2037,7 +2117,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         (0, 0),
         Some(st),
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(w_ix),
         Some(rbuf),
         (0, 10, 0),
@@ -2047,7 +2127,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         Some(st),
     );
     assert_eq!(st, b"23");
-    let _ = file_start(
+    let _ignored = file_start(
         Some(w_ix),
         Some(rbuf),
         (0, 0, 0),
@@ -2057,7 +2137,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         Some(st),
     );
     assert_eq!(st, b"23");
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(rbuf),
         0,
@@ -2066,7 +2146,7 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(w_ix),
         Some(rbuf),
         0,
@@ -2076,9 +2156,9 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
         Some(st),
     );
     rbuf.copy_from_slice(b"K002    B02U");
-    let _ = file_rewrite(Some(w_ix), Some(rbuf), 0, 0, Some(st), 0);
-    let _ = file_delete(Some(w_ix), Some(rbuf), 0, 0, Some(st), 0);
-    let _ = file_close(Some(w_ix), 0, Some(st), 0);
+    let _ignored = file_rewrite(Some(w_ix), Some(rbuf), 0, 0, Some(st), 0);
+    let _ignored = file_delete(Some(w_ix), Some(rbuf), 0, 0, Some(st), 0);
+    let _ignored = file_close(Some(w_ix), 0, Some(st), 0);
 }
 
 /// Exercises `KeySpec::try_new` >16-segment error arms, empty `START FIRST`, ascending collation `START LAST`, and directory ISAM `OPEN`.
@@ -2086,6 +2166,10 @@ fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_keyspec_and_empty_start(dir: &Path) {
     let mut st = [0_u8; 2];
     let mut sp_bad_pk = base_spec(
@@ -2152,6 +2236,10 @@ fn exercise_indexed_keyspec_and_empty_start(dir: &Path) {
 ///
 /// * `dir` - Test `&Path` dir argument.
 /// * `st` - Test `&mut [u8; 2]` st argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
     let mut asc_ranks = [0_u8; 256];
     for (i, slot) in asc_ranks.iter_mut().enumerate() {
@@ -2166,10 +2254,10 @@ fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
     );
     sp_emp.collating_ranks = Some(asc_ranks);
     let w_emp = enc_default(&sp_emp);
-    let _ = file_open(Some(&w_emp), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_close(Some(&w_emp), 0, Some(st), 0);
-    let _ = file_open(Some(&w_emp), None, (0, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_start(
+    let _ignored = file_open(Some(&w_emp), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_close(Some(&w_emp), 0, Some(st), 0);
+    let _ignored = file_open(Some(&w_emp), None, (0, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_start(
         Some(&w_emp),
         Some(b"        "),
         (5, 0, 0),
@@ -2179,7 +2267,7 @@ fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
         Some(st),
     );
     assert_eq!(st, b"23");
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_emp),
         Some(b"        "),
         (6, 0, 0),
@@ -2189,7 +2277,7 @@ fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
         Some(st),
     );
     assert_eq!(st, b"23");
-    let _ = file_close(Some(&w_emp), 0, Some(st), 0);
+    let _ignored = file_close(Some(&w_emp), 0, Some(st), 0);
 
     let sp_dir_ix = base_spec(
         (5, 33),
@@ -2198,7 +2286,7 @@ fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
         WireAssignKind::Literal(dir.to_string_lossy().into_owned()),
         8,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_dir_ix)),
         None,
         (1, 4),
@@ -2214,6 +2302,10 @@ fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_seq_and_corruption(dir: &Path) {
     let mut st = [0_u8; 2];
     let ipath = dir.join("isam_seq.idx");
@@ -2231,8 +2323,8 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
     };
     let w_seq = encode_file_connector_spec_with_ext(&sp, &uncol_ext);
 
-    let _ = file_open(Some(&w_seq), None, (3, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_seq), None, (3, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_seq),
         Some(b"1KEYDATA"),
         (0, 0),
@@ -2240,16 +2332,16 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_seq), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_seq), 0, Some(&mut st), 0);
 
-    let _ = file_open(Some(&w_seq), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_seq), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
     let mut sp_dup = sp.clone();
     sp_dup.identity = WireConnectorIdentity::UnitOwned {
         owner_unit: 5,
         owner_fc: 3,
     };
     sp_dup.lock_mode = HirFileLockMode::Exclusive;
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_dup)),
         None,
         (2, 3),
@@ -2260,7 +2352,7 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
     assert_eq!(&st, b"61");
 
     let mut rbuf = [0_u8; 8];
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_seq),
         Some(&rbuf),
         (5, 0, 0),
@@ -2269,7 +2361,7 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_seq),
         Some(&rbuf),
         (6, 0, 0),
@@ -2278,7 +2370,7 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_seq),
         Some(&mut rbuf),
         0,
@@ -2287,8 +2379,8 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_delete(Some(&w_seq), Some(&rbuf), 0, 0, Some(&mut st), 0);
-    let _ = file_start(
+    let _ignored = file_delete(Some(&w_seq), Some(&rbuf), 0, 0, Some(&mut st), 0);
+    let _ignored = file_start(
         Some(&w_seq),
         Some(&rbuf),
         (5, 0, 0),
@@ -2297,7 +2389,7 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_close(Some(&w_seq), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_seq), 0, Some(&mut st), 0);
     exercise_indexed_disk_corruption(dir, &ipath, sp);
 }
 
@@ -2308,6 +2400,10 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
 /// * `dir` - Test `&Path` dir argument.
 /// * `ipath` - Test `&Path` ipath argument.
 /// * `sp_dyn` - Test `FileConnectorWireSpec` sp dyn argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileConnectorWireSpec) {
     let mut st = [0_u8; 2];
     let mut rbuf = [0_u8; 8];
@@ -2317,8 +2413,8 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
     };
     sp_dyn.access_mode = HirFileAccessMode::Dynamic;
     let w_dyn = enc_default(&sp_dyn);
-    let _ = file_open(Some(&w_dyn), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_dyn), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_dyn),
         Some(b"2KEYDATA"),
         (0, 0),
@@ -2326,8 +2422,8 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         Some(&mut st),
         0,
     );
-    let _ = fs::write(ipath, b"CORRUPT");
-    let _ = file_read(
+    let _ignored = fs::write(ipath, b"CORRUPT");
+    let _ignored = file_read(
         Some(&w_dyn),
         Some(&mut rbuf),
         0,
@@ -2336,7 +2432,7 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_dyn),
         Some(&mut rbuf),
         0,
@@ -2345,7 +2441,7 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&w_dyn),
         Some(b"3KEYDATA"),
         (0, 0),
@@ -2353,9 +2449,9 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         Some(&mut st),
         0,
     );
-    let _ = file_rewrite(Some(&w_dyn), Some(b"2KEYUPD!"), 0, 0, Some(&mut st), 0);
-    let _ = file_delete(Some(&w_dyn), Some(b"2KEYUPD!"), 0, 0, Some(&mut st), 0);
-    let _ = file_start(
+    let _ignored = file_rewrite(Some(&w_dyn), Some(b"2KEYUPD!"), 0, 0, Some(&mut st), 0);
+    let _ignored = file_delete(Some(&w_dyn), Some(b"2KEYUPD!"), 0, 0, Some(&mut st), 0);
+    let _ignored = file_start(
         Some(&w_dyn),
         Some(&rbuf),
         (5, 0, 0),
@@ -2364,7 +2460,7 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_dyn),
         Some(&rbuf),
         (0, 0, 0),
@@ -2373,8 +2469,8 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_close(Some(&w_dyn), 1, Some(&mut st), 0);
-    let _ = file_open(Some(&w_dyn), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_dyn), 1, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_dyn), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
 
     let mut sp_cor = base_spec(
         (5, 5),
@@ -2384,7 +2480,7 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         8,
     );
     sp_cor.access_mode = HirFileAccessMode::Random;
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_cor)),
         None,
         (0, 0),
@@ -2400,7 +2496,7 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
         WireAssignKind::Literal(dir.to_string_lossy().into_owned()),
         8,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_dir_ix)),
         None,
         (1, 0),
@@ -2416,6 +2512,10 @@ fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileCo
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_indexed_permissions_and_flock(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_nf = base_spec(
@@ -2425,7 +2525,7 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
         WireAssignKind::Literal(dir.join("no_sub/f.idx").to_string_lossy().into_owned()),
         8,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_nf)),
         None,
         (1, 0),
@@ -2442,7 +2542,7 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
         WireAssignKind::Literal(dir.join("missing_req.idx").to_string_lossy().into_owned()),
         8,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_miss_req)),
         None,
         (0, 0),
@@ -2462,15 +2562,15 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
     );
     sp_ex1.lock_mode = HirFileLockMode::Exclusive;
     let w_ex1 = enc_default(&sp_ex1);
-    let _ = file_open(Some(&w_ex1), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_ex1), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
     assert_eq!(&st, b"00");
-    let _ = fs::remove_file(&p_excl);
+    let _ignored = fs::remove_file(&p_excl);
     let mut sp_ex2 = sp_ex1;
     sp_ex2.identity = WireConnectorIdentity::UnitOwned {
         owner_unit: 5,
         owner_fc: 13,
     };
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_ex2)),
         None,
         (1, 0),
@@ -2479,10 +2579,10 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
         0,
     );
     assert_eq!(&st, b"61");
-    let _ = file_close(Some(&w_ex1), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_ex1), 0, Some(&mut st), 0);
 
     let ro_dir = dir.join("ro_isam_dir");
-    let _ = fs::create_dir_all(&ro_dir);
+    let _ignored = fs::create_dir_all(&ro_dir);
     set_test_path_mode(&ro_dir, 0o500);
     let sp_ro_ix = base_spec(
         (5, 14),
@@ -2492,8 +2592,8 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
         8,
     );
     let w_ro_ix = enc_default(&sp_ro_ix);
-    let _ = file_open(Some(&w_ro_ix), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_close(Some(&w_ro_ix), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_ro_ix), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_ro_ix), 0, Some(&mut st), 0);
     set_test_path_mode(&ro_dir, 0o700);
     exercise_os_perm_and_advisory_flock(dir);
 }
@@ -2503,10 +2603,14 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_os_perm_and_advisory_flock(dir: &Path) {
     let mut st = [0_u8; 2];
     let p_perm = dir.join("noperm.idx");
-    let _ = fs::write(&p_perm, b"x");
+    let _ignored = fs::write(&p_perm, b"x");
     set_test_path_mode(&p_perm, 0o000);
     let sp_pm = base_spec(
         (5, 7),
@@ -2515,7 +2619,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         WireAssignKind::Literal(p_perm.to_string_lossy().into_owned()),
         8,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_pm)),
         None,
         (0, 0),
@@ -2523,7 +2627,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_pm)),
         None,
         (1, 0),
@@ -2540,7 +2644,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
     );
     #[cfg(not(windows))]
     {
-        let _ = file_open(
+        let _ignored = file_open(
             Some(&enc_default(&sp_seq_pm)),
             None,
             (0, 0),
@@ -2560,7 +2664,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
             .share_mode(0)
             .open(&p_perm);
         assert!(excl_res.is_ok());
-        let _ = file_open(
+        let _ignored = file_open(
             Some(&enc_default(&sp_seq_pm)),
             None,
             (0, 0),
@@ -2569,7 +2673,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
             0,
         );
         assert_eq!(&st, b"37");
-        let _ = file_open(
+        let _ignored = file_open(
             Some(&enc_default(&sp_pm)),
             None,
             (0, 0),
@@ -2582,7 +2686,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
     }
 
     let p_flk = dir.join("flock.dat");
-    let _ = fs::write(&p_flk, b"1234");
+    let _ignored = fs::write(&p_flk, b"1234");
     let sp_flk = base_spec(
         (5, 9),
         "FFLK",
@@ -2591,7 +2695,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         4,
     );
     if let Some(held) = acquire_flock_for_test(&p_flk, true) {
-        let _ = file_open(
+        let _ignored = file_open(
             Some(&enc_default(&sp_flk)),
             None,
             (0, 3),
@@ -2600,7 +2704,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
             0,
         );
         assert_eq!(&st, b"61");
-        let _ = file_delete_physical(Some(&enc_default(&sp_flk)), None, 0, Some(&mut st), 0);
+        let _ignored = file_delete_physical(Some(&enc_default(&sp_flk)), None, 0, Some(&mut st), 0);
         assert_eq!(&st, b"61");
         release_flock_for_test(held);
     }
@@ -2623,7 +2727,7 @@ fn abi_delete_physical_post_io_declaratives_fatal_tx_and_trace() {
 #[ignore = "invoked via --ignored subprocess by run_forked_fatal_abort on Windows"]
 fn isolated_windows_fatal_abort_worker() {
     set_suppress_fatal_exit_for_tests(false);
-    let _ = file_fatal_abort(None);
+    let _ignored = file_fatal_abort(None);
 }
 
 /// Exercises `DELETE FILE` across `GnuCOBOL`, Micro Focus, and ISO dialects, plus directory/pipe/dynamic paths.
@@ -2631,10 +2735,14 @@ fn isolated_windows_fatal_abort_worker() {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_delete_physical_dialects(dir: &Path) {
     let mut st = [0_u8; 2];
     let p_del = dir.join("del1.dat");
-    let _ = fs::write(&p_del, b"ABCD");
+    let _ignored = fs::write(&p_del, b"ABCD");
     let sp = base_spec(
         (6, 0),
         "FDEL",
@@ -2644,8 +2752,8 @@ fn exercise_delete_physical_dialects(dir: &Path) {
     );
     let w_gnu = enc_default(&sp);
 
-    let _ = file_open(Some(&w_gnu), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_delete_physical(Some(&w_gnu), None, 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_gnu), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&w_gnu), None, 0, Some(&mut st), 0);
     assert_eq!(&st, b"41");
 
     let mut sp2 = sp.clone();
@@ -2653,8 +2761,8 @@ fn exercise_delete_physical_dialects(dir: &Path) {
         owner_unit: 6,
         owner_fc: 1,
     };
-    let _ = file_delete_physical(Some(&enc_default(&sp2)), None, 0, Some(&mut st), 0);
-    let _ = file_close(Some(&w_gnu), 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&enc_default(&sp2)), None, 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_gnu), 0, Some(&mut st), 0);
 
     assert_eq!(
         file_delete_physical(
@@ -2666,7 +2774,7 @@ fn exercise_delete_physical_dialects(dir: &Path) {
         ),
         POST_IO_FIRE_NOT_INVALID_KEY
     );
-    let _ = fs::write(&p_del, b"ABCD");
+    let _ignored = fs::write(&p_del, b"ABCD");
     assert_eq!(
         file_delete_physical(Some(&w_gnu), None, INLINE_FLAG_HAS_ON, Some(&mut st), 0),
         POST_IO_CONTINUE
@@ -2705,7 +2813,7 @@ fn exercise_delete_physical_dialects(dir: &Path) {
         WireAssignKind::Literal(dir.to_string_lossy().into_owned()),
         4,
     );
-    let _ = file_delete_physical(Some(&enc_default(&sp_dir)), None, 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&enc_default(&sp_dir)), None, 0, Some(&mut st), 0);
     assert_eq!(&st, b"37");
 
     let sp_pipe = base_spec(
@@ -2715,7 +2823,7 @@ fn exercise_delete_physical_dialects(dir: &Path) {
         WireAssignKind::Literal(String::from("< echo x")),
         4,
     );
-    let _ = file_delete_physical(Some(&enc_default(&sp_pipe)), None, 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&enc_default(&sp_pipe)), None, 0, Some(&mut st), 0);
     assert_eq!(&st, b"37");
     let sp_out_cmd = base_spec(
         (6, 7),
@@ -2724,7 +2832,7 @@ fn exercise_delete_physical_dialects(dir: &Path) {
         WireAssignKind::Literal(String::from("> true")),
         4,
     );
-    let _ = file_delete_physical(Some(&enc_default(&sp_out_cmd)), None, 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&enc_default(&sp_out_cmd)), None, 0, Some(&mut st), 0);
     assert_eq!(&st, b"37");
 
     let sp_dyn = base_spec(
@@ -2735,9 +2843,9 @@ fn exercise_delete_physical_dialects(dir: &Path) {
         4,
     );
     let w_dd = enc_default(&sp_dyn);
-    let _ = file_delete_physical(Some(&w_dd), None, 0, Some(&mut st), 0);
-    let _ = file_delete_physical(Some(&w_dd), Some(b""), 0, Some(&mut st), 0);
-    let _ = file_delete_physical(Some(&w_dd), Some(b"nope.txt"), 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&w_dd), None, 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&w_dd), Some(b""), 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&w_dd), Some(b"nope.txt"), 0, Some(&mut st), 0);
 }
 
 /// Exercises `ISO` `DELETE FILE`, `SORT USING` (`opt_code = 7`), all 5 `DECL_MASK_*` arms, and `AT END`.
@@ -2745,6 +2853,10 @@ fn exercise_delete_physical_dialects(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_post_io_declaratives_and_clauses(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_iso = base_spec(
@@ -2774,7 +2886,7 @@ fn exercise_post_io_declaratives_and_clauses(dir: &Path) {
         POST_IO_FATAL_ABORT
     );
 
-    let mut sp_iso_opt = sp_iso.clone();
+    let mut sp_iso_opt = sp_iso;
     sp_iso_opt.identity = WireConnectorIdentity::UnitOwned {
         owner_unit: 6,
         owner_fc: 21,
@@ -2787,7 +2899,7 @@ fn exercise_post_io_declaratives_and_clauses(dir: &Path) {
             ..FileConnectorWireExt::default()
         },
     );
-    let _ = file_delete_physical(Some(&w_iso_opt), None, 0, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&w_iso_opt), None, 0, Some(&mut st), 0);
     assert_eq!(&st, b"05");
 
     assert_eq!(
@@ -2838,10 +2950,14 @@ fn exercise_post_io_declaratives_and_clauses(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_post_io_at_end_and_lock_delete(dir: &Path) {
     let mut st = [0_u8; 2];
     let p_at = dir.join("atend.dat");
-    let _ = fs::write(&p_at, b"1234");
+    let _ignored = fs::write(&p_at, b"1234");
     let sp_at = base_spec(
         (6, 20),
         "FAT",
@@ -2850,9 +2966,9 @@ fn exercise_post_io_at_end_and_lock_delete(dir: &Path) {
         4,
     );
     let w_at = enc_default(&sp_at);
-    let _ = file_open(Some(&w_at), None, (0, 7), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_close(Some(&w_at), 0, Some(&mut st), 0);
-    let _ = file_open(Some(&w_at), None, (0, 0), (0, 0, 0, 0), None, 0);
+    let _ignored = file_open(Some(&w_at), None, (0, 7), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_at), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_at), None, (0, 0), (0, 0, 0, 0), None, 0);
     let mut rbuf = [0_u8; 4];
     assert_eq!(
         file_read(
@@ -2878,8 +2994,8 @@ fn exercise_post_io_at_end_and_lock_delete(dir: &Path) {
         ),
         POST_IO_FIRE_AT_END
     );
-    let _ = file_close(Some(&w_at), 1, Some(&mut st), 0);
-    let _ = file_delete_physical(Some(&w_at), None, 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_at), 1, Some(&mut st), 0);
+    let _ignored = file_delete_physical(Some(&w_at), None, 0, Some(&mut st), 0);
     assert_eq!(&st, b"38");
 }
 
@@ -2888,6 +3004,10 @@ fn exercise_post_io_at_end_and_lock_delete(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_implicit_close_and_fatal(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_lit = base_spec(
@@ -2905,7 +3025,7 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
             ..FileConnectorWireExt::default()
         },
     );
-    let _ = file_open(Some(&w_lit), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_lit), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
 
     let sp_dyn = base_spec(
         (0, 1),
@@ -2915,7 +3035,7 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
         4,
     );
     let p_d = dir.join("imp_dyn.txt");
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_dyn)),
         Some(p_d.to_string_lossy().as_bytes()),
         (1, 0),
@@ -2930,7 +3050,7 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
         WireAssignKind::DisplayDevice,
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_disp)),
         None,
         (1, 0),
@@ -2939,7 +3059,7 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
         0,
     );
     assert!(!implicit_close_warning("prog.cob:12"));
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_dyn)),
         Some(b":CE:"),
         (1, 0),
@@ -2949,14 +3069,14 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
     );
     assert!(!implicit_close_warning(""));
 
-    let _ = file_open(Some(&w_lit), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_close(Some(&w_lit), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_lit), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_lit), 0, Some(&mut st), 0);
     enter_module_and_arm_io_site("MOD1", "prog.cob", "MAIN;42", "OPEN");
     exercise_internal_fallbacks("U:0:0");
     assert_eq!(file_fatal_abort(Some(&w_lit)), 1);
     leave_module_and_clear_io_site();
 
-    let _ = file_close(Some(&w_lit), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_lit), 0, Some(&mut st), 0);
     exercise_internal_fallbacks("U:0:0");
     enter_module_and_arm_io_site("MOD1", "prog.cob", "MAIN;42", "");
     assert_eq!(file_fatal_abort(None), 1);
@@ -2967,7 +3087,7 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
         ("prog.cob", "MAIN;bad"),
         ("", "MAIN;10"),
     ] {
-        let _ = file_close(Some(&w_lit), 0, Some(&mut st), 0);
+        let _ignored = file_close(Some(&w_lit), 0, Some(&mut st), 0);
         exercise_internal_fallbacks("U:0:0");
         enter_module_and_arm_io_site("MOD1", src, loc, "READ");
         assert_eq!(file_fatal_abort(None), 1);
@@ -2985,6 +3105,10 @@ fn exercise_implicit_close_and_fatal(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_transactions_and_trace(dir: &Path) {
     let mut st = [0_u8; 2];
     for (idx, org) in [
@@ -3015,8 +3139,8 @@ fn exercise_transactions_and_trace(dir: &Path) {
         }
         let w = enc_default(&sp);
 
-        let _ = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-        let _ = file_write(
+        let _ignored = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+        let _ignored = file_write(
             Some(&w),
             Some(b"K001INIT"),
             (0, 0),
@@ -3025,10 +3149,10 @@ fn exercise_transactions_and_trace(dir: &Path) {
             0,
         );
         assert_eq!(CBL_OC_ROLLBACK(), 0);
-        let _ = file_close(Some(&w), 0, Some(&mut st), 0);
+        let _ignored = file_close(Some(&w), 0, Some(&mut st), 0);
 
-        let _ = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-        let _ = file_write(
+        let _ignored = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+        let _ignored = file_write(
             Some(&w),
             Some(b"K001BASE"),
             (0, 0),
@@ -3037,11 +3161,11 @@ fn exercise_transactions_and_trace(dir: &Path) {
             0,
         );
         assert_eq!(CBL_OC_COMMIT(), 0);
-        let _ = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-        let _ = file_close(Some(&w), 0, Some(&mut st), 0);
+        let _ignored = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+        let _ignored = file_close(Some(&w), 0, Some(&mut st), 0);
 
-        let _ = file_open(Some(&w), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
-        let _ = file_write(
+        let _ignored = file_open(Some(&w), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+        let _ignored = file_write(
             Some(&w),
             Some(b"K002TEMP"),
             (0, 0),
@@ -3050,7 +3174,7 @@ fn exercise_transactions_and_trace(dir: &Path) {
             0,
         );
         assert_eq!(CBL_OC_ROLLBACK(), 0);
-        let _ = file_close(Some(&w), 0, Some(&mut st), 0);
+        let _ignored = file_close(Some(&w), 0, Some(&mut st), 0);
     }
 
     let p_norb = dir.join("norb.dat");
@@ -3063,8 +3187,8 @@ fn exercise_transactions_and_trace(dir: &Path) {
         4,
     );
     let w_nr = enc_default(&sp_nr);
-    let _ = file_open(Some(&w_nr), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_nr), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_nr),
         Some(b"KEEP"),
         (0, 0),
@@ -3074,7 +3198,7 @@ fn exercise_transactions_and_trace(dir: &Path) {
     );
     assert_eq!(CBL_OC_COMMIT(), 0);
     unset_rt_env("IO_FNORB");
-    let _ = file_write(
+    let _ignored = file_write(
         Some(&w_nr),
         Some(b"NOCP"),
         (0, 0),
@@ -3093,6 +3217,10 @@ fn exercise_transactions_and_trace(dir: &Path) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_tx_rollback_open_modes(dir: &Path) {
     let mut st = [0_u8; 2];
     let sp_disp = base_spec(
@@ -3102,7 +3230,7 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
         WireAssignKind::DisplayDevice,
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_disp)),
         None,
         (1, 0),
@@ -3112,7 +3240,7 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
     );
 
     let p_unlink = dir.join("tx_unlink.txt");
-    let _ = fs::write(&p_unlink, b"SEED\n");
+    let _ignored = fs::write(&p_unlink, b"SEED\n");
     let mut sp_in = base_spec(
         (7, 31),
         "FTX_IN",
@@ -3121,7 +3249,7 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
         4,
     );
     sp_in.sharing_mode = Some(HirFileSharingMode::AllOther);
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_in)),
         None,
         (0, 4),
@@ -3129,9 +3257,9 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = fs::remove_file(&p_unlink);
+    let _ignored = fs::remove_file(&p_unlink);
     assert_eq!(CBL_OC_COMMIT(), 0);
-    let _ = file_close(Some(&enc_default(&sp_in)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_in)), 0, Some(&mut st), 0);
     let mut sp_ext_u = sp_in;
     sp_ext_u.identity = WireConnectorIdentity::UnitOwned {
         owner_unit: 7,
@@ -3139,8 +3267,8 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
     };
     sp_ext_u.optionality = HirFileOptionality::Optional;
     let w_ext_u = enc_default(&sp_ext_u);
-    let _ = file_open(Some(&w_ext_u), None, (3, 4), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_ext_u), None, (3, 4), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_ext_u),
         Some(b"NEW1"),
         (0, 0),
@@ -3149,7 +3277,7 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
         0,
     );
     assert_eq!(CBL_OC_ROLLBACK(), 0);
-    let _ = file_close(Some(&w_ext_u), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_ext_u), 0, Some(&mut st), 0);
 
     let p_seq = dir.join("tx_ext_seq.dat");
     let mut sp_seq = base_spec(
@@ -3161,8 +3289,8 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
     );
     sp_seq.optionality = HirFileOptionality::Optional;
     let w_seq = enc_default(&sp_seq);
-    let _ = file_open(Some(&w_seq), None, (3, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_seq), None, (3, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_seq),
         Some(b"SEQ1"),
         (0, 0),
@@ -3171,7 +3299,7 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
         0,
     );
     assert_eq!(CBL_OC_ROLLBACK(), 0);
-    let _ = file_close(Some(&w_seq), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_seq), 0, Some(&mut st), 0);
     exercise_tx_rollback_indexed(dir, &mut st);
 }
 
@@ -3181,6 +3309,10 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
 ///
 /// * `dir` - Test `&Path` dir argument.
 /// * `st` - Test `&mut [u8; 2]` st argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
     let p_ix = dir.join("tx_ext_ix.idx");
     let mut spec_isam = base_spec(
@@ -3195,8 +3327,8 @@ fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
         length: 4,
     }];
     let wire_isam = enc_default(&spec_isam);
-    let _ = file_open(Some(&wire_isam), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&wire_isam), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_write(
         Some(&wire_isam),
         Some(b"1000BASE"),
         (0, 0),
@@ -3205,10 +3337,10 @@ fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
         0,
     );
     assert_eq!(CBL_OC_COMMIT(), 0);
-    let _ = file_close(Some(&wire_isam), 0, Some(st), 0);
+    let _ignored = file_close(Some(&wire_isam), 0, Some(st), 0);
 
-    let _ = file_open(Some(&wire_isam), None, (3, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&wire_isam), None, (3, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_write(
         Some(&wire_isam),
         Some(b"2000TEMP"),
         (0, 0),
@@ -3217,10 +3349,10 @@ fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
         0,
     );
     assert_eq!(CBL_OC_ROLLBACK(), 0);
-    let _ = file_close(Some(&wire_isam), 0, Some(st), 0);
+    let _ignored = file_close(Some(&wire_isam), 0, Some(st), 0);
 
-    let _ = file_open(Some(&wire_isam), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&wire_isam), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_write(
         Some(&wire_isam),
         Some(b"3000TEMP"),
         (0, 0),
@@ -3228,8 +3360,8 @@ fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
         Some(st),
         0,
     );
-    let _ = file_close(Some(&wire_isam), 0, Some(st), 0);
-    let _ = file_open(Some(&wire_isam), None, (0, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_close(Some(&wire_isam), 0, Some(st), 0);
+    let _ignored = file_open(Some(&wire_isam), None, (0, 0), (0, 0, 0, 0), Some(st), 0);
     assert_eq!(CBL_OC_ROLLBACK(), 0);
     close_all_open_connectors();
 }
@@ -3239,6 +3371,10 @@ fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_io_tracing(dir: &Path) {
     let mut st = [0_u8; 2];
     let trace_f = dir.join("io_trace.log");
@@ -3251,7 +3387,7 @@ fn exercise_io_tracing(dir: &Path) {
         WireAssignKind::Literal(dir.join("tr_bad.dat").to_string_lossy().into_owned()),
         4,
     );
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_bad_tr)),
         None,
         (1, 0),
@@ -3259,7 +3395,7 @@ fn exercise_io_tracing(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&enc_default(&sp_bad_tr)), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&enc_default(&sp_bad_tr)), 0, Some(&mut st), 0);
     set_rt_env("COB_TRACE_FILE", &trace_f.to_string_lossy());
 
     let p_s = dir.join("tr_seq.dat");
@@ -3271,8 +3407,8 @@ fn exercise_io_tracing(dir: &Path) {
         4,
     );
     let w_s = enc_default(&sp_s);
-    let _ = file_open(Some(&w_s), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_s), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_s),
         Some(b"ABCD"),
         (0, 0),
@@ -3280,12 +3416,12 @@ fn exercise_io_tracing(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_s), 0, Some(&mut st), 0);
-    let _ = file_open(Some(&w_s), None, (3, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_close(Some(&w_s), 0, Some(&mut st), 0);
-    let _ = file_open(Some(&w_s), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_s), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_s), None, (3, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_s), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_s), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
     let mut rbuf = [0_u8; 4];
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_s),
         Some(&mut rbuf),
         0,
@@ -3294,9 +3430,9 @@ fn exercise_io_tracing(dir: &Path) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_rewrite(Some(&w_s), Some(b"EFGH"), 0, 0, Some(&mut st), 0);
-    let _ = file_delete(Some(&w_s), Some(&rbuf), 0, 0, Some(&mut st), 0);
-    let _ = file_start(
+    let _ignored = file_rewrite(Some(&w_s), Some(b"EFGH"), 0, 0, Some(&mut st), 0);
+    let _ignored = file_delete(Some(&w_s), Some(&rbuf), 0, 0, Some(&mut st), 0);
+    let _ignored = file_start(
         Some(&w_s),
         Some(&rbuf),
         (0, 0, 0),
@@ -3305,7 +3441,7 @@ fn exercise_io_tracing(dir: &Path) {
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_s),
         Some(&mut rbuf),
         0,
@@ -3314,9 +3450,9 @@ fn exercise_io_tracing(dir: &Path) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_close(Some(&w_s), 0, Some(&mut st), 0);
-    let _ = file_open(Some(&w_s), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_close(Some(&w_s), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_s), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_s), None, (0, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_s), 0, Some(&mut st), 0);
 
     unset_rt_env("COB_TRACE_FILE");
     exercise_io_tracing_rel_and_ix(dir, rbuf);
@@ -3324,7 +3460,7 @@ fn exercise_io_tracing(dir: &Path) {
 
     let mut logged = String::new();
     if let Ok(mut f) = fs::File::open(&trace_f) {
-        let _ = f.read_to_string(&mut logged);
+        let _ignored = f.read_to_string(&mut logged);
     }
     assert!(logged.contains("FTRS"));
 }
@@ -3348,8 +3484,8 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
     sp_r.access_mode = HirFileAccessMode::Dynamic;
     sp_r.relative_key_digits = 3;
     let w_r = enc_default(&sp_r);
-    let _ = file_open(Some(&w_r), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_r), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_r),
         Some(b"R001"),
         (0, 0),
@@ -3357,9 +3493,9 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w_r), 0, Some(&mut st), 0);
-    let _ = file_open(Some(&w_r), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_close(Some(&w_r), 0, Some(&mut st), 0);
+    let _ignored = file_open(Some(&w_r), None, (2, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w_r),
         Some(b"R002"),
         (0, 0),
@@ -3367,7 +3503,7 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
         Some(&mut st),
         0,
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_r),
         Some(&rbuf),
         (2, 0, 1),
@@ -3376,7 +3512,7 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
         (0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_r),
         Some(&mut rbuf),
         0,
@@ -3385,7 +3521,7 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_r),
         Some(&mut rbuf),
         0,
@@ -3394,9 +3530,9 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
         (0, 0, 0),
         Some(&mut st),
     );
-    let _ = file_rewrite(Some(&w_r), Some(b"R02U"), 2, 0, Some(&mut st), 0);
-    let _ = file_delete(Some(&w_r), Some(&rbuf), 2, 0, Some(&mut st), 0);
-    let _ = file_close(Some(&w_r), 0, Some(&mut st), 0);
+    let _ignored = file_rewrite(Some(&w_r), Some(b"R02U"), 2, 0, Some(&mut st), 0);
+    let _ignored = file_delete(Some(&w_r), Some(&rbuf), 2, 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w_r), 0, Some(&mut st), 0);
     exercise_io_tracing_dynamic_ix(dir, &mut st);
     exercise_io_tracing_seq_rel_and_ix(dir, &mut rbuf, &mut st);
 }
@@ -3429,8 +3565,8 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         suppression: None,
     }];
     let w_i = enc_default(&sp_i);
-    let _ = file_open(Some(&w_i), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w_i), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_write(
         Some(&w_i),
         Some(b"K001A001"),
         (0, 0),
@@ -3438,10 +3574,10 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         Some(st),
         0,
     );
-    let _ = file_close(Some(&w_i), 0, Some(st), 0);
-    let _ = file_open(Some(&w_i), None, (2, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_close(Some(&w_i), 0, Some(st), 0);
+    let _ignored = file_open(Some(&w_i), None, (2, 0), (0, 0, 0, 0), Some(st), 0);
     let mut ibuf = *b"K001A001";
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_i),
         Some(&mut ibuf),
         0,
@@ -3450,7 +3586,7 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_i),
         Some(&mut ibuf),
         0,
@@ -3459,7 +3595,7 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_i),
         Some(&ibuf),
         (0, 0, 0),
@@ -3468,7 +3604,7 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         (0, 0),
         Some(st),
     );
-    let _ = file_read(
+    let _ignored = file_read(
         Some(&w_i),
         Some(&mut ibuf),
         0,
@@ -3477,7 +3613,7 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_start(
+    let _ignored = file_start(
         Some(&w_i),
         Some(&ibuf),
         (0, 1, 0),
@@ -3486,8 +3622,8 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
         (0, 0),
         Some(st),
     );
-    let _ = file_delete(Some(&w_i), Some(&ibuf), 0, 0, Some(st), 0);
-    let _ = file_close(Some(&w_i), 0, Some(st), 0);
+    let _ignored = file_delete(Some(&w_i), Some(&ibuf), 0, 0, Some(st), 0);
+    let _ignored = file_close(Some(&w_i), 0, Some(st), 0);
 }
 
 /// Exercises `COB_TRACE_IO` over `Sequential`-access `Relative` and `Indexed` connectors.
@@ -3507,11 +3643,11 @@ fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [
         4,
     );
     let w_rs = enc_default(&sp_rs);
-    let _ = file_open(Some(&w_rs), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_write(Some(&w_rs), Some(b"RS01"), (0, 0), (0, 0, 0), Some(st), 0);
-    let _ = file_close(Some(&w_rs), 0, Some(st), 0);
-    let _ = file_open(Some(&w_rs), None, (2, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_read(
+    let _ignored = file_open(Some(&w_rs), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_write(Some(&w_rs), Some(b"RS01"), (0, 0), (0, 0, 0), Some(st), 0);
+    let _ignored = file_close(Some(&w_rs), 0, Some(st), 0);
+    let _ignored = file_open(Some(&w_rs), None, (2, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_read(
         Some(&w_rs),
         Some(rbuf),
         0,
@@ -3520,9 +3656,9 @@ fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_rewrite(Some(&w_rs), Some(b"RS1U"), 0, 0, Some(st), 0);
-    let _ = file_delete(Some(&w_rs), Some(rbuf), 0, 0, Some(st), 0);
-    let _ = file_read(
+    let _ignored = file_rewrite(Some(&w_rs), Some(b"RS1U"), 0, 0, Some(st), 0);
+    let _ignored = file_delete(Some(&w_rs), Some(rbuf), 0, 0, Some(st), 0);
+    let _ignored = file_read(
         Some(&w_rs),
         Some(rbuf),
         0,
@@ -3531,7 +3667,7 @@ fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_close(Some(&w_rs), 0, Some(st), 0);
+    let _ignored = file_close(Some(&w_rs), 0, Some(st), 0);
 
     let spec_seq_idx = base_spec(
         (7, 24),
@@ -3541,8 +3677,8 @@ fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [
         8,
     );
     let wire_seq_idx = enc_default(&spec_seq_idx);
-    let _ = file_open(Some(&wire_seq_idx), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&wire_seq_idx), None, (1, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_write(
         Some(&wire_seq_idx),
         Some(b"K001DATA"),
         (0, 0),
@@ -3550,9 +3686,9 @@ fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [
         Some(st),
         0,
     );
-    let _ = file_close(Some(&wire_seq_idx), 0, Some(st), 0);
-    let _ = file_open(Some(&wire_seq_idx), None, (2, 0), (0, 0, 0, 0), Some(st), 0);
-    let _ = file_read(
+    let _ignored = file_close(Some(&wire_seq_idx), 0, Some(st), 0);
+    let _ignored = file_open(Some(&wire_seq_idx), None, (2, 0), (0, 0, 0, 0), Some(st), 0);
+    let _ignored = file_read(
         Some(&wire_seq_idx),
         Some(&mut ibuf),
         0,
@@ -3561,11 +3697,19 @@ fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [
         (0, 0, 0),
         Some(st),
     );
-    let _ = file_delete(Some(&wire_seq_idx), Some(&ibuf), 0, 0, Some(st), 0);
-    let _ = file_close(Some(&wire_seq_idx), 0, Some(st), 0);
+    let _ignored = file_delete(Some(&wire_seq_idx), Some(&ibuf), 0, 0, Some(st), 0);
+    let _ignored = file_close(Some(&wire_seq_idx), 0, Some(st), 0);
 }
 
 /// Exercises `CBL_*_VFILE*` and `EXTFH` (`FCD2`/`FCD3`/`KDB`, `GetInfo`, `DeleteFile`, and all session ops).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn abi_vfile_and_extfh_fcd2_fcd3_complete_matrix() -> Result<()> {
     let _g = lock_clean();
@@ -3616,6 +3760,14 @@ fn abi_vfile_and_extfh_fcd2_fcd3_complete_matrix() -> Result<()> {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `exercise_extfh_isam_kdb_open_and_query` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_guards_and_isam(dir: &Path) -> Result<()> {
     let op_open_out = ExtfhOp::Open(OpenMode::Output).encode();
     let mut bad_fcd = [0_u8; FCD3_BYTE_LEN];
@@ -3668,7 +3820,7 @@ fn exercise_extfh_guards_and_isam(dir: &Path) -> Result<()> {
         ExtfhOp::Delete.encode(),
         ExtfhOp::Start(StartRelation::Equal).encode(),
     ] {
-        let _ = extfh_call(Some(&stale_op), Some(&mut fcd));
+        let _ignored = extfh_call(Some(&stale_op), Some(&mut fcd));
     }
 
     exercise_extfh_isam_kdb_open_and_query(dir, &mut fcd)?;
@@ -3682,6 +3834,14 @@ fn exercise_extfh_guards_and_isam(dir: &Path) -> Result<()> {
 ///
 /// * `dir` - Temporary directory.
 /// * `fcd` - Mutable `FCD3` buffer.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_isam_kdb_open_and_query(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) -> Result<()> {
     let idx_path = dir.join("ext_isam.idx");
     let fname_s = idx_path.to_string_lossy().into_owned();
@@ -3695,7 +3855,7 @@ fn exercise_extfh_isam_kdb_open_and_query(dir: &Path, fcd: &mut [u8; FCD3_BYTE_L
     }
     let mut rec_buf = *b"K001A001P001";
     let mut kdb_buf = [0_u8; 256];
-    let _ = encode_kdb_block(
+    let _ignored = encode_kdb_block(
         &[
             KdbKeyEntry {
                 allow_duplicates: false,
@@ -3738,23 +3898,23 @@ fn exercise_extfh_isam_kdb_open_and_query(dir: &Path, fcd: &mut [u8; FCD3_BYTE_L
     put_ptr64(fcd, 176, kdb_buf.as_mut_ptr().expose_provenance());
     put_ptr64(fcd, 184, col_ranks.as_ptr().expose_provenance());
 
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"35".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"41".as_slice()));
 
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
     rec_buf.copy_from_slice(b"K002A002P002");
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Flush.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Flush.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::Unlock.encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::Unlock.encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -3762,16 +3922,16 @@ fn exercise_extfh_isam_kdb_open_and_query(dir: &Path, fcd: &mut [u8; FCD3_BYTE_L
     let mut q_kdb = [0_u8; 256];
     put_be16(&mut q_kdb, 0, 256);
     put_ptr64(fcd, 176, q_kdb.as_mut_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
     put_ptr64(fcd, 176, 0);
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 
     put_be32(fcd, 88, 0);
     put_be32(fcd, 92, 0);
     put_be32(fcd, 96, 0);
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Io).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Io).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
     put_ptr64(fcd, 160, 0);
     put_ptr64(fcd, 184, 0);
@@ -3794,31 +3954,31 @@ fn exercise_extfh_isam_session_ops(fcd: &mut [u8; FCD3_BYTE_LEN]) {
         StartRelation::LessOrEqual,
     ] {
         rec_buf.copy_from_slice(b"K001        ");
-        let _ = extfh_call(Some(&ExtfhOp::Start(srel).encode()), Some(fcd));
+        let _ignored = extfh_call(Some(&ExtfhOp::Start(srel).encode()), Some(fcd));
     }
-    let _ = extfh_call(Some(&ExtfhOp::ReadNext.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::ReadPrevious.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadNext.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadPrevious.encode()), Some(fcd));
     put_be16(fcd, 60, 1);
     rec_buf.copy_from_slice(b"    A002    ");
-    let _ = extfh_call(Some(&ExtfhOp::ReadRandom.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadRandom.encode()), Some(fcd));
     put_be16(fcd, 60, 99);
-    let _ = extfh_call(Some(&ExtfhOp::ReadRandom.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadRandom.encode()), Some(fcd));
     put_be16(fcd, 60, 0);
     put_be16(fcd, 66, 0);
     rec_buf.copy_from_slice(b"K002A002UPD!");
-    let _ = extfh_call(Some(&ExtfhOp::Rewrite.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Delete.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Rewrite.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Delete.encode()), Some(fcd));
 
     put_ptr64(fcd, 152, 0);
-    let _ = extfh_call(Some(&ExtfhOp::ReadNext.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Rewrite.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Delete.encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadNext.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Rewrite.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Delete.encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Start(StartRelation::Equal).encode()),
         Some(fcd),
     );
-    let _ = extfh_call(
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -3829,6 +3989,10 @@ fn exercise_extfh_isam_session_ops(fcd: &mut [u8; FCD3_BYTE_LEN]) {
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_edge_cases(dir: &Path) {
     let mut fcd = [0_u8; FCD3_BYTE_LEN];
     put_be16(&mut fcd, 2, 216);
@@ -3839,15 +4003,15 @@ fn exercise_extfh_edge_cases(dir: &Path) {
     put_be16(&mut fcd, 54, u16::try_from(ex_s.len()).unwrap_or(0));
     put_ptr64(&mut fcd, 160, ex_s.as_ptr().expose_provenance());
     set_u8(&mut fcd, 5, 2);
-    let _ = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(&mut fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(&mut fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 
     let empty_name = [b' '; 16];
     put_be16(&mut fcd, 54, 16);
     put_ptr64(&mut fcd, 160, empty_name.as_ptr().expose_provenance());
     set_u8(&mut fcd, 5, 0);
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Output).encode()),
         Some(&mut fcd),
     );
@@ -3856,28 +4020,28 @@ fn exercise_extfh_edge_cases(dir: &Path) {
     let dir_s = dir.to_string_lossy().into_owned();
     put_be16(&mut fcd, 54, u16::try_from(dir_s.len()).unwrap_or(0));
     put_ptr64(&mut fcd, 160, dir_s.as_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(&mut fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(&mut fcd));
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
 
     let non_isam = dir.join("plain.txt");
-    let _ = fs::write(&non_isam, b"NOT_ISAM_DATA");
+    let _ignored = fs::write(&non_isam, b"NOT_ISAM_DATA");
     let ni_s = non_isam.to_string_lossy().into_owned();
     put_be16(&mut fcd, 54, u16::try_from(ni_s.len()).unwrap_or(0));
     put_ptr64(&mut fcd, 160, ni_s.as_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
     set_u8(&mut fcd, 5, 2);
     set_u8(&mut fcd, 7, 0x80);
     put_ptr64(&mut fcd, 176, 0);
-    let _ = extfh_call(
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Input).encode()),
         Some(&mut fcd),
     );
 
     let ext_np = dir.join("ext_noperm.idx");
-    let _ = fs::write(&ext_np, b"x");
+    let _ignored = fs::write(&ext_np, b"x");
     #[cfg(windows)]
     let ext_excl_lock = {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -3897,9 +4061,9 @@ fn exercise_extfh_edge_cases(dir: &Path) {
         u16::try_from(perm_path_str.len()).unwrap_or(0),
     );
     put_ptr64(&mut fcd, 160, perm_path_str.as_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
-    let _ = extfh_call(
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Input).encode()),
         Some(&mut fcd),
     );
@@ -3910,7 +4074,7 @@ fn exercise_extfh_edge_cases(dir: &Path) {
     for special_nm in ["< echo x", ":CE:"] {
         put_be16(&mut fcd, 54, u16::try_from(special_nm.len()).unwrap_or(0));
         put_ptr64(&mut fcd, 160, special_nm.as_ptr().expose_provenance());
-        let _ = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(&mut fcd));
+        let _ignored = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(&mut fcd));
     }
 
     exercise_extfh_nokdb_and_bad_kdb(dir, &mut fcd);
@@ -3923,6 +4087,10 @@ fn exercise_extfh_edge_cases(dir: &Path) {
 ///
 /// * `dir` - Test `&Path` dir argument.
 /// * `fcd` - Test `&mut [u8; FCD3_BYTE_LEN]` fcd argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_nokdb_and_bad_kdb(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
     let new_ix = dir.join("nokdb.idx");
     let nokdb_path_str = new_ix.to_string_lossy().into_owned();
@@ -3940,19 +4108,19 @@ fn exercise_extfh_nokdb_and_bad_kdb(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
     put_ptr64(fcd, 152, rec.as_mut_ptr().expose_provenance());
     put_ptr64(fcd, 160, nokdb_path_str.as_ptr().expose_provenance());
     put_ptr64(fcd, 176, 0);
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
     put_be32(fcd, 88, 0);
     rec.copy_from_slice(b"K2DATA!!");
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
 
     set_u8(fcd, 7, 1);
     put_ptr64(fcd, 144, 0xDEAD_BEEF);
-    let _ = extfh_call(
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -3961,7 +4129,7 @@ fn exercise_extfh_nokdb_and_bad_kdb(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
     put_ptr64(fcd, 144, 0);
 
     let mut bad_kdb = [0_u8; 128];
-    let _ = encode_kdb_block(
+    let _ignored = encode_kdb_block(
         &[KdbKeyEntry {
             allow_duplicates: false,
             suppress_char: None,
@@ -3974,7 +4142,7 @@ fn exercise_extfh_nokdb_and_bad_kdb(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
         &mut bad_kdb,
     );
     put_ptr64(fcd, 176, bad_kdb.as_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
 }
 
@@ -3984,6 +4152,10 @@ fn exercise_extfh_nokdb_and_bad_kdb(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
 ///
 /// * `dir` - Temporary directory.
 /// * `fcd` - Mutable `FCD3` buffer.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_varying_and_exact_suppress(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
     let mut rec = *b"K1DATA!!";
     let mut corrupt_kdb = [0xFF_u8; 32];
@@ -4001,8 +4173,8 @@ fn exercise_extfh_varying_and_exact_suppress(dir: &Path, fcd: &mut [u8; FCD3_BYT
     put_ptr64(fcd, 152, rec.as_mut_ptr().expose_provenance());
     put_ptr64(fcd, 160, ck_path.as_ptr().expose_provenance());
     put_ptr64(fcd, 176, corrupt_kdb.as_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -4013,7 +4185,7 @@ fn exercise_extfh_varying_and_exact_suppress(dir: &Path, fcd: &mut [u8; FCD3_BYT
     put_be16(fcd, 54, u16::try_from(miss_in.len()).unwrap_or(0));
     put_ptr64(fcd, 160, miss_in.as_ptr().expose_provenance());
     put_ptr64(fcd, 176, 0);
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Input).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Input).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"35".as_slice()));
 
     let mut nul_fname = [b' '; 256];
@@ -4032,8 +4204,8 @@ fn exercise_extfh_varying_and_exact_suppress(dir: &Path, fcd: &mut [u8; FCD3_BYT
     put_be32(fcd, 92, 12);
     put_be32(fcd, 96, 8);
     put_ptr64(fcd, 160, nul_fname.as_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -4041,13 +4213,13 @@ fn exercise_extfh_varying_and_exact_suppress(dir: &Path, fcd: &mut [u8; FCD3_BYT
     put_be32(fcd, 88, 6);
     put_be32(fcd, 92, 4);
     put_be32(fcd, 96, 8);
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
     put_be32(fcd, 88, 0);
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
     set_u8(fcd, 8, 0);
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -4061,6 +4233,10 @@ fn exercise_extfh_varying_and_exact_suppress(dir: &Path, fcd: &mut [u8; FCD3_BYT
 ///
 /// * `dir` - Temporary directory.
 /// * `fcd` - Mutable `FCD3` buffer.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_exact_suppress_reload(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
     let ex_path = dir.join("exact_sup.idx");
     let mut sp = base_spec(
@@ -4085,8 +4261,8 @@ fn exercise_extfh_exact_suppress_reload(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN
     }];
     let mut st = [0_u8; 2];
     let w = enc_default(&sp);
-    let _ = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
-    let _ = file_write(
+    let _ignored = file_open(Some(&w), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ignored = file_write(
         Some(&w),
         Some(b"K001XXXXDATA"),
         (0, 0),
@@ -4094,10 +4270,10 @@ fn exercise_extfh_exact_suppress_reload(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN
         Some(&mut st),
         0,
     );
-    let _ = file_close(Some(&w), 0, Some(&mut st), 0);
+    let _ignored = file_close(Some(&w), 0, Some(&mut st), 0);
 
     let empty_sub = dir.join("empty_ext");
-    let _ = fs::create_dir_all(&empty_sub);
+    let _ignored = fs::create_dir_all(&empty_sub);
     set_rt_env(
         "COB_FILE_PATH",
         &format!("{}:{}", empty_sub.display(), dir.display()),
@@ -4118,16 +4294,16 @@ fn exercise_extfh_exact_suppress_reload(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN
     put_ptr64(fcd, 152, rbuf.as_mut_ptr().expose_provenance());
     put_ptr64(fcd, 160, rel_nm.as_ptr().expose_provenance());
     put_ptr64(fcd, 176, q_kdb.as_mut_ptr().expose_provenance());
-    let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 
     put_ptr64(fcd, 176, 0);
-    let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Input).encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Open(OpenMode::Input).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::ReadRandom.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
-    let _ = extfh_call(Some(&ExtfhOp::Rewrite.encode()), Some(fcd));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadRandom.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(fcd));
+    let _ignored = extfh_call(Some(&ExtfhOp::Rewrite.encode()), Some(fcd));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(fcd),
     );
@@ -4139,6 +4315,10 @@ fn exercise_extfh_exact_suppress_reload(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN
 /// # Arguments
 ///
 /// * `dir` - Temporary directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_extfh_fcd2_orgs(dir: &Path) {
     let mut rec = *b"K1DATA!!";
     let mut fcd2 = [0_u8; FCD2_64_BYTE_LEN];
@@ -4154,24 +4334,24 @@ fn exercise_extfh_fcd2_orgs(dir: &Path) {
     put_be16(&mut fcd2, 54, 8);
     put_ptr64(&mut fcd2, 60, rec.as_mut_ptr().expose_provenance());
     put_ptr64(&mut fcd2, 68, rel_s.as_ptr().expose_provenance());
-    let _ = extfh_call(
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Output).encode()),
         Some(&mut fcd2),
     );
     assert_eq!(fcd2.get(..2), Some(b"00".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::Write.encode()), Some(&mut fcd2));
+    let _ignored = extfh_call(Some(&ExtfhOp::Write.encode()), Some(&mut fcd2));
     assert_eq!(fcd2.get(..2), Some(b"00".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::Unlock.encode()), Some(&mut fcd2));
-    let _ = extfh_call(
+    let _ignored = extfh_call(Some(&ExtfhOp::Unlock.encode()), Some(&mut fcd2));
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
         Some(&mut fcd2),
     );
-    let _ = extfh_call(
+    let _ignored = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Input).encode()),
         Some(&mut fcd2),
     );
     assert_eq!(fcd2.get(..2), Some(b"00".as_slice()));
-    let _ = extfh_call(Some(&ExtfhOp::ReadNext.encode()), Some(&mut fcd2));
+    let _ignored = extfh_call(Some(&ExtfhOp::ReadNext.encode()), Some(&mut fcd2));
 
     let sp_open = base_spec(
         (8, 0),
@@ -4181,7 +4361,7 @@ fn exercise_extfh_fcd2_orgs(dir: &Path) {
         4,
     );
     let mut st = [0_u8; 2];
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_open)),
         None,
         (1, 0),
@@ -4205,12 +4385,12 @@ fn exercise_extfh_fcd2_orgs(dir: &Path) {
         put_ptr64(&mut fcd2, 28, 0);
         put_ptr64(&mut fcd2, 68, ps.as_ptr().expose_provenance());
         put_ptr64(&mut fcd2, 76, 0);
-        let _ = extfh_call(
+        let _ignored = extfh_call(
             Some(&ExtfhOp::Open(OpenMode::Output).encode()),
             Some(&mut fcd2),
         );
         assert_eq!(fcd2.get(..2), Some(b"00".as_slice()));
-        let _ = extfh_call(
+        let _ignored = extfh_call(
             Some(&ExtfhOp::Close(CloseDisposition::Normal).encode()),
             Some(&mut fcd2),
         );
@@ -4218,6 +4398,14 @@ fn exercise_extfh_fcd2_orgs(dir: &Path) {
 }
 
 /// Verifies Windows `cmd.exe` pipe command normalization, `.exe` local-command probing, and ISAM regular-file ancestor status `"30"`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn windows_pipe_normalization_and_isam_file_ancestor_coverage() -> Result<()> {
     use coblang_rt::fileio_abi::{
@@ -4261,7 +4449,7 @@ fn windows_pipe_normalization_and_isam_file_ancestor_coverage() -> Result<()> {
     ));
 
     let dir = std::env::temp_dir().join(format!("coblang-10f-fanc-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let regular_parent = dir.join("nosubhere");
     let nested_isam = regular_parent.join("MYFILE0");
@@ -4281,7 +4469,7 @@ fn windows_pipe_normalization_and_isam_file_ancestor_coverage() -> Result<()> {
         length: 10,
     }];
     let mut st = [0_u8; 2];
-    let _ = file_open(
+    let _ignored = file_open(
         Some(&enc_default(&sp_ix)),
         None,
         (1, 0),
@@ -4291,6 +4479,6 @@ fn windows_pipe_normalization_and_isam_file_ancestor_coverage() -> Result<()> {
     );
     assert_eq!(&st, b"30");
     close_all_open_connectors();
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     Ok(())
 }

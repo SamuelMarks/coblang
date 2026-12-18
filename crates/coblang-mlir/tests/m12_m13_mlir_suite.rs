@@ -32,6 +32,14 @@ use coblang_syntax::parse_preprocessed_unit;
 /// * `hir` - Resolved HIR module under test.
 /// * `sm` - Source map for span lookups.
 /// * `interner` - Shared symbol interner.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `lower_hir_to_cobol_mlir` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn lower_full(hir: &ResolvedHirModule, sm: &SourceMap, interner: &SymbolInterner) -> Result<()> {
     let ctx = CobolMlirContext::new();
     let cob_mod = lower_hir_to_cobol_mlir(&ctx, hir, sm, interner)?;
@@ -45,6 +53,14 @@ fn lower_full(hir: &ResolvedHirModule, sm: &SourceMap, interner: &SymbolInterner
 ///
 /// * `src` - Inline COBOL source text.
 /// * `dialect` - Target COBOL dialect.
+///
+/// # Errors
+///
+/// Returns `Err(SymbolInterner, ResolvedHirModule))` when validation, decoding, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_free_to_hir(
     src: &str,
     dialect: Dialect,
@@ -81,6 +97,10 @@ fn compile_free_to_hir(
 }
 
 /// Exercises OO `M20` inline method invokes inside `M12` intrinsic arguments (`ABS`, `CONCATENATE`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m12_oo_inline_invokes_in_intrinsics_lower_to_llvm_mlir() -> Result<()> {
     let _g = MLIR_LOCK
@@ -133,7 +153,7 @@ END CLASS NUM-CLS.
     let (sm_oo, int_oo, hir_oo) = compile_free_to_hir(oo_src, Dialect::Cobol2023)?;
     let ctx = CobolMlirContext::new();
     let cob_oo = lower_hir_to_cobol_mlir(&ctx, &hir_oo, &sm_oo, &int_oo)?;
-    let _ = lower_cobol_to_llvm_mlir(
+    let _ignored = lower_cobol_to_llvm_mlir(
         &ctx,
         &cob_oo,
         OptimizationLevel::O0,
@@ -177,8 +197,13 @@ fn patch_m12_display_return_types(hir: &mut ResolvedHirModule) {
 }
 
 /// Exercises every M12 MLIR lowering path (`MOVE` & `DISPLAY` & `COMPUTE` for UDFs, National UDFs,
+///
 /// refmods with/without length, `OBJECT-COMPUTER` collating sequence, `ALL` slices, `ODO` length probes,
 /// `AlgebraicProbe`, `AddressOf`, `Pointer`, and all 5 `ExtIntrinsic`s).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m12_intrinsics_all_slices_udf_and_probes_lower_to_mlir() -> Result<()> {
     let _g = MLIR_LOCK
@@ -279,6 +304,10 @@ END PROGRAM M12-MAIN.
 /// * `hir` - Mutable [`ResolvedHirModule`] containing `REC-WITH-PFM` and `M13-MAIN`.
 /// * `sm` - Source map for span resolution.
 /// * `interner` - Shared symbol interner.
+///
+/// # Errors
+///
+/// Returns `CoblangError::InvalidCli` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn verify_m13_synthetic_debug_guards(
     hir: &mut ResolvedHirModule,
     sm: &SourceMap,
@@ -365,8 +394,13 @@ fn verify_m13_synthetic_debug_guards(
 }
 
 /// Exercises every M13 MLIR lowering path (`RECURSIVE` program with `PERFORM` stack save/restore,
+///
 /// `>>TURN` `ON` / `ON WITH LOCATION` / `EC-I-O file`, explicit & bare `RAISE`, `RESUME` `NEXT STATEMENT`
 /// & `procedure`, nested `GLOBAL` `DECLARATIVES`, 3D subscripted NIST `DB` traces, and synthetic `DebugTrace` guards).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_turn_raise_resume_declaratives_recursive_and_debug_lower_to_llvm_mlir() -> Result<()> {
     let _g = MLIR_LOCK
@@ -446,4 +480,47 @@ END PROGRAM M13-MAIN.
 "#;
     let (sm, interner, mut hir) = compile_free_to_hir(src, Dialect::Gnu)?;
     verify_m13_synthetic_debug_guards(&mut hir, &sm, &interner)
+}
+
+/// Verifies MLIR lowering of `HirStmt::DisplayGuarded`, `Printer`/`Syspunch` devices, and `SSRANGE-GROUP-BOUNDS`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn lower_display_guarded_printer_syspunch_and_ssrange_group_bounds() -> Result<()> {
+    let _g = MLIR_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let src = r#"
+>>TURN EC-BOUND-REF-MOD SSRANGE-GROUP-BOUNDS CHECKING ON
+IDENTIFICATION DIVISION.
+PROGRAM-ID. DISP-MLIR-GUARD.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-LEN PIC 9 VALUE 3.
+01 GRP.
+   05 PART-A PIC X(2) VALUE "AB".
+   05 PART-B PIC X(2) VALUE "CD".
+PROCEDURE DIVISION.
+    DISPLAY PART-A(1:WS-LEN) UPON PRINTER
+        ON EXCEPTION DISPLAY "EX" UPON SYSPUNCH
+        NOT ON EXCEPTION DISPLAY "OK" UPON SYSPCH
+    END-DISPLAY.
+    DISPLAY PART-B UPON PRINTER
+        NOT ON EXCEPTION DISPLAY "OK2" UPON SYSLST
+    END-DISPLAY.
+    DISPLAY PART-B UPON SYSLST.
+    STOP RUN.
+"#;
+    let (sm, interner, hir) = compile_free_to_hir(src, Dialect::Gnu)?;
+    let ctx = CobolMlirContext::new();
+    let cobol_mod = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let _ignored = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &cobol_mod,
+        OptimizationLevel::O0,
+        MainEntryMode::EmitMain,
+    )?;
+    Ok(())
 }

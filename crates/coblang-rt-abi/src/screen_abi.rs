@@ -21,10 +21,10 @@ use coblang_screen::{
     unpack_combined_color_bitmask,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 #[expect(
     unsafe_code,
-    reason = "Audited POSIX `isatty` and `poll` FFI declarations for raw TTY key polling."
+    reason = "Audited POSIX/WASI `isatty`, `poll`, and `read` FFI declarations for raw TTY key polling."
 )]
 unsafe extern "C" {
     /// Returns non-zero if `fd` refers to an open terminal device.
@@ -32,6 +32,7 @@ unsafe extern "C" {
     /// # Arguments
     ///
     /// * `fd` - File descriptor to query.
+    #[cfg(unix)]
     fn isatty(fd: core::ffi::c_int) -> core::ffi::c_int;
     /// Waits for events on a set of file descriptors.
     ///
@@ -260,7 +261,8 @@ mod win32_console {
             #[expect(unsafe_code, reason = "Audited `SetConsoleMode` call.")]
             // SAFETY: `handle_addr` came from `GetStdHandle`.
             unsafe {
-                let _ = SetConsoleMode(core::ptr::with_exposed_provenance_mut(handle_addr), mode);
+                let _ignored =
+                    SetConsoleMode(core::ptr::with_exposed_provenance_mut(handle_addr), mode);
             }
         }
 
@@ -342,7 +344,7 @@ mod win32_console {
             let n = crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
                 // SAFETY: `byte` is a 1-byte stack slot and UCRT invalid-parameter fastfail is suppressed.
                 unsafe {
-                    let _ = _setmode(fd, O_BINARY);
+                    let _ignored = _setmode(fd, O_BINARY);
                     _read(fd, (&raw mut byte).cast(), 1)
                 }
             });
@@ -386,18 +388,19 @@ mod win32_console {
         let raw_h = backend.osfhandle(stdin_fd);
         if raw_h != -1 {
             let ready = if backend.is_pipe_handle(raw_h) {
-                let start = std::time::Instant::now();
-                let limit =
-                    std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
+                let start_ms = crate::rt_pal::rt_monotonic_ms();
+                let limit_ms = u64::try_from(timeout_ms).unwrap_or(0);
                 loop {
                     let (ok, avail) = backend.peek_pipe(raw_h);
                     if !ok || avail > 0 {
                         break true;
                     }
-                    if timeout_ms >= 0 && start.elapsed() >= limit {
+                    if timeout_ms >= 0
+                        && crate::rt_pal::rt_monotonic_ms().saturating_sub(start_ms) >= limit_ms
+                    {
                         break false;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    crate::rt_pal::rt_sleep_ms(1);
                 }
             } else {
                 let wait_ms = if timeout_ms < 0 {
@@ -424,7 +427,7 @@ mod win32_console {
 }
 
 /// POSIX `struct pollfd` layout (`fd`, `events`, `revents`).
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 #[repr(C)]
 struct PollFd {
     /// File descriptor (`0` for `STDIN_FILENO`).
@@ -436,7 +439,7 @@ struct PollFd {
 }
 
 /// POSIX `POLLIN` bit (`0x0001`).
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 const POLLIN_MASK: core::ffi::c_short = 0x0001;
 
 /// Dynamic coordinate mode encoded across the C-ABI boundary.
@@ -705,6 +708,7 @@ pub fn current_screen_snapshot_utf8() -> String {
 }
 
 /// Live ANSI VT100 terminal backend writing directly to stdout (plus test capture buffer and virtual grid).
+#[derive(Debug)]
 pub struct LiveAnsiBackend<'a> {
     /// Screen dimensions.
     pub dims: ScreenDimensions,
@@ -729,8 +733,7 @@ impl LiveAnsiBackend<'_> {
     fn emit_bytes(&mut self, bytes: &[u8]) {
         self.capture.extend_from_slice(bytes);
         if self.write_stdout {
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(bytes);
+            let _ignored = crate::rt_pal::rt_stdout().write_all(bytes);
         }
     }
 
@@ -759,8 +762,8 @@ impl LiveAnsiBackend<'_> {
         }
         out.push_str("\x1b[0m");
         self.emit_bytes(out.as_bytes());
-        let _ = self.grid.write_span(clamped, text, style);
-        let advance = u16::try_from(written).unwrap_or(self.dims.cols.get());
+        let _ignored = self.grid.write_span(clamped, text, style);
+        let advance = u16::try_from(written).unwrap_or(u16::MAX);
         let next_col = clamped.col.advance_clamped(advance, self.dims.cols);
         let next_pos = CursorPosition::new(clamped.row, next_col);
         self.cursor = next_pos;
@@ -793,7 +796,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         let clamped = pos.clamp_to(self.dims);
         let seq = format!("\x1b[{};{}H", clamped.row.get(), clamped.col.get());
         self.emit_bytes(seq.as_bytes());
-        let _ = self.grid.set_cursor(clamped);
+        let _ignored = self.grid.set_cursor(clamped);
         self.cursor = clamped;
         Ok(())
     }
@@ -805,7 +808,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
     /// * `visibility` - Desired [`CursorVisibility`].
     fn set_cursor_visibility(&mut self, visibility: CursorVisibility) -> Result<()> {
         self.visibility = visibility;
-        let _ = self.grid.set_cursor_visibility(visibility);
+        let _ignored = self.grid.set_cursor_visibility(visibility);
         let seq = match visibility {
             CursorVisibility::Hidden => "\x1b[?25l",
             CursorVisibility::Normal | CursorVisibility::High => "\x1b[?25h",
@@ -823,7 +826,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         let sgr = format_sgr(style);
         let seq = format!("{sgr}\x1b[2J\x1b[1;1H");
         self.emit_bytes(seq.as_bytes());
-        let _ = self.grid.clear_screen(style);
+        let _ignored = self.grid.clear_screen(style);
         self.cursor = CursorPosition::HOME;
         Ok(())
     }
@@ -839,7 +842,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         let sgr = format_sgr(style);
         let seq = format!("{sgr}\x1b[{};1H\x1b[2K", clamped_row.get());
         self.emit_bytes(seq.as_bytes());
-        let _ = self.grid.clear_line(clamped_row, style);
+        let _ignored = self.grid.clear_line(clamped_row, style);
         self.cursor = CursorPosition::new(clamped_row, ScreenCol::ONE);
         Ok(())
     }
@@ -859,7 +862,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
             clamped.col.get()
         );
         self.emit_bytes(seq.as_bytes());
-        let _ = self.grid.erase_to_end_of_line(clamped, style);
+        let _ignored = self.grid.erase_to_end_of_line(clamped, style);
         self.cursor = clamped;
         Ok(())
     }
@@ -879,7 +882,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
             clamped.col.get()
         );
         self.emit_bytes(seq.as_bytes());
-        let _ = self.grid.erase_to_end_of_screen(clamped, style);
+        let _ignored = self.grid.erase_to_end_of_screen(clamped, style);
         self.cursor = clamped;
         Ok(())
     }
@@ -909,7 +912,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
     /// Flushes `stdout` when connected to a TTY.
     fn flush(&mut self) -> Result<()> {
         if self.write_stdout {
-            let _ = std::io::stdout().flush();
+            let _ignored = crate::rt_pal::rt_stdout().flush();
         }
         Ok(())
     }
@@ -971,6 +974,13 @@ fn format_sgr(style: CellStyle) -> String {
         reason = "Audited `isatty` call on standard file descriptor."
     )
 )]
+#[cfg_attr(
+    not(any(unix, windows)),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "POSIX `isatty` and Win32 `_isatty` syscalls prevent `const fn`."
+    )
+)]
 pub fn fd_is_tty(fd: i32) -> bool {
     #[cfg(unix)]
     {
@@ -988,7 +998,7 @@ pub fn fd_is_tty(fd: i32) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = fd;
+        _ = fd;
         false
     }
 }
@@ -1002,15 +1012,15 @@ pub fn fd_is_tty(fd: i32) -> bool {
 /// * `stdin_fd` - Input file descriptor (`0` by default).
 #[must_use]
 pub fn should_write_live_tty(stdout_fd: i32, stdin_fd: i32) -> bool {
-    #[cfg(target_os = "wasi")]
-    let wasi_term_active = std::env::var("TERM")
-        .is_ok_and(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("dumb"));
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(target_family = "wasm")]
+    let wasi_term_active = crate::rt_pal::rt_env_var("TERM")
+        .is_some_and(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("dumb"));
+    #[cfg(not(target_family = "wasm"))]
     let wasi_term_active = false;
 
     fd_is_tty(stdout_fd)
         || fd_is_tty(stdin_fd)
-        || std::env::var_os("COBLANG_HEADLESS_PTY").is_some()
+        || crate::rt_pal::rt_env_is_set("COBLANG_HEADLESS_PTY")
         || wasi_term_active
 }
 
@@ -1023,8 +1033,11 @@ pub fn should_write_live_tty(stdout_fd: i32, stdin_fd: i32) -> bool {
 /// * `timeout_ms` - Timeout in milliseconds (`-1` = infinite).
 #[doc(hidden)]
 #[cfg_attr(
-    unix,
-    expect(unsafe_code, reason = "Audited POSIX `poll` + `read` on `stdin_fd`.")
+    any(unix, target_os = "wasi"),
+    expect(
+        unsafe_code,
+        reason = "Audited POSIX/WASI `poll` + `read` on `stdin_fd`."
+    )
 )]
 pub fn poll_stdin_byte(
     stdin_fd: core::ffi::c_int,
@@ -1039,27 +1052,52 @@ pub fn poll_stdin_byte(
     {
         return Some(Ok(b));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     {
-        let mut pfd = PollFd {
-            fd: stdin_fd,
-            events: POLLIN_MASK,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid single-element stack struct.
-        let rc = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
-        if rc <= 0 {
-            return None;
+        if timeout_ms >= 0 {
+            let mut pfd = PollFd {
+                fd: stdin_fd,
+                events: POLLIN_MASK,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single-element stack struct.
+            let rc = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
+            if rc <= 0 {
+                return None;
+            }
         }
-        let mut byte = 0_u8;
-        // SAFETY: `byte` is a valid 1-byte stack destination.
-        let n = unsafe { read(stdin_fd, (&raw mut byte).cast(), 1) };
-        if n <= 0 {
-            return Some(Err(coblang_common::CoblangError::ScreenBackend {
-                message: String::from("read(stdin) EOF"),
-            }));
+        #[cfg(unix)]
+        {
+            let mut byte = 0_u8;
+            // SAFETY: `byte` is a valid 1-byte stack destination.
+            let n = unsafe { read(stdin_fd, (&raw mut byte).cast(), 1) };
+            if n <= 0 {
+                return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("read(stdin) EOF"),
+                }));
+            }
+            Some(Ok(byte))
         }
-        Some(Ok(byte))
+        #[cfg(target_os = "wasi")]
+        {
+            let mut chunk = [0_u8; 64];
+            // SAFETY: `chunk` is a valid 64-byte stack destination; draining up to 64 bytes
+            // ensures Wasmtime `-S threads=y` synchronous `Stdin` `BufReader` never hides
+            // multi-byte VT100 escape sequences from subsequent `poll_oneoff` calls.
+            let n = unsafe { read(stdin_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let Ok(count) = usize::try_from(n) else {
+                return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("read(stdin) error"),
+                }));
+            };
+            let Some((&first, rest)) = chunk.get(..count).and_then(<[u8]>::split_first) else {
+                return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("read(stdin) EOF"),
+                }));
+            };
+            lookahead.extend(rest.iter().copied());
+            Some(Ok(first))
+        }
     }
     #[cfg(windows)]
     {
@@ -1069,26 +1107,65 @@ pub fn poll_stdin_byte(
             &win32_console::Kernel32ScreenIoBackend,
         )
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     {
-        let _ = stdin_fd;
+        crate::rt_pal::ensure_wasi_pal_initialized();
+        if crate::wasi_pal::has_preopened_host_dir() {
+            if timeout_ms >= 0 && !crate::wasi_pal::poll_fd_read_ready(stdin_fd, timeout_ms) {
+                return None;
+            }
+            let mut chunk = [0_u8; 64];
+            let Ok(count) = crate::wasi_pal::wasi_fd_read(stdin_fd, &mut chunk) else {
+                return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("read(stdin) error"),
+                }));
+            };
+            let Some((&first, rest)) = chunk.get(..count).and_then(<[u8]>::split_first) else {
+                return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("read(stdin) EOF"),
+                }));
+            };
+            lookahead.extend(rest.iter().copied());
+            return Some(Ok(first));
+        }
         if let Some(b) = crate::wasm_host_abi::pop_virtual_stdin_byte() {
             return Some(Ok(b));
         }
-        #[cfg(target_os = "wasi")]
-        if timeout_ms != 0 {
-            use std::io::Read as _;
-            let mut byte = [0_u8; 1];
-            return match std::io::stdin().read(&mut byte) {
-                Ok(1) => Some(Ok(byte[0])),
-                _ => Some(Err(coblang_common::CoblangError::ScreenBackend {
-                    message: String::from("read(stdin) EOF"),
-                })),
-            };
-        }
-        let _ = timeout_ms;
         None
     }
+    #[cfg(not(any(
+        unix,
+        windows,
+        target_os = "wasi",
+        all(target_family = "wasm", target_os = "unknown")
+    )))]
+    {
+        let _ignored = core::hint::black_box(&((stdin_fd, timeout_ms)));
+        if let Some(b) = crate::wasm_host_abi::pop_virtual_stdin_byte() {
+            return Some(Ok(b));
+        }
+        None
+    }
+}
+
+/// Emits an ANSI `DSR` (`\x1b[6n`) cursor-ready notification on `stdout` when running under the
+/// headless PTY harness (`COBLANG_HEADLESS_PTY`) and `stdin_fd` has no unread bytes queued.
+///
+/// # Arguments
+///
+/// * `stdin_fd` - Input file descriptor.
+/// * `lookahead` - Buffered raw stdin lookahead bytes.
+pub fn notify_headless_pty_accept_ready(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) {
+    if !lookahead.is_empty() || !crate::rt_pal::rt_env_is_set("COBLANG_HEADLESS_PTY") {
+        return;
+    }
+    if let Some(Ok(prefetched)) = poll_stdin_byte(stdin_fd, lookahead, 0) {
+        lookahead.push_back(prefetched);
+        return;
+    }
+    let mut out = crate::rt_pal::rt_stdout();
+    let _ignored = out.write_all(b"\x1b[6n");
+    let _ignored = out.flush();
 }
 
 /// Reads a single [`KeyEvent`] from `injected` or `stdin_fd` honoring `timeout_ms`.
@@ -1099,14 +1176,19 @@ pub fn poll_stdin_byte(
 /// * `injected` - Queue of synthetic test [`KeyEvent`]s.
 /// * `lookahead` - Buffered raw stdin lookahead bytes.
 /// * `timeout_ms` - Optional timeout in milliseconds.
+/// * `emit_ready` - `true` on the initial keystroke of an `ACCEPT` operation so `\x1b[6n` is emitted at most once per `ACCEPT`.
 fn read_live_key_event(
     stdin_fd: core::ffi::c_int,
     injected: &mut VecDeque<KeyEvent>,
     lookahead: &mut VecDeque<u8>,
     timeout_ms: Option<u32>,
+    emit_ready: bool,
 ) -> KeyEvent {
     if let Some(k) = injected.pop_front() {
         return k;
+    }
+    if emit_ready {
+        notify_headless_pty_accept_ready(stdin_fd, lookahead);
     }
     let poll_ms = timeout_ms.map_or(-1, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
     let first = match poll_stdin_byte(stdin_fd, lookahead, poll_ms) {
@@ -1134,20 +1216,24 @@ fn read_live_key_event(
     }
 }
 
-/// Disambiguates bare `ESC` (`25ms` poll window) from VT100 CSI / SS3 / Alt+key sequences.
+/// Inter-byte poll timeout (`250ms`) used once `0x1B` (`ESC`) has been received on `stdin_fd` so
+/// split multi-byte VT100 CSI / SS3 sequences never time out under multi-core JIT or emulation load.
+const ESCAPE_SEQ_POLL_MS: i32 = 250;
+
+/// Disambiguates bare `ESC` ([`ESCAPE_SEQ_POLL_MS`] poll window) from VT100 CSI / SS3 / Alt+key sequences.
 ///
 /// # Arguments
 ///
 /// * `stdin_fd` - Input file descriptor.
 /// * `lookahead` - Buffered raw stdin lookahead bytes.
 fn decode_live_escape(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
-    let Some(Ok(second)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+    let Some(Ok(second)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) else {
         return KeyEvent::Escape;
     };
     match second {
         b'[' => decode_live_csi(stdin_fd, lookahead),
         b'O' => {
-            let Some(Ok(third)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+            let Some(Ok(third)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) else {
                 return KeyEvent::Escape;
             };
             match third {
@@ -1175,7 +1261,7 @@ fn decode_live_escape(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) 
 /// * `stdin_fd` - Input file descriptor.
 /// * `lookahead` - Buffered raw stdin lookahead bytes.
 fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
-    let Some(Ok(head)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+    let Some(Ok(head)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) else {
         return KeyEvent::Escape;
     };
     match head {
@@ -1189,7 +1275,7 @@ fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> 
         b'<' => decode_live_sgr1006_mouse(stdin_fd, lookahead),
         b'M' => decode_live_x10_mouse(stdin_fd, lookahead),
         b'[' => {
-            let Some(Ok(f)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+            let Some(Ok(f)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) else {
                 return KeyEvent::Escape;
             };
             if (b'A'..=b'E').contains(&f) {
@@ -1202,7 +1288,7 @@ fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> 
             let mut p1 = u16::from(d - b'0');
             let mut p2: Option<u16> = None;
             let final_b = loop {
-                let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+                let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) else {
                     return KeyEvent::Escape;
                 };
                 if b.is_ascii_digit() {
@@ -1244,11 +1330,9 @@ fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> 
 
 /// Queries `COB_MOUSE_FLAGS` from the active process environment (`DISABLED` when unset).
 fn active_live_mouse_mask() -> MouseButtonMask {
-    std::env::var("COB_MOUSE_FLAGS")
-        .ok()
-        .map_or(MouseButtonMask::DISABLED, |raw| {
-            MouseButtonMask::from_env_str(&raw)
-        })
+    crate::rt_pal::rt_env_var("COB_MOUSE_FLAGS").map_or(MouseButtonMask::DISABLED, |raw| {
+        MouseButtonMask::from_env_str(&raw)
+    })
 }
 
 /// Decodes an SGR-1006 `\x1b[<btn;col;rowM`/`m` mouse packet from `stdin_fd` when `COB_MOUSE_FLAGS` is active.
@@ -1260,7 +1344,7 @@ fn active_live_mouse_mask() -> MouseButtonMask {
 fn decode_live_sgr1006_mouse(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
     let mut pkt = vec![0x1B, b'[', b'<'];
     for _ in 0..32 {
-        let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+        let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) else {
             break;
         };
         pkt.push(b);
@@ -1284,7 +1368,7 @@ fn decode_live_sgr1006_mouse(stdin_fd: core::ffi::c_int, lookahead: &mut VecDequ
 fn decode_live_x10_mouse(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
     let mut pkt = vec![0x1B, b'[', b'M'];
     for _ in 0..3 {
-        if let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, 25) {
+        if let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, ESCAPE_SEQ_POLL_MS) {
             pkt.push(b);
         }
     }
@@ -1657,19 +1741,19 @@ fn render_one_display_item(
         emit_scroll(backend, item.scroll_lines);
     }
     if flags.contains(ScreenAttrFlags::BLANK_SCREEN) {
-        let _ = backend.clear_screen(style);
+        let _ignored = backend.clear_screen(style);
     }
     if flags.contains(ScreenAttrFlags::BLANK_LINE) {
-        let _ = backend.clear_line(pos.row, style);
+        let _ignored = backend.clear_line(pos.row, style);
     }
     if flags.contains(ScreenAttrFlags::ERASE_EOS) {
-        let _ = backend.erase_to_end_of_screen(pos, style);
+        let _ignored = backend.erase_to_end_of_screen(pos, style);
     }
     if flags.contains(ScreenAttrFlags::ERASE_EOL) {
-        let _ = backend.erase_to_end_of_line(pos, style);
+        let _ignored = backend.erase_to_end_of_line(pos, style);
     }
     if flags.contains(ScreenAttrFlags::BELL) {
-        let _ = backend.ring_bell();
+        let _ignored = backend.ring_bell();
     }
     match &item.binding {
         RtItemBinding::ActionOnly => {}
@@ -1679,7 +1763,7 @@ fn render_one_display_item(
             low_values_noop,
         } => {
             if *low_values_noop {
-                let _ = backend.set_cursor(pos);
+                let _ignored = backend.set_cursor(pos);
                 *cur = pos;
             } else {
                 let text = render_display_text(bytes, *repeat_all, item.width as usize, flags);
@@ -1755,7 +1839,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_display(
                 coord_overflow = true;
             }
         }
-        let _ = backend.flush();
+        let _ignored = backend.flush();
         st.cursor = cur;
         if coord_overflow {
             // SAFETY: Register pointers validated by caller; `null_mut()` skips `CURSOR` update.
@@ -1801,7 +1885,7 @@ fn stage_accept_editors(
         let (pos, style, flags) =
             resolve_item_geometry_and_style(item, overrides, dims, cur, &mut at_origin);
         if flags.contains(ScreenAttrFlags::BELL) {
-            let _ = backend.ring_bell();
+            let _ignored = backend.ring_bell();
         }
         match &item.binding {
             RtItemBinding::ActionOnly => {}
@@ -1851,7 +1935,7 @@ fn stage_accept_editors(
             }
         }
     }
-    let _ = backend.flush();
+    let _ignored = backend.flush();
     editors
 }
 
@@ -1915,6 +1999,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
                 &mut st.injected_keys,
                 &mut st.stdin_lookahead,
                 eff_timeout,
+                true,
             );
             if let KeyEvent::Mouse { position, .. } = key {
                 cur = position.clamp_to(dims);
@@ -1999,6 +2084,7 @@ fn run_live_accept_loop(
 ) -> (CrtStatusCode, Option<CursorPosition>) {
     let dims = st.dims;
     let mut insert_on = false;
+    let mut emit_ready = true;
     loop {
         let cur_ed_pos = editor_cursor_pos(editors, *field_idx, *char_offset, dims);
         {
@@ -2010,8 +2096,8 @@ fn run_live_accept_loop(
                 grid: &mut st.virtual_grid,
                 write_stdout: write_tty,
             };
-            let _ = backend.set_cursor(cur_ed_pos);
-            let _ = backend.flush();
+            let _ignored = backend.set_cursor(cur_ed_pos);
+            let _ignored = backend.flush();
         }
 
         let key = read_live_key_event(
@@ -2019,6 +2105,7 @@ fn run_live_accept_loop(
             &mut st.injected_keys,
             &mut st.stdin_lookahead,
             eff_timeout,
+            std::mem::replace(&mut emit_ready, false),
         );
         let mouse_pos = match key {
             KeyEvent::Mouse { position, .. } => Some(position),
@@ -2040,11 +2127,11 @@ fn run_live_accept_loop(
             &mut insert_on,
             &mut backend,
         ) {
-            let _ = backend.set_cursor_visibility(CursorVisibility::Normal);
-            let _ = backend.flush();
+            let _ignored = backend.set_cursor_visibility(CursorVisibility::Normal);
+            let _ignored = backend.flush();
             return (done_status, mouse_pos);
         }
-        let _ = backend.flush();
+        let _ignored = backend.flush();
     }
 }
 
@@ -2137,7 +2224,7 @@ impl LiveFieldEditor {
             if !saw_digit {
                 cleaned.push('0');
             }
-            let _ = runtime_execute_move(
+            let _ignored = runtime_execute_move(
                 RuntimeMoveSourceKind::DecimalAscii,
                 cleaned.as_bytes(),
                 &[],
@@ -2153,7 +2240,7 @@ impl LiveFieldEditor {
                     }
                 }
             }
-            let _ = runtime_execute_move(
+            let _ignored = runtime_execute_move(
                 RuntimeMoveSourceKind::AlphanumericLiteral,
                 &raw_bytes,
                 &[],
@@ -2191,7 +2278,7 @@ fn draw_live_editor(ed: &LiveFieldEditor, backend: &mut LiveAnsiBackend<'_>) {
             rendered.push(c);
         }
     }
-    let _ = backend.write_span(ed.pos, &rendered, ed.style);
+    let _ignored = backend.write_span(ed.pos, &rendered, ed.style);
 }
 
 /// Strongly-typed horizontal cursor navigation command.
@@ -2335,16 +2422,16 @@ fn step_editor_char_input(
     let mut valid_after = true;
     for ed in editors.iter_mut().skip(*field_idx).take(1) {
         if ed.is_numeric_target() && !matches!(ch, '0'..='9' | ' ' | '+' | '-' | '.') {
-            let _ = backend.ring_bell();
+            let _ignored = backend.ring_bell();
             return None;
         }
         let len = ed.chars.len();
         if insert_on {
             if ed.chars.last() == Some(&' ') {
-                let _ = ed.chars.pop();
+                let _ignored = ed.chars.pop();
                 ed.chars.insert(*char_offset, ch);
             } else {
-                let _ = backend.ring_bell();
+                let _ignored = backend.ring_bell();
                 return None;
             }
         } else {
@@ -2365,7 +2452,7 @@ fn step_editor_char_input(
         return None;
     }
     if !valid_after {
-        let _ = backend.ring_bell();
+        let _ignored = backend.ring_bell();
         return None;
     }
     if *field_idx + 1 < editors.len() {
@@ -2403,7 +2490,7 @@ fn step_editor_delete_key(
             if *char_offset > 0 {
                 *char_offset -= 1;
                 for ed in editors.iter_mut().skip(field_idx).take(1) {
-                    let _ = ed.chars.remove(*char_offset);
+                    let _ignored = ed.chars.remove(*char_offset);
                     ed.chars.push(' ');
                     draw_live_editor(ed, backend);
                 }
@@ -2411,7 +2498,7 @@ fn step_editor_delete_key(
         }
         DeleteNav::Delete => {
             for ed in editors.iter_mut().skip(field_idx).take(1) {
-                let _ = ed.chars.remove(*char_offset);
+                let _ignored = ed.chars.remove(*char_offset);
                 ed.chars.push(' ');
                 draw_live_editor(ed, backend);
             }
@@ -2453,7 +2540,7 @@ fn step_live_editor_key(
             } else {
                 CursorVisibility::Normal
             };
-            let _ = backend.set_cursor_visibility(vis);
+            let _ignored = backend.set_cursor_visibility(vis);
             None
         }
         KeyEvent::Home => {
@@ -2582,17 +2669,23 @@ fn finish_accept_if_valid(
     char_offset: &mut usize,
     backend: &mut LiveAnsiBackend<'_>,
 ) -> Option<CrtStatusCode> {
-    if let Some(bad_idx) = editors.iter().position(|e| !e.satisfies_constraints()) {
-        *field_idx = bad_idx;
-        *char_offset = 0;
-        let _ = backend.ring_bell();
-        None
-    } else {
-        for ed in editors {
-            ed.commit_to_cobol();
-        }
-        Some(status)
-    }
+    editors
+        .iter()
+        .position(|e| !e.satisfies_constraints())
+        .map_or_else(
+            || {
+                for ed in editors {
+                    ed.commit_to_cobol();
+                }
+                Some(status)
+            },
+            |bad_idx| {
+                *field_idx = bad_idx;
+                *char_offset = 0;
+                let _ignored = backend.ring_bell();
+                None
+            },
+        )
 }
 
 /// Maps [`KeyEvent`] to `GnuCOBOL` `COB-CRT-STATUS` codes (`8001` for `Timeout` per `screenio.cpy`!).
@@ -2904,7 +2997,7 @@ unsafe fn write_special_registers(
         } else {
             CursorFormat::FourDigitLlCc
         };
-        let _ = fmt.encode(pos, slice);
+        let _ignored = fmt.encode(pos, slice);
     }
     if !crt_status_ptr.is_null() && crt_status_len >= 3 {
         // SAFETY: Validated non-null `crt_status_ptr` with length >= 3.
@@ -2916,13 +3009,13 @@ unsafe fn write_special_registers(
                 *dst = src;
             }
         } else {
-            let _ = status.write_to_register(slice);
+            let _ignored = status.write_to_register(slice);
         }
     }
     if !cob_crt_ptr.is_null() {
         // SAFETY: `COB-CRT-STATUS` is always a 4-byte `PIC 9(4)` special register.
         let slice = unsafe { core::slice::from_raw_parts_mut(cob_crt_ptr, 4) };
-        let _ = status.write_to_register(slice);
+        let _ignored = status.write_to_register(slice);
     }
 }
 
@@ -3072,7 +3165,7 @@ fn apply_gc_window_parm_op(st: &mut ScreenRuntimeState, mode: &str, parm_buf: &m
             .iter()
             .position(|w| w.number == win_num)
             .map_or(1, |pos| {
-                let _ = st.windows.remove(pos);
+                let _ignored = st.windows.remove(pos);
                 0
             }),
         "03" => st

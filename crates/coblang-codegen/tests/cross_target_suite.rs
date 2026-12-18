@@ -33,6 +33,10 @@ use coblang_rt_core as _;
 ///
 /// * `src` - Free-format COBOL source text.
 /// * `triple` - Target triple string (e.g. `"s390x-unknown-linux-gnu"`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
 fn compile_for_triple(src: &str, triple: &str) -> Result<OwnedLlvmModule> {
     let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     dcfg.apply_target_triple(triple);
@@ -70,6 +74,10 @@ fn compile_for_triple(src: &str, triple: &str) -> Result<OwnedLlvmModule> {
 }
 
 /// Verifies `select_baseline_cpu_for_triple`, `select_baseline_features_for_triple`, and `UnixLinkerSpec` builders.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn baseline_cpu_features_and_unix_linker_spec_matrix() {
     assert_eq!(
@@ -107,6 +115,10 @@ fn baseline_cpu_features_and_unix_linker_spec_matrix() {
 }
 
 /// Verifies `UnixLinkerSpec` cross-compilation `--target`, `--sysroot`, `-fuse-ld`, sanitizer, and LTO flags.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn unix_linker_spec_flag_matrix() {
     let base = LinkerInvocationSpec {
@@ -187,6 +199,14 @@ fn unix_linker_spec_flag_matrix() {
 }
 
 /// Verifies Phase G7 LLVM `SanitizerSet` pass instrumentation (`asan`, `bounds-checking`, and combined).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sanitizer_pass_instrumentation_and_thinlto_emission() -> Result<()> {
     let src = r#"
@@ -252,6 +272,14 @@ PROCEDURE DIVISION.
 }
 
 /// Verifies cross-target LLVM IR, assembly, and ELF relocatable object emission across `s390x`, `powerpc64`, `riscv64gc`, `i686`, and `armv7`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn cross_target_object_and_big_endian_lowering() -> Result<()> {
     let src = r#"

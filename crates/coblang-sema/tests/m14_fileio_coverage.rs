@@ -17,6 +17,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Test `&str` src argument.
 /// * `dialect` - Test `Dialect` dialect argument.
+///
+/// # Errors
+///
+/// Returns `Err(DiagnosticSink))` when validation, decoding, or execution fails.
 fn sema_check(src: &str, dialect: Dialect) -> Result<(Result<ResolvedHirModule>, DiagnosticSink)> {
     let dcfg = DialectConfig::for_dialect(dialect);
     let mem = InMemoryCopybookResolver::new();
@@ -189,6 +193,14 @@ END PROGRAM M14-MAIN.
 ";
 
 /// Verifies positive resolution of all File I/O, ISAM, `LINAGE`, `SAME RECORD AREA`, `GLOBAL`/`EXTERNAL`, and `SORT`/`MERGE` clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m14_m16_positive_clauses_and_global_inheritance() -> Result<()> {
     let (res, sink) = sema_check(M14_POS_SRC, Dialect::Default)?;
@@ -204,6 +216,14 @@ fn m14_m16_positive_clauses_and_global_inheritance() -> Result<()> {
 }
 
 /// Verifies semantic error diagnostics on invalid File I/O / ISAM / `START` / `WRITE` constructs.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m14_negative_sema_diagnostics() -> Result<()> {
     let bad_src = "

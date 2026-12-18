@@ -83,7 +83,7 @@ fn require_u64(obj: &JsonValue, field: &'static str, path_label: &str) -> Result
         });
     };
     raw.parse::<u64>()
-        .map_err(|_| CoblangError::BenchmarkReportSchema {
+        .map_err(|_err| CoblangError::BenchmarkReportSchema {
             path: path_label.to_owned(),
             field,
             message: format!("invalid unsigned integer `{raw}` for `{field}`"),
@@ -228,9 +228,7 @@ fn parse_oracle_slot(
                     reason: reason.clone(),
                 })
             } else {
-                Ok(OracleSlotState::Measured(parse_mode_metrics(
-                    slot_val, field, path_label,
-                )?))
+                parse_mode_metrics(slot_val, field, path_label).map(OracleSlotState::Measured)
             }
         }
         JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Str(_) | JsonValue::Array(_) => {
@@ -379,7 +377,7 @@ pub fn parse_benchmark_report_json(
         });
     }
     let slug = require_str(&root, "platform_slug", path_label)?;
-    let platform = BenchmarkHostPlatform::parse_token(slug).map_err(|_| {
+    let platform = BenchmarkHostPlatform::parse_token(slug).map_err(|_err| {
         CoblangError::BenchmarkReportSchema {
             path: path_label.to_owned(),
             field: "platform_slug",

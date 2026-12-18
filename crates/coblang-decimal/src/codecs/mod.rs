@@ -6,5 +6,7 @@ pub mod binary;
 pub mod float;
 /// `PACKED-DECIMAL` (`COMP-3`) and unsigned `COMP-6` BCD codecs and `IS NUMERIC` validators.
 pub mod packed;
-/// Zoned decimal (`USAGE DISPLAY`) codecs across ASCII/`GnuCOBOL`, COBOL-85/EBCDIC-mapped, IBM EBCDIC, and `MicroFocus` overpunch tables.
+/// Zoned decimal (`USAGE DISPLAY`) codecs across ASCII/`GnuCOBOL`, COBOL-85/EBCDIC-mapped, IBM EBCDIC,
+///
+/// and `MicroFocus` overpunch tables.
 pub mod zoned;

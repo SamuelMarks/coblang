@@ -290,7 +290,7 @@ pub fn summarize_version_banner(default_prefix: &str, raw_banner: &str) -> Strin
 ///
 /// Returns [`CoblangError::BenchmarkToolMissing`] if `--version` fails or emits an empty banner.
 fn calibrate_compiler_version(
-    role: &str,
+    role: coblang_common::BenchmarkToolRole,
     bin_path: &Path,
     cwd: &Path,
     subproc_env: &[(String, String)],
@@ -303,19 +303,19 @@ fn calibrate_compiler_version(
         env: subproc_env.to_vec(),
         timeout: BenchmarkTimeoutMs::TEN_SECONDS,
     };
-    let Ok(stdout) = run_checked_stdout(&spec, role, runner) else {
+    let Ok(stdout) = run_checked_stdout(&spec, role.as_str(), runner) else {
         return Err(CoblangError::BenchmarkToolMissing {
-            tool: role.to_owned(),
+            tool: role,
             reason: format!("failed to execute `{} --version`", bin_path.display()),
         });
     };
     if stdout.trim().is_empty() {
         return Err(CoblangError::BenchmarkToolMissing {
-            tool: role.to_owned(),
+            tool: role,
             reason: format!("`{} --version` produced empty output", bin_path.display()),
         });
     }
-    Ok(summarize_version_banner(role, &stdout))
+    Ok(summarize_version_banner(role.as_str(), &stdout))
 }
 
 /// Request bundle for resolving and calibrating a single GNU COBOL oracle binary.
@@ -351,6 +351,7 @@ fn resolve_gnu_oracle(
     runner: &dyn BenchmarkProcessPort,
 ) -> Result<ResolvedOracle> {
     let name = req.kind.binary_name();
+    let role = req.kind.tool_role();
     let effective_override = env.resolve_oracle_override_for_os(
         req.kind.override_env_var(),
         req.explicit,
@@ -362,9 +363,9 @@ fn resolve_gnu_oracle(
             header_label: format!("{name} disabled"),
         }),
         CompilerAvailabilityMode::Required => {
-            let bin_path = env.resolve_binary(name, name, effective_override.as_deref(), fs)?;
+            let bin_path = env.resolve_binary(role, name, effective_override.as_deref(), fs)?;
             let header_label =
-                calibrate_compiler_version(name, &bin_path, req.cwd, req.oracle_env, runner)?;
+                calibrate_compiler_version(role, &bin_path, req.cwd, req.oracle_env, runner)?;
             Ok(ResolvedOracle::Active {
                 bin_path,
                 header_label,
@@ -372,22 +373,22 @@ fn resolve_gnu_oracle(
         }
         CompilerAvailabilityMode::AutoDetect => {
             if effective_override.is_some() {
-                let bin_path = env.resolve_binary(name, name, effective_override.as_deref(), fs)?;
+                let bin_path = env.resolve_binary(role, name, effective_override.as_deref(), fs)?;
                 let header_label =
-                    calibrate_compiler_version(name, &bin_path, req.cwd, req.oracle_env, runner)?;
+                    calibrate_compiler_version(role, &bin_path, req.cwd, req.oracle_env, runner)?;
                 return Ok(ResolvedOracle::Active {
                     bin_path,
                     header_label,
                 });
             }
-            let Ok(bin_path) = env.resolve_binary(name, name, None, fs) else {
+            let Ok(bin_path) = env.resolve_binary(role, name, None, fs) else {
                 return Ok(ResolvedOracle::Inactive {
                     reason: String::from("not installed"),
                     header_label: format!("{name} N/A"),
                 });
             };
             let header_label =
-                calibrate_compiler_version(name, &bin_path, req.cwd, req.oracle_env, runner)?;
+                calibrate_compiler_version(role, &bin_path, req.cwd, req.oracle_env, runner)?;
             Ok(ResolvedOracle::Active {
                 bin_path,
                 header_label,
@@ -427,16 +428,21 @@ pub fn build_subprocess_env_for_os(
     env: &ToolSearchEnv,
     host_os: TargetOsFamily,
 ) -> Vec<(String, String)> {
-    let rt_dir = if let Some(explicit_rt) = &args.rt_lib_dir {
-        Some(explicit_rt.display().to_string())
-    } else if let Some(ambient_rt) = env.get_env_for_os("COBLANG_RT_LIB_DIR", host_os) {
-        Some(ambient_rt.to_owned())
-    } else {
-        coblang_bin
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.display().to_string())
-    };
+    let rt_dir = args.rt_lib_dir.as_ref().map_or_else(
+        || {
+            env.get_env_for_os("COBLANG_RT_LIB_DIR", host_os)
+                .map_or_else(
+                    || {
+                        coblang_bin
+                            .parent()
+                            .filter(|dir| !dir.as_os_str().is_empty())
+                            .map(|dir| dir.display().to_string())
+                    },
+                    |ambient_rt| Some(ambient_rt.to_owned()),
+                )
+        },
+        |explicit_rt| Some(explicit_rt.display().to_string()),
+    );
 
     let mut pairs = Vec::new();
     for key in [
@@ -665,7 +671,7 @@ fn compile_and_probe_once(
         env: slot_env.to_vec(),
         timeout: ctx.args.timeout,
     };
-    let _ = run_checked_stdout(&compile_spec, exe_name, ctx.runner)?;
+    let _ignored = run_checked_stdout(&compile_spec, exe_name, ctx.runner)?;
 
     let exe_path = sandbox.join(exe_name);
     let raw_bytes = ctx.fs.read_bytes(&exe_path)?;
@@ -724,7 +730,7 @@ fn measure_with_hyperfine(
         env: slot_env.to_vec(),
         timeout: ctx.args.timeout,
     };
-    let _ = run_checked_stdout(&spec, json_name, ctx.runner)?;
+    let _ignored = run_checked_stdout(&spec, json_name, ctx.runner)?;
     let raw_json = ctx.fs.read_to_string(&json_path)?;
     parse_hyperfine_json(&json_path.display().to_string(), &raw_json)
 }
@@ -1164,7 +1170,7 @@ fn benchmark_wasm_primary_workload(
     } = &ctx.wasm
     else {
         return Err(CoblangError::BenchmarkToolMissing {
-            tool: String::from("wasmtime"),
+            tool: coblang_common::BenchmarkToolRole::Wasmtime,
             reason: String::from(
                 "`--platform wasm32-wasip1` requires WebAssembly execution enabled",
             ),
@@ -1240,12 +1246,12 @@ fn load_markdown_target(
     match args.update_mode {
         TableUpdateMode::UpdateInPlace => {
             let text = fs.read_to_string(&args.markdown_out)?;
-            let _ = upsert_benchmark_table_in_markdown(md_label, &text, "| check |")?;
+            let _ignored = upsert_benchmark_table_in_markdown(md_label, &text, "| check |")?;
             Ok(LoadedMarkdownTarget::UpdateInPlace(text))
         }
         TableUpdateMode::CheckSynchronized => {
             let text = fs.read_to_string(&args.markdown_out)?;
-            let _ = upsert_benchmark_table_in_markdown(md_label, &text, "| check |")?;
+            let _ignored = upsert_benchmark_table_in_markdown(md_label, &text, "| check |")?;
             Ok(LoadedMarkdownTarget::CheckSynchronized(text))
         }
         TableUpdateMode::PrintOnly => Ok(LoadedMarkdownTarget::PrintOnly),
@@ -1274,21 +1280,22 @@ fn persist_benchmark_outputs(
 ) -> Result<()> {
     match md_target {
         LoadedMarkdownTarget::UpdateInPlace(md_text) => {
-            let updated =
-                upsert_benchmark_table_in_markdown(md_label, &md_text, &report.rendered_table)?;
-            fs.write_bytes(&args.markdown_out, updated.as_bytes())?;
+            upsert_benchmark_table_in_markdown(md_label, &md_text, &report.rendered_table)
+                .and_then(|updated| fs.write_bytes(&args.markdown_out, updated.as_bytes()))?;
         }
         LoadedMarkdownTarget::CheckSynchronized(md_text) => {
-            let expected =
-                upsert_benchmark_table_in_markdown(md_label, &md_text, &report.rendered_table)?;
-            if expected != md_text {
-                return Err(CoblangError::BenchmarkMarkdownMarkers {
-                    path: md_label.to_owned(),
-                    message: String::from(
-                        "BENCHMARKS.md table differs from freshly measured results",
-                    ),
-                });
-            }
+            upsert_benchmark_table_in_markdown(md_label, &md_text, &report.rendered_table)
+                .and_then(|expected| {
+                    if expected != md_text {
+                        return Err(CoblangError::BenchmarkMarkdownMarkers {
+                            path: md_label.to_owned(),
+                            message: String::from(
+                                "BENCHMARKS.md table differs from freshly measured results",
+                            ),
+                        });
+                    }
+                    Ok(())
+                })?;
         }
         LoadedMarkdownTarget::PrintOnly => {}
     }
@@ -1314,7 +1321,7 @@ fn persist_benchmark_outputs(
 ///
 /// Returns [`CoblangError::BenchmarkRegressionExceeded`] if `observed` exceeds `ceiling`.
 fn check_observed_ratio_ceiling(
-    metric: &'static str,
+    metric: coblang_common::BenchmarkRegressionMetric,
     workload: &str,
     observed: f64,
     ceiling: SpeedupRatioCeiling,
@@ -1335,7 +1342,7 @@ fn check_observed_ratio_ceiling(
 ///
 /// # Arguments
 ///
-/// * `metric` - Ratchet category (`"workload-ratio"`, `"total-ratio"`, or `"o3-vs-o2"`).
+/// * `metric` - Ratchet category.
 /// * `workload` - Workload stem or `"TOTAL"` label.
 /// * `candidate` - Measured candidate duration.
 /// * `baseline` - Reference compiler duration.
@@ -1345,7 +1352,7 @@ fn check_observed_ratio_ceiling(
 ///
 /// Returns [`CoblangError::BenchmarkRegressionExceeded`] if `candidate / baseline` exceeds `ceiling`.
 fn check_ratio_ceiling(
-    metric: &'static str,
+    metric: coblang_common::BenchmarkRegressionMetric,
     workload: &str,
     candidate: Microseconds,
     baseline: Microseconds,
@@ -1441,7 +1448,7 @@ pub fn verify_regression_ratchets(
                             opt.opt_flag()
                         );
                         check_ratio_ceiling(
-                            "workload-ratio",
+                            coblang_common::BenchmarkRegressionMetric::WorkloadRatio,
                             &label,
                             cand,
                             m.execution.median,
@@ -1458,7 +1465,12 @@ pub fn verify_regression_ratchets(
             for opt in [CoblangOptSlot::O2, CoblangOptSlot::O3] {
                 if let Some(observed_gm) = geomean_oracle_execution_if_complete(rows, opt, oracle) {
                     let label = format!("GEOMEAN ({} vs {})", opt.opt_flag(), oracle.binary_name());
-                    check_observed_ratio_ceiling("geomean-ratio", &label, observed_gm, gm_ceiling)?;
+                    check_observed_ratio_ceiling(
+                        coblang_common::BenchmarkRegressionMetric::GeomeanRatio,
+                        &label,
+                        observed_gm,
+                        gm_ceiling,
+                    )?;
                 }
             }
         }
@@ -1475,7 +1487,13 @@ pub fn verify_regression_ratchets(
             if let Some(tot_oracle) = sum_oracle_execution_if_complete(rows, oracle) {
                 for (opt, cand) in [(CoblangOptSlot::O2, tot_o2), (CoblangOptSlot::O3, tot_o3)] {
                     let label = format!("TOTAL ({} vs {})", opt.opt_flag(), oracle.binary_name());
-                    check_ratio_ceiling("total-ratio", &label, cand, tot_oracle, tot_ceiling)?;
+                    check_ratio_ceiling(
+                        coblang_common::BenchmarkRegressionMetric::TotalRatio,
+                        &label,
+                        cand,
+                        tot_oracle,
+                        tot_ceiling,
+                    )?;
                 }
             }
         }
@@ -1485,7 +1503,7 @@ pub fn verify_regression_ratchets(
         let ceiling = o3_tol.ceiling();
         for row in rows {
             check_ratio_ceiling(
-                "o3-vs-o2",
+                coblang_common::BenchmarkRegressionMetric::O3VsO2,
                 row.stem.as_str(),
                 row.coblang_o3.execution.median,
                 row.coblang_o2.execution.median,
@@ -1516,14 +1534,14 @@ fn verify_wasm_regression_ratchets(
         for row in rows {
             if let Some(w) = &row.wasm {
                 check_ratio_ceiling(
-                    "wasm-o3-jit-vs-o2",
+                    coblang_common::BenchmarkRegressionMetric::WasmO3JitVsO2,
                     row.stem.as_str(),
                     w.o3_jit.execution.median,
                     w.o2_jit.execution.median,
                     ceiling,
                 )?;
                 check_ratio_ceiling(
-                    "wasm-o3-aot-vs-o2",
+                    coblang_common::BenchmarkRegressionMetric::WasmO3AotVsO2,
                     row.stem.as_str(),
                     w.o3_aot_execution.median,
                     w.o2_jit.execution.median,
@@ -1538,7 +1556,7 @@ fn verify_wasm_regression_ratchets(
                 && w.oz_raw_bytes.as_u64() > max_oz.as_u64()
             {
                 return Err(CoblangError::BenchmarkRegressionExceeded {
-                    metric: "wasm-oz-bytes",
+                    metric: coblang_common::BenchmarkRegressionMetric::WasmOzBytes,
                     workload: row.stem.as_str().to_owned(),
                     observed_ratio: format!("{} B", w.oz_raw_bytes.as_u64()),
                     ceiling_ratio: format!("{} B", max_oz.as_u64()),
@@ -1567,9 +1585,18 @@ fn prepare_suite_exec_context<'a>(
     fs: &'a dyn BenchmarkFsPort,
     runner: &'a dyn BenchmarkProcessPort,
 ) -> Result<(SuiteExecContext<'a>, String)> {
-    let coblang_bin = env.resolve_binary("coblang", "coblang", args.coblang_bin.as_deref(), fs)?;
-    let hyperfine_bin =
-        env.resolve_binary("hyperfine", "hyperfine", args.hyperfine_bin.as_deref(), fs)?;
+    let coblang_bin = env.resolve_binary(
+        coblang_common::BenchmarkToolRole::Coblang,
+        "coblang",
+        args.coblang_bin.as_deref(),
+        fs,
+    )?;
+    let hyperfine_bin = env.resolve_binary(
+        coblang_common::BenchmarkToolRole::Hyperfine,
+        "hyperfine",
+        args.hyperfine_bin.as_deref(),
+        fs,
+    )?;
     let subproc_env = build_subprocess_env(args, &coblang_bin, env);
     let cobc_env = build_oracle_subprocess_env_for_os(
         &subproc_env,
@@ -1585,7 +1612,7 @@ fn prepare_suite_exec_context<'a>(
     );
 
     let coblang_version = calibrate_compiler_version(
-        "coblang",
+        coblang_common::BenchmarkToolRole::Coblang,
         &coblang_bin,
         &args.work_dir,
         &subproc_env,
@@ -1623,7 +1650,7 @@ fn prepare_suite_exec_context<'a>(
         && matches!(gcobol, ResolvedOracle::Inactive { .. })
     {
         return Err(CoblangError::BenchmarkToolMissing {
-            tool: String::from("cobc|gcobol"),
+            tool: coblang_common::BenchmarkToolRole::CobcOrGcobol,
             reason: String::from(
                 "neither GnuCOBOL (`cobc`) nor GCC COBOL (`gcobol`) was found on PATH",
             ),
@@ -1693,7 +1720,7 @@ pub fn detect_ambient_hardware_metadata(
         .or_else(|| env.get_env("RUNNER_OS"))?;
     let cpu_raw = env
         .get_env("COBLANG_BENCH_CPU_MODEL")
-        .unwrap_or(platform.target_triple());
+        .unwrap_or_else(|| platform.target_triple());
     let cores = env
         .get_env("COBLANG_BENCH_LOGICAL_CORES")
         .and_then(|raw| raw.trim().parse::<u32>().ok())

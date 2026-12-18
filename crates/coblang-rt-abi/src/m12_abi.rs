@@ -85,6 +85,8 @@ enum BytesArgTag {
     NationalUtf16,
     /// `USAGE UTF-8` bytes (`2`).
     Utf8,
+    /// `PIC U(n)` fixed-character UTF-8 storage (`cat_code == -(n as i32)`).
+    Utf8FixedChars(u32),
     /// 8-byte `USAGE POINTER` storage slot (`3`).
     PointerSlot,
 }
@@ -94,9 +96,12 @@ impl BytesArgTag {
     ///
     /// # Arguments
     ///
-    /// * `code` - Raw integer category code (`0..=3`).
+    /// * `code` - Raw integer category code (`0..=3`, or `< 0` for `-max_chars` on `PIC U(n)`).
     #[must_use]
     const fn from_abi(code: i32) -> Self {
+        if code < 0 {
+            return Self::Utf8FixedChars(code.unsigned_abs());
+        }
         match code {
             1 => Self::NationalUtf16,
             2 => Self::Utf8,
@@ -143,6 +148,15 @@ enum ActiveSeriesCollector {
     Bytes(Vec<Vec<u8>>),
 }
 
+/// Active `NATIONAL` character-set encoding on an [`M12EvalFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NationalCharsetMode {
+    /// Standard UTF-16 `NATIONAL` encoding.
+    Utf16,
+    /// `SPECIAL-NAMES. LOCALE` IBM-1140 EBCDIC `NATIONAL` mode.
+    Ibm1140Ebcdic,
+}
+
 /// Single re-entrant intrinsic evaluation frame on [`M12ThreadState::frames`].
 #[derive(Debug)]
 struct M12EvalFrame {
@@ -164,8 +178,8 @@ struct M12EvalFrame {
     open_series: Option<ActiveSeriesCollector>,
     /// Whether ISO/IEC 1989:2023 / `gcobol` dialect mode is active for this call.
     iso2023_mode: bool,
-    /// Whether `SPECIAL-NAMES. LOCALE` classified `NATIONAL` as IBM-1140 EBCDIC.
-    nat_ebcdic_mode: bool,
+    /// Active `NATIONAL` character-set mode (`Utf16` vs `Ibm1140Ebcdic`).
+    nat_charset: NationalCharsetMode,
     /// Whether `DISPLAY` requested UTF-16LE output byte order for a `NATIONAL` intrinsic result.
     display_nat_le: bool,
 }
@@ -310,7 +324,7 @@ fn pin_arena_bytes(tls: &mut M12ThreadState, bytes: Vec<u8>) -> (*const u8, i64)
         tls.arena_ring.push(bytes);
     } else {
         let idx = tls.arena_cursor % ARENA_RING_SLOTS;
-        let _ = tls.arena_ring.get_mut(idx).map(|slot| *slot = bytes);
+        let _ignored = tls.arena_ring.get_mut(idx).map(|slot| *slot = bytes);
         tls.arena_cursor = tls.arena_cursor.wrapping_add(1);
     }
     (ptr, len_i64)
@@ -398,7 +412,7 @@ pub unsafe extern "C" fn coblang_rt_m12_enter_module(
             .unwrap_or_else(|| own_name.clone());
         for child in parts {
             if !child.is_empty() {
-                let _ = st
+                let _ignored = st
                     .nested_root_map
                     .entry(child.to_owned())
                     .or_insert_with(|| r.clone());
@@ -424,7 +438,7 @@ pub unsafe extern "C" fn coblang_rt_m12_enter_module(
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_leave_module() -> i32 {
     with_m12_tls(|tls| {
-        let _ = tls.module_stack.pop();
+        let _ignored = tls.module_stack.pop();
     });
     0
 }
@@ -474,7 +488,7 @@ pub unsafe extern "C" fn coblang_rt_m12_register_udf(
     // SAFETY: `fn_ptr` is a compiled `@__cobol_udf_*` function matching `CobUdfEntryFn`.
     let entry: CobUdfEntryFn =
         unsafe { std::mem::transmute::<*const c_void, CobUdfEntryFn>(fn_ptr) };
-    let _ = lock_m12().udf_registry.insert(key, entry);
+    let _ignored = lock_m12().udf_registry.insert(key, entry);
     0
 }
 
@@ -518,8 +532,8 @@ pub unsafe extern "C" fn coblang_rt_m12_invoke_udf(
 
     let mut found = { lock_m12().udf_registry.get(&key).copied() };
     if found.is_none() {
-        let env_val = std::env::var("COB_LIBRARY_PATH").ok();
-        let _ = resolve_dynamic_module(&raw_name, env_val.as_deref());
+        let env_val = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
+        let _ignored = resolve_dynamic_module(&raw_name, env_val.as_deref());
         found = lock_m12().udf_registry.get(&key).copied();
     }
     let Some(func_fn) = found else {
@@ -559,7 +573,7 @@ pub extern "C" fn coblang_rt_m12_begin(abi_code: i32, dec_is_comma: i32) -> i32 
             spare_bufs: Vec::with_capacity(4),
             open_series: None,
             iso2023_mode: false,
-            nat_ebcdic_mode: false,
+            nat_charset: NationalCharsetMode::Utf16,
             display_nat_le: false,
         });
         frame.abi_code = abi_code;
@@ -571,7 +585,7 @@ pub extern "C" fn coblang_rt_m12_begin(abi_code: i32, dec_is_comma: i32) -> i32 
         frame.args.clear();
         frame.open_series = None;
         frame.iso2023_mode = false;
-        frame.nat_ebcdic_mode = false;
+        frame.nat_charset = NationalCharsetMode::Utf16;
         frame.display_nat_le = false;
         tls.frames.push(frame);
     });
@@ -776,7 +790,7 @@ pub unsafe extern "C" fn coblang_rt_m12_push_keyword_arg(ptr: *const u8, len: us
         if let Some(frame) = tls.frames.last_mut() {
             match raw {
                 b"__ISO2023__" => frame.iso2023_mode = true,
-                b"__NAT_EBCDIC__" => frame.nat_ebcdic_mode = true,
+                b"__NAT_EBCDIC__" => frame.nat_charset = NationalCharsetMode::Ibm1140Ebcdic,
                 b"__DISPLAY_NAT_LE__" => frame.display_nat_le = true,
                 b"__M12_FULL__" => {}
                 _ => {
@@ -1042,13 +1056,14 @@ pub unsafe extern "C" fn coblang_rt_m12_apply_refmod(
         } else {
             RefModLengthArg::Omitted
         };
+        let mut stderr_w = crate::cob_lifecycle_abi::HostStderrWriter;
         let disp = evaluate_refmod_bound(
             total_chars,
             off_1based,
             len_arg,
             mode,
             &loc_s,
-            &mut std::io::stderr(),
+            &mut stderr_w,
         );
         match disp {
             coblang_rt_core::field_ops::BoundCheckDisposition::Pass => {}
@@ -1121,7 +1136,7 @@ fn evaluate_numeric_frame(
         return Ok(FixedDecimal::ZERO);
     };
 
-    eval_core_numeric_intrinsic(id, frame).map_err(|_| {
+    eval_core_numeric_intrinsic(id, frame).map_err(|_err| {
         let fallback = if matches!(id, IntrinsicId::Numval | IntrinsicId::NumvalC) {
             let raw = match frame.args.first() {
                 Some(StagedM12Arg::Bytes(b, _)) => b.as_slice(),
@@ -1150,7 +1165,9 @@ fn decimal_to_i64(dec: &FixedDecimal) -> Result<i64> {
     let mant = if dec.scale() == 0 {
         dec.mantissa()
     } else {
-        dec.rescale(0, RoundingMode::Truncation)?.0.mantissa()
+        dec.rescale_scale_factor(ScaleFactor::ZERO, RoundingMode::Truncation)
+            .0
+            .mantissa()
     };
     mant.to_i128()
         .and_then(|v| i64::try_from(v).ok())
@@ -1183,6 +1200,9 @@ fn dec_arg_at(frame: &M12EvalFrame, idx: usize) -> FixedDecimal {
 #[must_use]
 fn bytes_arg_at(frame: &M12EvalFrame, idx: usize) -> &[u8] {
     match frame.args.get(idx) {
+        Some(StagedM12Arg::Bytes(b, BytesArgTag::Utf8FixedChars(mc))) => {
+            coblang_pic::utf8_active_prefix(b.as_slice(), *mc)
+        }
         Some(StagedM12Arg::Bytes(b, _)) => b.as_slice(),
         _ => &[],
     }
@@ -1202,10 +1222,10 @@ fn bytes_ok_or(
     res: Result<Vec<u8>>,
     fallback: &[u8],
 ) -> core::result::Result<Vec<u8>, (ExceptionCode, Vec<u8>)> {
-    match res {
-        Ok(v) => Ok(v),
-        Err(_) => Err((ExceptionCode::EcArgumentFunction, fallback.to_vec())),
-    }
+    res.map_or_else(
+        |_| Err((ExceptionCode::EcArgumentFunction, fallback.to_vec())),
+        Ok,
+    )
 }
 
 /// Converts `Result<String>` into M12 byte evaluation error `(EC-ARGUMENT-FUNCTION, fallback)`.
@@ -1222,32 +1242,76 @@ fn str_ok_or(
     res: Result<String>,
     fallback: &[u8],
 ) -> core::result::Result<Vec<u8>, (ExceptionCode, Vec<u8>)> {
-    match res {
-        Ok(s) => Ok(s.into_bytes()),
-        Err(_) => Err((ExceptionCode::EcArgumentFunction, fallback.to_vec())),
+    res.map_or_else(
+        |_| Err((ExceptionCode::EcArgumentFunction, fallback.to_vec())),
+        |s| Ok(s.into_bytes()),
+    )
+}
+
+/// Evaluates `FUNCTION ORD-MAX` or `FUNCTION ORD-MIN` across alphanumeric or numeric series arguments.
+///
+/// # Arguments
+///
+/// * `is_max` - `true` for `ORD-MAX`, `false` for `ORD-MIN`.
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if the argument series is empty or out of domain.
+fn eval_ord_extremum_intrinsic(is_max: bool, frame: &M12EvalFrame) -> Result<FixedDecimal> {
+    if is_alpha_series_frame(&frame.args) {
+        let raw_vecs = collect_collated_alpha_vecs(&frame.args, frame.collating_ranks.as_ref());
+        let alpha: Vec<AlphaSeriesArg<'_>> = raw_vecs
+            .iter()
+            .map(|v| AlphaSeriesArg::Scalar(v.as_slice()))
+            .collect();
+        let res = if is_max {
+            stats_ord_max_alpha(&alpha)
+        } else {
+            stats_ord_min_alpha(&alpha)
+        };
+        res.map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
+    } else {
+        let series = collect_numeric_series(&frame.args, 0);
+        let res = if is_max {
+            stats_ord_max_series(&series)
+        } else {
+            stats_ord_min_series(&series)
+        };
+        res.map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
     }
 }
 
-/// Dispatches all numeric and integer [`IntrinsicId`] variants to `coblang-intrinsics`.
+/// Evaluates a statistical intrinsic (`stat_fn`) over the flattened numeric argument series of `frame`.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+/// * `stat_fn` - Statistical aggregation function over flattened `FixedDecimal` operands.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `stat_fn` reports an empty or invalid series.
+fn eval_expanded_series_stat(
+    frame: &M12EvalFrame,
+    stat_fn: fn(&[FixedDecimal]) -> Result<FixedDecimal>,
+) -> Result<FixedDecimal> {
+    let flat = expand_numeric_series(&collect_numeric_series(&frame.args, 0));
+    stat_fn(&flat)
+}
+
+/// Dispatches mathematical, algebraic, financial, statistical, and `RANDOM` numeric intrinsics when `id` matches.
 ///
 /// # Arguments
 ///
 /// * `id` - Resolved [`IntrinsicId`].
 /// * `frame` - Active [`M12EvalFrame`].
-///
-/// # Errors
-///
-/// Returns an `EC-ARGUMENT-FUNCTION` error if any intrinsic domain or range invariant is violated.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustive flat dispatch table for all ~75 numeric/integer ISO & GnuCOBOL intrinsics."
-)]
-fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<FixedDecimal> {
+fn try_eval_math_or_stats_numeric_intrinsic(
+    id: IntrinsicId,
+    frame: &M12EvalFrame,
+) -> Option<Result<FixedDecimal>> {
     let dec_at = |idx: usize| -> FixedDecimal { dec_arg_at(frame, idx) };
-    let i64_at = |idx: usize| -> Result<i64> { decimal_to_i64(&dec_arg_at(frame, idx)) };
-    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
-
-    match id {
+    let out = match id {
         IntrinsicId::Abs => Ok(math_abs(&dec_at(0))),
         IntrinsicId::Acos => math_acos(&dec_at(0)),
         IntrinsicId::Asin => math_asin(&dec_at(0)),
@@ -1275,126 +1339,114 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
         IntrinsicId::Annuity => stats_annuity(&dec_at(0), &dec_at(1)),
         IntrinsicId::PresentValue => {
             let rate = dec_at(0);
-            let series = collect_numeric_series(&frame.args, 1);
-            let flat = expand_numeric_series(&series);
+            let flat = expand_numeric_series(&collect_numeric_series(&frame.args, 1));
             stats_present_value(&rate, &flat)
         }
-        IntrinsicId::Max => {
-            let series = collect_numeric_series(&frame.args, 0);
-            stats_max_series(&series)
-        }
-        IntrinsicId::Min => {
-            let series = collect_numeric_series(&frame.args, 0);
-            stats_min_series(&series)
-        }
-        IntrinsicId::OrdMax => {
-            if is_alpha_series_frame(&frame.args) {
-                let raw_vecs =
-                    collect_collated_alpha_vecs(&frame.args, frame.collating_ranks.as_ref());
-                let alpha: Vec<AlphaSeriesArg<'_>> = raw_vecs
-                    .iter()
-                    .map(|v| AlphaSeriesArg::Scalar(v.as_slice()))
-                    .collect();
-                stats_ord_max_alpha(&alpha)
-                    .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
-            } else {
-                let series = collect_numeric_series(&frame.args, 0);
-                stats_ord_max_series(&series)
-                    .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
-            }
-        }
-        IntrinsicId::OrdMin => {
-            if is_alpha_series_frame(&frame.args) {
-                let raw_vecs =
-                    collect_collated_alpha_vecs(&frame.args, frame.collating_ranks.as_ref());
-                let alpha: Vec<AlphaSeriesArg<'_>> = raw_vecs
-                    .iter()
-                    .map(|v| AlphaSeriesArg::Scalar(v.as_slice()))
-                    .collect();
-                stats_ord_min_alpha(&alpha)
-                    .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
-            } else {
-                let series = collect_numeric_series(&frame.args, 0);
-                stats_ord_min_series(&series)
-                    .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
-            }
-        }
+        IntrinsicId::Max => stats_max_series(&collect_numeric_series(&frame.args, 0)),
+        IntrinsicId::Min => stats_min_series(&collect_numeric_series(&frame.args, 0)),
+        IntrinsicId::OrdMax => eval_ord_extremum_intrinsic(true, frame),
+        IntrinsicId::OrdMin => eval_ord_extremum_intrinsic(false, frame),
         IntrinsicId::Sum => stats_sum_series(&collect_numeric_series(&frame.args, 0)),
-        IntrinsicId::Mean => stats_mean(&expand_numeric_series(&collect_numeric_series(
-            &frame.args,
-            0,
-        ))),
-        IntrinsicId::Median => stats_median(&expand_numeric_series(&collect_numeric_series(
-            &frame.args,
-            0,
-        ))),
-        IntrinsicId::Midrange => stats_midrange(&expand_numeric_series(&collect_numeric_series(
-            &frame.args,
-            0,
-        ))),
-        IntrinsicId::Range => stats_range(&expand_numeric_series(&collect_numeric_series(
-            &frame.args,
-            0,
-        ))),
-        IntrinsicId::Variance => stats_variance(&expand_numeric_series(&collect_numeric_series(
-            &frame.args,
-            0,
-        ))),
-        IntrinsicId::StandardDeviation => stats_standard_deviation(&expand_numeric_series(
-            &collect_numeric_series(&frame.args, 0),
-        )),
+        IntrinsicId::Mean => eval_expanded_series_stat(frame, stats_mean),
+        IntrinsicId::Median => eval_expanded_series_stat(frame, stats_median),
+        IntrinsicId::Midrange => eval_expanded_series_stat(frame, stats_midrange),
+        IntrinsicId::Range => eval_expanded_series_stat(frame, stats_range),
+        IntrinsicId::Variance => eval_expanded_series_stat(frame, stats_variance),
+        IntrinsicId::StandardDeviation => {
+            eval_expanded_series_stat(frame, stats_standard_deviation)
+        }
         IntrinsicId::Random => {
             let seed_dec = frame.args.first().and_then(|a| match a {
                 StagedM12Arg::Decimal(d) => Some(*d),
                 _ => None,
             });
-            let seed = match &seed_dec {
-                Some(d) => RandomSeed::Seeded(d),
-                None => RandomSeed::Unseeded,
-            };
+            let seed = seed_dec
+                .as_ref()
+                .map_or(RandomSeed::Unseeded, RandomSeed::Seeded);
             let mut st = lock_m12();
             stats_random(&mut st.rng, seed)
         }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Evaluates `YEAR-TO-YYYY`, `DATE-TO-YYYYMMDD`, or `DAY-TO-YYYYDDD` with optional window offset and execution year.
+///
+/// # Arguments
+///
+/// * `id` - Windowed date [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns an `EC-ARGUMENT-FUNCTION` error if the year argument or window range is invalid.
+fn eval_windowed_date_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<FixedDecimal> {
+    let i64_at = |idx: usize| -> Result<i64> { decimal_to_i64(&dec_arg_at(frame, idx)) };
+    let arg0 = i64_at(0)?;
+    let win_off =
+        if frame.args.len() >= 2 && !matches!(frame.args.get(1), Some(StagedM12Arg::Omitted)) {
+            Some(i64_at(1)?)
+        } else {
+            None
+        };
+    let exec_yr =
+        if frame.args.len() >= 3 && !matches!(frame.args.get(2), Some(StagedM12Arg::Omitted)) {
+            let yr_i64 = i64_at(2)?;
+            if !(1601..=9999).contains(&yr_i64) {
+                return Err(ec_argument_function(
+                    "YEAR-TO-YYYY",
+                    yr_i64.to_string(),
+                    "execution year out of 1601..=9999",
+                ));
+            }
+            u16::try_from(yr_i64).unwrap_or(2026)
+        } else {
+            effective_runtime_clock()?.year
+        };
+    let v = match id {
+        IntrinsicId::YearToYyyy => dt_year_to_yyyy(arg0, win_off, exec_yr)?,
+        IntrinsicId::DateToYyyymmdd => dt_date_to_yyyymmdd(arg0, win_off, exec_yr)?,
+        _ => dt_day_to_yyyyddd(arg0, win_off, exec_yr)?,
+    };
+    Ok(FixedDecimal::from_i64(v))
+}
+
+/// Dispatches date/time numeric and integer intrinsics when `id` matches.
+///
+/// # Arguments
+///
+/// * `id` - Resolved [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
+fn try_eval_datetime_numeric_intrinsic(
+    id: IntrinsicId,
+    frame: &M12EvalFrame,
+) -> Option<Result<FixedDecimal>> {
+    let dec_at = |idx: usize| -> FixedDecimal { dec_arg_at(frame, idx) };
+    let i64_at = |idx: usize| -> Result<i64> { decimal_to_i64(&dec_arg_at(frame, idx)) };
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+    let out = match id {
         IntrinsicId::SecondsPastMidnight => {
-            let clk = effective_runtime_clock()?;
-            dt_seconds_past_midnight(clk)
+            effective_runtime_clock().and_then(dt_seconds_past_midnight)
         }
-        IntrinsicId::IntegerOfDate => dt_integer_of_date(i64_at(0)?).map(FixedDecimal::from_i64),
-        IntrinsicId::DateOfInteger => dt_date_of_integer(i64_at(0)?).map(FixedDecimal::from_i64),
-        IntrinsicId::IntegerOfDay => dt_integer_of_day(i64_at(0)?).map(FixedDecimal::from_i64),
-        IntrinsicId::DayOfInteger => dt_day_of_integer(i64_at(0)?).map(FixedDecimal::from_i64),
+        IntrinsicId::IntegerOfDate => i64_at(0)
+            .and_then(dt_integer_of_date)
+            .map(FixedDecimal::from_i64),
+        IntrinsicId::DateOfInteger => i64_at(0)
+            .and_then(dt_date_of_integer)
+            .map(FixedDecimal::from_i64),
+        IntrinsicId::IntegerOfDay => i64_at(0)
+            .and_then(dt_integer_of_day)
+            .map(FixedDecimal::from_i64),
+        IntrinsicId::DayOfInteger => i64_at(0)
+            .and_then(dt_day_of_integer)
+            .map(FixedDecimal::from_i64),
         IntrinsicId::YearToYyyy | IntrinsicId::DateToYyyymmdd | IntrinsicId::DayToYyyyddd => {
-            let arg0 = i64_at(0)?;
-            let win_off = if frame.args.len() >= 2
-                && !matches!(frame.args.get(1), Some(StagedM12Arg::Omitted))
-            {
-                Some(i64_at(1)?)
-            } else {
-                None
-            };
-            let exec_yr = if frame.args.len() >= 3
-                && !matches!(frame.args.get(2), Some(StagedM12Arg::Omitted))
-            {
-                let yr_i64 = i64_at(2)?;
-                if !(1601..=9999).contains(&yr_i64) {
-                    return Err(ec_argument_function(
-                        "YEAR-TO-YYYY",
-                        yr_i64.to_string(),
-                        "execution year out of 1601..=9999",
-                    ));
-                }
-                u16::try_from(yr_i64).unwrap_or(2026)
-            } else {
-                effective_runtime_clock()?.year
-            };
-            let v = match id {
-                IntrinsicId::YearToYyyy => dt_year_to_yyyy(arg0, win_off, exec_yr)?,
-                IntrinsicId::DateToYyyymmdd => dt_date_to_yyyymmdd(arg0, win_off, exec_yr)?,
-                _ => dt_day_to_yyyyddd(arg0, win_off, exec_yr)?,
-            };
-            Ok(FixedDecimal::from_i64(v))
+            eval_windowed_date_intrinsic(id, frame)
         }
-        IntrinsicId::CombinedDatetime => dt_combined_datetime_gcobol(i64_at(0)?, &dec_at(1)),
+        IntrinsicId::CombinedDatetime => {
+            i64_at(0).and_then(|d| dt_combined_datetime_gcobol(d, &dec_at(1)))
+        }
         IntrinsicId::IntegerOfFormattedDate => {
             let fmt = String::from_utf8_lossy(bytes_at(0));
             let val = String::from_utf8_lossy(bytes_at(1));
@@ -1405,43 +1457,101 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
             let val = String::from_utf8_lossy(bytes_at(1));
             dt_seconds_from_formatted_time(&fmt, &val)
         }
-        IntrinsicId::TestDateYyyymmdd => Ok(FixedDecimal::from_i64(i64::from(
-            dt_test_date_yyyymmdd(i64_at(0)?),
-        ))),
-        IntrinsicId::TestDayYyyyddd => Ok(FixedDecimal::from_i64(i64::from(dt_test_day_yyyyddd(
-            i64_at(0)?,
-        )))),
+        IntrinsicId::TestDateYyyymmdd => {
+            i64_at(0).map(|v| FixedDecimal::from_i64(i64::from(dt_test_date_yyyymmdd(v))))
+        }
+        IntrinsicId::TestDayYyyyddd => {
+            i64_at(0).map(|v| FixedDecimal::from_i64(i64::from(dt_test_day_yyyyddd(v))))
+        }
         IntrinsicId::TestFormattedDatetime => {
             let fmt = String::from_utf8_lossy(bytes_at(0));
             let val = String::from_utf8_lossy(bytes_at(1));
             dt_test_formatted_datetime(&fmt, &val)
                 .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
         }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Evaluates `FUNCTION FIND-STRING` across optional `LAST`, `ANYCASE`, `__EBCDIC_EXEC__`, and `AFTER` modifiers.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `str_find_string` rejects out-of-range occurrence or position operands.
+fn eval_find_string_intrinsic(frame: &M12EvalFrame) -> Result<FixedDecimal> {
+    let mut spec = FindStringSpec::first_sensitive();
+    let mut is_last = false;
+    let mut saw_anycase = false;
+    let mut is_ebcdic = false;
+    let mut saw_after_kw = false;
+    let mut skip_count = None;
+    let mut idx = 2_usize;
+    while let Some(arg) = frame.args.get(idx) {
+        match arg {
+            StagedM12Arg::Keyword(k) if k == "LAST" => is_last = true,
+            StagedM12Arg::Keyword(k) if k == "ANYCASE" => saw_anycase = true,
+            StagedM12Arg::Keyword(k) if k == "__EBCDIC_EXEC__" => is_ebcdic = true,
+            StagedM12Arg::Keyword(k) if k == "AFTER" => saw_after_kw = true,
+            StagedM12Arg::Decimal(d) => {
+                let pos = decimal_to_i64(d)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                if saw_after_kw {
+                    skip_count = Some(pos);
+                    saw_after_kw = false;
+                } else {
+                    spec.after_pos = pos;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    if saw_anycase {
+        spec.case_mode = if is_ebcdic {
+            CaseSensitivity::InsensitiveEbcdic
+        } else {
+            CaseSensitivity::Insensitive
+        };
+    }
+    if let Some(k) = skip_count {
+        spec.mode = if is_last {
+            FindStringMode::LastOccurrence(k.saturating_add(1))
+        } else {
+            FindStringMode::Occurrence(k.saturating_add(1))
+        };
+    } else if is_last {
+        spec.mode = FindStringMode::Last;
+    }
+    str_find_string(bytes_arg_at(frame, 0), bytes_arg_at(frame, 1), spec)
+        .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
+}
+
+/// Evaluates `BYTE-LENGTH`, `LENGTH`, `LENGTH-AN`, `STORED-CHAR-LENGTH`, or `ORD` numeric intrinsics.
+///
+/// # Arguments
+///
+/// * `id` - Length or ordinal [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `str_ord` rejects an empty or multi-character operand.
+fn eval_length_or_ord_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<FixedDecimal> {
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+    match id {
         IntrinsicId::ByteLength => {
             if let Some(StagedM12Arg::Decimal(d)) = frame.args.first() {
                 return Ok(*d);
             }
-            let n = str_byte_length(bytes_at(0));
-            Ok(FixedDecimal::from_i64(i64::try_from(n).unwrap_or(0)))
-        }
-        IntrinsicId::Length | IntrinsicId::LengthAn => {
-            if let Some(StagedM12Arg::Decimal(d)) = frame.args.first() {
-                return Ok(*d);
-            }
-            let has_physical = frame
-                .args
-                .get(1)
-                .is_some_and(|a| matches!(a, StagedM12Arg::Keyword(k) if k == "PHYSICAL"));
             let n = match frame.args.first() {
-                Some(StagedM12Arg::Bytes(b, _)) if has_physical => b.len(),
-                Some(StagedM12Arg::Bytes(b, BytesArgTag::NationalUtf16)) => {
-                    str_length(MeasuredItem::NationalUtf16(b))
-                }
-                Some(StagedM12Arg::Bytes(b, BytesArgTag::Utf8)) => match core::str::from_utf8(b) {
-                    Ok(s) => str_length(MeasuredItem::Utf8(s)),
-                    Err(_) => b.len(),
-                },
-                Some(StagedM12Arg::Bytes(b, _)) => str_length(MeasuredItem::Alphanumeric(b)),
+                Some(StagedM12Arg::Bytes(b, _)) => str_byte_length(b.as_slice()),
                 _ => 0,
             };
             Ok(FixedDecimal::from_i64(i64::try_from(n).unwrap_or(0)))
@@ -1458,7 +1568,7 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
                     StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(b.as_slice()),
                     _ => None,
                 })
-                .or(frame.collating_ranks.as_ref().map(<[u8; 256]>::as_slice));
+                .or_else(|| frame.collating_ranks.as_ref().map(<[u8; 256]>::as_slice));
             if let Some(ranks) = ranks_opt
                 && let &[ch] = bytes_at(0)
             {
@@ -1466,61 +1576,63 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
                 return Ok(FixedDecimal::from_i64(ord_1_based));
             }
             let coll_table = build_collation_bytes(frame);
-            let coll_ref = match &coll_table {
-                Some(arr) => CollatingTable::Custom(arr),
-                None => CollatingTable::NativeAscii,
-            };
+            let coll_ref = coll_table
+                .as_ref()
+                .map_or(CollatingTable::NativeAscii, CollatingTable::Custom);
             str_ord(bytes_at(0), coll_ref).map(|u| FixedDecimal::from_i64(i64::from(u)))
         }
-        IntrinsicId::FindString => {
-            let mut spec = FindStringSpec::first_sensitive();
-            let mut is_last = false;
-            let mut saw_anycase = false;
-            let mut is_ebcdic = false;
-            let mut saw_after_kw = false;
-            let mut skip_count = None;
-            let mut idx = 2_usize;
-            while let Some(arg) = frame.args.get(idx) {
-                match arg {
-                    StagedM12Arg::Keyword(k) if k == "LAST" => is_last = true,
-                    StagedM12Arg::Keyword(k) if k == "ANYCASE" => saw_anycase = true,
-                    StagedM12Arg::Keyword(k) if k == "__EBCDIC_EXEC__" => is_ebcdic = true,
-                    StagedM12Arg::Keyword(k) if k == "AFTER" => saw_after_kw = true,
-                    StagedM12Arg::Decimal(d) => {
-                        let pos = decimal_to_i64(d)
-                            .ok()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(0);
-                        if saw_after_kw {
-                            skip_count = Some(pos);
-                            saw_after_kw = false;
-                        } else {
-                            spec.after_pos = pos;
-                        }
-                    }
-                    _ => {}
+        _ => {
+            if let Some(StagedM12Arg::Decimal(d)) = frame.args.first() {
+                return Ok(*d);
+            }
+            let has_physical = frame
+                .args
+                .get(1)
+                .is_some_and(|a| matches!(a, StagedM12Arg::Keyword(k) if k == "PHYSICAL"));
+            let n = match frame.args.first() {
+                Some(StagedM12Arg::Bytes(b, _)) if has_physical => b.len(),
+                Some(StagedM12Arg::Bytes(b, BytesArgTag::NationalUtf16)) => {
+                    str_length(MeasuredItem::NationalUtf16(b))
                 }
-                idx += 1;
-            }
-            if saw_anycase {
-                spec.case_mode = if is_ebcdic {
-                    CaseSensitivity::InsensitiveEbcdic
-                } else {
-                    CaseSensitivity::Insensitive
-                };
-            }
-            if let Some(k) = skip_count {
-                spec.mode = if is_last {
-                    FindStringMode::LastOccurrence(k.saturating_add(1))
-                } else {
-                    FindStringMode::Occurrence(k.saturating_add(1))
-                };
-            } else if is_last {
-                spec.mode = FindStringMode::Last;
-            }
-            str_find_string(bytes_at(0), bytes_at(1), spec)
-                .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
+                Some(StagedM12Arg::Bytes(_, BytesArgTag::Utf8FixedChars(mc))) => *mc as usize,
+                Some(StagedM12Arg::Bytes(b, BytesArgTag::Utf8)) => {
+                    core::str::from_utf8(b).map_or(b.len(), |s| str_length(MeasuredItem::Utf8(s)))
+                }
+                Some(StagedM12Arg::Bytes(b, _)) => str_length(MeasuredItem::Alphanumeric(b)),
+                _ => 0,
+            };
+            Ok(FixedDecimal::from_i64(i64::try_from(n).unwrap_or(0)))
         }
+    }
+}
+
+/// Dispatches all numeric and integer [`IntrinsicId`] variants to `coblang-intrinsics`.
+///
+/// # Arguments
+///
+/// * `id` - Resolved [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns an `EC-ARGUMENT-FUNCTION` error if any intrinsic domain or range invariant is violated.
+fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<FixedDecimal> {
+    if let Some(res) = try_eval_math_or_stats_numeric_intrinsic(id, frame) {
+        return res;
+    }
+    if let Some(res) = try_eval_datetime_numeric_intrinsic(id, frame) {
+        return res;
+    }
+    let i64_at = |idx: usize| -> Result<i64> { decimal_to_i64(&dec_arg_at(frame, idx)) };
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+
+    match id {
+        IntrinsicId::ByteLength
+        | IntrinsicId::Length
+        | IntrinsicId::LengthAn
+        | IntrinsicId::StoredCharLength
+        | IntrinsicId::Ord => eval_length_or_ord_intrinsic(id, frame),
+        IntrinsicId::FindString => eval_find_string_intrinsic(frame),
         IntrinsicId::TestNumval => {
             let r = str_test_numval(bytes_at(0), frame.dec_point);
             Ok(FixedDecimal::from_i64(i64::try_from(r).unwrap_or(0)))
@@ -1546,7 +1658,7 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
             .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0))),
         IntrinsicId::Upos => {
             let idx = usize::try_from(i64_at(1)?)
-                .map_err(|_| ec_argument_function("UPOS", "neg", "index must be >= 1"))?;
+                .map_err(|_err| ec_argument_function("UPOS", "neg", "index must be >= 1"))?;
             meta_upos(unicode_arg_at(frame, 0), idx)
                 .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
         }
@@ -1558,7 +1670,7 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
         }
         IntrinsicId::Uwidth => {
             let idx = usize::try_from(i64_at(1)?)
-                .map_err(|_| ec_argument_function("UWIDTH", "neg", "index must be >= 1"))?;
+                .map_err(|_err| ec_argument_function("UWIDTH", "neg", "index must be >= 1"))?;
             meta_uwidth(unicode_arg_at(frame, 0), idx)
                 .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
         }
@@ -1642,338 +1754,363 @@ fn eval_algebraic_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> FixedDecim
 /// Result alias for M12 byte-returning intrinsic helpers.
 type M12BytesEvalResult<T> = core::result::Result<T, (ExceptionCode, Vec<u8>)>;
 
-/// Evaluates an alphanumeric/national [`M12EvalFrame`] into `Vec<u8>` (or `Err((ExceptionCode, fallback_bytes))`).
+/// Parses argument `idx` of `frame` as a signed 64-bit integer for byte-returning intrinsics.
 ///
 /// # Arguments
 ///
-/// * `frame` - Completed [`M12EvalFrame`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustive flat dispatch table for all ~45 string/datetime/national/reflection intrinsics."
-)]
-fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
-    if frame.abi_code < 0 {
-        let ch = match (frame.abi_code, frame.dec_point) {
-            (-2 | -4, DecimalPointKind::Period) | (-3 | -5, DecimalPointKind::Comma) => b'.',
-            _ => b',',
+/// * `frame` - Active [`M12EvalFrame`].
+/// * `idx` - 0-based argument index.
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, vec![b' ']))` if decimal-to-`i64` conversion fails.
+fn bytes_frame_i64_at(frame: &M12EvalFrame, idx: usize) -> M12BytesEvalResult<i64> {
+    decimal_to_i64(&dec_arg_at(frame, idx))
+        .map_or_else(|_| Err((ExceptionCode::EcArgumentFunction, vec![b' '])), Ok)
+}
+
+/// Parses argument `idx` of `frame` as a non-negative `usize` for byte-returning intrinsics.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+/// * `idx` - 0-based argument index.
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, ...))` if argument `idx` is negative or out of range.
+fn bytes_frame_usize_at(frame: &M12EvalFrame, idx: usize) -> M12BytesEvalResult<usize> {
+    let v = bytes_frame_i64_at(frame, idx)?;
+    usize::try_from(v).map_or_else(|_| Err((ExceptionCode::EcArgumentFunction, Vec::new())), Ok)
+}
+
+/// Evaluates `FUNCTION CONTENT-OF` across raw C-string pointers and staged byte slices.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, Vec::new()))` on null pointer or non-positive length.
+fn eval_content_of_intrinsic(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    with_global_runtime(|rt| rt.exceptions_mut().clear_last_exception());
+    let opt_len =
+        if frame.args.len() >= 2 && !matches!(frame.args.get(1), Some(StagedM12Arg::Omitted)) {
+            let ul = bytes_frame_usize_at(frame, 1)?;
+            if ul == 0 {
+                return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
+            }
+            Some(ul)
+        } else {
+            None
         };
-        return Ok(vec![ch]);
+    match frame.args.first() {
+        Some(StagedM12Arg::RawPointer(0) | StagedM12Arg::Omitted) | None => {
+            Err((ExceptionCode::EcDataPtrNull, Vec::new()))
+        }
+        Some(StagedM12Arg::RawPointer(addr)) => {
+            let scanned = scan_cstr_bytes(*addr, opt_len);
+            bytes_ok_or(meta_content_of(Some(scanned.as_slice()), opt_len), &[])
+        }
+        Some(StagedM12Arg::Bytes(b, _)) => {
+            let nul_cut = if opt_len.is_none() {
+                b.split(|&c| c == 0).next().unwrap_or(b.as_slice())
+            } else {
+                b.as_slice()
+            };
+            bytes_ok_or(meta_content_of(Some(nul_cut), opt_len), &[])
+        }
+        _ => Err((ExceptionCode::EcDataPtrNull, Vec::new())),
     }
+}
 
-    let Some(id) = u16::try_from(frame.abi_code)
-        .ok()
-        .and_then(|c| IntrinsicId::from_abi_code(c).ok())
-    else {
-        return Ok(vec![b' ']);
-    };
+/// Evaluates `FUNCTION CHAR` honoring active or explicit 256-byte collating rank tables.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, ...))` if the 1-based ordinal is outside `1..=256`.
+fn eval_char_intrinsic(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    let ord_1_based = bytes_frame_i64_at(frame, 0)?;
+    let ranks_opt = frame
+        .args
+        .get(1)
+        .and_then(|a| match a {
+            StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(b.as_slice()),
+            _ => None,
+        })
+        .or_else(|| frame.collating_ranks.as_ref().map(<[u8; 256]>::as_slice));
+    if let Some(ranks) = ranks_opt
+        && (1..=256).contains(&ord_1_based)
+    {
+        let target_rk = u8::try_from(ord_1_based - 1).unwrap_or(0);
+        if let Some(byte_idx) = ranks.iter().position(|&r| r == target_rk) {
+            return Ok(vec![u8::try_from(byte_idx).unwrap_or(0)]);
+        }
+    }
+    let coll_table = build_collation_bytes(frame);
+    let coll_ref = coll_table
+        .as_ref()
+        .map_or(CollatingTable::NativeAscii, CollatingTable::Custom);
+    bytes_ok_or(str_char(ord_1_based, coll_ref).map(|b| vec![b]), &[0])
+}
 
-    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
-    let dec_at = |idx: usize| -> FixedDecimal { dec_arg_at(frame, idx) };
-    let i64_at = |idx: usize| -> core::result::Result<i64, (ExceptionCode, Vec<u8>)> {
-        match decimal_to_i64(&dec_arg_at(frame, idx)) {
-            Ok(v) => Ok(v),
-            Err(_) => Err((ExceptionCode::EcArgumentFunction, vec![b' '])),
+/// Evaluates `FUNCTION DISPLAY-OF` with optional CCSID, codepage alias, or single-byte substitute argument.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, ...))` if UTF-16BE decoding or codepage conversion fails.
+fn eval_display_of_intrinsic(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    let (target_cp, pad_ch) = match frame.args.get(1) {
+        Some(StagedM12Arg::Decimal(d)) => {
+            let ccsid = decimal_to_i64(d)
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(coblang_common::CodepageId::from_ccsid)
+                .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+            (ccsid, '?')
         }
-    };
-    let usize_at = |idx: usize| -> core::result::Result<usize, (ExceptionCode, Vec<u8>)> {
-        let v = i64_at(idx)?;
-        match usize::try_from(v) {
-            Ok(u) => Ok(u),
-            Err(_) => Err((ExceptionCode::EcArgumentFunction, Vec::new())),
+        Some(StagedM12Arg::Bytes(b, _)) if b.len() >= 2 => {
+            let cp = std::str::from_utf8(b)
+                .ok()
+                .and_then(coblang_common::CodepageId::from_alias)
+                .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+            (cp, '?')
         }
-    };
-
-    match id {
-        IntrinsicId::ContentOf => {
-            with_global_runtime(|rt| rt.exceptions_mut().clear_last_exception());
-            let opt_len = if frame.args.len() >= 2
-                && !matches!(frame.args.get(1), Some(StagedM12Arg::Omitted))
-            {
-                let ul = usize_at(1)?;
-                if ul == 0 {
-                    return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
-                }
-                Some(ul)
-            } else {
-                None
-            };
-            match frame.args.first() {
-                Some(StagedM12Arg::RawPointer(0) | StagedM12Arg::Omitted) | None => {
-                    Err((ExceptionCode::EcDataPtrNull, Vec::new()))
-                }
-                Some(StagedM12Arg::RawPointer(addr)) => {
-                    let scanned = scan_cstr_bytes(*addr, opt_len);
-                    bytes_ok_or(meta_content_of(Some(scanned.as_slice()), opt_len), &[])
-                }
-                Some(StagedM12Arg::Bytes(b, _)) => {
-                    let nul_cut = if opt_len.is_none() {
-                        b.split(|&c| c == 0).next().unwrap_or(b.as_slice())
-                    } else {
-                        b.as_slice()
-                    };
-                    bytes_ok_or(meta_content_of(Some(nul_cut), opt_len), &[])
-                }
-                _ => Err((ExceptionCode::EcDataPtrNull, Vec::new())),
-            }
-        }
-        IntrinsicId::Char => {
-            let ord_1_based = i64_at(0)?;
-            let ranks_opt = frame
-                .args
-                .get(1)
-                .and_then(|a| match a {
-                    StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(b.as_slice()),
-                    _ => None,
-                })
-                .or(frame.collating_ranks.as_ref().map(<[u8; 256]>::as_slice));
-            if let Some(ranks) = ranks_opt
-                && (1..=256).contains(&ord_1_based)
-            {
-                let target_rk = u8::try_from(ord_1_based - 1).unwrap_or(0);
-                if let Some(byte_idx) = ranks.iter().position(|&r| r == target_rk) {
-                    return Ok(vec![u8::try_from(byte_idx).unwrap_or(0)]);
-                }
-            }
-            let coll_table = build_collation_bytes(frame);
-            let coll_ref = match &coll_table {
-                Some(arr) => CollatingTable::Custom(arr),
-                None => CollatingTable::NativeAscii,
-            };
-            bytes_ok_or(str_char(ord_1_based, coll_ref).map(|b| vec![b]), &[0])
-        }
-        IntrinsicId::CharNational => bytes_ok_or(
-            meta_char_national(i64_at(0)?, NationalByteOrder::BigEndian),
-            &[0, b' '],
+        Some(StagedM12Arg::Bytes(b, _)) if !b.is_empty() => (
+            coblang_common::CodepageId::Iso8859_1,
+            char::from(b.first().copied().unwrap_or(b'?')),
         ),
-        IntrinsicId::DisplayOf => {
-            let (target_cp, pad_ch) = match frame.args.get(1) {
-                Some(StagedM12Arg::Decimal(d)) => {
-                    let ccsid = decimal_to_i64(d)
-                        .ok()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .and_then(coblang_common::CodepageId::from_ccsid)
-                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
-                    (ccsid, '?')
-                }
-                Some(StagedM12Arg::Bytes(b, _)) if b.len() >= 2 => {
-                    let cp = std::str::from_utf8(b)
-                        .ok()
-                        .and_then(coblang_common::CodepageId::from_alias)
-                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
-                    (cp, '?')
-                }
-                Some(StagedM12Arg::Bytes(b, _)) if !b.is_empty() => (
-                    coblang_common::CodepageId::Iso8859_1,
-                    char::from(b.first().copied().unwrap_or(b'?')),
-                ),
-                _ => (coblang_common::CodepageId::Iso8859_1, '?'),
-            };
-            bytes_ok_or(
-                coblang_intrinsics::meta_unicode::meta_display_of_codepage(
-                    bytes_at(0),
-                    NationalByteOrder::BigEndian,
-                    target_cp,
-                    coblang_intrinsics::meta_unicode::UnmappedCodepagePolicy::Substitute(pad_ch),
-                ),
-                b" ",
+        _ => (coblang_common::CodepageId::Iso8859_1, '?'),
+    };
+    bytes_ok_or(
+        coblang_intrinsics::meta_unicode::meta_display_of_codepage(
+            bytes_arg_at(frame, 0),
+            NationalByteOrder::BigEndian,
+            target_cp,
+            coblang_intrinsics::meta_unicode::UnmappedCodepagePolicy::Substitute(pad_ch),
+        ),
+        b" ",
+    )
+}
+
+/// Evaluates `FUNCTION NATIONAL-OF` with optional CCSID, national pad character, or codepage alias.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, ...))` if source codepage transcoding into UTF-16BE fails.
+fn eval_national_of_intrinsic(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    let (src_cp, pad_ch) = match frame.args.get(1) {
+        Some(StagedM12Arg::Decimal(d)) => {
+            let ccsid = decimal_to_i64(d)
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(coblang_common::CodepageId::from_ccsid)
+                .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+            (ccsid, '?')
+        }
+        Some(StagedM12Arg::Bytes(b, BytesArgTag::NationalUtf16)) if b.len() >= 2 => {
+            let cp = u16::from_be_bytes([
+                b.first().copied().unwrap_or(0),
+                b.get(1).copied().unwrap_or(b'?'),
+            ]);
+            (
+                coblang_common::CodepageId::Iso8859_1,
+                char::from_u32(u32::from(cp)).unwrap_or('?'),
             )
         }
-        IntrinsicId::NationalOf => {
-            let (src_cp, pad_ch) = match frame.args.get(1) {
-                Some(StagedM12Arg::Decimal(d)) => {
-                    let ccsid = decimal_to_i64(d)
-                        .ok()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .and_then(coblang_common::CodepageId::from_ccsid)
-                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
-                    (ccsid, '?')
-                }
-                Some(StagedM12Arg::Bytes(b, BytesArgTag::NationalUtf16)) if b.len() >= 2 => {
-                    let cp = u16::from_be_bytes([
-                        b.first().copied().unwrap_or(0),
-                        b.get(1).copied().unwrap_or(b'?'),
-                    ]);
-                    (
-                        coblang_common::CodepageId::Iso8859_1,
-                        char::from_u32(u32::from(cp)).unwrap_or('?'),
-                    )
-                }
-                Some(StagedM12Arg::Bytes(b, _)) if b.len() >= 2 => {
-                    let cp = std::str::from_utf8(b)
-                        .ok()
-                        .and_then(coblang_common::CodepageId::from_alias)
-                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
-                    (cp, '?')
-                }
-                _ => (coblang_common::CodepageId::Iso8859_1, '?'),
-            };
-            bytes_ok_or(
-                coblang_intrinsics::meta_unicode::meta_national_of_codepage(
-                    bytes_at(0),
-                    src_cp,
-                    NationalByteOrder::BigEndian,
-                    coblang_intrinsics::meta_unicode::UnmappedCodepagePolicy::Substitute(pad_ch),
-                ),
-                &[0, b' '],
-            )
+        Some(StagedM12Arg::Bytes(b, _)) if b.len() >= 2 => {
+            let cp = std::str::from_utf8(b)
+                .ok()
+                .and_then(coblang_common::CodepageId::from_alias)
+                .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+            (cp, '?')
         }
-        IntrinsicId::Concatenate => {
-            let pieces: Vec<&[u8]> = frame
-                .args
-                .iter()
-                .filter_map(|a| match a {
-                    StagedM12Arg::Bytes(b, _) => Some(b.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            Ok(str_concatenate(&pieces))
-        }
-        IntrinsicId::Reverse => {
-            if matches!(
-                frame.args.first(),
-                Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
-            ) {
-                let b = bytes_at(0);
-                let mut out = Vec::with_capacity(b.len());
-                for chunk in b.as_chunks::<2>().0.iter().rev() {
-                    out.extend_from_slice(chunk);
+        _ => (coblang_common::CodepageId::Iso8859_1, '?'),
+    };
+    bytes_ok_or(
+        coblang_intrinsics::meta_unicode::meta_national_of_codepage(
+            bytes_arg_at(frame, 0),
+            src_cp,
+            NationalByteOrder::BigEndian,
+            coblang_intrinsics::meta_unicode::UnmappedCodepagePolicy::Substitute(pad_ch),
+        ),
+        &[0, b' '],
+    )
+}
+
+/// Evaluates `FUNCTION TRIM` for national UTF-16BE or alphanumeric operands.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, Vec::new()))` if an explicit alphanumeric trim character has length `!= 1`.
+fn eval_trim_intrinsic(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    let is_nat = matches!(
+        frame.args.first(),
+        Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
+    );
+    let (dir, pad_idx) = if let Some(StagedM12Arg::Keyword(kw)) = frame.args.get(1) {
+        let d = match kw.as_str() {
+            "LEADING" => TrimDirection::Leading,
+            "TRAILING" => TrimDirection::Trailing,
+            _ => TrimDirection::Both,
+        };
+        (d, 2_usize)
+    } else {
+        (TrimDirection::Both, 1_usize)
+    };
+    if is_nat {
+        Ok(trim_national_utf16(
+            bytes_arg_at(frame, 0),
+            dir,
+            frame.args.get(pad_idx),
+        ))
+    } else {
+        let mut trim_chars = Vec::new();
+        for extra in frame.args.get(pad_idx..).unwrap_or(&[]) {
+            match extra {
+                StagedM12Arg::Bytes(b, _) if !b.is_empty() => {
+                    if b.len() != 1 {
+                        return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
+                    }
+                    trim_chars.extend_from_slice(b);
                 }
-                Ok(out)
-            } else {
-                Ok(str_reverse(bytes_at(0)))
-            }
-        }
-        IntrinsicId::UpperCase => Ok(str_upper_case(bytes_at(0))),
-        IntrinsicId::LowerCase => Ok(str_lower_case(bytes_at(0))),
-        IntrinsicId::Trim => {
-            let is_nat = matches!(
-                frame.args.first(),
-                Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
-            );
-            let mut dir = TrimDirection::Both;
-            let mut pad_idx = 1_usize;
-            if let Some(StagedM12Arg::Keyword(kw)) = frame.args.get(1) {
-                dir = match kw.as_str() {
-                    "LEADING" => TrimDirection::Leading,
-                    "TRAILING" => TrimDirection::Trailing,
-                    _ => TrimDirection::Both,
-                };
-                pad_idx = 2;
-            }
-            if is_nat {
-                Ok(trim_national_utf16(
-                    bytes_at(0),
-                    dir,
-                    frame.args.get(pad_idx),
-                ))
-            } else {
-                let mut trim_chars = Vec::new();
-                for extra in frame.args.get(pad_idx..).unwrap_or(&[]) {
-                    match extra {
-                        StagedM12Arg::Bytes(b, _) if !b.is_empty() => {
-                            if b.len() != 1 {
-                                return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
-                            }
-                            trim_chars.extend_from_slice(b);
-                        }
-                        StagedM12Arg::Decimal(d) => {
-                            let s = d.to_string();
-                            if s.len() == 1 {
-                                trim_chars.extend_from_slice(s.as_bytes());
-                            }
-                        }
-                        _ => {}
+                StagedM12Arg::Decimal(d) => {
+                    let s = d.to_string();
+                    if s.len() == 1 {
+                        trim_chars.extend_from_slice(s.as_bytes());
                     }
                 }
-                Ok(str_trim_seq(bytes_at(0), dir, &trim_chars))
+                _ => {}
             }
         }
-        IntrinsicId::Substitute | IntrinsicId::SubstituteCase => {
-            let subj = bytes_at(0);
-            if id == IntrinsicId::SubstituteCase {
-                let mut pairs = Vec::new();
-                let mut idx = 1_usize;
-                while idx + 1 < frame.args.len() {
-                    pairs.push((bytes_at(idx), bytes_at(idx + 1)));
-                    idx += 2;
+        Ok(str_trim_seq(bytes_arg_at(frame, 0), dir, &trim_chars))
+    }
+}
+
+/// Evaluates `FUNCTION SUBSTITUTE` and `FUNCTION SUBSTITUTE-CASE`.
+///
+/// # Arguments
+///
+/// * `id` - `IntrinsicId::Substitute` or `IntrinsicId::SubstituteCase`.
+/// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, ...))` if any search pattern is empty.
+fn eval_substitute_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+    let subj = bytes_at(0);
+    if id == IntrinsicId::SubstituteCase {
+        let mut pairs = Vec::new();
+        let mut idx = 1_usize;
+        while idx + 1 < frame.args.len() {
+            pairs.push((bytes_at(idx), bytes_at(idx + 1)));
+            idx += 2;
+        }
+        bytes_ok_or(str_substitute_case(subj, &pairs), subj)
+    } else {
+        let mut rules = Vec::new();
+        let mut idx = 1_usize;
+        while idx < frame.args.len() {
+            let mut case_mode = CaseSensitivity::Sensitive;
+            let mut occ = SubstituteOccurrence::All;
+            while let Some(StagedM12Arg::Keyword(kw)) = frame.args.get(idx) {
+                match kw.as_str() {
+                    "ANYCASE" => case_mode = CaseSensitivity::Insensitive,
+                    "FIRST" => occ = SubstituteOccurrence::First,
+                    "LAST" => occ = SubstituteOccurrence::Last,
+                    _ => {}
                 }
-                bytes_ok_or(str_substitute_case(subj, &pairs), subj)
+                idx += 1;
+            }
+            if idx + 1 < frame.args.len() {
+                rules.push(SubstituteRule {
+                    search: bytes_at(idx),
+                    replacement: bytes_at(idx + 1),
+                    case_mode,
+                    occurrence: occ,
+                });
+                idx += 2;
             } else {
-                let mut rules = Vec::new();
-                let mut idx = 1_usize;
-                while idx < frame.args.len() {
-                    let mut case_mode = CaseSensitivity::Sensitive;
-                    let mut occ = SubstituteOccurrence::All;
-                    while let Some(StagedM12Arg::Keyword(kw)) = frame.args.get(idx) {
-                        match kw.as_str() {
-                            "ANYCASE" => case_mode = CaseSensitivity::Insensitive,
-                            "FIRST" => occ = SubstituteOccurrence::First,
-                            "LAST" => occ = SubstituteOccurrence::Last,
-                            _ => {}
-                        }
-                        idx += 1;
-                    }
-                    if idx + 1 < frame.args.len() {
-                        rules.push(SubstituteRule {
-                            search: bytes_at(idx),
-                            replacement: bytes_at(idx + 1),
-                            case_mode,
-                            occurrence: occ,
-                        });
-                        idx += 2;
-                    } else {
-                        break;
-                    }
-                }
-                bytes_ok_or(str_substitute_with_rules(subj, &rules), subj)
+                break;
             }
         }
-        IntrinsicId::BaseConvert => {
-            let r_src = u8::try_from(i64_at(1)?).unwrap_or(0);
-            let r_dst = u8::try_from(i64_at(2)?).unwrap_or(0);
+        bytes_ok_or(str_substitute_with_rules(subj, &rules), subj)
+    }
+}
+
+/// Dispatches radix/bit/hex codec, comparison, and alphanumeric extremum intrinsics when `id` matches.
+///
+/// # Arguments
+///
+/// * `id` - Resolved [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
+fn try_eval_codec_or_compare_bytes_intrinsic(
+    id: IntrinsicId,
+    frame: &M12EvalFrame,
+) -> Option<M12BytesEvalResult<Vec<u8>>> {
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+    let out = match id {
+        IntrinsicId::BaseConvert => (|| {
+            let r_src = u8::try_from(bytes_frame_i64_at(frame, 1)?).unwrap_or(0);
+            let r_dst = u8::try_from(bytes_frame_i64_at(frame, 2)?).unwrap_or(0);
             let res = NumericBase::try_new(r_src).and_then(|sb| {
                 NumericBase::try_new(r_dst).and_then(|db| str_baseconvert(bytes_at(0), sb, db))
             });
             bytes_ok_or(res, b"0")
-        }
-        IntrinsicId::BooleanOfInteger => {
-            let bit_len = usize_at(1)?;
-            bytes_ok_or(str_boolean_of_integer(&dec_at(0), bit_len), &[])
-        }
+        })(),
+        IntrinsicId::BooleanOfInteger => bytes_frame_usize_at(frame, 1).and_then(|bit_len| {
+            bytes_ok_or(str_boolean_of_integer(&dec_arg_at(frame, 0), bit_len), &[])
+        }),
         IntrinsicId::BitOf => Ok(str_bit_of(bytes_at(0))),
         IntrinsicId::BitToChar => bytes_ok_or(str_bit_to_char(bytes_at(0)), &[]),
         IntrinsicId::HexOf => {
-            if frame.nat_ebcdic_mode
+            if frame.nat_charset == NationalCharsetMode::Ibm1140Ebcdic
                 && matches!(
                     frame.args.first(),
                     Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
                 )
             {
-                let ebcdic = utf16be_to_ibm1140(bytes_at(0));
-                Ok(str_hex_of(&ebcdic))
+                Ok(str_hex_of(&utf16be_to_ibm1140(bytes_at(0))))
             } else {
                 Ok(str_hex_of(bytes_at(0)))
             }
         }
         IntrinsicId::HexToChar => bytes_ok_or(str_hex_to_char(bytes_at(0)), &[]),
         IntrinsicId::Convert => eval_convert_intrinsic(frame),
-        IntrinsicId::StandardCompare => {
+        IntrinsicId::StandardCompare => (|| {
             let lvl = if frame.args.len() >= 4 {
-                u8::try_from(i64_at(3)?).ok()
+                u8::try_from(bytes_frame_i64_at(frame, 3)?).ok()
             } else {
                 None
             };
             let coll_table = build_collation_bytes(frame);
-            let coll_ref = match &coll_table {
-                Some(arr) => CollatingTable::Custom(arr),
-                None => CollatingTable::NativeAscii,
-            };
+            let coll_ref = coll_table
+                .as_ref()
+                .map_or(CollatingTable::NativeAscii, CollatingTable::Custom);
             bytes_ok_or(
                 str_standard_compare(bytes_at(0), bytes_at(1), coll_ref, lvl)
                     .map(|c| vec![c.as_byte()]),
                 b"=",
             )
-        }
+        })(),
         IntrinsicId::LocaleCompare => {
             let loc_opt = if frame.args.len() >= 3 {
                 Some(String::from_utf8_lossy(bytes_at(2)).into_owned())
@@ -1995,6 +2132,24 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             };
             bytes_ok_or(res.map(<[u8]>::to_vec), b" ")
         }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Dispatches date/time and locale-formatted byte-returning intrinsics when `id` matches.
+///
+/// # Arguments
+///
+/// * `id` - Resolved [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
+fn try_eval_datetime_bytes_intrinsic(
+    id: IntrinsicId,
+    frame: &M12EvalFrame,
+) -> Option<M12BytesEvalResult<Vec<u8>>> {
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+    let dec_at = |idx: usize| -> FixedDecimal { dec_arg_at(frame, idx) };
+    let out = match id {
         IntrinsicId::CurrentDate => {
             let env_ov = lookup_current_date_override();
             bytes_ok_or(
@@ -2017,9 +2172,9 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
         }
         IntrinsicId::FormattedDate => {
             let fmt = String::from_utf8_lossy(bytes_at(0));
-            str_ok_or(dt_formatted_date(&fmt, i64_at(1)?), b" ")
+            bytes_frame_i64_at(frame, 1).and_then(|d| str_ok_or(dt_formatted_date(&fmt, d), b" "))
         }
-        IntrinsicId::FormattedTime => {
+        IntrinsicId::FormattedTime => (|| {
             let fmt = String::from_utf8_lossy(bytes_at(0));
             let secs = dec_at(1);
             let (mut off_m, mut sys_m) = extract_time_offsets(frame, 2)?;
@@ -2033,10 +2188,10 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
                 dt_formatted_time(&fmt, &secs, off_m, sys_m)
             };
             str_ok_or(res, b" ")
-        }
-        IntrinsicId::FormattedDatetime => {
+        })(),
+        IntrinsicId::FormattedDatetime => (|| {
             let fmt = String::from_utf8_lossy(bytes_at(0));
-            let lil = i64_at(1)?;
+            let lil = bytes_frame_i64_at(frame, 1)?;
             let secs = dec_at(2);
             let (mut off_m, mut sys_m) = extract_time_offsets(frame, 3)?;
             let ft = fmt.trim_end_matches(' ');
@@ -2049,7 +2204,7 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
                 dt_formatted_datetime(&fmt, lil, &secs, off_m, sys_m)
             };
             str_ok_or(res, b" ")
-        }
+        })(),
         IntrinsicId::LocaleDate => {
             let ymd = String::from_utf8_lossy(bytes_at(0));
             let loc_opt = if frame.args.len() >= 2 {
@@ -2079,9 +2234,88 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
                 b" ",
             )
         }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Evaluates an alphanumeric/national [`M12EvalFrame`] into `Vec<u8>` (or `Err((ExceptionCode, fallback_bytes))`).
+///
+/// # Arguments
+///
+/// * `frame` - Completed [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, fallback_bytes))` if argument validation or a downstream intrinsic fails.
+fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
+    if frame.abi_code < 0 {
+        let ch = match (frame.abi_code, frame.dec_point) {
+            (-2 | -4, DecimalPointKind::Period) | (-3 | -5, DecimalPointKind::Comma) => b'.',
+            _ => b',',
+        };
+        return Ok(vec![ch]);
+    }
+
+    let Some(id) = u16::try_from(frame.abi_code)
+        .ok()
+        .and_then(|c| IntrinsicId::from_abi_code(c).ok())
+    else {
+        return Ok(vec![b' ']);
+    };
+
+    if let Some(res) = try_eval_codec_or_compare_bytes_intrinsic(id, frame) {
+        return res;
+    }
+    if let Some(res) = try_eval_datetime_bytes_intrinsic(id, frame) {
+        return res;
+    }
+
+    let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
+    match id {
+        IntrinsicId::ContentOf => eval_content_of_intrinsic(frame),
+        IntrinsicId::Char => eval_char_intrinsic(frame),
+        IntrinsicId::CharNational => bytes_ok_or(
+            meta_char_national(bytes_frame_i64_at(frame, 0)?, NationalByteOrder::BigEndian),
+            &[0, b' '],
+        ),
+        IntrinsicId::DisplayOf => eval_display_of_intrinsic(frame),
+        IntrinsicId::NationalOf => eval_national_of_intrinsic(frame),
+        IntrinsicId::Concatenate => {
+            let pieces: Vec<&[u8]> = frame
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    StagedM12Arg::Bytes(b, _) => Some(b.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            Ok(str_concatenate(&pieces))
+        }
+        IntrinsicId::Reverse => {
+            if matches!(
+                frame.args.first(),
+                Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
+            ) {
+                let b = bytes_at(0);
+                let mut out = Vec::with_capacity(b.len());
+                for chunk in b.as_chunks::<2>().0.iter().rev() {
+                    out.extend_from_slice(chunk);
+                }
+                Ok(out)
+            } else {
+                Ok(str_reverse(bytes_at(0)))
+            }
+        }
+        IntrinsicId::UpperCase => Ok(str_upper_case(bytes_at(0))),
+        IntrinsicId::LowerCase => Ok(str_lower_case(bytes_at(0))),
+        IntrinsicId::Trim => eval_trim_intrinsic(frame),
+        IntrinsicId::Substitute | IntrinsicId::SubstituteCase => {
+            eval_substitute_intrinsic(id, frame)
+        }
         IntrinsicId::Usubstr => {
-            let start = usize_at(1)?;
-            let count = usize_at(2)?;
+            let start = bytes_frame_usize_at(frame, 1)?;
+            let count = bytes_frame_usize_at(frame, 2)?;
             bytes_ok_or(meta_usubstr(unicode_arg_at(frame, 0), start, count), &[])
         }
         IntrinsicId::CurrencySymbol => str_ok_or(meta_currency_symbol(&frame.currency_sign), b"$"),
@@ -2129,6 +2363,9 @@ fn resolve_active_locale(category_key: &str) -> Option<String> {
 fn unicode_arg_at(frame: &M12EvalFrame, idx: usize) -> UnicodeSlice<'_> {
     match frame.args.get(idx) {
         Some(StagedM12Arg::Bytes(b, BytesArgTag::NationalUtf16)) => UnicodeSlice::Utf16Be(b),
+        Some(StagedM12Arg::Bytes(b, BytesArgTag::Utf8FixedChars(mc))) => {
+            UnicodeSlice::Utf8(coblang_pic::utf8_active_prefix(b.as_slice(), *mc))
+        }
         Some(StagedM12Arg::Bytes(b, _)) => UnicodeSlice::Utf8(b),
         _ => UnicodeSlice::Utf8(&[]),
     }
@@ -2183,6 +2420,10 @@ fn trim_national_utf16(
 ///
 /// * `frame` - Active [`M12EvalFrame`].
 /// * `start_idx` - First optional offset argument index (`2` for `FORMATTED-TIME`, `3` for `FORMATTED-DATETIME`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn extract_time_offsets(
     frame: &M12EvalFrame,
     start_idx: usize,
@@ -2290,7 +2531,7 @@ fn collect_numeric_series(args: &[StagedM12Arg], start_idx: usize) -> Vec<Numeri
 ///
 /// * `args` - Staged frame arguments.
 #[must_use]
-fn is_alpha_series_frame(args: &[StagedM12Arg]) -> bool {
+const fn is_alpha_series_frame(args: &[StagedM12Arg]) -> bool {
     matches!(
         args.first(),
         Some(StagedM12Arg::Bytes(..) | StagedM12Arg::BytesSlice(_))
@@ -2347,19 +2588,20 @@ fn collect_collated_alpha_vecs(
     let max_len = slices.iter().map(|s| s.len()).max().unwrap_or(0);
     let mut out = Vec::with_capacity(slices.len());
     for s in slices {
-        let mapped = if let Some(ranks) = collating_ranks {
-            let sp_rk = ranks.get(usize::from(b' ')).copied().unwrap_or(b' ');
-            let mut v = Vec::with_capacity(max_len);
-            for &b in s {
-                v.push(ranks.get(usize::from(b)).copied().unwrap_or(b));
-            }
-            while v.len() < max_len {
-                v.push(sp_rk);
-            }
-            v
-        } else {
-            s.to_vec()
-        };
+        let mapped = collating_ranks.map_or_else(
+            || s.to_vec(),
+            |ranks| {
+                let sp_rk = ranks.get(usize::from(b' ')).copied().unwrap_or(b' ');
+                let mut v = Vec::with_capacity(max_len);
+                for &b in s {
+                    v.push(ranks.get(usize::from(b)).copied().unwrap_or(b));
+                }
+                while v.len() < max_len {
+                    v.push(sp_rk);
+                }
+                v
+            },
+        );
         out.push(mapped);
     }
     out
@@ -2467,7 +2709,7 @@ fn eval_convert_keyword_pair(
 
     if matches!(src_k, "HEX" | "HEXADECIMAL") && matches!(dst_k, "BYTE" | "BIT") {
         let decoded = str_hex_to_char(&ascii_text)
-            .map_err(|_| (ExceptionCode::EcArgumentFunction, Vec::new()))?;
+            .map_err(|_err| (ExceptionCode::EcArgumentFunction, Vec::new()))?;
         return Ok(str_bit_of(&decoded));
     }
 
@@ -2484,7 +2726,7 @@ fn eval_convert_keyword_pair(
                 )
                 .unwrap_or_default()
             };
-            let nat_bytes = if frame.nat_ebcdic_mode {
+            let nat_bytes = if frame.nat_charset == NationalCharsetMode::Ibm1140Ebcdic {
                 utf16be_to_ibm1140(&u16be)
             } else {
                 u16be
@@ -2556,6 +2798,40 @@ fn effective_runtime_clock() -> Result<ClockSnapshot> {
     })
 }
 
+/// Resolves `FUNCTION MODULE-PATH` from `arg0` and optional `cwd` when `std::env::current_exe()` is unavailable.
+///
+/// # Arguments
+///
+/// * `arg0` - Optional first CLI argument (`argv[0]`).
+/// * `cwd` - Optional current working directory fallback (`"/"` when `None`).
+#[doc(hidden)]
+#[must_use]
+pub fn resolve_module_path_from_arg0_with_cwd(
+    arg0: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let raw = arg0?;
+    if raw.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        let base = cwd.unwrap_or_else(|| std::path::Path::new("/"));
+        Some(base.join(p))
+    }
+}
+
+/// Resolves `FUNCTION MODULE-PATH` from active runtime `args()[0]` and [`crate::rt_pal::rt_current_dir`].
+#[doc(hidden)]
+#[must_use]
+pub fn resolve_module_path_from_runtime_arg0() -> Option<std::path::PathBuf> {
+    let arg0 = with_global_runtime(|rt| rt.args().first().cloned());
+    let cwd = crate::rt_pal::rt_current_dir().ok();
+    resolve_module_path_from_arg0_with_cwd(arg0.as_deref(), cwd.as_deref())
+}
+
 /// Evaluates `MODULE-*` reflection intrinsics from per-thread `module_stack` and `compile_clock`.
 ///
 /// # Arguments
@@ -2609,6 +2885,8 @@ fn eval_module_reflection(id: IntrinsicId, frame: &M12EvalFrame) -> Vec<u8> {
         dt_formatted_current_date("YYYY-MM-DDThh:mm:ss+hh:mm", clk, None).unwrap_or_default();
     let exe_path = std::env::current_exe()
         .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(resolve_module_path_from_runtime_arg0)
         .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
     let info = ModuleReflectionInfo {
         module_id: cur_id,
@@ -2640,16 +2918,16 @@ fn eval_module_reflection(id: IntrinsicId, frame: &M12EvalFrame) -> Vec<u8> {
 fn eval_exception_reflection(id: IntrinsicId, frame: &M12EvalFrame) -> Vec<u8> {
     let refl = with_global_runtime(|rt| {
         let ex = rt.exceptions();
-        match ex.last_record() {
-            Some(rec) => ExceptionReflectionState {
-                status_name: Some(String::from(rec.code.cobol_name())),
-                statement_verb: (!rec.statement.is_empty()).then(|| rec.statement.clone()),
-                location: (!rec.location.is_empty()).then(|| rec.location.clone()),
-                io_status: ex.last_io_status(),
-                file_name: rec.file_name.clone(),
-            },
-            None => ExceptionReflectionState::cleared(),
-        }
+        ex.last_record()
+            .map_or_else(ExceptionReflectionState::cleared, |rec| {
+                ExceptionReflectionState {
+                    status_name: Some(String::from(rec.code.cobol_name())),
+                    statement_verb: (!rec.statement.is_empty()).then(|| rec.statement.clone()),
+                    location: (!rec.location.is_empty()).then(|| rec.location.clone()),
+                    io_status: ex.last_io_status(),
+                    file_name: rec.file_name.clone(),
+                }
+            })
     });
     match id {
         IntrinsicId::ExceptionFile => meta_exception_file(&refl).into_bytes(),
@@ -2706,9 +2984,10 @@ fn scan_cstr_bytes(addr: usize, explicit_len: Option<usize>) -> Vec<u8> {
     out
 }
 
-/// Pops the top [`FixedDecimal`] from `rt.decimal_stack_mut()`, formats it into pinned `arena_ring`
-/// ASCII bytes (`mode == 0` for lossless `DecimalAscii` `MOVE`, `mode == 1` for `DISPLAY FUNCTION`),
-/// and writes `(*out_ptr, *out_len)`.
+/// Pops and formats the top [`FixedDecimal`] from `rt.decimal_stack_mut()` into `(*out_ptr, *out_len)`.
+///
+/// Formats into pinned `arena_ring` ASCII bytes (`mode == 0` for lossless `DecimalAscii` `MOVE`,
+/// `mode == 1` for `DISPLAY FUNCTION`).
 ///
 /// # Arguments
 ///
@@ -2837,7 +3116,7 @@ fn format_intrinsic_for_display(
         return format!("{iv:010}");
     }
 
-    if let Some(IntrinsicId::Abs) = id_opt
+    if id_opt == Some(IntrinsicId::Abs)
         && let Ok(d_usize) = usize::try_from(digits)
         && d_usize > 0
         && let Ok(s_usize) = usize::try_from(scale)
@@ -2845,13 +3124,13 @@ fn format_intrinsic_for_display(
         return format_fixed_pic_display(val, d_usize, s_usize, signed);
     }
 
-    if let Some(IntrinsicId::Mean) = id_opt {
+    if id_opt == Some(IntrinsicId::Mean) {
         return format_padded_int_trimmed_frac(val, 8);
     }
     if matches!(id_opt, Some(IntrinsicId::Midrange | IntrinsicId::Mod)) {
         return format_padded_int_trimmed_frac(val, 9);
     }
-    if let Some(IntrinsicId::PresentValue) = id_opt {
+    if id_opt == Some(IntrinsicId::PresentValue) {
         return format_padded_int_trimmed_frac(val, 5);
     }
 

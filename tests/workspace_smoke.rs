@@ -24,6 +24,14 @@ use coblang_common::{
 };
 
 /// Exercises harness/frontend `Display` and `Error` implementations of [`CoblangError`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn all_error_variants_format_cleanly() -> Result<()> {
     let io_err: CoblangError = std::io::Error::other("disk full").into();
@@ -36,7 +44,7 @@ fn all_error_variants_format_cleanly() -> Result<()> {
             message: String::from("bad flag"),
         },
         CoblangError::ManifestFormat {
-            line: 7,
+            line: LineNumber::from_one_based_clamped(7),
             message: String::from("bad col"),
         },
         CoblangError::InvalidRegex {
@@ -45,7 +53,7 @@ fn all_error_variants_format_cleanly() -> Result<()> {
         },
         CoblangError::ImportParse {
             source_file: String::from("a.cob"),
-            line: 3,
+            line: LineNumber::from_one_based_clamped(3),
             message: String::from("oops"),
         },
         CoblangError::RunnerExecution {
@@ -57,7 +65,7 @@ fn all_error_variants_format_cleanly() -> Result<()> {
         },
         CoblangError::ConfigLoad {
             path: String::from("default.conf"),
-            line: 12,
+            line: LineNumber::from_one_based_clamped(12),
             message: String::from("unknown key"),
         },
         CoblangError::EncodingConversion {
@@ -67,22 +75,9 @@ fn all_error_variants_format_cleanly() -> Result<()> {
         },
         CoblangError::PreprocessError {
             file: String::from("p.cob"),
-            line: 1,
-            column: 7,
+            line: LineNumber::ONE,
+            column: ColumnNumber::from_one_based_u32_clamped(7),
             message: String::from("bad continuation"),
-        },
-        CoblangError::LexError {
-            file: String::from("p.cob"),
-            line: 2,
-            column: 12,
-            message: String::from("unterminated string"),
-        },
-        CoblangError::ParseError {
-            file: String::from("p.cob"),
-            line: 3,
-            column: 8,
-            expected: String::from("DIVISION"),
-            found: String::from("EOF"),
         },
         CoblangError::SemanticError {
             diagnostic_count: 2,
@@ -94,7 +89,7 @@ fn all_error_variants_format_cleanly() -> Result<()> {
             reason: String::from("out of range"),
         },
         CoblangError::HirLowering {
-            construct: "MOVE CORRESPONDING",
+            construct: coblang_common::HirConstructKind::MoveCorresponding,
             location: String::from("p.cob:10:12"),
             message: String::from("not a group"),
         },
@@ -111,11 +106,15 @@ fn all_error_variants_format_cleanly() -> Result<()> {
 }
 
 /// Exercises MLIR, codegen, and runtime `Display`/`Error` variants of [`CoblangError`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn backend_and_runtime_error_variants_format_cleanly() {
     let backend_errors = [
         CoblangError::MlirVerification {
-            stage: "cobol-dialect",
+            stage: coblang_common::MlirVerifyStage::DialectLookup,
             ir_snippet: String::from("cobol.move"),
             message: String::from("missing operand"),
         },
@@ -124,7 +123,7 @@ fn backend_and_runtime_error_variants_format_cleanly() {
             message: String::from("pass failed"),
         },
         CoblangError::MlirIrBuild {
-            construct: "OperationBuilder",
+            construct: coblang_common::MlirBuildConstruct::OperationBuilderBuild,
             message: String::from("invalid operand count"),
         },
         CoblangError::UnsupportedToolchain {
@@ -141,7 +140,7 @@ fn backend_and_runtime_error_variants_format_cleanly() {
             stderr: String::from("undefined symbol"),
         },
         CoblangError::DecimalDomain {
-            operation: "DIVIDE",
+            operation: coblang_common::DecimalOpKind::Divide,
             message: String::from("division by zero"),
         },
         CoblangError::PictureCodec {
@@ -169,7 +168,7 @@ fn backend_and_runtime_error_variants_format_cleanly() {
             message: String::from("pty closed"),
         },
         CoblangError::XmlJsonProcess {
-            kind: "XML",
+            kind: coblang_common::MarkupFormatKind::Xml,
             offset: 9,
             message: String::from("unclosed tag"),
         },
@@ -196,11 +195,15 @@ fn backend_and_runtime_error_variants_format_cleanly() {
 }
 
 /// Exercises benchmark and LLVM `PassBuilder` `Display`/`Error` variants of [`CoblangError`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn benchmark_and_passbuilder_error_variants_format_cleanly() {
     let bench_errors = [
         CoblangError::BenchmarkToolMissing {
-            tool: String::from("gcobol"),
+            tool: coblang_common::BenchmarkToolRole::Gcobol,
             reason: String::from("binary not found on PATH"),
         },
         CoblangError::BenchmarkParityMismatch {
@@ -221,28 +224,28 @@ fn benchmark_and_passbuilder_error_variants_format_cleanly() {
             message: String::from("unknown pass"),
         },
         CoblangError::BenchmarkRegressionExceeded {
-            metric: "workload-ratio",
+            metric: coblang_common::BenchmarkRegressionMetric::WorkloadRatio,
             workload: String::from("06_table_search_subscript"),
             observed_ratio: String::from("1.25x"),
             ceiling_ratio: String::from("1.00x"),
         },
         CoblangError::MsvcToolchainDiscovery {
-            component: "vswhere",
+            component: coblang_common::MsvcDiscoveryComponent::VsWhere,
             reason: String::from("Visual Studio Build Tools not found"),
         },
         CoblangError::CrtLinkageMismatch {
-            expected_crt: "/MD",
+            expected_crt: MsvcCrtLinkage::DynamicMd,
             detected_crt: String::from("/MT"),
             library_path: String::from("C:\\llvm-mlir-20\\lib"),
         },
         CoblangError::DebugInfoEmission {
-            format: "CodeView-PDB",
+            format: DebugInfoFormat::CodeViewPdb,
             target_triple: String::from("x86_64-pc-windows-msvc"),
             message: String::from("invalid subprogram scope"),
         },
         CoblangError::LtoPipeline {
-            mode: "ThinLTO",
-            stage: "bitcode-write",
+            mode: LtoMode::Thin,
+            stage: coblang_common::LtoPipelineStage::BitcodeWrite,
             message: String::from("summary index failure"),
         },
         CoblangError::BenchmarkReportSchema {
@@ -268,6 +271,10 @@ fn benchmark_and_passbuilder_error_variants_format_cleanly() {
 }
 
 /// Exercises `Display` and `Error` formatting on all WebAssembly `CoblangError` variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_error_variants_format_cleanly() {
     let wasm_errors = [
@@ -293,12 +300,12 @@ fn wasm_error_variants_format_cleanly() {
         },
         CoblangError::WasmComponentPackaging {
             target: String::from("wasm32-wasip2"),
-            stage: "component-new",
+            stage: coblang_common::WasmComponentStage::ComponentNew,
             message: String::from("missing preview1 adapter"),
         },
         CoblangError::WitGeneration {
             program_id: String::from("CALC-TAX"),
-            construct: "LINKAGE SECTION",
+            construct: coblang_common::WitConstructKind::LinkageSection,
             reason: String::from("unmapped pointer parameter"),
         },
         CoblangError::WasmRuntimeExecution {
@@ -316,6 +323,14 @@ fn wasm_error_variants_format_cleanly() {
 }
 
 /// Exercises round-trip parsing and invalid-token branches for compiler domain enums.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn compiler_domain_enum_roundtrips() -> Result<()> {
     for m in [
@@ -419,6 +434,14 @@ fn compiler_domain_enum_roundtrips() -> Result<()> {
 }
 
 /// Exercises round-trip parsing and invalid-token branches for harness taxonomy enums.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn harness_taxonomy_enum_roundtrips() -> Result<()> {
     for s in [
@@ -482,6 +505,14 @@ fn harness_taxonomy_enum_roundtrips() -> Result<()> {
 }
 
 /// Exercises full manifest bundle round-trip serialization.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn manifest_bundle_roundtrip() -> Result<()> {
     assert_eq!(hex_encode(b""), ".");
@@ -672,6 +703,10 @@ fn sample_minimal_manifest() -> TestManifest {
 }
 
 /// Exercises every malformed-input branch in [`decode_manifest_bundle`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn manifest_decoder_rejects_malformed_records() {
     let hdr = "COBLANG_MANIFEST_BUNDLE_V1";
@@ -751,6 +786,10 @@ fn manifest_decoder_rejects_malformed_records() {
 /// * `hdr` - Test `&str` hdr argument.
 /// * `base_cobol` - Test `&str` base cobol argument.
 /// * `base_run` - Test `&str` base run argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn assert_step_column_mutations_fail(hdr: &str, base_cobol: &str, base_run: &str) {
     let cobol_cols: Vec<&str> = base_cobol.split('\u{0009}').collect();
     for (idx, bad_val) in [
@@ -809,6 +848,14 @@ fn assert_step_column_mutations_fail(hdr: &str, base_cobol: &str, base_run: &str
 }
 
 /// Exercises every constructor, accessor, and merge branch in `ids` and `span`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strong_typed_ids_and_spans_roundtrip() -> Result<()> {
     assert_eq!(FileId::new(4).as_u32(), 4);
@@ -898,6 +945,14 @@ fn strong_typed_ids_and_spans_roundtrip() -> Result<()> {
 }
 
 /// Exercises every constructor, accessor, and validation branch in `bounds`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn strong_typed_bounds_and_file_status_roundtrip() -> Result<()> {
     assert_eq!(LevelNumber::parse(1)?.as_u8(), 1);
@@ -960,13 +1015,13 @@ fn strong_typed_bounds_and_file_status_roundtrip() -> Result<()> {
     Ok(())
 }
 
-/// Exercises all [`LlvmToolchainVersion`] accessors, banners, env-var keys, and version parsers.
+/// Exercises all [`LlvmToolchainVersion`] accessors, banners, and env-var keys.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Exhaustively verifies every method and parser case on LlvmToolchainVersion."
-)]
-fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
+fn llvm_toolchain_version_domain_accessors() {
     assert_eq!(
         LlvmToolchainVersion::ALL,
         &[LlvmToolchainVersion::V20, LlvmToolchainVersion::V23]
@@ -1041,6 +1096,19 @@ fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
         LlvmToolchainVersion::V23.info_backend_line(),
         "  backend          : MLIR + LLVM 23 native codegen"
     );
+}
+
+/// Exercises [`LlvmToolchainVersion`] major-number, `llvm-config --version`, and selector parsers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
     assert_eq!(
         LlvmToolchainVersion::from_major(20)?,
         LlvmToolchainVersion::V20
@@ -1080,6 +1148,14 @@ fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
 
 /// Exercises Phase 1 optimization domain types (`IoSlabCapacity`, `PackedByteLen`,
 /// `SpeedupRatioCeiling`, `LlvmPassPipelinePreset`, and `StorageLinkageScope`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn optimization_and_benchmark_domain_types_roundtrip() -> Result<()> {
     assert_eq!(IoSlabCapacity::DEFAULT_64_KIB.get(), 65_536);
@@ -1145,6 +1221,10 @@ fn optimization_and_benchmark_domain_types_roundtrip() -> Result<()> {
 }
 
 /// Exercises MSVC, target-triple, data-model, linker/compiler, debug-info, CPU, LTO, and stack-reserve types.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_target_and_lto_domain_types_roundtrip() {
     assert_eq!(
@@ -1240,6 +1320,14 @@ fn msvc_target_and_lto_domain_types_roundtrip() {
 }
 
 /// Exercises runtime link strategy, CRT linkage, debug-info format, CPU target, LTO, and stack-reserve types.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn msvc_crt_debug_cpu_lto_and_stack_roundtrip() -> Result<()> {
     assert_ne!(
@@ -1324,6 +1412,10 @@ fn msvc_crt_debug_cpu_lto_and_stack_roundtrip() -> Result<()> {
 }
 
 /// Exercises WebAssembly target classification, `PointerByteWidth`, `Ilp32` data model, and `-Oz` pass presets.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_target_classification_and_oz_roundtrip() {
     let oz_preset = LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::Oz);
@@ -1400,6 +1492,14 @@ fn wasm_target_classification_and_oz_roundtrip() {
 }
 
 /// Exercises `TargetArch`, `TargetDataModel::Ilp32`, `LinkerFlavor::WasmLd`, `WasmTargetTripleKind`, and `WasmExecutionModel`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_arch_data_model_and_execution_model_roundtrip() -> Result<()> {
     assert_eq!(
@@ -1473,6 +1573,10 @@ fn wasm_arch_data_model_and_execution_model_roundtrip() -> Result<()> {
         WasmExecutionModel::WasiP2Component
     );
     assert_eq!(
+        WasmExecutionModel::default_for_target(WasmTargetTripleKind::Wasm32Wasip2, true),
+        WasmExecutionModel::WasiReactor
+    );
+    assert_eq!(
         WasmExecutionModel::default_for_target(WasmTargetTripleKind::Wasm32UnknownUnknown, false),
         WasmExecutionModel::FreestandingReactor
     );
@@ -1484,6 +1588,14 @@ fn wasm_arch_data_model_and_execution_model_roundtrip() -> Result<()> {
 }
 
 /// Exercises `WasmFeatureProfile`, `WasmFeatureSet`, `WasmOptMode`, and `WasmMemoryPages` bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_feature_profiles_and_memory_pages_roundtrip() -> Result<()> {
     for (cli, expected) in [
@@ -1580,6 +1692,14 @@ fn wasm_feature_profiles_and_memory_pages_roundtrip() -> Result<()> {
 }
 
 /// Exercises `WasmMemoryPages` validation and byte calculations across `Wasm32` and `Wasm64`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_memory_pages_bounds_roundtrip() -> Result<()> {
     assert_eq!(WasmMemoryPages::DEFAULT_WASM32.initial_pages(), 256);
@@ -1611,13 +1731,31 @@ const fn sample_host_clock() -> (i64, u32) {
     (1_750_000_000, 1_500_000_000)
 }
 
+/// Custom freestanding environment lookup callback used in [`host_clock_and_sandbox_pid_roundtrip`].
+///
+/// # Arguments
+///
+/// * `key` - Environment variable name queried via [`coblang_common::host_env_var`].
+fn sample_host_env_lookup(key: &str) -> Option<String> {
+    if key == "COBLANG_SMOKE_CUSTOM_ENV" {
+        Some(String::from("sandbox-env-value"))
+    } else {
+        std::env::var(key).ok()
+    }
+}
+
 /// Exercises `host_clock` overrides, clamping, monotonic freestanding fallback, and sandbox PID.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn host_clock_and_sandbox_pid_roundtrip() {
     use coblang_common::{
         DEFAULT_FREESTANDING_UNIX_SECS, current_process_id_or_sandbox, current_unix_timestamp_utc,
-        next_freestanding_fallback_timestamp, register_host_unix_clock,
-        reset_freestanding_fallback_counter, set_static_unix_clock_override,
+        host_env_var, next_freestanding_fallback_timestamp, register_host_env_lookup,
+        register_host_unix_clock, reset_freestanding_fallback_counter, resolve_wasm_virtual_pid,
+        set_static_unix_clock_override, set_wasm_virtual_pid_override,
     };
 
     reset_freestanding_fallback_counter();
@@ -1643,6 +1781,22 @@ fn host_clock_and_sandbox_pid_roundtrip() {
     assert!(live_nanos < 1_000_000_000);
     assert!(current_process_id_or_sandbox() >= 1);
 
+    set_wasm_virtual_pid_override(42);
+    set_wasm_virtual_pid_override(0);
+    assert_eq!(resolve_wasm_virtual_pid(42, Some("99")), 42);
+    assert_eq!(resolve_wasm_virtual_pid(0, Some(" 77 ")), 77);
+    assert_eq!(resolve_wasm_virtual_pid(0, Some("0")), 1);
+    assert_eq!(resolve_wasm_virtual_pid(0, Some("invalid")), 1);
+    assert_eq!(resolve_wasm_virtual_pid(0, None), 1);
+
+    register_host_env_lookup(Some(sample_host_env_lookup));
+    assert_eq!(
+        host_env_var("COBLANG_SMOKE_CUSTOM_ENV").as_deref(),
+        Some("sandbox-env-value")
+    );
+    register_host_env_lookup(None);
+    assert_eq!(host_env_var("COBLANG_SMOKE_CUSTOM_ENV"), None);
+
     assert_eq!(
         coblang_common::resolve_wasm_temp_dir_with(
             Some(std::ffi::OsStr::new("/sandbox/tmp")),
@@ -1666,6 +1820,10 @@ fn host_clock_and_sandbox_pid_roundtrip() {
 }
 
 /// Exercises Phase G0 `CoblangError` variants and `StandardEra` chronological domain algebra.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase_g0_errors_and_standard_eras_roundtrip() {
     let g0_errors = [
@@ -1690,7 +1848,7 @@ fn phase_g0_errors_and_standard_eras_roundtrip() {
         },
         CoblangError::XmlSchemaValidation {
             schema_label: String::from("order.xsd"),
-            line: 14,
+            line: LineNumber::from_one_based_u32_clamped(14),
             reason: String::from("unexpected element"),
         },
         CoblangError::TerminfoDatabase {
@@ -1699,7 +1857,7 @@ fn phase_g0_errors_and_standard_eras_roundtrip() {
             reason: String::from("bad magic"),
         },
         CoblangError::ExecPreprocess {
-            kind: "EXEC SQL",
+            kind: coblang_common::ExecStatementKind::Sql,
             location: String::from("pay.sqb:22:9"),
             reason: String::from("missing END-EXEC"),
         },
@@ -1733,6 +1891,10 @@ fn phase_g0_errors_and_standard_eras_roundtrip() {
 }
 
 /// Exercises Phase G0 expanded `TargetArch` / `TargetEndianness` triples and `FileLockBatchHint`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase_g0_target_architectures_and_lock_hints_roundtrip() {
     for (triple, expected_arch, expected_endian, expected_ptr, expected_msvc, expected_dm) in [
@@ -1837,6 +1999,14 @@ fn phase_g0_target_architectures_and_lock_hints_roundtrip() {
 }
 
 /// Exercises Phase G0 `CodepageId`, `SanitizerSet`, and WAL/lock/pool/decimal bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn phase_g0_codepages_sanitizers_and_bounds_roundtrip() -> Result<()> {
     assert_eq!(CodepageId::ALL.len(), 28);
@@ -1845,8 +2015,8 @@ fn phase_g0_codepages_sanitizers_and_bounds_roundtrip() -> Result<()> {
         assert_eq!(CodepageId::from_ccsid(cp.ccsid()), Some(cp));
         assert_eq!(CodepageId::from_alias(cp.canonical_name()), Some(cp));
         assert_eq!(CodepageId::from_alias(&cp.ccsid().to_string()), Some(cp));
-        let _ = cp.is_ebcdic();
-        let _ = cp.is_multibyte();
+        let _ignored = cp.is_ebcdic();
+        let _ignored = cp.is_multibyte();
     }
     assert!(CodepageId::Ibm1140.is_ebcdic());
     assert!(!CodepageId::Utf8.is_ebcdic());
@@ -1942,4 +2112,66 @@ fn phase_g0_codepages_sanitizers_and_bounds_roundtrip() -> Result<()> {
     assert!(DecimalOutlineDigitThreshold::try_new(0).is_err());
     assert!(DecimalOutlineDigitThreshold::try_new(39).is_err());
     Ok(())
+}
+
+/// Verifies `SsrangeMode::default()` and `SsrangeMode::parse_directive_option` across levels `1..=3` and invalid inputs.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn ssrange_mode_directive_parsing() {
+    assert_eq!(
+        coblang_common::SsrangeMode::default(),
+        coblang_common::SsrangeMode::Off
+    );
+    assert_eq!(
+        coblang_common::SsrangeMode::parse_directive_option(" 1 "),
+        Some(coblang_common::SsrangeMode::Level1)
+    );
+    assert_eq!(
+        coblang_common::SsrangeMode::parse_directive_option("2"),
+        Some(coblang_common::SsrangeMode::Level2)
+    );
+    assert_eq!(
+        coblang_common::SsrangeMode::parse_directive_option("3"),
+        Some(coblang_common::SsrangeMode::Level3)
+    );
+    assert_eq!(
+        coblang_common::SsrangeMode::parse_directive_option("0"),
+        None
+    );
+}
+
+/// Verifies `PointerByteWidth::from_usize_byte_width` and `TargetEndianness::from_target_triple` across 32-bit, 64-bit, big-endian, and little-endian triples.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn pointer_byte_width_and_target_endianness_helpers() {
+    assert_eq!(
+        PointerByteWidth::from_usize_byte_width(4),
+        PointerByteWidth::Bytes4
+    );
+    assert_eq!(
+        PointerByteWidth::from_usize_byte_width(8),
+        PointerByteWidth::Bytes8
+    );
+    assert_eq!(
+        PointerByteWidth::default(),
+        PointerByteWidth::from_usize_byte_width(size_of::<usize>())
+    );
+    assert_eq!(
+        TargetEndianness::from_target_triple("s390x-unknown-linux-gnu"),
+        TargetEndianness::Big
+    );
+    assert_eq!(
+        TargetEndianness::from_target_triple("powerpc64-unknown-linux-gnu"),
+        TargetEndianness::Big
+    );
+    assert_eq!(
+        TargetEndianness::from_target_triple("powerpc64le-unknown-linux-gnu"),
+        TargetEndianness::Little
+    );
 }

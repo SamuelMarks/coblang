@@ -33,7 +33,7 @@ use coblang_mlir::{
 /// # Arguments
 ///
 /// * `fid` - Owning [`FileId`].
-fn mk_span(fid: FileId) -> SourceSpan {
+const fn mk_span(fid: FileId) -> SourceSpan {
     SourceSpan::new(fid, ByteOffset::ZERO, ByteLength::new(4), ExpansionId::ROOT)
 }
 
@@ -56,6 +56,7 @@ fn mk_prog(
         scope: ScopeId::new(0),
         name,
         formatting,
+        arithmetic_mode: coblang_hir::HirArithmeticMode::Native,
         perform_style: HirPerformStyle::IsoStack,
         segment_limit: 50,
         odo_slide: HirOdoSlideMode::FixedOffsets,
@@ -71,6 +72,7 @@ fn mk_prog(
         pic_l_depending: BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
+        comm_cds: Vec::new(),
         report_plans: Vec::new(),
         screen_plans: Vec::new(),
         screen_special_regs: HirScreenSpecialRegs::default(),
@@ -95,7 +97,7 @@ fn mk_prog(
 /// * `sz` - Byte size.
 /// * `ty` - [`HirType`].
 /// * `sp` - Source span.
-fn mk_item(
+const fn mk_item(
     id_num: u32,
     name: Option<SymbolId>,
     off: u32,
@@ -116,6 +118,7 @@ fn mk_item(
         total_byte_size: sz,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: sp,
     }
@@ -129,7 +132,7 @@ fn mk_item(
 /// * `off` - Static byte offset.
 /// * `ty` - Effective [`HirType`].
 /// * `sp` - Source span.
-fn mk_pl(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
+const fn mk_pl(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
     HirPlace {
         item: DataItemId::new(id_num),
         static_offset: ByteOffset::new(off),
@@ -141,37 +144,20 @@ fn mk_pl(id_num: u32, off: u32, ty: HirType, sp: SourceSpan) -> HirPlace {
     }
 }
 
-/// Covers independent-segment `ALTER`, `PerformRange` debug/segment resets, colliding `ENTRY`/`UDF` symbols, and out-of-range `pid`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic multi-paragraph HIR module with UDF and ENTRY collisions."
-)]
-fn hir_segment_alter_debug_perform_and_symbol_collisions() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("seg.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let p_sym = interner.intern("dupsym")?;
-    let e_hyph = interner.intern("main")?;
-    let u_hyph = interner.intern("main")?;
-
-    let mut prog = mk_prog(p_sym, HirProgramFormatting::default(), Vec::new(), sp);
-    prog.entry_statements = vec![
-        HirStmt::Alter {
-            pairs: vec![
-                (ProcedureId::new(0), ProcedureId::new(1)),
-                (ProcedureId::new(1), ProcedureId::new(0)),
-            ],
-            span: sp,
-        },
-        HirStmt::PerformRange {
-            start_proc: ProcedureId::new(1),
-            end_proc: ProcedureId::new(1),
-            span: sp,
-        },
-    ];
-    prog.procedures = vec![
+/// Builds the synthetic 4-paragraph table covering independent-segment jumps, `PerformRange`
+/// resets, and colliding `AltEntry` symbols.
+///
+/// # Arguments
+///
+/// * `p_sym` - Primary paragraph and duplicate entry [`SymbolId`].
+/// * `e_hyph` - Secondary colliding `ENTRY` [`SymbolId`].
+/// * `sp` - Source span.
+fn build_segment_alter_procedures(
+    p_sym: SymbolId,
+    e_hyph: SymbolId,
+    sp: SourceSpan,
+) -> Vec<HirParagraph> {
+    vec![
         HirParagraph {
             id: ProcedureId::new(0),
             name: p_sym,
@@ -236,7 +222,40 @@ fn hir_segment_alter_debug_perform_and_symbol_collisions() -> Result<()> {
             }))],
             span: sp,
         },
+    ]
+}
+
+/// Covers independent-segment `ALTER`, `PerformRange` debug/segment resets, and colliding `ENTRY`/`UDF` symbols.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn hir_segment_alter_debug_perform_and_symbol_collisions() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("seg.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let p_sym = interner.intern("dupsym")?;
+    let e_hyph = interner.intern("main")?;
+    let u_hyph = interner.intern("main")?;
+
+    let mut prog = mk_prog(p_sym, HirProgramFormatting::default(), Vec::new(), sp);
+    prog.entry_statements = vec![
+        HirStmt::Alter {
+            pairs: vec![
+                (ProcedureId::new(0), ProcedureId::new(1)),
+                (ProcedureId::new(1), ProcedureId::new(0)),
+            ],
+            span: sp,
+        },
+        HirStmt::PerformRange {
+            start_proc: ProcedureId::new(1),
+            end_proc: ProcedureId::new(1),
+            span: sp,
+        },
     ];
+    prog.procedures = build_segment_alter_procedures(p_sym, e_hyph, sp);
 
     let mut udf1_body = mk_prog(p_sym, HirProgramFormatting::default(), Vec::new(), sp);
     udf1_body.id = ProgramUnitId::new(1);
@@ -268,9 +287,24 @@ fn hir_segment_alter_debug_perform_and_symbol_collisions() -> Result<()> {
     });
     let ctx = CobolMlirContext::new();
     let cob = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
-    let _ = lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    let _ignored =
+        lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::OmitMain)?;
+    Ok(())
+}
 
-    // Also cover out-of-range `pid` (`prog.procedures.get(pid as usize) == None`) in `resolve_active_proc_label`:
+/// Covers out-of-range `ProcedureId` (`prog.procedures.get(pid as usize) == None`) under `WithDebuggingMode`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn hir_out_of_bounds_procedure_id_with_debugging_mode() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("seg_oob.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let p_sym = interner.intern("dupsym")?;
+
     let mut oob_prog = mk_prog(p_sym, HirProgramFormatting::default(), Vec::new(), sp);
     oob_prog.procedures = vec![HirParagraph {
         id: ProcedureId::new(99),
@@ -292,11 +326,16 @@ fn hir_segment_alter_debug_perform_and_symbol_collisions() -> Result<()> {
         }],
         ..HirModule::default()
     });
-    let _ = lower_hir_to_cobol_mlir(&ctx, &oob_mod, &sm, &interner)?;
+    let ctx = CobolMlirContext::new();
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &oob_mod, &sm, &interner)?;
     Ok(())
 }
 
-/// Covers `WHEN-COMPILED` (Ascii/Ebcdic, plain & refmodded), `RETURN-CODE` in `IbmMainframe`, and `classify_high_op_tag`.
+/// Covers `WHEN-COMPILED` (`Ascii`/`Ebcdic`, plain & refmodded) and `RETURN-CODE` in `IbmMainframe`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn hir_when_compiled_ibm_rc_and_high_op_tags() -> Result<()> {
     let mut sm = SourceMap::new();
@@ -374,12 +413,31 @@ fn hir_when_compiled_ibm_rc_and_high_op_tags() -> Result<()> {
             ..HirModule::default()
         });
         let ctx = CobolMlirContext::new();
-        let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+        let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
+    Ok(())
+}
+
+/// Covers unlowered `HirStmt::HighLevelOp` rejection across `classify_high_op_tag` arms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn hir_high_level_op_tags_rejected() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("hiop.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("HIOP")?;
 
     for verb in ["ACCEPT-SCREEN", "RAISE", "RESUME"] {
         let vsym = interner.intern(verb)?;
-        let mut p = mk_prog(wc_sym, HirProgramFormatting::default(), Vec::new(), sp);
+        let mut p = mk_prog(psym, HirProgramFormatting::default(), Vec::new(), sp);
         p.entry_statements = vec![HirStmt::HighLevelOp {
             verb: vsym,
             span: sp,
@@ -394,20 +452,22 @@ fn hir_when_compiled_ibm_rc_and_high_op_tags() -> Result<()> {
     Ok(())
 }
 
-/// Covers bounds-check mask combinations (`BOUND_REF_MOD`, `BOUND_ODO`, `BOUND_SUBSCRIPT`, `SUBSCRIPT_MAX_STATIC`) with & without EC tracking.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic HIR places for every bounds-check mask combination."
-)]
-fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("bc.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let psym = interner.intern("BC")?;
-    let one_sym = interner.intern("1")?;
-
+/// Builds the ODO table items and refmodded/subscripted [`HirExpr`] operands for bounds-check coverage.
+///
+/// # Arguments
+///
+/// * `psym` - Program and item [`SymbolId`].
+/// * `one_sym` - Decimal `"1"` [`SymbolId`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if bounded `DigitCount` construction fails.
+fn build_bounds_check_fixture(
+    psym: SymbolId,
+    one_sym: SymbolId,
+    sp: SourceSpan,
+) -> Result<(Vec<HirDataItem>, Vec<HirExpr>)> {
     let i32_ty = HirType::BinaryInt {
         byte_width: 4,
         digits: DigitCount::try_new(9)?,
@@ -450,19 +510,35 @@ fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
         .union(ExceptionCheckMask::BOUND_ODO)
         .union(ExceptionCheckMask::BOUND_REF_MOD);
 
-    let mut open_rm = mk_pl(1, 4, a8.clone(), sp);
+    let mut open_rm = mk_pl(1, 4, a8, sp);
     open_rm.refmod = Some(HirRefMod {
         offset: Box::new(one_e),
         length: None,
     });
 
+    Ok((
+        vec![odo_cnt, tbl],
+        vec![HirExpr::Place(sub_rm), HirExpr::Place(open_rm)],
+    ))
+}
+
+/// Covers bounds-check mask combinations (`BOUND_REF_MOD`, `BOUND_ODO`, `BOUND_SUBSCRIPT`, `SUBSCRIPT_MAX_STATIC`) with & without EC tracking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("bc.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("BC")?;
+    let one_sym = interner.intern("1")?;
+    let (items, operands) = build_bounds_check_fixture(psym, one_sym, sp)?;
+
     for mode in [0_u8, 1, 2] {
-        let mut prog = mk_prog(
-            psym,
-            HirProgramFormatting::default(),
-            vec![odo_cnt.clone(), tbl.clone()],
-            sp,
-        );
+        let mut prog = mk_prog(psym, HirProgramFormatting::default(), items.clone(), sp);
         if mode >= 1 {
             prog.entry_statements.push(HirStmt::SetTurn(HirSetTurnStmt {
                 target: HirTurnTarget::All,
@@ -471,10 +547,7 @@ fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
             }));
         }
         prog.entry_statements.push(HirStmt::Display {
-            operands: vec![
-                HirExpr::Place(sub_rm.clone()),
-                HirExpr::Place(open_rm.clone()),
-            ],
+            operands: operands.clone(),
             device: HirDisplayDevice::Stdout,
             advancing: HirAdvancing::AdvanceLine,
             span: sp,
@@ -488,6 +561,7 @@ fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
                 },
                 visibility: HirGlobalFlag::Local,
                 ec_codes: vec![0],
+                oo_exception_classes: Vec::new(),
             }]
         } else {
             Vec::new()
@@ -504,7 +578,7 @@ fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
             ..HirModule::default()
         });
         let ctx = CobolMlirContext::new();
-        let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+        let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
     Ok(())
 }
@@ -593,7 +667,11 @@ fn build_odo_group_items(psym: SymbolId, sp: SourceSpan) -> Result<Vec<HirDataIt
     ])
 }
 
-/// Covers `pic_l_depending`, `find_internal_odo_items`, `emit_two_phase_odo_move`, `MOVE_IBM`, and missing `dst` item.
+/// Covers `pic_l_depending`, `find_internal_odo_items`, `emit_two_phase_odo_move`, and `MOVE_IBM`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn hir_pic_l_depending_and_two_phase_odo_moves() -> Result<()> {
     let mut sm = SourceMap::new();
@@ -618,7 +696,7 @@ fn hir_pic_l_depending_and_two_phase_odo_moves() -> Result<()> {
     let pic_l_pl = mk_pl(7, 26, a4.clone(), sp);
     let mut pic_l_stat = pic_l_pl.clone();
     pic_l_stat.check_mask = ExceptionCheckMask::STATIC_PIC_L_LEN;
-    let plain_pl = mk_pl(8, 30, a4.clone(), sp);
+    let plain_pl = mk_pl(8, 30, a4, sp);
     let mut plain_ibm = plain_pl.clone();
     plain_ibm.check_mask = ExceptionCheckMask::MOVE_IBM;
     let lit = HirExpr::Const {
@@ -668,8 +746,36 @@ fn hir_pic_l_depending_and_two_phase_odo_moves() -> Result<()> {
             ..HirModule::default()
         });
         let ctx = CobolMlirContext::new();
-        let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+        let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
+    Ok(())
+}
+
+/// Covers error rejection when a `HirStmt::Move` references a nonexistent destination `DataItemId`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn hir_move_missing_destination_item_rejected() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("bad_dst.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("ODO")?;
+    let items = build_odo_group_items(psym, sp)?;
+    let a4 = HirType::Alphanumeric {
+        byte_len: 4,
+        justified: JustifiedSpec::Left,
+    };
+    let lit = HirExpr::Const {
+        value: HirConstValue::Bytes(vec![b'A', b'B']),
+        span: sp,
+    };
 
     let mut bad_dst_prog = mk_prog(psym, HirProgramFormatting::default(), items, sp);
     bad_dst_prog.entry_statements = vec![HirStmt::Move {
@@ -686,20 +792,20 @@ fn hir_pic_l_depending_and_two_phase_odo_moves() -> Result<()> {
     Ok(())
 }
 
-/// Covers IBM OS/VS arithmetic (`__COBLANG_ARITH_OSVS`), `osvs_ty_scale`, `osvs_targets_hint`, and `emit_decimal_expr_osvs`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic OS/VS arithmetic and relational HIR expression trees."
-)]
-fn hir_osvs_arithmetic_and_compare_paths() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("osvs.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let marker = interner.intern("__COBLANG_ARITH_OSVS")?;
-    let two_sym = interner.intern("25")?;
-
+/// Builds the data items and target places for OS/VS arithmetic and relational lowering coverage.
+///
+/// # Arguments
+///
+/// * `marker` - `__COBLANG_ARITH_OSVS` marker [`SymbolId`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if bounded `DigitCount` or `ScaleFactor` construction fails.
+fn build_osvs_fixture(
+    marker: SymbolId,
+    sp: SourceSpan,
+) -> Result<(Vec<HirDataItem>, [HirPlace; 3])> {
     let z_pos = HirType::ZonedDecimal {
         digits: DigitCount::try_new(6)?,
         scale: ScaleFactor::try_new(2)?,
@@ -726,7 +832,25 @@ fn hir_osvs_arithmetic_and_compare_paths() -> Result<()> {
     let p1 = mk_pl(1, 8, z_pos, sp);
     let p2 = mk_pl(2, 16, z_neg_sc, sp);
     let p3 = mk_pl(3, 24, flt_ty, sp);
+    Ok((items, [p1, p2, p3]))
+}
 
+/// Builds the `(div_core, full_osvs, no_div)` expression trees for OS/VS arithmetic coverage.
+///
+/// # Arguments
+///
+/// * `p1` - Primary `ZonedDecimal` [`HirPlace`].
+/// * `two_sym` - Decimal `"25"` [`SymbolId`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if bounded `ScaleFactor` construction fails.
+fn build_osvs_exprs(
+    p1: &HirPlace,
+    two_sym: SymbolId,
+    sp: SourceSpan,
+) -> Result<(HirExpr, HirExpr, HirExpr)> {
     let dec_c = HirExpr::Const {
         value: HirConstValue::Decimal {
             text: two_sym,
@@ -768,32 +892,24 @@ fn hir_osvs_arithmetic_and_compare_paths() -> Result<()> {
         rhs: Box::new(HirExpr::Place(p1.clone())),
         span: sp,
     };
+    Ok((div_core, full_osvs, no_div))
+}
 
-    let mut prog = mk_prog(marker, HirProgramFormatting::default(), items, sp);
-    prog.entry_statements = vec![
-        HirStmt::SetTurn(HirSetTurnStmt {
-            target: HirTurnTarget::All,
-            mode: HirTurnMode::On,
-            span: sp,
-        }),
-        HirStmt::AssignArith {
-            targets: vec![
-                (p1.clone(), HirRounding::NearestAwayFromZero),
-                (p2, HirRounding::Truncate),
-                (p3, HirRounding::Truncate),
-            ],
-            expr: full_osvs,
-            on_size_error: Vec::new(),
-            not_on_size_error: Vec::new(),
-            span: sp,
-        },
-        HirStmt::AssignArith {
-            targets: vec![(p1.clone(), HirRounding::Truncate)],
-            expr: no_div.clone(),
-            on_size_error: Vec::new(),
-            not_on_size_error: Vec::new(),
-            span: sp,
-        },
+/// Builds the three relational `IF` statements comparing OS/VS division and non-division trees.
+///
+/// # Arguments
+///
+/// * `p1` - Primary `ZonedDecimal` [`HirPlace`].
+/// * `div_core` - Division [`HirExpr`].
+/// * `no_div` - Addition-only [`HirExpr`].
+/// * `sp` - Source span.
+fn build_osvs_compare_stmts(
+    p1: HirPlace,
+    div_core: HirExpr,
+    no_div: HirExpr,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    vec![
         HirStmt::If {
             cond: HirCondition::Compare {
                 op: HirRelOp::Eq,
@@ -824,30 +940,77 @@ fn hir_osvs_arithmetic_and_compare_paths() -> Result<()> {
             else_body: Vec::new(),
             span: sp,
         },
+    ]
+}
+
+/// Covers IBM OS/VS arithmetic (`__COBLANG_ARITH_OSVS`), `osvs_ty_scale`, `osvs_targets_hint`, and `emit_decimal_expr_osvs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn hir_osvs_arithmetic_and_compare_paths() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("osvs.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let marker = interner.intern("__COBLANG_ARITH_OSVS")?;
+    let two_sym = interner.intern("25")?;
+
+    let (items, [p1, p2, p3]) = build_osvs_fixture(marker, sp)?;
+    let (div_core, full_osvs, no_div) = build_osvs_exprs(&p1, two_sym, sp)?;
+
+    let mut prog = mk_prog(marker, HirProgramFormatting::default(), items, sp);
+    prog.entry_statements = vec![
+        HirStmt::SetTurn(HirSetTurnStmt {
+            target: HirTurnTarget::All,
+            mode: HirTurnMode::On,
+            span: sp,
+        }),
+        HirStmt::AssignArith {
+            targets: vec![
+                (p1.clone(), HirRounding::NearestAwayFromZero),
+                (p2, HirRounding::Truncate),
+                (p3, HirRounding::Truncate),
+            ],
+            expr: full_osvs,
+            on_size_error: Vec::new(),
+            not_on_size_error: Vec::new(),
+            span: sp,
+        },
+        HirStmt::AssignArith {
+            targets: vec![(p1.clone(), HirRounding::Truncate)],
+            expr: no_div.clone(),
+            on_size_error: Vec::new(),
+            not_on_size_error: Vec::new(),
+            span: sp,
+        },
     ];
+    prog.entry_statements
+        .extend(build_osvs_compare_stmts(p1, div_core, no_div, sp));
     let hir_mod = ResolvedHirModule(HirModule {
         programs: vec![prog],
         ..HirModule::default()
     });
     let ctx = CobolMlirContext::new();
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     Ok(())
 }
 
-/// Covers `NegZeroPolicy::PackedIntByteCapacity`, `is_small_int_addend`, `emit_bitwise_decimal`, and `emit_address_of_decimal`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic packed/binary/bitwise HIR arithmetic matrix."
-)]
-fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("bw.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let psym = interner.intern("BW")?;
-    let one_sym = interner.intern("1")?;
-
+/// Builds the 6 packed, binary, and float data items and places for `is_small_int_addend` and bitwise tests.
+///
+/// # Arguments
+///
+/// * `psym` - Program and item [`SymbolId`].
+/// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if bounded `DigitCount` or `ScaleFactor` construction fails.
+fn build_packed_addend_fixture(
+    psym: SymbolId,
+    sp: SourceSpan,
+) -> Result<(Vec<HirDataItem>, [HirPlace; 6])> {
     let pk_even = HirType::PackedDecimal {
         digits: DigitCount::try_new(4)?,
         scale: ScaleFactor::ZERO,
@@ -896,21 +1059,37 @@ fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
         mk_item(4, Some(psym), 20, 4, b_sc.clone(), sp),
         mk_item(5, Some(psym), 24, 8, flt_ty.clone(), sp),
     ];
-    let place_even = mk_pl(0, 0, pk_even, sp);
-    let place_odd = mk_pl(1, 4, pk_odd, sp);
-    let place_bin_small = mk_pl(2, 8, b_small, sp);
-    let place_bin_big = mk_pl(3, 12, b_big, sp);
-    let place_bin_scaled = mk_pl(4, 20, b_sc, sp);
-    let place_float = mk_pl(5, 24, flt_ty, sp);
+    let places = [
+        mk_pl(0, 0, pk_even, sp),
+        mk_pl(1, 4, pk_odd, sp),
+        mk_pl(2, 8, b_small, sp),
+        mk_pl(3, 12, b_big, sp),
+        mk_pl(4, 20, b_sc, sp),
+        mk_pl(5, 24, flt_ty, sp),
+    ];
+    Ok((items, places))
+}
 
-    let c_int = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: one_sym,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
+/// Builds the `AssignArith` `Add` statements exercising `NegZeroPolicy::PackedIntByteCapacity` and `is_small_int_addend`.
+///
+/// # Arguments
+///
+/// * `places` - `[place_even, place_odd, place_bin_small, place_bin_big, place_bin_scaled, place_float]`.
+/// * `c_int` - Integer constant [`HirExpr`].
+/// * `sp` - Source span.
+fn build_packed_addend_stmts(
+    places: [HirPlace; 6],
+    c_int: &HirExpr,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    let [
+        place_even,
+        place_odd,
+        place_bin_small,
+        place_bin_big,
+        place_bin_scaled,
+        place_float,
+    ] = places;
     let mut stmts = Vec::new();
     for (dst, lhs, rhs) in [
         (
@@ -918,11 +1097,7 @@ fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
             c_int.clone(),
             HirExpr::Place(place_even.clone()),
         ),
-        (
-            place_odd.clone(),
-            HirExpr::Place(place_odd.clone()),
-            c_int.clone(),
-        ),
+        (place_odd.clone(), HirExpr::Place(place_odd), c_int.clone()),
         (
             place_even.clone(),
             HirExpr::Place(place_even.clone()),
@@ -945,8 +1120,8 @@ fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
         ),
         (
             place_even.clone(),
-            HirExpr::Place(place_even.clone()),
-            HirExpr::LengthOf(place_bin_small.clone()),
+            HirExpr::Place(place_even),
+            HirExpr::LengthOf(place_bin_small),
         ),
     ] {
         stmts.push(HirStmt::AssignArith {
@@ -962,7 +1137,24 @@ fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
             span: sp,
         });
     }
+    stmts
+}
 
+/// Builds the bitwise decimal and `AddressOf` decimal `AssignArith` statements.
+///
+/// # Arguments
+///
+/// * `place_even` - Even-digit `PackedDecimal` destination [`HirPlace`].
+/// * `place_bin_small` - Small `BinaryInt` operand [`HirPlace`].
+/// * `c_int` - Integer constant [`HirExpr`].
+/// * `sp` - Source span.
+fn build_bitwise_and_addr_decimal_stmts(
+    place_even: HirPlace,
+    place_bin_small: HirPlace,
+    c_int: &HirExpr,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    let mut stmts = Vec::new();
     for (op, lhs) in [
         (HirBinOp::BitAnd, HirExpr::Place(place_bin_small.clone())),
         (HirBinOp::BitOr, HirExpr::Place(place_bin_small.clone())),
@@ -1001,6 +1193,43 @@ fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
         not_on_size_error: Vec::new(),
         span: sp,
     });
+    stmts
+}
+
+/// Covers `NegZeroPolicy::PackedIntByteCapacity`, `is_small_int_addend`, `emit_bitwise_decimal`, and `emit_address_of_decimal`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("bw.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("BW")?;
+    let one_sym = interner.intern("1")?;
+
+    let (items, places) = build_packed_addend_fixture(psym, sp)?;
+    let [place_even_ref, _, place_bin_small_ref, ..] = &places;
+    let place_even = place_even_ref.clone();
+    let place_bin_small = place_bin_small_ref.clone();
+    let c_int = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: one_sym,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+
+    let mut stmts = build_packed_addend_stmts(places, &c_int, sp);
+    stmts.extend(build_bitwise_and_addr_decimal_stmts(
+        place_even,
+        place_bin_small,
+        &c_int,
+        sp,
+    ));
 
     let mut prog = mk_prog(psym, HirProgramFormatting::default(), items, sp);
     prog.entry_statements = stmts;
@@ -1009,24 +1238,17 @@ fn hir_packed_int_addend_bitwise_and_address_of_decimal() -> Result<()> {
         ..HirModule::default()
     });
     let ctx = CobolMlirContext::new();
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     Ok(())
 }
 
-/// Covers `eval_expr_as_i64`, `expr_is_unscaled_integer`, `emit_deferred_remainder_divrem`, and dynamic `INITIALIZE`.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic ODO group hierarchy, DIVIDE REMAINDER, and dynamic INITIALIZE HIR."
-)]
-fn hir_eval_i64_divrem_deferred_and_dynamic_initialize() -> Result<()> {
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(String::from("di.cob"), String::from("ID DIVISION.\n"))?;
-    let sp = mk_span(fid);
-    let mut interner = SymbolInterner::new();
-    let psym = interner.intern("DI")?;
-    let one_sym = interner.intern("1")?;
-
+/// Builds the ODO group hierarchy and table items for `DIVIDE REMAINDER` and dynamic `INITIALIZE` tests.
+///
+/// # Arguments
+///
+/// * `psym` - Program and item [`SymbolId`].
+/// * `sp` - Source span.
+fn build_dynamic_init_items(psym: SymbolId, sp: SourceSpan) -> Vec<HirDataItem> {
     let a4 = HirType::Alphanumeric {
         byte_len: 4,
         justified: JustifiedSpec::Left,
@@ -1061,47 +1283,37 @@ fn hir_eval_i64_divrem_deferred_and_dynamic_initialize() -> Result<()> {
         indexed_by: Vec::new(),
     }];
 
-    let mut g_ovr = mk_item(4, Some(psym), 32, 8, odo_g_ty.clone(), sp);
+    let mut g_ovr = mk_item(4, Some(psym), 32, 8, odo_g_ty, sp);
     g_ovr.initial_value = Some(HirConstValue::Bytes(vec![b'A']));
     g_ovr.children = vec![DataItemId::new(5)];
     let mut c_ovr = mk_item(5, Some(psym), 32, 4, a4.clone(), sp);
     c_ovr.level = LevelNumber::Hierarchy(5);
     c_ovr.parent = Some(DataItemId::new(4));
     c_ovr.initial_value = Some(HirConstValue::Bytes(vec![b'B']));
-    let sib = mk_item(6, Some(psym), 40, 4, a4.clone(), sp);
+    let sib = mk_item(6, Some(psym), 40, 4, a4, sp);
 
-    let idx_pl = mk_pl(0, 0, HirType::Index, sp);
-    let one_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: one_sym,
-            scale: ScaleFactor::ZERO,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let sc_e = HirExpr::Const {
-        value: HirConstValue::Decimal {
-            text: one_sym,
-            scale: ScaleFactor::try_new(1)?,
-            sign: HirDecimalSign::UnsignedOrEmbedded,
-        },
-        span: sp,
-    };
-    let mut rm_pl = mk_pl(6, 40, a4.clone(), sp);
-    rm_pl.refmod = Some(HirRefMod {
-        offset: Box::new(one_e.clone()),
-        length: Some(Box::new(one_e.clone())),
-    });
-    let mut sub_rem = mk_pl(1, 8, a4.clone(), sp);
-    sub_rem.subscripts = vec![(one_e.clone(), 4)];
+    vec![idx_item, tbl, g_unb, c_unb, g_ovr, c_ovr, sib]
+}
 
-    let mut prog = mk_prog(
-        psym,
-        HirProgramFormatting::default(),
-        vec![idx_item, tbl, g_unb, c_unb, g_ovr, c_ovr, sib],
-        sp,
-    );
-    prog.entry_statements = vec![
+/// Builds the `Return` and `DivideRemainder` statements exercising `eval_expr_as_i64` and `emit_deferred_remainder_divrem`.
+///
+/// # Arguments
+///
+/// * `idx_pl` - `USAGE INDEX` [`HirPlace`].
+/// * `rm_pl` - Reference-modified [`HirPlace`].
+/// * `sub_rem` - Subscripted remainder [`HirPlace`].
+/// * `one_e` - Unscaled decimal `"1"` [`HirExpr`].
+/// * `sc_e` - Scaled decimal [`HirExpr`].
+/// * `sp` - Source span.
+fn build_eval_i64_and_divrem_stmts(
+    idx_pl: &HirPlace,
+    rm_pl: &HirPlace,
+    sub_rem: HirPlace,
+    one_e: &HirExpr,
+    sc_e: HirExpr,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    vec![
         HirStmt::Return {
             mode: HirReturnMode::StopRun,
             code: Some(HirExpr::Neg(Box::new(HirExpr::Neg(Box::new(
@@ -1160,6 +1372,28 @@ fn hir_eval_i64_divrem_deferred_and_dynamic_initialize() -> Result<()> {
             not_on_size_error: Vec::new(),
             span: sp,
         })),
+    ]
+}
+
+/// Builds the two dynamic ODO `HirStmt::Initialize` statements with and without category replacements.
+///
+/// # Arguments
+///
+/// * `idx_pl` - `USAGE INDEX` [`HirPlace`].
+/// * `rm_pl` - Reference-modified [`HirPlace`].
+/// * `one_e` - Unscaled decimal `"1"` [`HirExpr`].
+/// * `sp` - Source span.
+fn build_dynamic_init_stmts(
+    idx_pl: HirPlace,
+    rm_pl: HirPlace,
+    one_e: HirExpr,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    let odo_g_ty = HirType::Group {
+        static_byte_len: 8,
+        odo_presence: DynamicOdoPresence::HasDynamicOdo,
+    };
+    vec![
         HirStmt::Initialize {
             targets: vec![
                 rm_pl,
@@ -1189,22 +1423,322 @@ fn hir_eval_i64_divrem_deferred_and_dynamic_initialize() -> Result<()> {
             ],
             span: sp,
         },
-    ];
+    ]
+}
+
+/// Covers `eval_expr_as_i64`, `expr_is_unscaled_integer`, `emit_deferred_remainder_divrem`, and dynamic `INITIALIZE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+#[test]
+fn hir_eval_i64_divrem_deferred_and_dynamic_initialize() -> Result<()> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(String::from("di.cob"), String::from("ID DIVISION.\n"))?;
+    let sp = mk_span(fid);
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("DI")?;
+    let one_sym = interner.intern("1")?;
+
+    let a4 = HirType::Alphanumeric {
+        byte_len: 4,
+        justified: JustifiedSpec::Left,
+    };
+    let idx_pl = mk_pl(0, 0, HirType::Index, sp);
+    let one_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: one_sym,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let sc_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: one_sym,
+            scale: ScaleFactor::try_new(1)?,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let mut rm_pl = mk_pl(6, 40, a4.clone(), sp);
+    rm_pl.refmod = Some(HirRefMod {
+        offset: Box::new(one_e.clone()),
+        length: Some(Box::new(one_e.clone())),
+    });
+    let mut sub_rem = mk_pl(1, 8, a4, sp);
+    sub_rem.subscripts = vec![(one_e.clone(), 4)];
+
+    let mut stmts = build_eval_i64_and_divrem_stmts(&idx_pl, &rm_pl, sub_rem, &one_e, sc_e, sp);
+    stmts.extend(build_dynamic_init_stmts(idx_pl, rm_pl, one_e, sp));
+
+    let mut prog = mk_prog(
+        psym,
+        HirProgramFormatting::default(),
+        build_dynamic_init_items(psym, sp),
+        sp,
+    );
+    prog.entry_statements = stmts;
     let hir_mod = ResolvedHirModule(HirModule {
         programs: vec![prog],
         ..HirModule::default()
     });
     let ctx = CobolMlirContext::new();
-    let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+    let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     Ok(())
 }
 
+/// Builds a `HirExpr::CallFunction` invoking `TRIM` with a raw byte direction keyword.
+///
+/// # Arguments
+///
+/// * `trim_sym` - `"TRIM"` [`SymbolId`].
+/// * `place` - Source alphanumeric [`HirPlace`].
+/// * `dir` - Direction keyword bytes (`b"LEADING"`, `b"TRAILING"`, or `b"BOTH"`).
+/// * `sp` - Source span.
+fn mk_trim_call_fn(trim_sym: SymbolId, place: &HirPlace, dir: &[u8], sp: SourceSpan) -> HirExpr {
+    HirExpr::CallFunction {
+        name: trim_sym,
+        args: vec![
+            HirExpr::Place(place.clone()),
+            HirExpr::Const {
+                value: HirConstValue::Bytes(dir.to_vec()),
+                span: sp,
+            },
+        ],
+        span: sp,
+    }
+}
+
+/// Builds a synthetic `HirM20Expr::OoInlineInvoke` returning `ret_ty`.
+///
+/// # Arguments
+///
+/// * `ret_ty` - Return [`HirType`] of the inline method invocation.
+/// * `sp` - Source span.
+fn mk_oo_inline_invoke(ret_ty: HirType, sp: SourceSpan) -> HirExpr {
+    HirExpr::M20(Box::new(HirM20Expr::OoInlineInvoke(Box::new(
+        HirOoInlineInvokeExpr {
+            receiver: HirOoReceiver::FactoryClass(String::from("CLS")),
+            method_name: HirExpr::Const {
+                value: HirConstValue::Bytes(vec![b'M']),
+                span: sp,
+            },
+            args: Vec::new(),
+            return_ty: ret_ty,
+            span: sp,
+        },
+    ))))
+}
+
+/// Builds the `Display` and `DisplayEnv` statements exercising IBM display places, `Concat`, `HEX-OF`, and `TRIM`.
+///
+/// # Arguments
+///
+/// * `syms` - `[psym, hex_sym, trim_sym]`.
+/// * `places` - `[p_pk, p_ze, p_a4]`.
+/// * `sp` - Source span.
+fn build_ibm_display_stmts(
+    syms: [SymbolId; 3],
+    places: &[HirPlace; 3],
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    let [psym, hex_sym, trim_sym] = syms;
+    let [p_pk, p_ze, p_a4] = places;
+    let a4 = p_a4.effective_ty.clone();
+    let m12_disp_of = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic {
+            abi_code: IntrinsicId::DisplayOf.to_abi_code(),
+        },
+        args: Vec::new(),
+        refmod: None,
+        return_ty: a4.clone(),
+        location_sym: psym,
+        span: sp,
+    }));
+    let m12_trim_rm = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic {
+            abi_code: IntrinsicId::Trim.to_abi_code(),
+        },
+        args: Vec::new(),
+        refmod: Some(HirRefMod {
+            offset: Box::new(HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::Zero),
+                span: sp,
+            }),
+            length: None,
+        }),
+        return_ty: a4,
+        location_sym: psym,
+        span: sp,
+    }));
+    vec![
+        HirStmt::Display {
+            operands: vec![
+                HirExpr::Place(p_pk.clone()),
+                HirExpr::Place(p_ze.clone()),
+                HirExpr::Place(p_a4.clone()),
+                HirExpr::LengthOf(p_a4.clone()),
+                HirExpr::Binary {
+                    op: HirBinOp::Concat,
+                    lhs: Box::new(m12_disp_of),
+                    rhs: Box::new(HirExpr::Binary {
+                        op: HirBinOp::Concat,
+                        lhs: Box::new(HirExpr::Place(p_a4.clone())),
+                        rhs: Box::new(HirExpr::Place(p_a4.clone())),
+                        span: sp,
+                    }),
+                    span: sp,
+                },
+                HirExpr::CallFunction {
+                    name: hex_sym,
+                    args: vec![HirExpr::Place(p_a4.clone())],
+                    span: sp,
+                },
+                mk_trim_call_fn(trim_sym, p_a4, b"LEADING", sp),
+                mk_trim_call_fn(trim_sym, p_a4, b"TRAILING", sp),
+                mk_trim_call_fn(trim_sym, p_a4, b"BOTH", sp),
+            ],
+            device: HirDisplayDevice::Stdout,
+            advancing: HirAdvancing::AdvanceLine,
+            span: sp,
+        },
+        HirStmt::DisplayEnv {
+            operands: vec![
+                m12_trim_rm,
+                HirExpr::Binary {
+                    op: HirBinOp::Concat,
+                    lhs: Box::new(HirExpr::Place(p_a4.clone())),
+                    rhs: Box::new(HirExpr::Place(p_a4.clone())),
+                    span: sp,
+                },
+            ],
+            target: HirEnvTargetKind::EnvironmentValue,
+            span: sp,
+        },
+    ]
+}
+
+/// Builds the `HirStmt::Cancel` covering figurative, decimal, and float constant targets.
+///
+/// # Arguments
+///
+/// * `flt_sym` - Float literal [`SymbolId`].
+/// * `one_sym` - Decimal `"1"` [`SymbolId`].
+/// * `sp` - Source span.
+fn build_cancel_literals_stmt(flt_sym: SymbolId, one_sym: SymbolId, sp: SourceSpan) -> HirStmt {
+    HirStmt::Cancel {
+        targets: vec![
+            HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::Zero),
+                span: sp,
+            },
+            HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::HighValue),
+                span: sp,
+            },
+            HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::Quote),
+                span: sp,
+            },
+            HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: one_sym,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+                span: sp,
+            },
+            HirExpr::Const {
+                value: HirConstValue::Float(flt_sym),
+                span: sp,
+            },
+        ],
+        span: sp,
+    }
+}
+
+/// Builds the `ClassCheck` and OO/`M12Call` `Compare` `If` statements.
+///
+/// # Arguments
+///
+/// * `syms` - `[psym, trim_sym, num_cls]`.
+/// * `p_a4` - 4-byte alphanumeric [`HirPlace`].
+/// * `pk_ty` - 5-digit `PackedDecimal` [`HirType`].
+/// * `sp` - Source span.
+fn build_class_and_oo_cmp_stmts(
+    syms: [SymbolId; 3],
+    p_a4: &HirPlace,
+    pk_ty: &HirType,
+    sp: SourceSpan,
+) -> Vec<HirStmt> {
+    let [psym, trim_sym, num_cls] = syms;
+    let a4 = p_a4.effective_ty.clone();
+    let m12_disp_of = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic {
+            abi_code: IntrinsicId::DisplayOf.to_abi_code(),
+        },
+        args: Vec::new(),
+        refmod: None,
+        return_ty: a4.clone(),
+        location_sym: psym,
+        span: sp,
+    }));
+    let m12_num = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+        callee: HirM12Callee::Intrinsic {
+            abi_code: IntrinsicId::Abs.to_abi_code(),
+        },
+        args: Vec::new(),
+        refmod: None,
+        return_ty: pk_ty.clone(),
+        location_sym: psym,
+        span: sp,
+    }));
+    vec![
+        HirStmt::If {
+            cond: HirCondition::And(
+                Box::new(HirCondition::ClassCheck {
+                    expr: m12_disp_of,
+                    class_name: num_cls,
+                }),
+                Box::new(HirCondition::ClassCheck {
+                    expr: HirExpr::Const {
+                        value: HirConstValue::Bytes(vec![b'1']),
+                        span: sp,
+                    },
+                    class_name: num_cls,
+                }),
+            ),
+            then_body: Vec::new(),
+            else_body: Vec::new(),
+            span: sp,
+        },
+        HirStmt::If {
+            cond: HirCondition::And(
+                Box::new(HirCondition::Compare {
+                    op: HirRelOp::Eq,
+                    lhs: m12_num,
+                    rhs: mk_oo_inline_invoke(pk_ty.clone(), sp),
+                }),
+                Box::new(HirCondition::Compare {
+                    op: HirRelOp::Eq,
+                    lhs: mk_oo_inline_invoke(a4, sp),
+                    rhs: mk_trim_call_fn(trim_sym, p_a4, b"BOTH", sp),
+                }),
+            ),
+            then_body: Vec::new(),
+            else_body: Vec::new(),
+            span: sp,
+        },
+    ]
+}
+
 /// Covers `DISPLAY` (`Concat`, `DisplayOf`, `try_emit_ibm_display_place`, `HEX-OF`, `TRIM` `CallFunction`), `CANCEL` literals, `Class`, and `Compare`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs synthetic DISPLAY, CANCEL, ClassCheck, and OO/M12 Compare HIR matrix."
-)]
 fn hir_display_ibm_concat_trim_cancel_class_and_cmp() -> Result<()> {
     let mut sm = SourceMap::new();
     let fid = sm.add_file(String::from("dc.cob"), String::from("ID DIVISION.\n"))?;
@@ -1238,72 +1772,21 @@ fn hir_display_ibm_concat_trim_cancel_class_and_cmp() -> Result<()> {
         mk_item(1, Some(psym), 4, 5, z_emb.clone(), sp),
         mk_item(2, Some(psym), 10, 4, a4.clone(), sp),
     ];
-    let p_pk = mk_pl(0, 0, pk_ty.clone(), sp);
-    let p_ze = mk_pl(1, 4, z_emb, sp);
-    let p_a4 = mk_pl(2, 10, a4.clone(), sp);
+    let places = [
+        mk_pl(0, 0, pk_ty.clone(), sp),
+        mk_pl(1, 4, z_emb, sp),
+        mk_pl(2, 10, a4, sp),
+    ];
 
-    let m12_disp_of = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-        callee: HirM12Callee::Intrinsic {
-            abi_code: IntrinsicId::DisplayOf.to_abi_code(),
-        },
-        args: Vec::new(),
-        refmod: None,
-        return_ty: a4.clone(),
-        location_sym: psym,
-        span: sp,
-    }));
-    let m12_trim_rm = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-        callee: HirM12Callee::Intrinsic {
-            abi_code: IntrinsicId::Trim.to_abi_code(),
-        },
-        args: Vec::new(),
-        refmod: Some(HirRefMod {
-            offset: Box::new(HirExpr::Const {
-                value: HirConstValue::Figurative(HirFigurative::Zero),
-                span: sp,
-            }),
-            length: None,
-        }),
-        return_ty: a4.clone(),
-        location_sym: psym,
-        span: sp,
-    }));
-    let m12_num = HirExpr::M12Call(Box::new(HirM12FunctionCall {
-        callee: HirM12Callee::Intrinsic {
-            abi_code: IntrinsicId::Abs.to_abi_code(),
-        },
-        args: Vec::new(),
-        refmod: None,
-        return_ty: pk_ty.clone(),
-        location_sym: psym,
-        span: sp,
-    }));
-
-    let mk_trim_cf = |dir: &[u8]| HirExpr::CallFunction {
-        name: trim_sym,
-        args: vec![
-            HirExpr::Place(p_a4.clone()),
-            HirExpr::Const {
-                value: HirConstValue::Bytes(dir.to_vec()),
-                span: sp,
-            },
-        ],
-        span: sp,
-    };
-    let mk_oo_inv = |ret_ty: HirType| {
-        HirExpr::M20(Box::new(HirM20Expr::OoInlineInvoke(Box::new(
-            HirOoInlineInvokeExpr {
-                receiver: HirOoReceiver::FactoryClass(String::from("CLS")),
-                method_name: HirExpr::Const {
-                    value: HirConstValue::Bytes(vec![b'M']),
-                    span: sp,
-                },
-                args: Vec::new(),
-                return_ty: ret_ty,
-                span: sp,
-            },
-        ))))
-    };
+    let [.., p_a4] = &places;
+    let mut stmts = build_ibm_display_stmts([psym, hex_sym, trim_sym], &places, sp);
+    stmts.push(build_cancel_literals_stmt(flt_sym, one_sym, sp));
+    stmts.extend(build_class_and_oo_cmp_stmts(
+        [psym, trim_sym, num_cls],
+        p_a4,
+        &pk_ty,
+        sp,
+    ));
 
     for style in [
         HirDisplayStyle::IsoPicWidth,
@@ -1315,121 +1798,13 @@ fn hir_display_ibm_concat_trim_cancel_class_and_cmp() -> Result<()> {
             ..HirProgramFormatting::default()
         };
         let mut prog = mk_prog(psym, fmt, items.clone(), sp);
-        prog.entry_statements = vec![
-            HirStmt::Display {
-                operands: vec![
-                    HirExpr::Place(p_pk.clone()),
-                    HirExpr::Place(p_ze.clone()),
-                    HirExpr::Place(p_a4.clone()),
-                    HirExpr::LengthOf(p_a4.clone()),
-                    HirExpr::Binary {
-                        op: HirBinOp::Concat,
-                        lhs: Box::new(m12_disp_of.clone()),
-                        rhs: Box::new(HirExpr::Binary {
-                            op: HirBinOp::Concat,
-                            lhs: Box::new(HirExpr::Place(p_a4.clone())),
-                            rhs: Box::new(HirExpr::Place(p_a4.clone())),
-                            span: sp,
-                        }),
-                        span: sp,
-                    },
-                    HirExpr::CallFunction {
-                        name: hex_sym,
-                        args: vec![HirExpr::Place(p_a4.clone())],
-                        span: sp,
-                    },
-                    mk_trim_cf(b"LEADING"),
-                    mk_trim_cf(b"TRAILING"),
-                    mk_trim_cf(b"BOTH"),
-                ],
-                device: HirDisplayDevice::Stdout,
-                advancing: HirAdvancing::AdvanceLine,
-                span: sp,
-            },
-            HirStmt::DisplayEnv {
-                operands: vec![
-                    m12_trim_rm.clone(),
-                    HirExpr::Binary {
-                        op: HirBinOp::Concat,
-                        lhs: Box::new(HirExpr::Place(p_a4.clone())),
-                        rhs: Box::new(HirExpr::Place(p_a4.clone())),
-                        span: sp,
-                    },
-                ],
-                target: HirEnvTargetKind::EnvironmentValue,
-                span: sp,
-            },
-            HirStmt::Cancel {
-                targets: vec![
-                    HirExpr::Const {
-                        value: HirConstValue::Figurative(HirFigurative::Zero),
-                        span: sp,
-                    },
-                    HirExpr::Const {
-                        value: HirConstValue::Figurative(HirFigurative::HighValue),
-                        span: sp,
-                    },
-                    HirExpr::Const {
-                        value: HirConstValue::Figurative(HirFigurative::Quote),
-                        span: sp,
-                    },
-                    HirExpr::Const {
-                        value: HirConstValue::Decimal {
-                            text: one_sym,
-                            scale: ScaleFactor::ZERO,
-                            sign: HirDecimalSign::UnsignedOrEmbedded,
-                        },
-                        span: sp,
-                    },
-                    HirExpr::Const {
-                        value: HirConstValue::Float(flt_sym),
-                        span: sp,
-                    },
-                ],
-                span: sp,
-            },
-            HirStmt::If {
-                cond: HirCondition::And(
-                    Box::new(HirCondition::ClassCheck {
-                        expr: m12_disp_of.clone(),
-                        class_name: num_cls,
-                    }),
-                    Box::new(HirCondition::ClassCheck {
-                        expr: HirExpr::Const {
-                            value: HirConstValue::Bytes(vec![b'1']),
-                            span: sp,
-                        },
-                        class_name: num_cls,
-                    }),
-                ),
-                then_body: Vec::new(),
-                else_body: Vec::new(),
-                span: sp,
-            },
-            HirStmt::If {
-                cond: HirCondition::And(
-                    Box::new(HirCondition::Compare {
-                        op: HirRelOp::Eq,
-                        lhs: m12_num.clone(),
-                        rhs: mk_oo_inv(pk_ty.clone()),
-                    }),
-                    Box::new(HirCondition::Compare {
-                        op: HirRelOp::Eq,
-                        lhs: mk_oo_inv(a4.clone()),
-                        rhs: mk_trim_cf(b"BOTH"),
-                    }),
-                ),
-                then_body: Vec::new(),
-                else_body: Vec::new(),
-                span: sp,
-            },
-        ];
+        prog.entry_statements.clone_from(&stmts);
         let hir_mod = ResolvedHirModule(HirModule {
             programs: vec![prog],
             ..HirModule::default()
         });
         let ctx = CobolMlirContext::new();
-        let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+        let _ignored = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
     Ok(())
 }

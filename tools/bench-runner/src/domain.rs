@@ -271,7 +271,7 @@ impl Microseconds {
 fn u64_to_f64_lossless_hi_lo(val: u64) -> f64 {
     let hi = u32::try_from(val >> 32).unwrap_or(0);
     let lo = u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0);
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+    f64::mul_add(f64::from(hi), 4_294_967_296.0, f64::from(lo))
 }
 
 /// Parses a CLI floating-point token into a validated [`SpeedupRatioCeiling`].
@@ -321,7 +321,7 @@ impl O3SlowdownTolerancePct {
             });
         }
         let ratio = 1.0 + (pct / 100.0);
-        Ok(Self(SpeedupRatioCeiling::try_new(ratio)?))
+        SpeedupRatioCeiling::try_new(ratio).map(Self)
     }
 
     /// Parses an [`O3SlowdownTolerancePct`] from a CLI percentage token.
@@ -503,6 +503,15 @@ impl GnuOracleKind {
         match self {
             Self::Cobc => "cobc",
             Self::Gcobol => "gcobol",
+        }
+    }
+
+    /// Returns the [`coblang_common::BenchmarkToolRole`] corresponding to this GNU COBOL oracle.
+    #[must_use]
+    pub const fn tool_role(self) -> coblang_common::BenchmarkToolRole {
+        match self {
+            Self::Cobc => coblang_common::BenchmarkToolRole::Cobc,
+            Self::Gcobol => coblang_common::BenchmarkToolRole::Gcobol,
         }
     }
 
@@ -1002,19 +1011,17 @@ impl GeometricMeanStats {
     /// Formats `"0.42x [9/12]"` when measured or `"N/A"` when `sample_count == 0`.
     #[must_use]
     pub fn format_geomean_with_wins(&self) -> String {
-        match self.geomean_ratio() {
-            Some(ratio) => format!("{ratio:.2}x [{}/{}]", self.faster_count, self.sample_count),
-            None => String::from("N/A"),
-        }
+        self.geomean_ratio().map_or_else(
+            || String::from("N/A"),
+            |ratio| format!("{ratio:.2}x [{}/{}]", self.faster_count, self.sample_count),
+        )
     }
 
     /// Formats `"0.42x"` when measured or `"N/A"` when `sample_count == 0`.
     #[must_use]
     pub fn format_geomean_only(&self) -> String {
-        match self.geomean_ratio() {
-            Some(ratio) => format!("{ratio:.2}x"),
-            None => String::from("N/A"),
-        }
+        self.geomean_ratio()
+            .map_or_else(|| String::from("N/A"), |ratio| format!("{ratio:.2}x"))
     }
 }
 

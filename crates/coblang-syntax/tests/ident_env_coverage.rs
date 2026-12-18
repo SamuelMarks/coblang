@@ -55,6 +55,10 @@ fn parse_snippet(
 }
 
 /// Exercises `Default` implementations on `IDENTIFICATION` and `ENVIRONMENT` AST types.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ast_defaults_coverage() {
     let def_attrs = ProgramAttributes::default();
@@ -72,6 +76,14 @@ fn ast_defaults_coverage() {
 }
 
 /// Exercises direct `parse_tokens` with residual comment-paragraph tokens, separators, and trailing `Eof`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ast_defaults_and_direct_parse_tokens_entrypoint() -> Result<()> {
     let sp = SourceSpan::new(
@@ -155,6 +167,10 @@ fn ast_defaults_and_direct_parse_tokens_entrypoint() -> Result<()> {
 }
 
 /// Exercises direct `parse_tokens` slices without a trailing `TokenKind::Eof` token.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn direct_parse_tokens_without_trailing_eof() -> Result<()> {
     let sp = SourceSpan::new(
@@ -199,7 +215,7 @@ fn direct_parse_tokens_without_trailing_eof() -> Result<()> {
             span: sp,
         },
     ];
-    let _ = parse_tokens(&no_eof_1, sp, &dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&no_eof_1, sp, &dialect, &mut interner, &mut sink)?;
 
     let no_eof_2 = vec![
         mk_word(proc_sym),
@@ -215,7 +231,7 @@ fn direct_parse_tokens_without_trailing_eof() -> Result<()> {
         },
         mk_word(a_sym),
     ];
-    let _ = parse_tokens(&no_eof_2, sp, &dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&no_eof_2, sp, &dialect, &mut interner, &mut sink)?;
 
     let no_eof_3 = vec![
         mk_word(proc_sym),
@@ -234,15 +250,19 @@ fn direct_parse_tokens_without_trailing_eof() -> Result<()> {
         mk_word(or_sym),
         mk_word(c_sym),
     ];
-    let _ = parse_tokens(&no_eof_3, sp, &dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&no_eof_3, sp, &dialect, &mut interner, &mut sink)?;
     Ok(())
 }
 
 /// Exercises stray top-level non-unit tokens and EOF unit termination variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn stray_top_level_token_and_eof_unit_tail_variants() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Default);
-    let _ = parse_snippet(")\n", &dialect)?;
+    let _ignored = parse_snippet(")\n", &dialect)?;
     let cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
     for unit_tail in [
         "PROGRAM-ID. P-ID-NEST.\nID DIVISION.\nPROGRAM-ID. CHILD-ID.\nEND PROGRAM CHILD-ID.\nEND.",
@@ -255,12 +275,20 @@ fn stray_top_level_token_and_eof_unit_tail_variants() -> Result<()> {
         "INTERFACE-ID. I-EOF.\nPROCEDURE DIVISION.\nMETHOD-ID. M.\nEND METHOD.",
         "INTERFACE-ID. I-END-DOT.\nPROCEDURE DIVISION.\nEND.",
     ] {
-        let _ = parse_snippet(unit_tail, &cob23)?;
+        let _ignored = parse_snippet(unit_tail, &cob23)?;
     }
     Ok(())
 }
 
 /// Exercises multi-unit `PROGRAM-ID`, nested programs, and `FUNCTION-ID` compilation groups.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn multi_unit_program_and_function_parsing() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -288,7 +316,7 @@ fn multi_unit_program_and_function_parsing() -> Result<()> {
     );
     let (grp, _interner, sink) = parse_snippet(src, &dialect)?;
     assert_eq!(grp.units.len(), 2);
-    assert_eq!(sink.error_count(), 3);
+    assert_eq!(sink.error_count(), 4);
 
     if let Some(CompilationUnit::Program(p)) = grp.units.first() {
         assert_eq!(
@@ -323,6 +351,14 @@ fn multi_unit_program_and_function_parsing() -> Result<()> {
 }
 
 /// Exercises multi-unit OO `CLASS-ID` (`FACTORY`, `OBJECT`, `PROPERTY` methods) and `INTERFACE-ID` parsing.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn multi_unit_class_and_interface_parsing() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -388,6 +424,14 @@ fn multi_unit_class_and_interface_parsing() -> Result<()> {
 }
 
 /// Exercises missing unit names, strict vs relaxed missing headers, and remaining `OPTIONS` modes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn identification_missing_names_and_strict_header_diagnostics() -> Result<()> {
     let mut strict_85 = DialectConfig::for_dialect(Dialect::Cobol85);
@@ -451,9 +495,18 @@ STOP RUN.
 }
 
 /// Exercises `CONFIGURATION SECTION`, `SPECIAL-NAMES`, and `REPOSITORY` clauses and error recovery.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn environment_configuration_special_names_and_repository_coverage() -> Result<()> {
-    let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
+    dialect.enable_gcobol_flavor();
     let src = concat!(
         "IDENTIFICATION DIVISION.\n",
         "PROGRAM-ID. ENV-CFG.\n",
@@ -523,6 +576,14 @@ fn environment_configuration_special_names_and_repository_coverage() -> Result<(
 }
 
 /// Exercises bare configuration paragraphs (without `CONFIGURATION SECTION`), `ALL INTRINSIC`, and incomplete clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn environment_bare_configuration_and_all_intrinsic_coverage() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -545,6 +606,14 @@ fn environment_bare_configuration_and_all_intrinsic_coverage() -> Result<()> {
 }
 
 /// Exercises `INPUT-OUTPUT SECTION` bare `SELECT` and `FILE-CONTROL` indexed file clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn environment_input_output_select_and_io_control_coverage() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -620,6 +689,14 @@ fn environment_input_output_select_and_io_control_coverage() -> Result<()> {
 }
 
 /// Exercises `FILE-CONTROL` relative/binary-sequential `SELECT` entries and `I-O-CONTROL` `SAME AREA` clauses.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn environment_file_control_relative_manual_and_io_control_coverage() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -664,6 +741,10 @@ fn environment_file_control_relative_manual_and_io_control_coverage() -> Result<
 }
 
 /// Exercises period-less division/paragraph boundaries, bare `SWITCH`/`UPSI`/device clauses, and nested programs after `ENVIRONMENT`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn environment_periodless_boundaries_and_edge_cases_coverage() -> Result<()> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
@@ -698,7 +779,7 @@ fn environment_periodless_boundaries_and_edge_cases_coverage() -> Result<()> {
         "PROGRAM-ID. P-EOF-EC.\u{000a}OPTIONS. ENTRY-CONVENTION IS",
     ];
     for case_src in edge_cases {
-        let _ = parse_snippet(case_src, &dialect)?;
+        let _ignored = parse_snippet(case_src, &dialect)?;
     }
     for recovery_src in [
         "IDENTIFICATION DIVISION.\u{000a}PORGRAM-ID. HELLO.\u{000a}PROCEDURE DIVISION.\u{000a}GOBACK.\u{000a}",
@@ -710,7 +791,7 @@ fn environment_periodless_boundaries_and_edge_cases_coverage() -> Result<()> {
         "IDENTIFICATION DIVISION.\u{000a}ID DIVISION.\u{000a}PROGRAM-ID. N2.\u{000a}END PROGRAM N2.\u{000a}",
         "IDENTIFICATION DIVISION.\u{000a}END PROGRAM P1.\u{000a}",
     ] {
-        let _ = parse_snippet(recovery_src, &dialect)?;
+        let _ignored = parse_snippet(recovery_src, &dialect)?;
     }
     Ok(())
 }

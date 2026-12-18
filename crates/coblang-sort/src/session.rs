@@ -353,8 +353,7 @@ fn compare_arena_entries(
     flags: (bool, usize, bool),
 ) -> Ordering {
     let (exhaustive, skip_keys, in_order) = flags;
-    let mut start_key = 0_usize;
-    if a.prefix_validity() == FastPrefixValidity::Valid
+    let start_key = if a.prefix_validity() == FastPrefixValidity::Valid
         && b.prefix_validity() == FastPrefixValidity::Valid
     {
         let ord = a.key_prefix_be().cmp(&b.key_prefix_be());
@@ -372,8 +371,10 @@ fn compare_arena_entries(
         if exhaustive {
             return tie_break_seq(Ordering::Equal, a.seq_order, b.seq_order, in_order);
         }
-        start_key = skip_keys;
-    }
+        skip_keys
+    } else {
+        0_usize
+    };
     let a_start = a.byte_offset as usize;
     let a_slice = payload
         .get(a_start..a_start.saturating_add(a.byte_len() as usize))
@@ -458,7 +459,7 @@ impl SortMemoryLimit {
 
         let base = digits_part
             .parse::<usize>()
-            .map_err(|_| CoblangError::SortMerge {
+            .map_err(|_err| CoblangError::SortMerge {
                 message: format!("invalid COB_SORT_MEMORY numeric value `{trimmed}`"),
             })?;
 
@@ -492,10 +493,7 @@ impl SortMemoryLimit {
     ///
     /// Returns [`CoblangError::SortMerge`] if `raw` is `Some(...)` and fails [`Self::parse_str`].
     pub fn from_env_value(raw: Option<&str>) -> Result<Self> {
-        match raw {
-            Some(text) => Self::parse_str(text),
-            None => Ok(Self::DEFAULT),
-        }
+        raw.map_or(Ok(Self::DEFAULT), Self::parse_str)
     }
 
     /// Reads `COB_SORT_MEMORY` from the host process environment, defaulting to [`Self::DEFAULT`].
@@ -504,7 +502,7 @@ impl SortMemoryLimit {
     ///
     /// Returns [`CoblangError::SortMerge`] if `COB_SORT_MEMORY` is set to an invalid value.
     pub fn from_env() -> Result<Self> {
-        let val = std::env::var("COB_SORT_MEMORY").ok();
+        let val = coblang_common::host_env_var("COB_SORT_MEMORY");
         Self::from_env_value(val.as_deref())
     }
 }
@@ -1117,14 +1115,12 @@ impl SortSession {
                 if self.spill_files.is_empty() {
                     self.sort_in_memory_buffer();
                     self.in_memory_cursor = 0;
-                    self.state = SortSessionState::ReturningOutput;
-                    Ok(())
                 } else {
                     self.spill_in_memory_run()?;
                     self.open_final_merge_cursor()?;
-                    self.state = SortSessionState::ReturningOutput;
-                    Ok(())
                 }
+                self.state = SortSessionState::ReturningOutput;
+                Ok(())
             }
             SortSessionState::AcceptingMergeRuns => {
                 self.finish_active_merge_run()?;
@@ -1213,6 +1209,10 @@ impl SortSession {
     }
 
     /// Sorts `self.in_memory_arena` and writes its ordered slices out to a new numbered spill file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `ensure_session_dir` or a downstream fallible operation fails.
     fn spill_in_memory_run(&mut self) -> Result<()> {
         self.sort_in_memory_buffer();
         self.ensure_session_dir()?;
@@ -1225,6 +1225,10 @@ impl SortSession {
     }
 
     /// Flushes `self.active_merge_arena` (if open) to a numbered spill file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `ensure_session_dir` or a downstream fallible operation fails.
     fn finish_active_merge_run(&mut self) -> Result<()> {
         if let Some(mut arena) = self.active_merge_arena.take() {
             arena.sort_entries_with_order(
@@ -1241,6 +1245,10 @@ impl SortSession {
     }
 
     /// Lazily creates `self.session_dir` on disk (or activates [`coblang_fileio::MemoryVfs`] fallback) before the first spill file write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::Io` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn ensure_session_dir(&mut self) -> Result<()> {
         if self.active_vfs.is_some() {
             self.dir_created = true;
@@ -1274,6 +1282,10 @@ impl SortSession {
     }
 
     /// Compacts `self.spill_files` down to `<= max_merge_fan_in` runs and opens `self.merge_cursor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn open_final_merge_cursor(&mut self) -> Result<()> {
         while self.spill_files.len() > self.config.max_merge_fan_in {
             let fan_in = self.config.max_merge_fan_in;
@@ -1316,15 +1328,15 @@ impl SortSession {
         if let Some(vfs) = &self.active_vfs {
             use coblang_fileio::VirtualFsBackend as _;
             for path in self.spill_files.drain(..) {
-                let _ = vfs.unlink_file(&path);
+                let _ignored = vfs.unlink_file(&path);
             }
             self.dir_created = false;
         } else {
             for path in self.spill_files.drain(..) {
-                let _ = fs::remove_file(path);
+                let _ignored = fs::remove_file(path);
             }
             if self.dir_created {
-                let _ = fs::remove_dir_all(&self.session_dir);
+                let _ignored = fs::remove_dir_all(&self.session_dir);
                 self.dir_created = false;
             }
         }
@@ -1476,6 +1488,10 @@ impl KWayMergeCursor {
     /// * `bounds` - Validated `SD` record length bounds.
     /// * `comparator` - Active [`SortComparator`].
     /// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] backing store.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_run_record` or a downstream fallible operation fails.
     fn open(
         paths: Vec<PathBuf>,
         bounds: RecordLengthBounds,
@@ -1513,6 +1529,10 @@ impl KWayMergeCursor {
     /// # Arguments
     ///
     /// * `comparator` - Active [`SortComparator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if `read_next_from_slot` or a downstream fallible operation fails.
     fn next_record(&mut self, comparator: &SortComparator) -> Result<Option<Vec<u8>>> {
         let Some(min_node) = self.heap.pop_min(comparator) else {
             return Ok(None);
@@ -1537,11 +1557,11 @@ impl KWayMergeCursor {
         if let Some(vfs) = &self.active_vfs {
             use coblang_fileio::VirtualFsBackend as _;
             for path in self.paths.drain(..) {
-                let _ = vfs.unlink_file(&path);
+                let _ignored = vfs.unlink_file(&path);
             }
         } else {
             for path in self.paths.drain(..) {
-                let _ = fs::remove_file(path);
+                let _ignored = fs::remove_file(path);
             }
         }
     }
@@ -1554,6 +1574,10 @@ impl KWayMergeCursor {
 /// * `readers` - Slice of active run readers.
 /// * `run_index` - Target run slot index.
 /// * `bounds` - Validated `SD` record length bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn read_next_from_slot(
     readers: &mut [SpillRunReader],
     run_index: usize,
@@ -1571,6 +1595,10 @@ fn read_next_from_slot(
 /// * `path` - Spill run file path.
 /// * `buf` - Framed spill byte buffer.
 /// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+///
+/// # Errors
+///
+/// Returns `CoblangError::from` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn write_spill_run_bytes(
     path: &Path,
     buf: &[u8],
@@ -1602,6 +1630,10 @@ fn write_spill_run_bytes(
 /// * `path` - Destination spill file path.
 /// * `arena` - Sorted [`RecordArena`] to persist.
 /// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn write_arena_run_file(
     path: &Path,
     arena: &RecordArena,
@@ -1639,6 +1671,10 @@ fn append_framed_record(buf: &mut Vec<u8>, record: &[u8]) {
 /// * `bounds` - Validated `SD` record bounds.
 /// * `comparator` - Active [`SortComparator`].
 /// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `next_record` or a downstream fallible operation fails.
 fn merge_chunk_to_file(
     chunk_paths: Vec<PathBuf>,
     dest_path: &Path,
@@ -1662,6 +1698,10 @@ fn merge_chunk_to_file(
 ///
 /// * `path` - Spill run file path.
 /// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+///
+/// # Errors
+///
+/// Returns `CoblangError::Io`, `CoblangError::SortMerge` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn open_spill_run(
     path: &Path,
     active_vfs: Option<&coblang_fileio::MemoryVfs>,
@@ -1704,6 +1744,10 @@ fn open_spill_run(
 ///
 /// * `reader` - Open spill run stream positioned at a frame boundary.
 /// * `bounds` - Validated `SD` record length bounds.
+///
+/// # Errors
+///
+/// Returns `CoblangError::SortMerge` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn read_run_record(reader: &mut dyn Read, bounds: RecordLengthBounds) -> Result<Option<Vec<u8>>> {
     let mut len_bytes = [0_u8; 4];
     reader.read_exact(&mut len_bytes)?;

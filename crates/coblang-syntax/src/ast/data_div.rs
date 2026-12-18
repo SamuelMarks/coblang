@@ -191,6 +191,8 @@ pub enum UsageKind {
     ProgramPointer,
     /// `USAGE FUNCTION-POINTER`.
     FunctionPointer,
+    /// `USAGE ASYNC-HANDLE` (`ISO/IEC 1989:2023`).
+    AsyncHandle,
     /// `USAGE OBJECT REFERENCE [class-name]`.
     ObjectReference(Option<SymbolId>),
 }
@@ -249,6 +251,32 @@ pub enum OccursUpperBound {
     Unbounded,
 }
 
+/// `VARYING index-name [FROM init] [BY step]` specification on an `OCCURS` clause (`ISO/IEC 1989:2002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OccursVaryingSpec {
+    /// Index data-item symbol stepped across each occurrence.
+    pub index_sym: SymbolId,
+    /// Optional `FROM` initial value atom (defaults to `1`).
+    pub from: Option<ValueAtom>,
+    /// Optional `BY` increment value atom (defaults to `1`).
+    pub by: Option<ValueAtom>,
+}
+
+/// ISO/IEC 1989:2014 `OCCURS DYNAMIC [CAPACITY [IN] cap-name] [FROM min] [TO max] [INITIALIZED]` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicOccursSpec {
+    /// Optional implicit/explicit capacity integer item name (`CAPACITY [IN] cap-name`).
+    pub capacity_sym: Option<SymbolId>,
+    /// Optional minimum initial/floor capacity (`FROM int`).
+    pub from: Option<u32>,
+    /// Optional maximum ceiling capacity (`TO int`).
+    pub to: Option<u32>,
+    /// Whether newly grown occurrences are initialized to their `VALUE` / default (`INITIALIZED`).
+    pub initialized: bool,
+    /// Source span of the `DYNAMIC` keyword.
+    pub span: SourceSpan,
+}
+
 /// Additional clause-level spans and syntax flags captured while parsing an `OCCURS` clause.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OccursSyntaxMeta {
@@ -260,6 +288,10 @@ pub struct OccursSyntaxMeta {
     pub key_spans: Vec<Vec<SourceSpan>>,
     /// First `ASCENDING`/`DESCENDING` span appearing after `INDEXED BY`, if any.
     pub indexed_before_key_span: Option<SourceSpan>,
+    /// Declared `VARYING idx [FROM init] [BY step]` clauses on this dimension.
+    pub varying_specs: Vec<OccursVaryingSpec>,
+    /// Optional ISO-2014 `OCCURS DYNAMIC ...` capacity/bounds/initialization metadata.
+    pub dynamic_spec: Option<DynamicOccursSpec>,
 }
 
 /// `OCCURS [min TO] {max | UNBOUNDED} [TIMES] [DEPENDING ON odo] [KEY ...] [INDEXED BY ...]` clause.
@@ -435,11 +467,13 @@ pub struct ValidateStatusClause {
     pub stage: ValidateStageFilter,
 }
 
-/// ISO/IEC 1989:2023 Data Division `VALIDATE` clauses (`DESTINATION`, `DEFAULT`, `PRESENT WHEN`, `INVALID`, `VALIDATE-STATUS`).
+/// ISO/IEC 1989:2002+ Data Division `VALIDATE` clauses (`DESTINATION`, `DEFAULT`, `PRESENT WHEN`, `INVALID`, `VALIDATE-STATUS`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DataValidationSpec {
     /// `DESTINATION IS dest-1 ...` target paths updated when the item validates cleanly.
     pub destinations: Vec<Vec<SymbolId>>,
+    /// Full [`super::proc_div::DataRef`] targets for `DESTINATION` entries carrying explicit subscripts or refmods.
+    pub destination_refs: Vec<Option<super::proc_div::DataRef>>,
     /// Optional `DEFAULT IS {NONE | atom}` clause.
     pub default_value: Option<ValidateDefaultSpec>,
     /// Optional `PRESENT WHEN <condition>` presence guard.
@@ -452,14 +486,170 @@ pub struct DataValidationSpec {
     pub status_clauses: Vec<ValidateStatusClause>,
 }
 
-/// Dynamic/special storage flags (`BASED`, `ANY LENGTH`, `DYNAMIC LENGTH`, `IS TYPEDEF`, `CONSTANT`, `VALIDATE`).
+/// Unit qualifier on a pre-`PICTURE` `COBOL-60`/`61` `SIZE [IS] integer [CHARACTERS | DIGITS]` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cobol60SizeUnit {
+    /// Unqualified `SIZE [IS] integer`.
+    Unspecified,
+    /// `SIZE [IS] integer CHARACTER[S]`.
+    Characters,
+    /// `SIZE [IS] integer DIGIT[S]`.
+    Digits,
+}
+
+/// Pre-`PICTURE` `COBOL-60`/`61` `SIZE [IS] integer [CHARACTERS | DIGITS]` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cobol60SizeClause {
+    /// Declared character or digit count.
+    pub count: u32,
+    /// Optional `CHARACTERS` vs `DIGITS` qualifier.
+    pub unit: Cobol60SizeUnit,
+    /// Source span of the `SIZE` clause.
+    pub span: SourceSpan,
+}
+
+/// Pre-`PICTURE` `COBOL-60`/`61` `CLASS [IS] {ALPHANUMERIC | NUMERIC | ALPHABETIC | AN | N | A}` category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cobol60ClassKind {
+    /// `ALPHANUMERIC` or `AN`.
+    Alphanumeric,
+    /// `NUMERIC` or `N`.
+    Numeric,
+    /// `ALPHABETIC` or `A`.
+    Alphabetic,
+}
+
+/// Direction in a `COBOL-60`/`61` `POINT [LOCATION] [IS] {LEFT | RIGHT} integer [PLACES | BITS]` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cobol60PointDirection {
+    /// `LEFT n` — assumed radix point is `n` positions left of least-significant digit (`scale = +n`).
+    Left,
+    /// `RIGHT n` — assumed radix point is `n` positions right of least-significant digit (`scale = -n`).
+    Right,
+}
+
+/// Position unit in a `COBOL-60`/`61` `POINT [LOCATION] [IS] {LEFT | RIGHT} integer [PLACES | BITS]` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cobol60PointUnit {
+    /// Decimal digit places (`PLACE[S]` or omitted).
+    Places,
+    /// Binary bit positions (`BIT[S]`).
+    Bits,
+}
+
+/// Pre-`PICTURE` `COBOL-60`/`61` `POINT [LOCATION] [IS] {LEFT | RIGHT} integer [PLACES | BITS]` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cobol60PointClause {
+    /// `LEFT` vs `RIGHT` direction from least-significant end.
+    pub direction: Cobol60PointDirection,
+    /// Count of places or bits.
+    pub count: u32,
+    /// `PLACES` vs `BITS` unit.
+    pub unit: Cobol60PointUnit,
+    /// Source span of the `POINT` clause.
+    pub span: SourceSpan,
+}
+
+/// Whether a `COBOL-60`/`61` `SIGNED` clause was specified on an elementary entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Cobol60SignPresence {
+    /// No `SIGNED` clause present.
+    #[default]
+    Unspecified,
+    /// `SIGNED` clause present.
+    Signed,
+}
+
+/// Pre-`PICTURE` `COBOL-60` report/display editing clause (`ZERO SUPPRESS`, `CHECK PROTECT`, `FLOAT DOLLAR SIGN`, `DOLLAR SIGN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cobol60EditKind {
+    /// `ZERO SUPPRESS` (leading zero suppression to spaces).
+    ZeroSuppress,
+    /// `CHECK PROTECT` (leading zero suppression to `'*'`).
+    CheckProtect,
+    /// `FLOAT DOLLAR [SIGN]` (floating currency symbol).
+    FloatDollarSign,
+    /// `DOLLAR [SIGN]` (fixed leading currency symbol).
+    DollarSign,
+}
+
+/// Bundled pre-`PICTURE` `COBOL-60` / `COBOL-61` elementary `DATA DIVISION` clauses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Cobol60ElementarySpec {
+    /// Optional `SIZE [IS] integer [CHARACTERS | DIGITS]` clause.
+    pub size: Option<Cobol60SizeClause>,
+    /// Optional `CLASS [IS] ...` clause and its span.
+    pub class: Option<(Cobol60ClassKind, SourceSpan)>,
+    /// Optional `POINT [LOCATION] [IS] {LEFT | RIGHT} integer [PLACES | BITS]` clause.
+    pub point: Option<Cobol60PointClause>,
+    /// Whether `SIGNED` was specified.
+    pub sign: Cobol60SignPresence,
+    /// Span of `SIGNED` when present.
+    pub sign_span: Option<SourceSpan>,
+    /// Optional editing clause (`ZERO SUPPRESS`, `CHECK PROTECT`, `FLOAT DOLLAR SIGN`, `DOLLAR SIGN`).
+    pub edit: Option<(Cobol60EditKind, SourceSpan)>,
+}
+
+/// Synthesized accessor mode on an OO data-item `PROPERTY [WITH NO {GET | SET}]` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataPropertyAccess {
+    /// Synthesize both getter and setter methods (`PROPERTY`).
+    GetAndSet,
+    /// Synthesize getter only (`PROPERTY WITH NO SET`).
+    GetOnly,
+    /// Synthesize setter only (`PROPERTY WITH NO GET`).
+    SetOnly,
+}
+
+/// Target OO compartment constraint on `USAGE OBJECT REFERENCE [FACTORY OF] ...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ObjectRefTargetCompartment {
+    /// Instance (`OBJECT`) reference (default).
+    #[default]
+    Object,
+    /// `FACTORY [OF] class-name` reference.
+    FactoryOf,
+}
+
+/// Subtype polymorphism constraint on `USAGE OBJECT REFERENCE [ONLY] class-name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ObjectRefPolymorphism {
+    /// Accepts subclasses and implementing classes (default).
+    #[default]
+    Polymorphic,
+    /// `ONLY class-name` — requires exact class identity (disallows subclasses and interfaces).
+    ExactOnly,
+}
+
+/// Bundled ISO-2002 `USAGE OBJECT REFERENCE` modifiers (`FACTORY OF` and `ONLY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ObjectRefModifiers {
+    /// Target compartment (`Object` vs `FactoryOf`).
+    pub compartment: ObjectRefTargetCompartment,
+    /// Subtype polymorphism (`Polymorphic` vs `ExactOnly`).
+    pub polymorphism: ObjectRefPolymorphism,
+    /// Whether `ONLY` was explicitly written (even when no class name followed).
+    pub explicit_only_span: Option<SourceSpan>,
+}
+
+/// Nominal vs structural typing strength on `IS TYPEDEF [STRONG]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TypedefStrength {
+    /// Weak / structural `IS TYPEDEF` (default).
+    #[default]
+    Weak,
+    /// Nominal `IS TYPEDEF [IS] STRONG` (`ISO/IEC 1989:2002`).
+    Strong,
+}
+
+/// Dynamic/special storage flags (`BASED`, `ANY LENGTH`, `DYNAMIC LENGTH`, `IS TYPEDEF`, `CONSTANT`, `VALIDATE`, `COBOL-60` clauses).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageLinkageFlags {
     /// `IS EXTERNAL` attribute.
     pub external: ExternalLinkage,
     /// `IS GLOBAL` attribute.
     pub global: GlobalVisibility,
-    /// Allocation residency (`Static`, `Based`, `Constant`).
+    /// Allocation residency (`Static`, `ConstantSection`, `Based`, `Constant`).
     pub residency: ResidencyKind,
     /// Length variability (`Fixed`, `AnyLength`, `DynamicLength`).
     pub length_mode: LengthVariability,
@@ -471,6 +661,16 @@ pub struct StorageLinkageFlags {
     pub validation: Option<Box<DataValidationSpec>>,
     /// Optional ISO 2023 `DEPENDING [ON] <qualified-name>` attached to an elementary `PICTURE L` item.
     pub pic_depending_on: Option<(Vec<SymbolId>, SourceSpan)>,
+    /// Optional pre-`PICTURE` `COBOL-60` / `COBOL-61` elementary clauses (`SIZE`, `CLASS`, `POINT`, `SIGNED`, editing).
+    pub cobol60: Option<Box<Cobol60ElementarySpec>>,
+    /// Optional OO `PROPERTY [WITH NO {GET | SET}]` clause.
+    pub property: Option<DataPropertyAccess>,
+    /// ISO-2002 `USAGE OBJECT REFERENCE` modifiers (`FACTORY OF`, `ONLY`).
+    pub obj_ref_modifiers: ObjectRefModifiers,
+    /// Optional ISO-2014 `USAGE FUNCTION-POINTER [TO] [FUNCTION] prototype-name` target prototype symbol.
+    pub fn_ptr_prototype: Option<SymbolId>,
+    /// Optional ISO-2023 `BYTE-LENGTH [IS] m` byte-capacity override on `USAGE UTF-8` items.
+    pub utf8_byte_length: Option<(u32, SourceSpan)>,
 }
 
 impl Default for StorageLinkageFlags {
@@ -485,6 +685,11 @@ impl Default for StorageLinkageFlags {
             special_names_role: None,
             validation: None,
             pic_depending_on: None,
+            cobol60: None,
+            property: None,
+            obj_ref_modifiers: ObjectRefModifiers::default(),
+            fn_ptr_prototype: None,
+            utf8_byte_length: None,
         }
     }
 }
@@ -494,6 +699,8 @@ impl Default for StorageLinkageFlags {
 pub enum ResidencyKind {
     /// Standard section-allocated storage (`WORKING-STORAGE`, `LOCAL-STORAGE`, `LINKAGE`, `FILE`).
     AutomaticOrStatic,
+    /// Read-only static storage declared in `CONSTANT SECTION` (`COBOL-60`..=`COBOL-65`).
+    ConstantSection,
     /// Heap/pointer-backed `BASED` item (`ALLOCATE` / `SET ADDRESS OF`).
     Based,
     /// Compile-time `01 name CONSTANT [IS GLOBAL] AS literal` or level `78`.
@@ -528,7 +735,12 @@ pub enum TypeRole {
     /// Regular data item instance.
     DataInstance,
     /// `IS TYPEDEF [STRONG]` type template, optionally derived from `(base_sym, syntax)`.
-    Typedef(Option<(SymbolId, TypeInstanceSyntax)>),
+    Typedef {
+        /// Optional base `(type_sym, syntax)` when deriving from an existing `TYPEDEF`.
+        base: Option<(SymbolId, TypeInstanceSyntax)>,
+        /// Weak vs `STRONG` nominal typing strength.
+        strength: TypedefStrength,
+    },
     /// `TYPE [TO] type-name` or `[USAGE] type-name` instantiation.
     TypeInstance {
         /// Referenced `TYPEDEF` symbol.
@@ -592,6 +804,8 @@ pub struct DataClauseCounts {
     pub redefines_not_first: bool,
     /// Optional span of the `BLANK WHEN ZERO` clause for line-exact diagnostics.
     pub blank_zero_span: Option<SourceSpan>,
+    /// Optional nominal `TYPEDEF IS STRONG` symbol attached to the root of an expanded `TYPE` instance.
+    pub instantiated_strong_type: Option<SymbolId>,
 }
 
 /// Single Data Division entry (`01`..`49`, `66`, `77`, `78`, `88`).
@@ -629,9 +843,10 @@ pub struct DataEntry {
     pub span: SourceSpan,
 }
 
+pub use super::comm::CommDescriptionAst;
 pub use super::report_screen::{RdEntry, ReportGroupEntry, ReportGroupType, ScreenEntry};
 
-/// Complete `DATA DIVISION` AST node across all six COBOL data sections.
+/// Complete `DATA DIVISION` AST node across all seven COBOL data sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DataDivision {
     /// `FILE SECTION` `FD` and `SD` entries.
@@ -642,6 +857,8 @@ pub struct DataDivision {
     pub local_storage: Vec<DataEntry>,
     /// `LINKAGE SECTION` entries.
     pub linkage: Vec<DataEntry>,
+    /// `COMMUNICATION SECTION` `CD` entries.
+    pub communication_section: Vec<CommDescriptionAst>,
     /// `REPORT SECTION` `RD` entries.
     pub report_section: Vec<RdEntry>,
     /// `SCREEN SECTION` entries.

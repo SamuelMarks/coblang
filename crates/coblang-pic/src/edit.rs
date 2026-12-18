@@ -115,7 +115,7 @@ impl CurrencySignSpec {
 
     /// Returns the UTF-8 / display bytes of the formatted currency string.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
+    pub const fn as_bytes(&self) -> &[u8] {
         self.currency_str.as_bytes()
     }
 }
@@ -367,6 +367,25 @@ impl PictureProgram {
         format_alphanumeric_edited(src, &self.ops, justification.to_hir(), space_byte)
     }
 
+    /// Infallibly formats `value` using pre-extracted [`NumericPictureMeta`].
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - Exact source [`FixedDecimal`].
+    /// * `meta` - Pre-validated [`NumericPictureMeta`].
+    /// * `rounding` - Fractional [`RoundingMode`].
+    /// * `high_order` - High-order overflow [`HighOrderPolicy`].
+    #[must_use]
+    pub fn format_numeric_with_meta(
+        &self,
+        value: &FixedDecimal,
+        meta: NumericPictureMeta,
+        rounding: RoundingMode,
+        high_order: HighOrderPolicy,
+    ) -> (Vec<u8>, SizeErrorStatus) {
+        execute_numeric_vm(self, value, meta, rounding, high_order)
+    }
+
     /// Executes numeric-edited formatting (`Z`, `*`, `$$`, `++`, `--`, `+`, `-`, `CR`, `DB`, `,`, `.`,
     /// multi-byte `CURRENCY SIGN`, `BLANK WHEN ZERO`).
     ///
@@ -378,8 +397,7 @@ impl PictureProgram {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::PictureCodec`] if `self.kind()` is not [`PictureProgramKind::NumericEdited`],
-    /// or a decimal rescaling error if scale bounds are violated.
+    /// Returns [`CoblangError::PictureCodec`] if `self.kind()` is not [`PictureProgramKind::NumericEdited`].
     pub fn format_numeric(
         &self,
         value: &FixedDecimal,
@@ -392,16 +410,7 @@ impl PictureProgram {
                 message: format!("expected NumericEdited program, found {:?}", self.kind),
             });
         };
-        execute_numeric_vm(
-            value,
-            &self.ops,
-            meta,
-            self.decimal_point,
-            self.currency.as_bytes(),
-            rounding,
-            high_order,
-            self.display_byte_len(),
-        )
+        Ok(self.format_numeric_with_meta(value, meta, rounding, high_order))
     }
 
     /// Executes `NATIONAL-EDITED` formatting into `UTF-16LE` bytes (`[ch, 0x00]`).
@@ -574,6 +583,10 @@ impl PictureProgram {
 /// # Arguments
 ///
 /// * `ops` - Candidate editing bytecode slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError::PictureCodec` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn validate_non_empty_ops(ops: &[PicEditOp]) -> Result<()> {
     if ops.is_empty() {
         return Err(CoblangError::PictureCodec {
@@ -623,34 +636,32 @@ struct VmNumericState<'a> {
 ///
 /// # Arguments
 ///
+/// * `prog` - Owning [`PictureProgram`] supplying bytecode `ops`, `decimal_point`, `currency`, and byte length.
 /// * `value` - Source [`FixedDecimal`].
-/// * `ops` - Non-empty `PicEditOp` slice.
 /// * `meta` - Numeric metadata (`digits`, `scale`, `sign_capability`, `blank_zero`).
-/// * `decimal_point` - Active [`DecimalPointKind`].
-/// * `currency_bytes` - Active currency bytes (`len >= 1`).
 /// * `rounding` - Fractional [`RoundingMode`].
 /// * `high_order` - High-order [`HighOrderPolicy`].
-/// * `total_byte_len` - Precomputed exact output byte length.
-#[allow(clippy::too_many_arguments)]
+#[must_use]
 fn execute_numeric_vm(
+    prog: &PictureProgram,
     value: &FixedDecimal,
-    ops: &[PicEditOp],
     meta: NumericPictureMeta,
-    decimal_point: DecimalPointKind,
-    currency_bytes: &[u8],
     rounding: RoundingMode,
     high_order: HighOrderPolicy,
-    total_byte_len: usize,
-) -> Result<(Vec<u8>, SizeErrorStatus)> {
+) -> (Vec<u8>, SizeErrorStatus) {
+    let ops = prog.ops.as_slice();
+    let decimal_point = prog.decimal_point;
+    let currency_bytes = prog.currency.as_bytes();
+    let total_byte_len = prog.display_byte_len();
     let signed_pol = match meta.sign_capability {
         Signedness::Signed => SignednessPolicy::Signed,
         Signedness::Unsigned => SignednessPolicy::Unsigned,
     };
     let (fitted, status) =
-        value.fit_to_picture(meta.digits, meta.scale, signed_pol, rounding, high_order)?;
+        value.fit_to_picture_infallible(meta.digits, meta.scale, signed_pol, rounding, high_order);
 
     if meta.blank_zero == BlankZeroSpec::BlankWhenZero && fitted.is_zero() {
-        return Ok((vec![b' '; total_byte_len], status));
+        return (vec![b' '; total_byte_len], status);
     }
 
     let is_neg = fitted.is_negative();
@@ -698,7 +709,7 @@ fn execute_numeric_vm(
                 _ => {}
             }
         }
-        return Ok((blanked, status));
+        return (blanked, status);
     }
 
     let mut st = VmNumericState {
@@ -720,7 +731,7 @@ fn execute_numeric_vm(
     if let Some(fl) = st.pending_float.take() {
         st.out.extend_from_slice(fl);
     }
-    Ok((st.out, status))
+    (st.out, status)
 }
 
 /// Executes one [`PicEditOp`] step inside [`execute_numeric_vm`].

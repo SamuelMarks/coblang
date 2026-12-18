@@ -53,10 +53,10 @@ fn set_rt_env(key: &str, val: &str) {
     )]
     // SAFETY: `key` and `val` are valid UTF-8 byte slices.
     unsafe {
-        let _ = coblang_rt_disp_push_raw(key.as_ptr(), key.len());
-        let _ = coblang_rt_disp_flush_env(0);
-        let _ = coblang_rt_disp_push_raw(val.as_ptr(), val.len());
-        let _ = coblang_rt_disp_flush_env(1);
+        let _ignored = coblang_rt_disp_push_raw(key.as_ptr(), key.len());
+        let _ignored = coblang_rt_disp_flush_env(0);
+        let _ignored = coblang_rt_disp_push_raw(val.as_ptr(), val.len());
+        let _ignored = coblang_rt_disp_flush_env(1);
     }
 }
 
@@ -94,15 +94,80 @@ fn call_ctrl(op: i32, line: i32, name: &[u8], s1: i64, s2: i64, s3: i64, cont: &
     }
 }
 
+/// Exercises `0x108` I/O status notification, `coblang_rt_m13_check_fatal_unhandled`, and `coblang_rt_m13_unhandled_ec`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn verify_m13_io_status_and_unhandled_fatal_resolution() {
+    assert_eq!(
+        call_ctrl(
+            0x108,
+            9,
+            b"F1",
+            i64::from(b'3'),
+            i64::from(b'5'),
+            0,
+            b"M; P; 9\tOPEN"
+        ),
+        0
+    );
+    assert_eq!(
+        call_ctrl(
+            0x108,
+            9,
+            b"F1",
+            i64::from(b'3'),
+            i64::from(b'5'),
+            0,
+            b"M; P; 9"
+        ),
+        0
+    );
+    assert_eq!(
+        call_ctrl(
+            0x108,
+            9,
+            b"F1",
+            i64::from(b'0'),
+            i64::from(b'0'),
+            0,
+            b"M; P; 9"
+        ),
+        0
+    );
+    assert_eq!(call_ctrl(0x108, 9, b"F1", -1, 0, 0, b"M; P; 9"), 0);
+
+    let sub_ec = i32::from(ExceptionCode::EcBoundSubscript.to_abi_id());
+    assert_eq!(coblang_rt_m13_set_turn(-99, 1), 0);
+    assert_eq!(coblang_rt_m13_check_fatal_unhandled(sub_ec, 0), 0);
+    assert_eq!(coblang_rt_m13_set_turn(-99, 0), 0);
+    assert_eq!(coblang_rt_m13_unhandled_ec(sub_ec), 1);
+
+    cob_tidy();
+    while !current_module_source_and_id().0.is_empty() {
+        let _ignored = coblang_rt_m12_leave_module();
+    }
+    assert_eq!(coblang_rt_m13_unhandled_ec(sub_ec), 1);
+    #[expect(unsafe_code, reason = "Pushes test module onto M12 stack.")]
+    // SAFETY: Valid static byte slices.
+    unsafe {
+        let _ignored =
+            coblang_rt_m12_enter_module(b"M1	CH1".as_ptr(), 6, b"m1_src.cob".as_ptr(), 10);
+    }
+    assert_eq!(coblang_rt_m13_unhandled_ec(sub_ec), 1);
+    let _ignored = coblang_rt_m12_leave_module();
+}
+
 /// Exercises `0x100`, `0x101`, `0x108`, and unhandled fatal `EC-*` source-file resolution paths.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exercises M13 control opcodes and fatal resolution across null/valid ABI probes."
-)]
 fn m13_control_ops_and_unhandled_fatal_resolution() {
     let _rt_guard = lock_and_reset_rt();
-    let _ = coblang_rt_m13_clear_last_exception();
+    let _ignored = coblang_rt_m13_clear_last_exception();
 
     #[expect(
         unsafe_code,
@@ -171,65 +236,14 @@ fn m13_control_ops_and_unhandled_fatal_resolution() {
     assert_eq!(call_ctrl(0x101, 7, b"z.cob", -1, 0, 0, b"M; P; 7"), 0);
     assert_eq!(call_ctrl(0x101, 7, b"z.cob", 65000, 0, 0, b"M; P; 7"), 0);
 
-    assert_eq!(
-        call_ctrl(
-            0x108,
-            9,
-            b"F1",
-            i64::from(b'3'),
-            i64::from(b'5'),
-            0,
-            b"M; P; 9	OPEN"
-        ),
-        0
-    );
-    assert_eq!(
-        call_ctrl(
-            0x108,
-            9,
-            b"F1",
-            i64::from(b'3'),
-            i64::from(b'5'),
-            0,
-            b"M; P; 9"
-        ),
-        0
-    );
-    assert_eq!(
-        call_ctrl(
-            0x108,
-            9,
-            b"F1",
-            i64::from(b'0'),
-            i64::from(b'0'),
-            0,
-            b"M; P; 9"
-        ),
-        0
-    );
-    assert_eq!(call_ctrl(0x108, 9, b"F1", -1, 0, 0, b"M; P; 9"), 0);
-
-    let sub_ec = i32::from(ExceptionCode::EcBoundSubscript.to_abi_id());
-    assert_eq!(coblang_rt_m13_set_turn(-99, 1), 0);
-    assert_eq!(coblang_rt_m13_check_fatal_unhandled(sub_ec, 0), 0);
-    assert_eq!(coblang_rt_m13_set_turn(-99, 0), 0);
-    assert_eq!(coblang_rt_m13_unhandled_ec(sub_ec), 1);
-
-    cob_tidy();
-    while !current_module_source_and_id().0.is_empty() {
-        let _ = coblang_rt_m12_leave_module();
-    }
-    assert_eq!(coblang_rt_m13_unhandled_ec(sub_ec), 1);
-    #[expect(unsafe_code, reason = "Pushes test module onto M12 stack.")]
-    // SAFETY: Valid static byte slices.
-    unsafe {
-        let _ = coblang_rt_m12_enter_module(b"M1	CH1".as_ptr(), 6, b"m1_src.cob".as_ptr(), 10);
-    }
-    assert_eq!(coblang_rt_m13_unhandled_ec(sub_ec), 1);
-    let _ = coblang_rt_m12_leave_module();
+    verify_m13_io_status_and_unhandled_fatal_resolution();
 }
 
 /// Exercises `DEBUG-ITEM` entry latch, `Gnu` `COB_SET_DEBUG` gate (`0x10`), and null-place formatting (`0x20`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_debug_item_gates_and_null_place() {
     let _rt_guard = lock_and_reset_rt();
@@ -291,7 +305,7 @@ fn m13_debug_item_gates_and_null_place() {
             ),
             1
         );
-        let _ = coblang_rt_m13_finish_decl(0);
+        let _ignored = coblang_rt_m13_finish_decl(0);
         assert_eq!(
             coblang_rt_m13_debug_prepare(
                 dbg.as_mut_ptr(),
@@ -309,18 +323,22 @@ fn m13_debug_item_gates_and_null_place() {
             1
         );
         assert_eq!(&dbg[56..62], b"<NULL>");
-        let _ = coblang_rt_m13_finish_decl(0);
+        let _ignored = coblang_rt_m13_finish_decl(0);
     }
     assert_eq!(coblang_rt_m13_debug_set_suppress(0), 0);
 }
 
 /// Exercises `-fdump`, `-fmemory-check` canaries, and `READY TRACE` ABI opcodes (`0x106..=0x10E`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_dump_memory_canaries_and_trace_abi() {
     let _rt_guard = lock_and_reset_rt();
     let seq = M13_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-m13-dmp-{}-{seq}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let _ignored = fs::create_dir_all(&dir);
     with_global_runtime(|rt| {
         *rt.exceptions_mut().trace_mut() = RuntimeTraceTracker::new();
     });
@@ -344,7 +362,7 @@ fn m13_dump_memory_canaries_and_trace_abi() {
     )]
     // SAFETY: `live_val` is a valid 4-byte stack buffer; null/group items do not dereference `ptr`.
     unsafe {
-        let _ = coblang_rt_m13_debug_prepare(
+        let _ignored = coblang_rt_m13_debug_prepare(
             ptr::null_mut(),
             0,
             1,
@@ -357,7 +375,7 @@ fn m13_dump_memory_canaries_and_trace_abi() {
             live_val.as_ptr(),
             4,
         );
-        let _ = coblang_rt_m13_debug_prepare(
+        let _ignored = coblang_rt_m13_debug_prepare(
             ptr::null_mut(),
             0,
             1,
@@ -370,7 +388,7 @@ fn m13_dump_memory_canaries_and_trace_abi() {
             live_val.as_ptr(),
             live_val.len(),
         );
-        let _ = coblang_rt_m13_debug_prepare(
+        let _ignored = coblang_rt_m13_debug_prepare(
             ptr::null_mut(),
             0,
             1,
@@ -397,16 +415,20 @@ fn m13_dump_memory_canaries_and_trace_abi() {
     assert_eq!(call_ctrl(0x10C, 10, b"M1	m1.cob", 0, 0, 0, b""), 0);
     assert_eq!(call_ctrl(0x10C, 10, b"M0	m0.cob", 0, 0, 0, b""), 0);
     set_rt_env("COB_DUMP_FILE", "");
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
 }
 
 /// Exercises `-fmemory-check` canaries (`0x10D..=0x10E`) and `READY TRACE` ABI opcodes (`0x106..=0x107`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_memory_canaries_and_trace_abi() {
     let _rt_guard = lock_and_reset_rt();
     let seq = M13_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-m13-trc-{}-{seq}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let _ignored = fs::create_dir_all(&dir);
     with_global_runtime(|rt| {
         *rt.exceptions_mut().trace_mut() = RuntimeTraceTracker::new();
     });
@@ -479,16 +501,20 @@ fn m13_memory_canaries_and_trace_abi() {
 
     set_rt_env("COB_DUMP_FILE", "");
     set_rt_env("COB_TRACE_FILE", "");
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
 }
 
 /// Exercises `-fprof` profiler opcodes (`0x102..=0x105`) and `coblang_rt_m13_prof_flush`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_profiler_abi_and_csv_flush() {
     let _rt_guard = lock_and_reset_rt();
     let seq = M13_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-m13-prf-{}-{seq}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let _ignored = fs::create_dir_all(&dir);
     with_global_runtime(|rt| {
         *rt.exceptions_mut().profiler_mut() = RuntimeProfiler::new();
     });
@@ -507,7 +533,7 @@ fn m13_profiler_abi_and_csv_flush() {
     set_rt_env("COB_PROF_FILE", &csv_explicit.to_string_lossy());
 
     for kind_code in [0_i64, 1, 2, 3, 4] {
-        let _ = call_ctrl(0x102, 2, b"PM	p.cob", 2, kind_code, 0, b"S1	P1	E1");
+        let _ignored = call_ctrl(0x102, 2, b"PM	p.cob", 2, kind_code, 0, b"S1	P1	E1");
     }
     assert_eq!(call_ctrl(0x103, 3, b"PM	p.cob", 3, 9, 0, b""), 0);
     assert_eq!(call_ctrl(0x103, 3, b"PM	p.cob", 3, 3, 1, b"S1	P1	"), 0);
@@ -543,10 +569,14 @@ fn m13_profiler_abi_and_csv_flush() {
 
     set_rt_env("COB_PROF_FILE", "");
     set_rt_env("COB_PROF_TRACE", "N");
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
 }
 
 /// Exercises remaining `m13_abi` debug-gate branches (unset `COB_SET_DEBUG` and `START PROGRAM` mode `0`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_remaining_debug_gate_branches() {
     let _rt_guard = lock_and_reset_rt();
@@ -559,7 +589,7 @@ fn m13_remaining_debug_gate_branches() {
     // SAFETY: Stack buffers `dbg` and `short_g` are valid for the passed lengths.
     unsafe {
         let short_g = [0_u8; 4];
-        let _ = coblang_rt_m13_debug_prepare(
+        let _ignored = coblang_rt_m13_debug_prepare(
             ptr::null_mut(),
             0,
             1,
@@ -572,7 +602,7 @@ fn m13_remaining_debug_gate_branches() {
             short_g.as_ptr(),
             4,
         );
-        let _ = coblang_rt_m13_debug_prepare(
+        let _ignored = coblang_rt_m13_debug_prepare(
             ptr::null_mut(),
             0,
             1,
@@ -619,7 +649,7 @@ fn m13_remaining_debug_gate_branches() {
             ),
             1
         );
-        let _ = coblang_rt_m13_finish_decl(0);
+        let _ignored = coblang_rt_m13_finish_decl(0);
         for (p_arg, l_arg) in [(ptr::null(), 0_usize), (b"OK".as_ptr(), 2)] {
             assert_eq!(
                 coblang_rt_m13_debug_prepare(
@@ -637,12 +667,16 @@ fn m13_remaining_debug_gate_branches() {
                 ),
                 1
             );
-            let _ = coblang_rt_m13_finish_decl(0);
+            let _ignored = coblang_rt_m13_finish_decl(0);
         }
     }
 }
 
 /// Exercises `emit_runtime_abort_dump` stacktrace-only (`any_dump == false`) branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_stacktrace_only_abort_dump_branches() {
     let _rt_guard = lock_and_reset_rt();
@@ -655,16 +689,20 @@ fn m13_stacktrace_only_abort_dump_branches() {
     emit_runtime_abort_dump("st-off");
     set_rt_env("COB_STACKTRACE", "1");
     emit_runtime_abort_dump("st-on");
-    let _ = call_ctrl(0x10C, 4, b"M0\tm0.cob", 0, 0, 0, b"");
+    let _ignored = call_ctrl(0x10C, 4, b"M0\tm0.cob", 0, 0, 0, b"");
 }
 
 /// Exercises remaining `-fprof` edge paths (un-armed `s3==1`, empty-stack `0x104`, `COB_PROF_TRACE=N`, unwritable CSV, and default stem).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m13_remaining_profiler_edge_branches() {
     let _rt_guard = lock_and_reset_rt();
     let seq = M13_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-m13-pe-{}-{seq}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let _ignored = fs::create_dir_all(&dir);
 
     with_global_runtime(|rt| *rt.exceptions_mut().profiler_mut() = RuntimeProfiler::new());
     set_rt_env("COB_PROF_ENABLE", "1");
@@ -685,9 +723,9 @@ fn m13_remaining_profiler_edge_branches() {
             .file_stem()
             .and_then(|s| s.to_str())
     {
-        let _ = fs::remove_file(format!("{stem}.csv"));
+        let _ignored = fs::remove_file(format!("{stem}.csv"));
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
 }
 
 /// Pushes a UTF-8 keyword into the active `M12` intrinsic frame.
@@ -702,7 +740,7 @@ fn m12_kw(kw: &str) {
     )]
     // SAFETY: `kw` is a live UTF-8 string slice.
     unsafe {
-        let _ = coblang_rt_m12_push_keyword_arg(kw.as_ptr(), kw.len());
+        let _ignored = coblang_rt_m12_push_keyword_arg(kw.as_ptr(), kw.len());
     }
 }
 
@@ -719,7 +757,7 @@ fn m12_bytes(bytes: &[u8], cat: i32) {
     )]
     // SAFETY: `bytes` is a live Rust slice.
     unsafe {
-        let _ = coblang_rt_m12_push_bytes_arg(bytes.as_ptr(), bytes.len(), cat);
+        let _ignored = coblang_rt_m12_push_bytes_arg(bytes.as_ptr(), bytes.len(), cat);
     }
 }
 
@@ -733,7 +771,7 @@ fn m12_finish_bytes() -> Vec<u8> {
     )]
     // SAFETY: `p` and `l` are valid writable stack slots; returned slice is pinned in arena.
     unsafe {
-        let _ = coblang_rt_m12_eval_bytes(&raw mut p, &raw mut l);
+        let _ignored = coblang_rt_m12_eval_bytes(&raw mut p, &raw mut l);
         let n = usize::try_from(l).unwrap_or(0);
         if p.is_null() || n == 0 {
             Vec::new()
@@ -744,6 +782,10 @@ fn m12_finish_bytes() -> Vec<u8> {
 }
 
 /// Exercises `m12_abi` UTF-16LE swapping, `TRIM`, `SUBSTITUTE`, `HEX-OF` EBCDIC, `CONVERT`, `MODULE-ID`, and `ISO2023` modes.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_abi_unicode_convert_substitute_and_iso_modes() {
     let _rt_guard = lock_and_reset_rt();
@@ -753,7 +795,8 @@ fn m12_abi_unicode_convert_substitute_and_iso_modes() {
     )]
     // SAFETY: Valid byte slices.
     unsafe {
-        let _ = coblang_rt_m12_enter_module(b"ROOT\t\tCHILD".as_ptr(), 11, b"r.cob".as_ptr(), 5);
+        let _ignored =
+            coblang_rt_m12_enter_module(b"ROOT\t\tCHILD".as_ptr(), 11, b"r.cob".as_ptr(), 5);
     }
     for mode_kw in [
         "NESTED",
@@ -763,58 +806,62 @@ fn m12_abi_unicode_convert_substitute_and_iso_modes() {
         "CURRENT",
         "BOGUS",
     ] {
-        let _ = coblang_rt_m12_begin(106, 0);
+        let _ignored = coblang_rt_m12_begin(106, 0);
         m12_kw(mode_kw);
-        let _ = m12_finish_bytes();
+        let _ignored = m12_finish_bytes();
     }
-    let _ = coblang_rt_m12_leave_module();
+    let _ignored = coblang_rt_m12_leave_module();
 
     // UTF-16LE push (even & odd lengths) + __DISPLAY_NAT_LE__ output swap + __NAT_EBCDIC__ HEX-OF.
-    let _ = coblang_rt_m12_begin(93, 0);
+    let _ignored = coblang_rt_m12_begin(93, 0);
     m12_bytes(&[b'A', 0x00, b'B', 0x00], 4);
     m12_bytes(&[b'C', 0x00, 0x7F], 4);
-    let _ = m12_finish_bytes();
+    let _ignored = m12_finish_bytes();
 
-    let _ = coblang_rt_m12_begin(94, 0);
+    let _ignored = coblang_rt_m12_begin(94, 0);
     m12_bytes(b"AB", 0);
     m12_kw("__DISPLAY_NAT_LE__");
     assert_eq!(m12_finish_bytes(), vec![b'A', 0x00, b'B', 0x00]);
 
-    let _ = coblang_rt_m12_begin(86, 0);
+    let _ignored = coblang_rt_m12_begin(86, 0);
     m12_bytes(&[0x00, b'A', 0x00, b'1'], 1);
     m12_kw("__NAT_EBCDIC__");
     assert_eq!(m12_finish_bytes(), b"C1F1");
 
     // TRIM with 1-byte Bytes, 1-digit Decimal, and 2-digit Decimal pad char.
     for pad_num in ["5", "12"] {
-        let _ = coblang_rt_m12_begin(71, 0);
+        let _ignored = coblang_rt_m12_begin(71, 0);
         m12_bytes(b"55ABC55", 0);
         #[expect(unsafe_code, reason = "Pushes valid ASCII decimal literal.")]
         // SAFETY: `pad_num` is a valid ASCII slice.
         unsafe {
-            let _ = coblang_rt_dec_push_ascii(pad_num.as_ptr(), pad_num.len());
+            let _ignored = coblang_rt_dec_push_ascii(pad_num.as_ptr(), pad_num.len());
         }
-        let _ = coblang_rt_m12_pop_dec_arg();
-        let _ = m12_finish_bytes();
+        let _ignored = coblang_rt_m12_pop_dec_arg();
+        let _ignored = m12_finish_bytes();
     }
-    let _ = coblang_rt_m12_begin(71, 0);
+    let _ignored = coblang_rt_m12_begin(71, 0);
     m12_bytes(b"XXABCXX", 0);
     m12_bytes(b"X", 0);
     assert_eq!(m12_finish_bytes(), b"ABC");
 
     // SUBSTITUTE with ANYCASE, FIRST, LAST, unknown keyword, and trailing unpaired token.
     for kw in ["ANYCASE", "FIRST", "LAST", "OTHER"] {
-        let _ = coblang_rt_m12_begin(72, 0);
+        let _ignored = coblang_rt_m12_begin(72, 0);
         m12_bytes(b"Hello World", 0);
         m12_kw(kw);
         m12_bytes(b"hello", 0);
         m12_bytes(b"Hi", 0);
         m12_bytes(b"unpaired", 0);
-        let _ = m12_finish_bytes();
+        let _ignored = m12_finish_bytes();
     }
 }
 
 /// Exercises `m12_abi` `CONVERT` format combinations, `ISO2023` error fallbacks, and `mode=2` `format_display_dec`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_abi_convert_iso_fallbacks_and_display_dec_modes() {
     let _rt_guard = lock_and_reset_rt();
@@ -825,34 +872,34 @@ fn m12_abi_convert_iso_fallbacks_and_display_dec_modes() {
         (&b"AB"[..], 0, "ALPHANUMERIC", "NATIONAL", ""),
         (&[0x00, b'A'][..], 1, "NATIONAL", "ALPHANUMERIC", ""),
     ] {
-        let _ = coblang_rt_m12_begin(88, 0);
+        let _ignored = coblang_rt_m12_begin(88, 0);
         m12_bytes(src, cat);
         m12_kw(k1);
         m12_kw(k2);
         if !extra.is_empty() {
             m12_kw(extra);
         }
-        let _ = m12_finish_bytes();
+        let _ignored = m12_finish_bytes();
     }
 
     // ISO2023 FormattedTime, FormattedDatetime, ExceptionStatement, ExceptionStatus, and Sqrt(-1) + Sin(" 0 ").
     for code in [53_i32, 52, 114, 115] {
-        let _ = coblang_rt_m12_begin(code, 0);
+        let _ignored = coblang_rt_m12_begin(code, 0);
         m12_kw("__ISO2023__");
-        let _ = m12_finish_bytes();
+        let _ignored = m12_finish_bytes();
     }
 
-    let _ = coblang_rt_m12_begin(23, 0);
+    let _ignored = coblang_rt_m12_begin(23, 0);
     #[expect(unsafe_code, reason = "Pushes valid ASCII decimal literal.")]
     // SAFETY: Static ASCII slice.
     unsafe {
-        let _ = coblang_rt_dec_push_ascii(b"-1".as_ptr(), 2);
+        let _ignored = coblang_rt_dec_push_ascii(b"-1".as_ptr(), 2);
     }
-    let _ = coblang_rt_m12_pop_dec_arg();
+    let _ignored = coblang_rt_m12_pop_dec_arg();
     m12_kw("__ISO2023__");
     assert_eq!(coblang_rt_m12_eval_to_dec(), 1);
 
-    let _ = coblang_rt_m12_begin(21, 0);
+    let _ignored = coblang_rt_m12_begin(21, 0);
     m12_bytes(b"0", 0);
     assert_eq!(coblang_rt_m12_eval_to_dec(), 0);
 
@@ -866,7 +913,7 @@ fn m12_abi_convert_iso_fallbacks_and_display_dec_modes() {
         )]
         // SAFETY: Valid slice and writable stack pointers `p`, `l`.
         unsafe {
-            let _ = coblang_rt_dec_push_ascii(b"12.50".as_ptr(), 5);
+            let _ignored = coblang_rt_dec_push_ascii(b"12.50".as_ptr(), 5);
             assert_eq!(
                 coblang_rt_m12_format_display_dec(2, code, 0, 0, 1, comma, &raw mut p, &raw mut l),
                 0
@@ -876,13 +923,17 @@ fn m12_abi_convert_iso_fallbacks_and_display_dec_modes() {
 }
 
 /// Exercises final `m12_abi` (`TRIM` args, `CONVERT` `ANY`/error/formats, `__M12_FULL__`) and `m13_abi` (`None` env & `.csv` dir) branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m12_and_m13_final_edge_branches() {
     let _rt_guard = lock_and_reset_rt();
     let seq = M13_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-m13-fin-{}-{seq}", std::process::id()));
     let bad_csv_dir = dir.join("unwritable.csv");
-    let _ = fs::create_dir_all(&bad_csv_dir);
+    let _ignored = fs::create_dir_all(&bad_csv_dir);
     with_global_runtime(|rt| *rt = coblang_rt_core::CobolRuntimeContext::new());
 
     // Unset COB_SET_DEBUG (`lookup_env == None`) with 0x10 and 0x00, plus unset COB_DUMP_FILE stacktrace-only abort.
@@ -925,16 +976,16 @@ fn m12_and_m13_final_edge_branches() {
             ),
             1
         );
-        let _ = coblang_rt_m13_finish_decl(0);
+        let _ignored = coblang_rt_m13_finish_decl(0);
     }
     assert_eq!(call_ctrl(0x109, 2, b"M0\tm0.cob", 0, 0, 0, b"\tJan 01"), 0);
     assert_eq!(call_ctrl(0x10A, 3, b"M0\tm0.cob", 0, 0, 0, b"P0\tMOVE"), 0);
     emit_runtime_abort_dump("unset-dump-env-st");
-    let _ = call_ctrl(0x10C, 4, b"M0\tm0.cob", 0, 0, 0, b"");
+    let _ignored = call_ctrl(0x10C, 4, b"M0\tm0.cob", 0, 0, 0, b"");
     assert_eq!(call_ctrl(0x109, 2, b"M1\tm1.cob", 1, 0, 0, b"\tJan 01"), 0);
     set_rt_env("COB_DUMP_FILE", "NONE");
     emit_runtime_abort_dump("dump-enabled-but-none");
-    let _ = call_ctrl(0x10C, 4, b"M1\tm1.cob", 0, 0, 0, b"");
+    let _ignored = call_ctrl(0x10C, 4, b"M1\tm1.cob", 0, 0, 0, b"");
 
     // Profiler: COB_PROF_ENABLE=0 prof_flush, 0x105 with active frame & COB_PROF_TRACE=N/Y, 0x104 when aborted_on_overflow (can_emit_csv==false), and .csv dir write fail.
     set_rt_env("COB_PROF_ENABLE", "0");
@@ -966,7 +1017,7 @@ fn m12_and_m13_final_edge_branches() {
     set_rt_env("COB_PROF_TRACE", "Y");
     assert_eq!(call_ctrl(0x103, 2, b"PM\tp.cob", 2, 0, 0, b"\t\t"), 0);
     assert_eq!(call_ctrl(0x105, 3, b"PM\tp.cob", 0, 0, 0, b""), 0);
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
 }
 
 /// Exercises final `m12_abi` branches (`__M12_FULL__`, `TRIM` extras, and `CONVERT` `ANY`/error/format pairs).
@@ -974,7 +1025,7 @@ fn m12_and_m13_final_edge_branches() {
 fn m12_final_trim_and_convert_edge_branches() {
     let _rt_guard = lock_and_reset_rt();
     // M12: __M12_FULL__, TRIM with BOTH + empty/2-byte/1-byte/dec/keyword extras, CONVERT ANY/BOGUS/invalid-hex/format pairs.
-    let _ = coblang_rt_m12_begin(71, 0);
+    let _ignored = coblang_rt_m12_begin(71, 0);
     m12_bytes(b"5XABCX5", 0);
     m12_kw("BOTH");
     m12_kw("__M12_FULL__");
@@ -983,19 +1034,19 @@ fn m12_final_trim_and_convert_edge_branches() {
     #[expect(unsafe_code, reason = "Pushes 1-digit and 2-digit decimals to TRIM.")]
     // SAFETY: Valid static ASCII slices.
     unsafe {
-        let _ = coblang_rt_dec_push_ascii(b"5".as_ptr(), 1);
-        let _ = coblang_rt_m12_pop_dec_arg();
-        let _ = coblang_rt_dec_push_ascii(b"12".as_ptr(), 2);
-        let _ = coblang_rt_m12_pop_dec_arg();
+        let _ignored = coblang_rt_dec_push_ascii(b"5".as_ptr(), 1);
+        let _ignored = coblang_rt_m12_pop_dec_arg();
+        let _ignored = coblang_rt_dec_push_ascii(b"12".as_ptr(), 2);
+        let _ignored = coblang_rt_m12_pop_dec_arg();
     }
     m12_kw("EXTRAKW");
-    let _ = m12_finish_bytes();
+    let _ignored = m12_finish_bytes();
 
-    let _ = coblang_rt_m12_begin(71, 0);
+    let _ignored = coblang_rt_m12_begin(71, 0);
     m12_bytes(b"ABC", 0);
     m12_kw("BOTH");
     m12_bytes(b"XY", 0);
-    let _ = m12_finish_bytes();
+    let _ignored = m12_finish_bytes();
 
     for kws in [
         &["ANY", "ANUM", "HEX"][..],
@@ -1006,11 +1057,11 @@ fn m12_final_trim_and_convert_edge_branches() {
         &["BIT", "BASE64"][..],
         &["BASE64", "HEX"][..],
     ] {
-        let _ = coblang_rt_m12_begin(88, 0);
+        let _ignored = coblang_rt_m12_begin(88, 0);
         m12_bytes(b"ZZ", 0);
         for &k in kws {
             m12_kw(k);
         }
-        let _ = m12_finish_bytes();
+        let _ignored = m12_finish_bytes();
     }
 }

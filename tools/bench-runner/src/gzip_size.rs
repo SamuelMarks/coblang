@@ -221,10 +221,11 @@ pub fn compute_gzip_crc32(data: &[u8]) -> u32 {
 /// * `data` - Input byte slice.
 /// * `pos` - Starting byte offset.
 fn trigram_hash_slot(data: &[u8], pos: usize) -> Option<usize> {
-    let b0 = usize::from(*data.get(pos)?);
-    let b1 = usize::from(*data.get(pos.saturating_add(1))?);
-    let b2 = usize::from(*data.get(pos.saturating_add(2))?);
-    Some(((b0 << 8) ^ (b1 << 4) ^ b2) & 0x0FFF)
+    if let Some(&[b0, b1, b2]) = data.get(pos..pos.saturating_add(3)) {
+        Some(((usize::from(b0) << 8) ^ (usize::from(b1) << 4) ^ usize::from(b2)) & 0x0FFF)
+    } else {
+        None
+    }
 }
 
 /// Measures match length (`0..=258`) between `data[prev..]` and `data[pos..]`.
@@ -268,7 +269,7 @@ pub fn gzip_compress_bytes(data: &[u8]) -> Vec<u8> {
                     best_match = Some((mlen, dist_u16));
                 }
             }
-            let _ = head.get_mut(slot).map(|entry| *entry = pos);
+            let _ignored = head.get_mut(slot).map(|entry| *entry = pos);
         }
 
         if let Some((mlen, dist)) = best_match {
@@ -277,7 +278,7 @@ pub fn gzip_compress_bytes(data: &[u8]) -> Vec<u8> {
             for inner in 1..step {
                 let sub = pos.saturating_add(inner);
                 if let Some(slot) = trigram_hash_slot(data, sub) {
-                    let _ = head.get_mut(slot).map(|entry| *entry = sub);
+                    let _ignored = head.get_mut(slot).map(|entry| *entry = sub);
                 }
             }
             pos = pos.saturating_add(step);

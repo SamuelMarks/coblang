@@ -10,6 +10,14 @@ use coblang_diag::dialect_conf::{
 };
 
 /// Exercises `.conf` completeness, `include`/`includeif`, and `SourceFormatVariant` mapping.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_conf_completeness_formats_and_includes() -> Result<()> {
     for d in [
@@ -93,6 +101,14 @@ name: "Own"
 }
 
 /// Exercises `relax-syntax-checks`, `tab-width` multi-stops, and character-literal `defaultbyte`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_conf_relax_tabs_and_defaultbyte() -> Result<()> {
     let mut gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -159,6 +175,14 @@ fn dialect_conf_relax_tabs_and_defaultbyte() -> Result<()> {
 }
 
 /// Exercises extended `.conf` policy keys (`text-column`, `cobol-exceptions`, ACU intrinsics, registers).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dialect_conf_extended_keys_and_acu_intrinsics() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Acu);
@@ -219,6 +243,14 @@ fn dialect_conf_extended_keys_and_acu_intrinsics() -> Result<()> {
 }
 
 /// Exercises valid runtime `.cfg` parsing, `include`/`includeif`, `setenv`/`unsetenv`, and `${VAR:-default}` expansion.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_cfg_valid_loading_and_env_expansion() -> Result<()> {
     let env_fn = |name: &str| match name {
@@ -227,36 +259,40 @@ fn runtime_cfg_valid_loading_and_env_expansion() -> Result<()> {
         _ => None,
     };
     let mut clean_rt = RuntimeConfig::default();
-    let valid_doc = r#"
-# runtime config
-setenv SUBDIR=nested
-setenv EMPTYVAR=
-unsetenv REMOVED
-include "${SUBDIR:-fallback}/child.cfg"
-includeif "${MISSING_OPT:opt_missing.cfg}"
-includeif "${EMPTYVAR:-opt2.cfg}"
-COB_PHYSICAL_CANCEL = no
-COB_PHYSICAL_CANCEL = yes
-load_case: 1
-load_case 2
-load_case 0
-varseq_format = 3
-pre_load mod_a:mod_b
-library_path /tmp/a:/tmp/b
-core_on_error false
-sort_chunk 256K
-sort_memory 16M
-dump_width 2G
-dump_width 120
-trace_file ${ENV_TRACE}/run.log
-trace_format ${REMOVED:-fmt_default}
-dump_file ${UNSET_PLAIN}${"${UNCLOSED
-"#;
+    let valid_doc = concat!(
+        "\n# runtime config\n",
+        "setenv SUBDIR=nested\n",
+        "setenv EMPTYVAR=\n",
+        "unsetenv REMOVED\n",
+        "include \"${SUBDIR",
+        ":-fallback}/child.cfg\"\n",
+        "includeif \"${MISSING_OPT",
+        ":opt_missing.cfg}\"\n",
+        "includeif \"${EMPTYVAR",
+        ":-opt2.cfg}\"\n",
+        "COB_PHYSICAL_CANCEL = no\n",
+        "COB_PHYSICAL_CANCEL = yes\n",
+        "load_case: 1\n",
+        "load_case 2\n",
+        "load_case 0\n",
+        "varseq_format = 3\n",
+        "pre_load mod_a:mod_b\n",
+        "library_path /tmp/a:/tmp/b\n",
+        "core_on_error false\n",
+        "sort_chunk 256K\n",
+        "sort_memory 16M\n",
+        "dump_width 2G\n",
+        "dump_width 120\n",
+        "trace_file ${ENV_TRACE}/run.log\n",
+        "trace_format ${REMOVED",
+        ":-fmt_default}\n",
+        "dump_file ${UNSET_PLAIN}${\"${UNCLOSED\n",
+    );
     clean_rt.load_cfg_text(valid_doc, "root.cfg", &env_fn, &mut |inc| match inc {
         "nested/child.cfg" => Ok(String::from("bell on")),
         other => Err(CoblangError::ConfigLoad {
             path: String::from(other),
-            line: 1,
+            line: coblang_common::LineNumber::ONE,
             message: String::from("not found"),
         }),
     })?;
@@ -265,21 +301,16 @@ dump_file ${UNSET_PLAIN}${"${UNCLOSED
     assert_eq!(clean_rt.varseq_format, 3);
     assert_eq!(clean_rt.pre_load, vec!["mod_a", "mod_b"]);
     assert_eq!(clean_rt.library_path, vec!["/tmp/a", "/tmp/b"]);
-    assert_eq!(
-        clean_rt.string_params.get("trace_file").map(String::as_str),
-        Some("/var/log/run.log")
-    );
-    assert_eq!(
-        clean_rt
-            .string_params
-            .get("trace_format")
-            .map(String::as_str),
-        Some("fmt_default")
-    );
+    assert_eq!(clean_rt.trace_file.as_deref(), Some("/var/log/run.log"));
+    assert_eq!(clean_rt.trace_format.as_deref(), Some("fmt_default"));
     Ok(())
 }
 
 /// Exercises all error branches in `RuntimeConfig::load_cfg_text` and `apply_cfg_key_value`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_cfg_error_branches_coverage() {
     let tab = char::from(9);
@@ -315,7 +346,7 @@ fn runtime_cfg_error_branches_coverage() {
                     } else {
                         Err(CoblangError::ConfigLoad {
                             path: String::from(inc),
-                            line: 1,
+                            line: coblang_common::LineNumber::ONE,
                             message: String::from("missing"),
                         })
                     }

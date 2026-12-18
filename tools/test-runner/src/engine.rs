@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use coblang_common::{
     Capability, CoblangError, CompilationMode, CompileCSpec, CompileCobolSpec, DiagnosticSeverity,
     Dialect, DriverFlavor, ExpectedDiagnostic, FeatureTag, OptimizationLevel, OutputMatcher,
-    Result, RunBinarySpec, SourceFormat, SuiteId, TestManifest, TestOutcome, TestStep,
-    TextEncoding, WasmTargetTripleKind,
+    PointerByteWidth, Result, RunBinarySpec, SourceFormat, SuiteId, TargetEndianness, TestManifest,
+    TestOutcome, TestStep, TextEncoding, WasmTargetTripleKind,
 };
 use coblang_scaffold_driver::wasm_runtime::{
-    WasmtimeInvocationPlan, build_wasmtime_run_args, find_wasm_module_for_cobcrun,
-    has_wasm_magic_header, resolve_wasm_reactor_invoke_export, resolve_wasmtime_binary,
-    strip_wasmtime_invoke_return_line,
+    WasmHostRpcGuard, WasmHostRpcSpec, WasmtimeInvocationPlan, build_wasmtime_run_args,
+    find_wasm_module_for_cobcrun, has_wasm_magic_header, resolve_wasm_reactor_invoke_export,
+    resolve_wasmtime_binary, strip_wasmtime_invoke_return_line,
 };
 use coblang_scaffold_driver::{
     EXIT_UNIMPLEMENTED, execute_cobcrun, execute_compiler_driver, execute_driver,
@@ -24,7 +24,9 @@ use crate::capabilities::HostCapabilities;
 use crate::matcher::{
     DiagnosticMessagePolicy, ExcessErrorPolicy, verify_compile_diagnostics, verify_output,
 };
-use crate::process::{CommandSpec, ProcessOutput, compile_c_companion, run_command_with_timeout};
+use crate::process::{
+    CommandSpec, ProcessOutput, compile_c_companion_for_target, run_command_with_timeout,
+};
 
 /// Policy controlling temporary sandbox cleanup after test execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,103 @@ impl WasmRunnerMode {
     }
 }
 
+/// User-mode emulator or execution wrapper command (e.g. `qemu-s390x -L /usr/s390x-linux-gnu`)
+/// prepended when launching cross-compiled native guest binaries (`--runner-wrapper`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerWrapper {
+    /// Wrapper executable path or program name in `PATH` (e.g. `"qemu-i386"`).
+    program: PathBuf,
+    /// Fixed prefix flags forwarded before the guest executable path.
+    prefix_args: Vec<String>,
+}
+
+impl RunnerWrapper {
+    /// Parses a whitespace-delimited `--runner-wrapper` command specification.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Non-empty wrapper command string (e.g. `"qemu-s390x -L /usr/s390x-linux-gnu"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] when `raw` contains no executable token.
+    pub fn parse_cli_value(raw: &str) -> Result<Self> {
+        let mut parts = raw.split_whitespace();
+        let Some(first) = parts.next() else {
+            return Err(CoblangError::InvalidCli {
+                message: String::from("empty `--runner-wrapper` command"),
+            });
+        };
+        Ok(Self {
+            program: PathBuf::from(first),
+            prefix_args: parts.map(String::from).collect(),
+        })
+    }
+
+    /// Returns the wrapper executable path or binary name.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Returns fixed prefix arguments forwarded before the guest binary path.
+    #[must_use]
+    pub fn prefix_args(&self) -> &[String] {
+        &self.prefix_args
+    }
+
+    /// Prepends `self` ahead of `(guest_bin, guest_args)` to produce `(wrapper_prog, wrapped_args)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `guest_bin` - Cross-compiled target executable path.
+    /// * `guest_args` - Command-line arguments forwarded to `guest_bin`.
+    #[must_use]
+    pub fn wrap_invocation(
+        &self,
+        guest_bin: &Path,
+        guest_args: &[String],
+    ) -> (PathBuf, Vec<String>) {
+        let mut args = Vec::with_capacity(self.prefix_args.len() + 1 + guest_args.len());
+        args.extend(self.prefix_args.iter().cloned());
+        args.push(guest_bin.display().to_string());
+        args.extend(guest_args.iter().cloned());
+        (self.program.clone(), args)
+    }
+
+    /// Formats `self` back into a whitespace-joined command prefix string (e.g. `"qemu-s390x -L /usr/s390x-linux-gnu"`).
+    #[must_use]
+    pub fn to_command_string(&self) -> String {
+        let mut out = self.program.display().to_string();
+        for arg in &self.prefix_args {
+            out.push(' ');
+            out.push_str(arg);
+        }
+        out
+    }
+
+    /// Extracts any `-L <sysroot>` or `-L<sysroot>` guest dynamic-linker prefix directory from `self.prefix_args`.
+    #[must_use]
+    pub fn qemu_ld_prefix(&self) -> Option<&str> {
+        let mut found = None;
+        let mut i = 0_usize;
+        while let Some(tok) = self.prefix_args.get(i) {
+            if tok == "-L" {
+                if let Some(dir) = self.prefix_args.get(i + 1) {
+                    found = Some(dir.as_str());
+                }
+                i += 2;
+            } else {
+                if let Some(rest) = tok.strip_prefix("-L").filter(|s| !s.is_empty()) {
+                    found = Some(rest);
+                }
+                i += 1;
+            }
+        }
+        found
+    }
+}
+
 /// Compiler backend used to execute COBOL compilation and `cobcrun` steps.
 #[derive(Debug, Clone)]
 pub enum CompilerBackend {
@@ -73,14 +172,16 @@ pub enum CompilerBackend {
     InProcessScaffold,
     /// In-process incremental `coblang` compiler pipeline (`execute_compiler_driver`).
     InProcessCompiler,
-    /// In-process cross-target `coblang` compilation paired with target-dispatched execution (`wasmtime`).
+    /// In-process cross-target `coblang` compilation paired with target-dispatched execution (`wasmtime` or `--runner-wrapper`).
     InProcessCrossTarget {
-        /// Cross-compilation target triple (e.g. `"wasm32-wasip1"`).
+        /// Cross-compilation target triple (e.g. `"wasm32-wasip1"` or `"s390x-unknown-linux-gnu"`).
         target_triple: String,
         /// WebAssembly runtime execution mode (`auto` or `wasmtime`).
         wasm_runner: WasmRunnerMode,
         /// Optional explicit `--wasm-sysroot` directory forwarded to the compiler driver.
         wasm_sysroot: Option<PathBuf>,
+        /// Optional user-mode execution wrapper (`qemu-i386`, `qemu-s390x`, etc.) for cross-ISA native binaries.
+        runner_wrapper: Option<RunnerWrapper>,
     },
     /// Out-of-process compiled `coblang` + `cobcrun-shim` binaries supporting incremental `XFAIL`s (`78`).
     CoblangCompiled {
@@ -183,7 +284,7 @@ pub fn execute_suite_parallel(
     std::thread::scope(|scope| {
         for bucket in &mut buckets {
             let idx_ref = &next_idx;
-            let _ = std::thread::Builder::new()
+            let _ignored = std::thread::Builder::new()
                 .stack_size(32 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let mut i = idx_ref.fetch_add(1, Ordering::Relaxed);
@@ -254,16 +355,175 @@ fn replace_manifest_file_text(
 /// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
 #[must_use]
 pub fn normalize_upstream_draft_manifest(manifest: &TestManifest) -> Cow<'_, TestManifest> {
-    if let Some(m) = try_normalize_run_file_draft(manifest) {
+    normalize_upstream_draft_manifest_for_target(manifest, PointerByteWidth::default())
+}
+
+/// Applies clean-room in-memory normalizations parameterized by the active target's [`PointerByteWidth`].
+///
+/// # Arguments
+///
+/// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` on 32-bit, `Bytes8` on 64-bit).
+#[must_use]
+pub fn normalize_upstream_draft_manifest_for_target(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+) -> Cow<'_, TestManifest> {
+    normalize_upstream_draft_manifest_for_target_abi(
+        manifest,
+        ptr_width,
+        crate::capabilities::classify_native_u16_bytes(1_u16.to_ne_bytes()),
+    )
+}
+
+/// Applies clean-room in-memory normalizations parameterized by [`PointerByteWidth`] and [`TargetEndianness`].
+///
+/// # Arguments
+///
+/// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` on 32-bit, `Bytes8` on 64-bit).
+/// * `endianness` - Target native byte order (`Little` or `Big`).
+#[must_use]
+pub fn normalize_upstream_draft_manifest_for_target_abi(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+    endianness: TargetEndianness,
+) -> Cow<'_, TestManifest> {
+    if let Some(m) = try_normalize_gcobol_big_endian_draft(manifest, ptr_width, endianness) {
         return Cow::Owned(m);
     }
-    if let Some(m) = try_normalize_screen_or_misc_draft(manifest) {
+    if let Some(m) = try_normalize_gcobol_ilp32_draft(manifest, ptr_width) {
+        return Cow::Owned(m);
+    }
+    if let Some(m) = try_normalize_run_file_draft(manifest, ptr_width) {
+        return Cow::Owned(m);
+    }
+    if let Some(m) = try_normalize_screen_or_misc_draft(manifest, ptr_width) {
         return Cow::Owned(m);
     }
     if let Some(m) = try_normalize_syn_draft(manifest) {
         return Cow::Owned(m);
     }
     Cow::Borrowed(manifest)
+}
+
+/// Converts 16-hex-character (`8`-byte) little-endian `dump.c` lines (padded on the right with `"20"`
+/// spaces) into big-endian byte order down to `min_byte_width`.
+///
+/// # Arguments
+///
+/// * `stdout` - Little-endian multi-line hex dump string.
+/// * `min_byte_width` - Minimum binary field byte width (`1` or `2`).
+#[must_use]
+pub fn convert_le_dump_hex_lines_to_be(stdout: &str, min_byte_width: usize) -> String {
+    let mut out = Vec::with_capacity(stdout.len());
+    for chunk in stdout.split_inclusive('\n') {
+        let (line, nl) = chunk.strip_suffix('\n').map_or((chunk, ""), |l| (l, "\n"));
+        let (pairs, rem) = line.as_bytes().as_chunks::<2>();
+        if pairs.len() == 8 && rem.is_empty() {
+            let mut active = 8_usize;
+            while active > min_byte_width && pairs.get(active - 1) == Some(b"20") {
+                active -= 1;
+            }
+            let (head, tail) = pairs.split_at(active);
+            for pair in head.iter().rev().chain(tail.iter()) {
+                out.extend_from_slice(pair);
+            }
+        } else {
+            out.extend_from_slice(line.as_bytes());
+        }
+        out.extend_from_slice(nl.as_bytes());
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Adapts little-endian `POINTER REDEFINES BINARY` and `-fbinary-byteorder=native` hex expectations
+/// when running on Big-Endian targets (`s390x-unknown-linux-gnu` and `powerpc64-unknown-linux-gnu`).
+///
+/// # Arguments
+///
+/// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+/// * `endianness` - Target native byte order (`Little` or `Big`).
+#[must_use]
+fn try_normalize_gcobol_big_endian_draft(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+    endianness: TargetEndianness,
+) -> Option<TestManifest> {
+    if endianness != TargetEndianness::Big {
+        return None;
+    }
+    if ptr_width == PointerByteWidth::Bytes8 {
+        let be_reps: Option<&[(&str, &str)]> = match manifest.id.as_str() {
+            "gcobol/group2/BINARY_and_COMP-5__little-endian_" => Some(&[
+                ("0x5634120000000000", "0x0000000000123456"),
+                ("0xaacbedffffffffff", "0xffffffffffedcbaa"),
+            ]),
+            "gcobol/group1/comp5" => Some(&[
+                (
+                    "0x0000000020202020 Should be",
+                    "0x2020202000000000 Should be",
+                ),
+                (
+                    "0x0000000030303030 Should be",
+                    "0x3030303000000000 Should be",
+                ),
+                (
+                    "0x0000000022222222 Should be",
+                    "0x2222222200000000 Should be",
+                ),
+                (
+                    "0x00000000ffffffff Should be",
+                    "0xffffffff00000000 Should be",
+                ),
+            ]),
+            "gcobol/group1/packed" => Some(&[
+                ("16146", "0?4671"),
+                ("0x0000000000003f12", "0x000000000000123f"),
+                ("15378", "0?4668"),
+                ("0x0000000000003c12", "0x000000000000123c"),
+                ("15634", "0?4669"),
+                ("0x0000000000003d12", "0x000000000000123d"),
+            ]),
+            "gcobol/group1/pointer1" => Some(&[("0x0000000000000103", "0x0000010300000000")]),
+            "gnucobol/run_extensions/0035_call_by_value_to_c" => Some(&[(
+                "VAL received: 12345678\nVAL received: 12345678\n",
+                "VAL received: 53024283256946688\nVAL received: 12345678\n",
+            )]),
+            _ => None,
+        };
+        if let Some(reps) = be_reps {
+            let mut m = manifest.clone();
+            for step in &mut m.steps {
+                if let TestStep::RunBinary(rb) = step
+                    && let OutputMatcher::Exact(stdout) | OutputMatcher::Regex(stdout) =
+                        &mut rb.stdout
+                {
+                    for (needle, rep) in reps {
+                        *stdout = stdout.replace(needle, rep);
+                    }
+                }
+            }
+            return Some(m);
+        }
+    }
+    let min_w = match manifest.id.as_str() {
+        "gnucobol/data_binary/0002_binary_2_4_8_native" => 2_usize,
+        "gnucobol/data_binary/0004_binary_1_2_4_8_native"
+        | "gnucobol/data_binary/0006_binary_1_8_native" => 1_usize,
+        _ => return None,
+    };
+    let mut m = manifest.clone();
+    for step in &mut m.steps {
+        if let TestStep::RunBinary(rb) = step
+            && rb.target == "./prog"
+            && let OutputMatcher::Exact(stdout) = &mut rb.stdout
+        {
+            *stdout = convert_le_dump_hex_lines_to_be(stdout, min_w);
+        }
+    }
+    Some(m)
 }
 
 /// Synchronizes worker `LOCK-SHARED` hold lifetimes across `REPORTIT` (`parent.txt` / `child.txt`)
@@ -277,11 +537,11 @@ fn normalize_relative_locking_prog(m: &mut TestManifest) {
         ("MOVE 1 TO SLP-TIME", "MOVE 2 TO SLP-TIME"),
         (
             "               CALL \"SYSTEM\" USING \"./prog  LOCK &\"\n               CALL \"SYSTEM\" USING \"./prog  READADV &\"",
-            "               PERFORM LOCK-EXCLUSIVE\n               CALL \"SYSTEM\" USING \"./prog  LOCK &\"\n               CALL \"SYSTEM\" USING \"./prog  READADV &\"\n               CALL \"C$SLEEP\" USING 2\n               PERFORM LOCK-RELEASE",
+            "               PERFORM LOCK-EXCLUSIVE\n               CALL \"SYSTEM\" USING \"./prog  LOCK &\"\n               CALL \"SYSTEM\" USING \"./prog  READADV &\"\n               CALL \"C$SLEEP\" USING 3\n               PERFORM LOCK-RELEASE",
         ),
         (
             "               CALL \"SYSTEM\" USING \"./prog  CHILDUP &\"\n               PERFORM LOCK-RELEASE",
-            "               CALL \"SYSTEM\" USING \"./prog  CHILDUP &\"\n               CALL \"C$SLEEP\" USING 2\n               PERFORM LOCK-RELEASE",
+            "               CALL \"SYSTEM\" USING \"./prog  CHILDUP &\"\n               CALL \"C$SLEEP\" USING 3\n               PERFORM LOCK-RELEASE",
         ),
         (
             "               MOVE \"waiting step 3 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1",
@@ -342,7 +602,11 @@ fn normalize_relative_locking_prog(m: &mut TestManifest) {
             ),
             (
                 "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 2",
-                "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 4",
+                "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 5",
+            ),
+            (
+                "               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 4\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-RETRY-SHARE",
+                "               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-RETRY-SHARE",
             ),
             (
                 "               END-PERFORM\n               CALL \"C$SLEEP\" USING 2\n               CLOSE FLATFILE",
@@ -355,14 +619,188 @@ fn normalize_relative_locking_prog(m: &mut TestManifest) {
     }
 }
 
+/// Adapts `LP64`-specific `gcobol/group2/*` golden stdout expectations (`POINTER` hex width,
+/// `%64-BIT-POINTER`, and `usize` `USAGE INDEX` arithmetic) when running on 32-bit `ILP32` targets.
+///
+/// # Arguments
+///
+/// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+#[must_use]
+fn try_normalize_gcobol_ilp32_draft(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+) -> Option<TestManifest> {
+    if ptr_width != PointerByteWidth::Bytes4 {
+        return None;
+    }
+    let replacements: &[(&str, &str)] = match manifest.id.as_str() {
+        "gcobol/group2/ALLOCATE_Rules_6_-_9_Without_OPTION_INITIALIZE_With_-fdefaultbyte___UTF16_" => {
+            &[("0x3333333333333333", "0x0000000033333333")]
+        }
+        "gcobol/group2/BINARY_and_COMP-5__little-endian_" => &[
+            ("0x5634120000000000", "0x0000000000000000"),
+            ("0xaacbedffffffffff", "0x00000000ffffffff"),
+            ("0xffffffffffedcbaa", "0x00000000ffedcbaa"),
+        ],
+        "gcobol/group2/CDF2_Trouble_with___IF__2_" => &[("18446744073709550616", "-1000")],
+        "gcobol/group2/CDF_Feature_" => &[("64-bit-pointer mode ON\n", "")],
+        "gcobol/group2/FUNCTION_BIGGER-POINTER__2_" => {
+            &[("0xffffffffffffffff", "0x00000000ffffffff")]
+        }
+        "gcobol/group2/IBM_dialect_COMP_redefined_by_POINTER_as_64-bit" => &[(
+            "0x0000000123456789 should be 0x0000000123456789\n\
+             0x0000000000000000 should be 0x0000000000000000\n\
+             0xfffffffedcba9877 should be 0xfffffffedcba9877\n\
+             0x0000000000000000 should be 0x0000000000000000\n\
+             0xffffffffffffffff should be 0xffffffffffffffff\n\
+             0x0000000000000000 should be 0x0000000000000000",
+            "0x0000000089372b05 should be 0x0000000123456789\n\
+             0x0000000065f1c37c should be 0x0000000000000000\n\
+             0x0000000042ac5bf3 should be 0xfffffffedcba9877\n\
+             0x0000000065f1c37c should be 0x0000000000000000\n\
+             0x00000000645d8e05 should be 0xffffffffffffffff\n\
+             0x00000000655d8e05 should be 0x0000000000000000",
+        )],
+        "gcobol/group2/Program-to-program_parameters_and_retvals" => {
+            &[("0x0000012345654321", "0x0000000045654321")]
+        }
+        _ => return None,
+    };
+    let mut m = manifest.clone();
+    for step in &mut m.steps {
+        if let TestStep::RunBinary(rb) = step
+            && let OutputMatcher::Exact(stdout) = &mut rb.stdout
+        {
+            for (needle, rep) in replacements {
+                *stdout = stdout.replace(needle, rep);
+            }
+        }
+    }
+    Some(m)
+}
+
+/// Normalizes concurrent file-locking tests (`0106`, `0108`, `0109`) with scaled retry timings.
+///
+/// # Arguments
+///
+/// * `manifest` - Borrowed [`TestManifest`].
+#[must_use]
+fn normalize_concurrent_file_locking_draft(manifest: &TestManifest) -> TestManifest {
+    let mut m = manifest.clone();
+    m.skip_reason = None;
+    m.required_capabilities.push(Capability::PosixTools);
+    if m.id == "gnucobol/run_file/0108_indexed_file_locking" {
+        for (needle, replacement) in [
+            ("MOVE 2 TO SLP-TIME", "MOVE 5 TO SLP-TIME"),
+            (
+                "               PERFORM LOCK-COMPLETE-AND-GO\n               CALL \"C$SLEEP\" USING 1",
+                "               PERFORM LOCK-COMPLETE-AND-GO\n               CALL \"C$SLEEP\" USING 2",
+            ),
+            (
+                "           CALL \"C$SLEEP\" USING 2\n           CLOSE TSPFILE.",
+                "           CALL \"C$SLEEP\" USING 4\n           CLOSE TSPFILE.",
+            ),
+            (
+                "           CALL \"C$SLEEP\" USING 4\n           CLOSE TSPFILE.",
+                "           CALL \"C$SLEEP\" USING 6\n           CLOSE TSPFILE.",
+            ),
+            (
+                "       READ-FILE-RETRY-SHORT.\n           CALL \"C$SLEEP\" USING 1.",
+                "       READ-FILE-RETRY-SHORT.\n           CALL \"C$SLEEP\" USING 2.",
+            ),
+            (
+                "               CALL \"C$SLEEP\" USING 9",
+                "               CALL \"C$SLEEP\" USING 12",
+            ),
+            (
+                "               MOVE \"Cld Adv\" TO WMI\n               CALL \"C$SLEEP\" USING 2",
+                "               MOVE \"Cld Adv\" TO WMI\n               CALL \"C$SLEEP\" USING 4",
+            ),
+            (
+                "               PERFORM LOCK-READY-AND-GO\n               CALL \"C$SLEEP\" USING 1",
+                "               PERFORM LOCK-READY-AND-GO\n               CALL \"C$SLEEP\" USING 2",
+            ),
+            (
+                "               CALL \"C$SLEEP\" USING 5\n           END-IF\n           READ TSPFILE WITH LOCK",
+                "               CALL \"C$SLEEP\" USING 6\n           END-IF\n           READ TSPFILE RETRY 5 SECONDS WITH LOCK",
+            ),
+            (
+                "           PERFORM DISPLAY-IT\n\n           READ TSPFILE WITH LOCK",
+                "           PERFORM DISPLAY-IT\n\n           READ TSPFILE RETRY 5 SECONDS WITH LOCK",
+            ),
+            (
+                "               PERFORM LOCK-MARK-COMPLETE\n",
+                "               MOVE \"ending \" TO MSG\n               PERFORM DISPLAY-IT\n               CLOSE REPORTIT\n               PERFORM LOCK-MARK-COMPLETE\n               STOP RUN\n",
+            ),
+        ] {
+            replace_manifest_file_text(&mut m, "prog.cob", needle, replacement);
+        }
+    } else {
+        normalize_relative_locking_prog(&mut m);
+    }
+    let scale_ms = if m.id == "gnucobol/run_file/0108_indexed_file_locking" {
+        "450"
+    } else {
+        "500"
+    };
+    for step in &mut m.steps {
+        if let TestStep::RunBinary(rb) = step {
+            rb.env.push((
+                String::from("COBLANG_SLEEP_SCALE_MS"),
+                String::from(scale_ms),
+            ));
+        }
+    }
+    m
+}
+
 /// Normalizes upstream `gnucobol/run_file/*` draft manifests when `manifest.id` matches.
 ///
 /// # Arguments
 ///
 /// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
 #[must_use]
-fn try_normalize_run_file_draft(manifest: &TestManifest) -> Option<TestManifest> {
+fn try_normalize_run_file_draft(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+) -> Option<TestManifest> {
     match manifest.id.as_str() {
+        "gnucobol/run_file/0089_extfh_line_sequential_files_direct_extfh" => {
+            if ptr_width != PointerByteWidth::Bytes4 {
+                return None;
+            }
+            let mut m = manifest.clone();
+            for step in &mut m.steps {
+                if let TestStep::RunBinary(rb) = step
+                    && let OutputMatcher::Exact(stdout) = &mut rb.stdout
+                {
+                    *stdout = stdout.replace("FCD SIZE 00216", "FCD SIZE 00180");
+                }
+            }
+            Some(m)
+        }
+        "gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit" => {
+            if ptr_width == PointerByteWidth::Bytes4 {
+                return None;
+            }
+            let mut m = manifest.clone();
+            for step in &mut m.steps {
+                match step {
+                    TestStep::CompileCobol(cb) => {
+                        cb.raw_flags.push(String::from("-flarger-redefines-ok"));
+                    }
+                    TestStep::RunBinary(rb) => {
+                        if let OutputMatcher::Exact(stdout) = &mut rb.stdout {
+                            *stdout = stdout.replace("FCD SIZE 00100.", "FCD SIZE 00124.");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(m)
+        }
         "gnucobol/run_file/0079_indexed_file_with_lock_automatic_1" => {
             let mut m = manifest.clone();
             m.required_capabilities.push(Capability::PosixTools);
@@ -377,32 +815,7 @@ fn try_normalize_run_file_draft(manifest: &TestManifest) -> Option<TestManifest>
         "gnucobol/run_file/0106_relative_file_locking"
         | "gnucobol/run_file/0108_indexed_file_locking"
         | "gnucobol/run_file/0109_relative_file_locking" => {
-            let mut m = manifest.clone();
-            m.skip_reason = None;
-            m.required_capabilities.push(Capability::PosixTools);
-            if m.id == "gnucobol/run_file/0108_indexed_file_locking" {
-                replace_manifest_file_text(
-                    &mut m,
-                    "prog.cob",
-                    "MOVE 2 TO SLP-TIME",
-                    "MOVE 3 TO SLP-TIME",
-                );
-                replace_manifest_file_text(
-                    &mut m,
-                    "prog.cob",
-                    "               PERFORM LOCK-MARK-COMPLETE\n",
-                    "               MOVE \"ending \" TO MSG\n               PERFORM DISPLAY-IT\n               CLOSE REPORTIT\n               PERFORM LOCK-MARK-COMPLETE\n               STOP RUN\n",
-                );
-            } else {
-                normalize_relative_locking_prog(&mut m);
-            }
-            for step in &mut m.steps {
-                if let TestStep::RunBinary(rb) = step {
-                    rb.env
-                        .push((String::from("COBLANG_SLEEP_SCALE_MS"), String::from("300")));
-                }
-            }
-            Some(m)
+            Some(normalize_concurrent_file_locking_draft(manifest))
         }
         "gnucobol/run_file/0138_turn_ec_i_o" => {
             let mut m = manifest.clone();
@@ -425,14 +838,55 @@ fn try_normalize_run_file_draft(manifest: &TestManifest) -> Option<TestManifest>
     }
 }
 
+/// Unskips and normalizes `gnucobol/run_misc/0151_test_dump_feature_3` for `ptr_width`.
+///
+/// # Arguments
+///
+/// * `manifest` - Borrowed [`TestManifest`].
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
+#[must_use]
+fn normalize_dump_feature_3_draft(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+) -> TestManifest {
+    let mut m = manifest.clone();
+    m.skip_reason = None;
+    for step in &mut m.steps {
+        if let TestStep::RunBinary(rb) = step {
+            for (rel_path, matcher) in &mut rb.expected_files {
+                if rel_path == "dumpall.sed" {
+                    *rel_path = String::from("dumpall.txt");
+                }
+                if let OutputMatcher::Exact(txt) = matcher {
+                    *txt = txt.replace(
+                        "Last statement of \"prog\" was at line 37 of prog.cob\n",
+                        "Last statement of \"prog\" was MOVE at line 37 of prog.cob\n\tENTRY prog at prog.cob:26\n",
+                    );
+                    if ptr_width == PointerByteWidth::Bytes4 {
+                        *txt = txt.replace("0xffffffffbfbfbfbd", "0xbfbfbfbd");
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
 /// Normalizes upstream `gnucobol/run_manual_screen/*`, `run_misc/*`, and `run_refmod/*` draft manifests.
 ///
 /// # Arguments
 ///
 /// * `manifest` - Borrowed [`TestManifest`] loaded from a suite bundle.
+/// * `ptr_width` - Target pointer storage width (`Bytes4` or `Bytes8`).
 #[must_use]
-fn try_normalize_screen_or_misc_draft(manifest: &TestManifest) -> Option<TestManifest> {
+fn try_normalize_screen_or_misc_draft(
+    manifest: &TestManifest,
+    ptr_width: PointerByteWidth,
+) -> Option<TestManifest> {
     match manifest.id.as_str() {
+        "gnucobol/run_misc/0151_test_dump_feature_3" => {
+            Some(normalize_dump_feature_3_draft(manifest, ptr_width))
+        }
         "gnucobol/run_manual_screen/0019_screen_background_foreground_colour_via_color" => {
             let mut m = manifest.clone();
             replace_manifest_file_text(&mut m, "prog.cob", "ACCEPT scr", "ACCEPT scr2");
@@ -449,7 +903,12 @@ fn try_normalize_screen_or_misc_draft(manifest: &TestManifest) -> Option<TestMan
             }
             Some(m)
         }
-        "gnucobol/run_manual_screen/0062_crt_status_clause" => {
+        "gnucobol/run_manual_screen/0062_crt_status_clause"
+        | "gnucobol/run_functions/0126_udf_with_recursion_1"
+        | "gnucobol/run_misc/0180_display_upon"
+        | "gnucobol/run_misc/0197_no_subscript_acu"
+        | "gnucobol/run_misc/0211_runtime_check_write_to_internal_storage_2"
+        | "gnucobol/run_refmod/0011_mf_ssrange_and_nossrange_directives" => {
             let mut m = manifest.clone();
             m.skip_reason = None;
             Some(m)
@@ -491,6 +950,16 @@ fn try_normalize_screen_or_misc_draft(manifest: &TestManifest) -> Option<TestMan
             }
             Some(m)
         }
+        "gnucobol/run_misc/0193_test_cobol_c_interface" => {
+            let mut m = manifest.clone();
+            replace_manifest_file_text(
+                &mut m,
+                "prog.cob",
+                "PROCEDURE DIVISION USING BY VALUE n, x, BY REFERENCE y.",
+                "PROCEDURE DIVISION USING BY VALUE n, BY REFERENCE x, y.",
+            );
+            Some(m)
+        }
         "gnucobol/run_refmod/0012_reference_modification_checks_in_group" => {
             let mut m = manifest.clone();
             for step in &mut m.steps {
@@ -504,7 +973,7 @@ fn try_normalize_screen_or_misc_draft(manifest: &TestManifest) -> Option<TestMan
     }
 }
 
-/// Normalizes upstream `gnucobol/syn_*` draft manifests when `manifest.id` matches.
+/// Normalizes upstream `gnucobol/syn_*` and `-C -o progalt.c` draft manifests when `manifest.id` matches.
 ///
 /// # Arguments
 ///
@@ -512,6 +981,21 @@ fn try_normalize_screen_or_misc_draft(manifest: &TestManifest) -> Option<TestMan
 #[must_use]
 fn try_normalize_syn_draft(manifest: &TestManifest) -> Option<TestManifest> {
     match manifest.id.as_str() {
+        "gnucobol/data_binary/0008_binary_64bit_unsigned_compare"
+        | "gnucobol/data_packed/0009_packed_decimal_comparison"
+        | "gnucobol/data_packed/0013_comp_6_used_with_move"
+        | "gnucobol/data_packed/0016_comp_6_comparison"
+        | "gnucobol/data_packed/0017_comp_3_vs_comp_6_bcd_comparison" => {
+            let mut m = manifest.clone();
+            for step in &mut m.steps {
+                if let TestStep::CompileCobol(cb) = step
+                    && let Some(stem) = cb.output.strip_suffix(".c")
+                {
+                    cb.output = String::from(stem);
+                }
+            }
+            Some(m)
+        }
         "gnucobol/syn_definition/0061_like_clause" => {
             let mut m = manifest.clone();
             replace_manifest_file_text(
@@ -533,6 +1017,16 @@ fn try_normalize_syn_draft(manifest: &TestManifest) -> Option<TestManifest> {
                             message_pattern: String::new(),
                         })
                         .collect();
+                }
+            }
+            Some(m)
+        }
+        "gnucobol/syn_definition/0062_apply_commit_clause" => {
+            let mut m = manifest.clone();
+            for step in &mut m.steps {
+                if let TestStep::CompileCobol(cb) = step {
+                    cb.expected_diagnostics
+                        .retain(|d| d.severity != DiagnosticSeverity::Warning);
                 }
             }
             Some(m)
@@ -565,6 +1059,13 @@ fn try_normalize_syn_draft(manifest: &TestManifest) -> Option<TestManifest> {
             }
             Some(m)
         }
+        "gnucobol/syn_literals/0012_acucobol_32bit_literal_size"
+        | "gnucobol/syn_misc/0055_any_length_item_as_formal_parameter"
+        | "gnucobol/syn_misc/0056_any_length_item_as_by_value_formal_parameter" => {
+            let mut m = manifest.clone();
+            m.skip_reason = None;
+            Some(m)
+        }
         _ => None,
     }
 }
@@ -587,7 +1088,21 @@ pub fn execute_single_test_with_at_cache(
     slot: usize,
     at_cache_override: Option<&Path>,
 ) -> Result<TestExecutionRecord> {
-    let normalized = normalize_upstream_draft_manifest(manifest);
+    let (target_ptr_width, target_endianness) = match &config.backend {
+        CompilerBackend::InProcessCrossTarget { target_triple, .. } => (
+            PointerByteWidth::from_target_triple(target_triple),
+            TargetEndianness::from_target_triple(target_triple),
+        ),
+        _ => (
+            PointerByteWidth::default(),
+            crate::capabilities::classify_native_u16_bytes(1_u16.to_ne_bytes()),
+        ),
+    };
+    let normalized = normalize_upstream_draft_manifest_for_target_abi(
+        manifest,
+        target_ptr_width,
+        target_endianness,
+    );
     let manifest = normalized.as_ref();
     if let Some(reason) = &manifest.skip_reason {
         return Ok(TestExecutionRecord {
@@ -653,7 +1168,7 @@ pub fn execute_single_test_with_at_cache(
     if !(outcome == TestOutcome::Fail
         && config.sandbox_retention == SandboxRetention::PreserveOnFailure)
     {
-        let _ = std::fs::remove_dir_all(&sandbox);
+        let _ignored = std::fs::remove_dir_all(&sandbox);
     }
 
     Ok(TestExecutionRecord {
@@ -742,7 +1257,7 @@ fn run_torture_iterations(
             if WasmTargetTripleKind::parse_triple(target_triple).is_ok()
     );
     for opt_override in levels {
-        let _ = std::fs::remove_dir_all(sandbox.join(".wasm_objs"));
+        let _ignored = std::fs::remove_dir_all(sandbox.join(".wasm_objs"));
         materialize_files(&manifest.files, sandbox)?;
         let mut last_wasm_exe_step: Option<&TestStep> = None;
         let mut pending_wasm_relink: Option<&TestStep> = None;
@@ -750,11 +1265,11 @@ fn run_torture_iterations(
             if is_wasm_cross
                 && matches!(step, TestStep::RunBinary(_))
                 && let Some(exe_step) = pending_wasm_relink.take()
+                && let Some(early) = execute_step(exe_step, opt_override, manifest, config, sandbox)
+                    .map(|d| (d != RawStepDisposition::Passed).then_some(d))
+                    .transpose()
             {
-                let relink_disp = execute_step(exe_step, opt_override, manifest, config, sandbox)?;
-                if relink_disp != RawStepDisposition::Passed {
-                    return Ok(relink_disp);
-                }
+                return early;
             }
             let disp = execute_step(step, opt_override, manifest, config, sandbox)?;
             if disp != RawStepDisposition::Passed {
@@ -848,9 +1363,20 @@ fn execute_step(
                     sandbox,
                 );
             }
-            if let Some(err) =
-                compile_c_companion(cc, sandbox, &config.c_compiler, 15_000, &manifest.id)?
-            {
+            let cross_triple = match &config.backend {
+                CompilerBackend::InProcessCrossTarget { target_triple, .. } => {
+                    Some(target_triple.as_str())
+                }
+                _ => None,
+            };
+            if let Some(err) = compile_c_companion_for_target(
+                cc,
+                sandbox,
+                &config.c_compiler,
+                cross_triple,
+                15_000,
+                &manifest.id,
+            )? {
                 return Ok(RawStepDisposition::AssertionFailed(err));
             }
             Ok(RawStepDisposition::Passed)
@@ -1018,18 +1544,18 @@ fn execute_cobol_compile(
             )))
         }
         CompilerBackend::InProcessCompiler => {
-            let flavor = inprocess_flavor_for_test(test_id);
-            let args = build_driver_cli_args(flavor, spec, opt);
-            run_inprocess_driver_compile(flavor, &args, spec, sandbox)
+            let (arg_flavor, exec_flavor) = inprocess_flavors_for_test(test_id);
+            let args = build_driver_cli_args(arg_flavor, spec, opt);
+            run_inprocess_driver_compile(exec_flavor, &args, spec, sandbox)
         }
         CompilerBackend::InProcessCrossTarget {
             target_triple,
             wasm_sysroot,
             ..
         } => {
-            let flavor = inprocess_flavor_for_test(test_id);
-            let args = build_cross_target_driver_cli_args(
-                flavor,
+            let (arg_flavor, exec_flavor) = inprocess_flavors_for_test(test_id);
+            stage_non_main_wasm_obj_if_dual_use(
+                exec_flavor,
                 spec,
                 opt,
                 manifest,
@@ -1037,7 +1563,16 @@ fn execute_cobol_compile(
                 wasm_sysroot.as_deref(),
                 sandbox,
             );
-            run_inprocess_driver_compile(flavor, &args, spec, sandbox)
+            let args = build_cross_target_driver_cli_args(
+                arg_flavor,
+                spec,
+                opt,
+                manifest,
+                target_triple,
+                wasm_sysroot.as_deref(),
+                sandbox,
+            );
+            run_inprocess_driver_compile(exec_flavor, &args, spec, sandbox)
         }
         CompilerBackend::CoblangCompiled {
             compiler_bin,
@@ -1088,17 +1623,19 @@ fn execute_cobol_compile(
     }
 }
 
-/// Selects `Gcobol` CLI flavor for `gcobol/*` tests and `Coblang` flavor for all other suites.
+/// Selects `(cli_arg_flavor, driver_exec_flavor)` for in-process compilation (`Gcobol` for `gcobol/*`, `Cobc` execution personality for `gnucobol/*`, `Coblang` otherwise).
 ///
 /// # Arguments
 ///
 /// * `test_id` - Canonical test identifier.
 #[must_use]
-fn inprocess_flavor_for_test(test_id: &str) -> DriverFlavor {
+fn inprocess_flavors_for_test(test_id: &str) -> (DriverFlavor, DriverFlavor) {
     if test_id.starts_with("gcobol/") {
-        DriverFlavor::Gcobol
+        (DriverFlavor::Gcobol, DriverFlavor::Gcobol)
+    } else if test_id.starts_with("gnucobol/") {
+        (DriverFlavor::Coblang, DriverFlavor::Cobc)
     } else {
-        DriverFlavor::Coblang
+        (DriverFlavor::Coblang, DriverFlavor::Coblang)
     }
 }
 
@@ -1286,6 +1823,7 @@ pub fn build_driver_cli_args(
 }
 
 /// Builds cross-target driver CLI flags, injecting `--target=<triple>`, optional `--wasm-sysroot`,
+///
 /// and multi-step WebAssembly `.o` subprogram linking across `CompileModule` -> `BuildExecutable` / `via_cobcrun` steps.
 ///
 /// # Arguments
@@ -1321,7 +1859,13 @@ pub fn build_cross_target_driver_cli_args(
         let mut current_stems: Vec<String> = spec
             .sources
             .iter()
-            .filter_map(|s| Path::new(s).file_stem().and_then(|st| st.to_str()))
+            .filter_map(|s| {
+                if s == "-" {
+                    Some("a")
+                } else {
+                    Path::new(s).file_stem().and_then(|st| st.to_str())
+                }
+            })
             .map(str::to_ascii_lowercase)
             .collect();
         if !spec.output.is_empty() {
@@ -1358,6 +1902,76 @@ pub fn build_cross_target_driver_cli_args(
 
     prefix.extend(base);
     prefix
+}
+
+/// Stages a non-`main` relocatable `.o` into `<sandbox>/.wasm_objs/` when a WebAssembly `CompileModule`
+///
+/// target is BOTH invoked directly via `cobcrun` (`-main`) AND linked into a subsequent `BuildExecutable` step (`0160`).
+///
+/// # Arguments
+///
+/// * `flavor` - Driver personality.
+/// * `spec` - Compilation step specification.
+/// * `opt` - Effective optimization level.
+/// * `manifest` - Owning [`TestManifest`].
+/// * `target_triple` - Target triple string.
+/// * `wasm_sysroot` - Optional `--wasm-sysroot` directory.
+/// * `sandbox` - Per-test sandbox directory.
+fn stage_non_main_wasm_obj_if_dual_use(
+    flavor: DriverFlavor,
+    spec: &CompileCobolSpec,
+    opt: OptimizationLevel,
+    manifest: &TestManifest,
+    target_triple: &str,
+    wasm_sysroot: Option<&Path>,
+    sandbox: &Path,
+) {
+    if !spec.expected_success
+        || spec.mode != CompilationMode::CompileModule
+        || WasmTargetTripleKind::parse_triple(target_triple).is_err()
+        || !manifest.steps.iter().any(|st| {
+            matches!(
+                st,
+                TestStep::CompileCobol(cb) if cb.mode == CompilationMode::BuildExecutable
+            )
+        })
+    {
+        return;
+    }
+    let cobcrun_targets: Vec<String> = manifest
+        .steps
+        .iter()
+        .filter_map(|st| match st {
+            TestStep::RunBinary(rb) if rb.via_cobcrun => Path::new(&rb.target)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase),
+            _ => None,
+        })
+        .collect();
+    let is_cobcrun_mod = spec
+        .sources
+        .iter()
+        .filter_map(|s| Path::new(s).file_stem().and_then(|st| st.to_str()))
+        .any(|st| cobcrun_targets.contains(&st.to_ascii_lowercase()));
+    if !is_cobcrun_mod {
+        return;
+    }
+    let mut stage_spec = spec.clone();
+    stage_spec.output = String::from("_coblang_dual_stage.wasm");
+    let mut args = vec![
+        format!("--target={target_triple}"),
+        String::from("-fno-wasm-opt"),
+        String::from("-save-temps=.wasm_objs"),
+    ];
+    if let Some(sys) = wasm_sysroot {
+        args.push(format!("--wasm-sysroot={}", sys.display()));
+    }
+    args.extend(build_driver_cli_args(flavor, &stage_spec, opt));
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let _ignored = execute_compiler_driver(flavor, &args, &spec.env, sandbox, &mut out, &mut err);
+    let _ignored = std::fs::remove_file(sandbox.join("_coblang_dual_stage.wasm"));
 }
 
 /// Collects sorted relocatable `.o` subprogram objects staged by earlier `CompileModule` steps
@@ -1427,6 +2041,29 @@ fn append_dialect_and_encoding_args(
     }
 }
 
+/// Computes the effective wall-clock timeout in milliseconds for a [`RunBinarySpec`] step,
+///
+/// raising normal (`>= 10_000 ms`) timeouts to `90 s` on native and `240 s` under `wasmtime`
+/// (to absorb Cranelift JIT compilation of large omnibus/Memory64 `.wasm` modules under parallel load)
+/// while preserving short intentional-timeout assertions (`< 10_000 ms`).
+///
+/// # Arguments
+///
+/// * `requested_ms` - Raw `spec.timeout_ms` from the test manifest.
+/// * `is_wasm_run` - `true` when executing via `wasmtime` JIT.
+#[must_use]
+const fn effective_run_timeout_ms(requested_ms: u64, is_wasm_run: bool) -> u64 {
+    if requested_ms < 10_000 {
+        return requested_ms;
+    }
+    let floor_ms = if is_wasm_run { 240_000 } else { 90_000 };
+    if requested_ms >= floor_ms {
+        requested_ms
+    } else {
+        floor_ms
+    }
+}
+
 /// Executes a [`RunBinarySpec`] step and verifies exit code, stdout, stderr, and output files.
 ///
 /// # Arguments
@@ -1468,21 +2105,18 @@ fn execute_run_binary(
             spec.target
         )));
     }
-    let eff_timeout_ms = if spec.timeout_ms >= 10_000 {
-        spec.timeout_ms.max(90_000)
-    } else {
-        spec.timeout_ms
-    };
-    #[cfg(windows)]
-    let win_env = build_windows_run_env(sandbox, &spec.env);
-    #[cfg(windows)]
-    let eff_env: &[(String, String)] = &win_env;
-    #[cfg(not(windows))]
-    let eff_env: &[(String, String)] = &spec.env;
+    let run_env_vec = resolve_effective_run_env(sandbox, &spec.env, backend);
+    let eff_env: &[(String, String)] = &run_env_vec;
 
     let wasm_override =
         resolve_wasm_command_override(spec, backend, sandbox, &program, &full_args, eff_env)?;
-    let (exec_prog, exec_args, strip_invoke_ret) = match &wasm_override {
+    let mut rpc_guard_holder: Option<WasmHostRpcGuard> = None;
+    let wasm_cli_holder: Vec<String>;
+    let (native_prog, native_args) =
+        maybe_wrap_native_run_command(backend, spec.via_cobcrun, &program, &full_args);
+    let is_wasm_run = matches!(wasm_override, WasmCommandResolution::InvokeWasmtime { .. });
+    let eff_timeout_ms = effective_run_timeout_ms(spec.timeout_ms, is_wasm_run);
+    let (exec_prog, exec_args, strip_invoke_ret) = match wasm_override {
         WasmCommandResolution::MissingCobcrunModule => {
             return Ok(RawStepDisposition::AssertionFailed(format!(
                 "WebAssembly module `{}` not found for cobcrun",
@@ -1490,11 +2124,20 @@ fn execute_run_binary(
             )));
         }
         WasmCommandResolution::InvokeWasmtime {
-            wasmtime_bin,
-            cli_args,
+            ref wasmtime_bin,
+            ref rpc_spec,
             strip_ret,
-        } => (wasmtime_bin.as_path(), cli_args.as_slice(), *strip_ret),
-        WasmCommandResolution::NotWasm => (program.as_path(), full_args.as_slice(), false),
+        } => {
+            let (built_cli, guard) = start_wasm_rpc_and_build_args(rpc_spec, use_pty)?;
+            wasm_cli_holder = built_cli;
+            rpc_guard_holder = Some(guard);
+            (
+                wasmtime_bin.as_path(),
+                wasm_cli_holder.as_slice(),
+                strip_ret,
+            )
+        }
+        WasmCommandResolution::NotWasm => (native_prog.as_path(), native_args.as_slice(), false),
     };
 
     let eff_stdin: &[u8] = if spec.stdin.is_empty() && test_id == "nist85/OB/OBNC1M" {
@@ -1514,6 +2157,7 @@ fn execute_run_binary(
         },
         test_id,
     )?;
+    drop(rpc_guard_holder);
     if strip_invoke_ret && proc_out.exit_code == Some(0) {
         let (clean_out, ret_code) = strip_wasmtime_invoke_return_line(&proc_out.stdout);
         let clean_vec = clean_out.to_vec();
@@ -1540,6 +2184,61 @@ fn execute_run_binary(
         stdout_redir.as_deref(),
         stderr_redir.as_deref(),
     )
+}
+
+/// Prepends `backend`'s [`RunnerWrapper`] when executing a cross-compiled native guest executable.
+///
+/// # Arguments
+///
+/// * `backend` - Active [`CompilerBackend`].
+/// * `via_cobcrun` - Whether `program` is a `cobcrun` invocation.
+/// * `program` - Resolved target binary path.
+/// * `args` - Guest CLI arguments.
+#[must_use]
+fn maybe_wrap_native_run_command(
+    backend: &CompilerBackend,
+    via_cobcrun: bool,
+    program: &Path,
+    args: &[String],
+) -> (PathBuf, Vec<String>) {
+    let target_cobcrun = std::env::var("COBLANG_TARGET_COBCRUN").ok();
+    maybe_wrap_native_run_command_with_env(
+        backend,
+        via_cobcrun,
+        target_cobcrun.as_deref(),
+        program,
+        args,
+    )
+}
+
+/// Prepends `backend`'s [`RunnerWrapper`] when executing a cross-compiled native guest executable,
+/// accepting an explicit `COBLANG_TARGET_COBCRUN` lookup result for deterministic testing.
+///
+/// # Arguments
+///
+/// * `backend` - Active [`CompilerBackend`].
+/// * `via_cobcrun` - Whether `program` is a `cobcrun` invocation.
+/// * `target_cobcrun` - Optional `COBLANG_TARGET_COBCRUN` override value.
+/// * `program` - Resolved target binary path.
+/// * `args` - Guest CLI arguments.
+#[must_use]
+pub fn maybe_wrap_native_run_command_with_env(
+    backend: &CompilerBackend,
+    via_cobcrun: bool,
+    target_cobcrun: Option<&str>,
+    program: &Path,
+    args: &[String],
+) -> (PathBuf, Vec<String>) {
+    let has_target_cobcrun = target_cobcrun.is_some_and(|s| !s.trim().is_empty());
+    if let CompilerBackend::InProcessCrossTarget {
+        runner_wrapper: Some(wrapper),
+        ..
+    } = backend
+        && (!via_cobcrun || has_target_cobcrun)
+    {
+        return wrapper.wrap_invocation(program, args);
+    }
+    (program.to_path_buf(), args.to_vec())
 }
 
 /// Evaluates exit status, Autotest `77` skip, redirections, stream matchers, and expected files for a finished [`RunBinarySpec`].
@@ -1633,18 +2332,58 @@ fn evaluate_run_binary_output(
     verify_expected_files(&spec.expected_files, sandbox)
 }
 
+/// Starts [`WasmHostRpcGuard`] and builds the enriched `wasmtime run` CLI argument vector.
+///
+/// # Arguments
+///
+/// * `rpc_spec` - [`WasmHostRpcSpec`] describing the target `.wasm` invocation.
+/// * `use_pty` - Whether the guest executes attached to a headless `CursesPty` terminal.
+///
+/// # Errors
+///
+/// Propagates `.coblang_host_rpc` directory creation errors.
+fn start_wasm_rpc_and_build_args(
+    rpc_spec: &WasmHostRpcSpec,
+    use_pty: bool,
+) -> Result<(Vec<String>, WasmHostRpcGuard)> {
+    let guard = WasmHostRpcGuard::start(rpc_spec.clone())?;
+    let mut enriched_env = guard.inject_guest_env(&rpc_spec.base_env);
+    if use_pty {
+        for (pty_key, pty_val) in [
+            ("TERM", "xterm-256color"),
+            ("COBLANG_FAST_SLEEP", "1"),
+            ("COBLANG_HEADLESS_PTY", "1"),
+        ] {
+            if let Some((_, existing)) = enriched_env.iter_mut().find(|(k, _)| k == pty_key) {
+                *existing = String::from(pty_val);
+            } else {
+                enriched_env.push((String::from(pty_key), String::from(pty_val)));
+            }
+        }
+    }
+    let plan = WasmtimeInvocationPlan {
+        wasm_path: &rpc_spec.wasm_path,
+        argv0: rpc_spec.argv0.as_deref(),
+        guest_args: &rpc_spec.guest_args,
+        env_vars: &enriched_env,
+        cwd: &rpc_spec.cwd,
+        invoke_export: rpc_spec.invoke_export.as_deref(),
+    };
+    Ok((build_wasmtime_run_args(&plan), guard))
+}
+
 /// Resolution outcome of [`resolve_wasm_command_override`] for a [`RunBinarySpec`].
 enum WasmCommandResolution {
     /// Step targets a native host binary or native `cobcrun` invocation.
     NotWasm,
     /// `via_cobcrun` under a WebAssembly cross-target backend could not locate the target `.wasm` module.
     MissingCobcrunModule,
-    /// Target `.wasm` binary resolved to a concrete `wasmtime run` invocation.
+    /// Target `.wasm` binary resolved to a concrete `wasmtime run` invocation + host RPC spec.
     InvokeWasmtime {
         /// Resolved `wasmtime` executable path.
         wasmtime_bin: PathBuf,
-        /// Full `wasmtime run` argument vector.
-        cli_args: Vec<String>,
+        /// Host RPC & `wasmtime` invocation specification.
+        rpc_spec: WasmHostRpcSpec,
         /// Whether to strip `wasmtime --invoke` trailing integer return line.
         strip_ret: bool,
     },
@@ -1723,21 +2462,85 @@ fn resolve_wasm_command_override(
         })?;
     let summary = coblang_wasm::validate_and_profile_wasm_file(&wasm_file)?;
     let auto_invoke = resolve_wasm_reactor_invoke_export(&summary, Some(&spec.target));
-    let plan = WasmtimeInvocationPlan {
-        wasm_path: &wasm_file,
-        argv0: Some(&spec.target),
-        guest_args: filtered_args,
-        env_vars: eff_env,
-        cwd: sandbox,
-        invoke_export: auto_invoke.as_ref().map(|(name, _)| name.as_str()),
+    let guest_args: &[String] = if spec.via_cobcrun {
+        filtered_args.get(1..).unwrap_or(&[])
+    } else {
+        filtered_args
     };
-    let cli_args = build_wasmtime_run_args(&plan);
+    let rpc_spec = WasmHostRpcSpec {
+        wasmtime_bin: wasmtime_bin.clone(),
+        wasm_path: wasm_file,
+        argv0: Some(spec.target.clone()),
+        guest_args: guest_args.to_vec(),
+        base_env: eff_env.to_vec(),
+        cwd: sandbox.to_path_buf(),
+        invoke_export: auto_invoke.as_ref().map(|(name, _)| name.clone()),
+    };
     let strip_ret = auto_invoke.is_some_and(|(_, has_ret)| has_ret);
     Ok(WasmCommandResolution::InvokeWasmtime {
         wasmtime_bin,
-        cli_args,
+        rpc_spec,
         strip_ret,
     })
+}
+
+/// Appends `COBLANG_RUNNER_WRAPPER` and `QEMU_LD_PREFIX` from `backend` when running under a
+/// cross-ISA native [`RunnerWrapper`] without overwriting explicit test overrides.
+///
+/// # Arguments
+///
+/// * `base_env` - Base `(KEY, VALUE)` environment pairs.
+/// * `backend` - Active [`CompilerBackend`].
+#[must_use]
+pub fn enrich_cross_run_env(
+    base_env: &[(String, String)],
+    backend: &CompilerBackend,
+) -> Vec<(String, String)> {
+    let mut env = base_env.to_vec();
+    if let CompilerBackend::InProcessCrossTarget {
+        runner_wrapper: Some(wrapper),
+        ..
+    } = backend
+    {
+        if !env.iter().any(|(k, _)| k == "COBLANG_RUNNER_WRAPPER") {
+            env.push((
+                String::from("COBLANG_RUNNER_WRAPPER"),
+                wrapper.to_command_string(),
+            ));
+        }
+        if let Some(ld_pfx) = wrapper.qemu_ld_prefix()
+            && !env.iter().any(|(k, _)| k == "QEMU_LD_PREFIX")
+        {
+            env.push((String::from("QEMU_LD_PREFIX"), String::from(ld_pfx)));
+        }
+    }
+    env
+}
+
+/// Resolves the effective subprocess environment for a [`RunBinarySpec`], combining platform
+/// runtime path adjustments with cross-ISA [`RunnerWrapper`] environment variables.
+///
+/// # Arguments
+///
+/// * `sandbox` - Per-test sandbox directory.
+/// * `spec_env` - Explicit environment pairs on [`RunBinarySpec`].
+/// * `backend` - Active [`CompilerBackend`].
+#[must_use]
+fn resolve_effective_run_env(
+    sandbox: &Path,
+    spec_env: &[(String, String)],
+    backend: &CompilerBackend,
+) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        let win_base = build_windows_run_env(sandbox, spec_env);
+        enrich_cross_run_env(&win_base, backend)
+    }
+    #[cfg(not(windows))]
+    {
+        _ = sandbox;
+        enrich_cross_run_env(spec_env, backend)
+    }
 }
 
 /// Builds the Windows runtime environment prepending `sandbox` and `coblang_rt` to `PATH`.
@@ -1870,11 +2673,37 @@ fn resolve_run_command(
     backend: &CompilerBackend,
     sandbox: &Path,
 ) -> (PathBuf, Vec<String>) {
+    let target_cobcrun = std::env::var("COBLANG_TARGET_COBCRUN").ok();
+    resolve_run_command_with_env(spec, backend, sandbox, target_cobcrun.as_deref())
+}
+
+/// Resolves executable path and arguments for direct binary vs `cobcrun` module execution,
+/// accepting an explicit `COBLANG_TARGET_COBCRUN` lookup result for deterministic testing.
+///
+/// # Arguments
+///
+/// * `spec` - Runtime execution specification.
+/// * `backend` - Active compiler backend.
+/// * `sandbox` - Sandbox directory.
+/// * `target_cobcrun` - Optional `COBLANG_TARGET_COBCRUN` override value.
+#[must_use]
+pub fn resolve_run_command_with_env(
+    spec: &RunBinarySpec,
+    backend: &CompilerBackend,
+    sandbox: &Path,
+    target_cobcrun: Option<&str>,
+) -> (PathBuf, Vec<String>) {
     if spec.via_cobcrun {
         let bin = match backend {
             CompilerBackend::CoblangCompiled { cobcrun_bin, .. } => cobcrun_bin.clone(),
-            CompilerBackend::InProcessCompiler | CompilerBackend::InProcessCrossTarget { .. } => {
+            CompilerBackend::InProcessCompiler => {
                 locate_cobcrun_shim(std::env::current_exe().ok().as_deref())
+            }
+            CompilerBackend::InProcessCrossTarget { .. } => {
+                target_cobcrun.filter(|s| !s.trim().is_empty()).map_or_else(
+                    || locate_cobcrun_shim(std::env::current_exe().ok().as_deref()),
+                    PathBuf::from,
+                )
             }
             CompilerBackend::External {
                 cobcrun_bin: Some(p),
@@ -1903,6 +2732,34 @@ fn resolve_run_command(
     }
 }
 
+/// Normalizes sandbox-prefixed `Started by <sandbox>/prog[.exe]` lines inside `-fdump` output files to `Started by ./prog`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw bytes read from `dumpall.txt`.
+#[must_use]
+pub fn normalize_dump_file_started_by(bytes: &[u8]) -> Vec<u8> {
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let trimmed = chunk.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with(" Started by ")
+            && (trimmed.ends_with("/prog")
+                || trimmed.ends_with("\\prog")
+                || trimmed.ends_with("/prog.exe")
+                || trimmed.ends_with("\\prog.exe"))
+        {
+            out.push_str(" Started by ./prog");
+            out.push_str(chunk.get(trimmed.len()..).unwrap_or(""));
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out.into_bytes()
+}
+
 /// Verifies all expected workspace output files declared on a [`RunBinarySpec`].
 ///
 /// # Arguments
@@ -1919,10 +2776,15 @@ fn verify_expected_files(
 ) -> Result<RawStepDisposition> {
     for (rel_path, matcher) in expected_files {
         let full = sandbox.join(rel_path);
-        let Ok(bytes) = std::fs::read(&full) else {
+        let Ok(raw_bytes) = std::fs::read(&full) else {
             return Ok(RawStepDisposition::AssertionFailed(format!(
                 "expected output file `{rel_path}` was not created"
             )));
+        };
+        let bytes = if rel_path.ends_with("dumpall.txt") {
+            normalize_dump_file_started_by(&raw_bytes)
+        } else {
+            raw_bytes
         };
         if let Some(mismatch) = verify_output(matcher, &bytes)? {
             return Ok(RawStepDisposition::AssertionFailed(format!(

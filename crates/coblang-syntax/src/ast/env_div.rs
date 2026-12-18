@@ -270,6 +270,17 @@ pub enum IntrinsicImportPolicy {
     SpecificIntrinsics(Vec<SymbolId>),
 }
 
+/// Parameterized generic expansion clause (`EXPANDS template-name USING arg-1 ...`) in `REPOSITORY.`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryExpandsSpec {
+    /// Generic class or interface template symbol.
+    pub template_name: SymbolId,
+    /// Concrete type/class/interface argument symbols supplied in `USING ...`.
+    pub using_args: Vec<SymbolId>,
+    /// Clause source span.
+    pub span: SourceSpan,
+}
+
 /// `REPOSITORY.` paragraph AST node.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RepositoryParagraph {
@@ -287,10 +298,14 @@ pub struct RepositoryParagraph {
     pub classes: Vec<(SymbolId, Option<SymbolId>)>,
     /// Source spans parallel to `classes`.
     pub class_spans: Vec<SourceSpan>,
+    /// Optional `EXPANDS ... USING ...` generic instantiations parallel to `classes`.
+    pub class_expands: Vec<Option<RepositoryExpandsSpec>>,
     /// Imported `INTERFACE` names (`internal_name`, optional `external_alias`).
     pub interfaces: Vec<(SymbolId, Option<SymbolId>)>,
     /// Source spans parallel to `interfaces`.
     pub interface_spans: Vec<SourceSpan>,
+    /// Optional `EXPANDS ... USING ...` generic instantiations parallel to `interfaces`.
+    pub interface_expands: Vec<Option<RepositoryExpandsSpec>>,
     /// Optional closing period or clause-end span of the `REPOSITORY.` paragraph.
     pub terminator_span: Option<SourceSpan>,
 }
@@ -524,6 +539,10 @@ pub struct SelectSyntaxMeta {
     pub unimplemented_clauses: Vec<(&'static str, SourceSpan)>,
     /// Obsolete OS/VS `SELECT` sub-clauses `(clause_label, span)` such as `"FILE-LIMIT"`.
     pub obsolete_clauses: Vec<(&'static str, SourceSpan)>,
+    /// Optional CODASYL `COBOL-65`/`COBOL-68` `ACTUAL KEY IS <qualified-name>` path and clause span.
+    pub actual_key: Option<(Vec<SymbolId>, SourceSpan)>,
+    /// Optional span of the `[FILE] STATUS IS` clause for standard era gating.
+    pub file_status_span: Option<SourceSpan>,
     /// Whether `WITH LOCK ON MULTIPLE RECORDS` was declared on `LOCK MODE`.
     pub lock_cardinality: LockRecordCardinality,
 }

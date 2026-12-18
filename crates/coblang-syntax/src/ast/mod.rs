@@ -1,6 +1,10 @@
 //! Top-level compilation group and multi-unit COBOL AST (`PROGRAM-ID`, `FUNCTION-ID`, `CLASS-ID`, `INTERFACE-ID`).
 
-/// `DATA DIVISION` AST definitions across all six storage/report/screen sections.
+/// ISO/IEC 1989:2023 (`COBOL-2023`) Asynchronous Execution and MCS AST definitions.
+pub mod cobol2023;
+/// ANSI COBOL-68/74/85 Communications Module AST definitions.
+pub mod comm;
+/// `DATA DIVISION` AST definitions across all data sections.
 pub mod data_div;
 /// `ENVIRONMENT DIVISION` AST definitions (`CONFIGURATION` & `INPUT-OUTPUT` sections).
 pub mod env_div;
@@ -13,6 +17,8 @@ pub mod report_screen;
 
 use coblang_common::{SourceSpan, SymbolId};
 
+pub use cobol2023::*;
+pub use comm::*;
 pub use data_div::*;
 pub use env_div::*;
 pub use ident_div::*;
@@ -31,7 +37,7 @@ pub struct ProgramUnit {
     /// `PROCEDURE DIVISION` executable logic.
     pub procedure: ProcedureDivision,
     /// Contained nested programs (`IDENTIFICATION DIVISION` ... `END PROGRAM` before outer `END PROGRAM`).
-    pub nested_programs: Vec<ProgramUnit>,
+    pub nested_programs: Vec<Self>,
     /// Source span of the entire program unit.
     pub span: SourceSpan,
 }

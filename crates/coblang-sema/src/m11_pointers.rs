@@ -142,6 +142,16 @@ pub(crate) fn lower_set_pointer_to_value(
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
         if let Some(pt) = resolve_pointer_set_target(t, ctx) {
+            if let (HirPointerTarget::PointerPlace(dst_pl), HirPointerValue::PointerPlace(src_pl)) =
+                (&pt, &ptr_val)
+            {
+                crate::cobol2014::validate_fn_ptr_to_fn_ptr_copy(
+                    dst_pl.item,
+                    src_pl.item,
+                    span,
+                    ctx,
+                );
+            }
             resolved.push(pt);
         }
     }
@@ -191,7 +201,10 @@ fn try_resolve_repo_program_expr(
     }
     let ext_name = ctx.repo_scope.program_imports.get(&dref.name.base)?.clone();
     if site == RepoProgramSite::CallOrCancel
-        && ctx.dialect.feature_rules.get("program-prototypes")
+        && ctx
+            .dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::ProgramPrototypes)
             == Some(&coblang_diag::FeatureDisposition::Warning)
     {
         ctx.sink.emit(Diagnostic::warning(
@@ -223,8 +236,24 @@ pub(crate) fn lower_set_to_entry(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let entry_hir = try_resolve_repo_program_expr(entry, RepoProgramSite::EntryAddress, ctx)
-        .unwrap_or_else(|| lower_expr_with_cat(entry, ctx).0);
+    let first_fp_id = targets.iter().find_map(|t| {
+        if t.modifier != DataRefModifier::Plain {
+            return None;
+        }
+        match ctx
+            .symtab
+            .resolve_symbol_silent(ctx.scope, t.name.base, &t.name.qualifiers)
+        {
+            Some(ResolvedSymbol::DataItem(id)) if ctx.layout.fn_ptr_items.contains(&id) => Some(id),
+            _ => None,
+        }
+    });
+    let entry_hir = if let Some(fp_id) = first_fp_id {
+        crate::cobol2014::resolve_and_validate_set_fn_ptr_entry(fp_id, entry, span, ctx)
+    } else {
+        try_resolve_repo_program_expr(entry, RepoProgramSite::EntryAddress, ctx)
+            .unwrap_or_else(|| lower_expr_with_cat(entry, ctx).0)
+    };
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
         if let Some(pt) = resolve_pointer_set_target(t, ctx) {
@@ -399,7 +428,7 @@ fn resolve_based_alloc_target(
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<HirAllocateSize> {
     let Expr::Data(dref) = target else {
-        let _ = lower_expr_with_cat(target, ctx);
+        let _ignored = lower_expr_with_cat(target, ctx);
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
@@ -459,6 +488,17 @@ pub(crate) fn lower_free_stmt(
 ) {
     let mut lowered = Vec::with_capacity(targets.len());
     for (idx, t) in targets.iter().enumerate() {
+        if t.modifier == DataRefModifier::Plain
+            && t.subscripts.is_empty()
+            && t.refmod.is_none()
+            && let Some(ResolvedSymbol::DataItem(raw_id)) =
+                ctx.symtab
+                    .resolve_symbol_silent(ctx.scope, t.name.base, &t.name.qualifiers)
+            && ctx.layout.dyntbl_by_table_item.contains_key(&raw_id)
+        {
+            lowered.push(HirFreeTarget::DynamicTable(raw_id));
+            continue;
+        }
         let Some((pl, item)) = resolve_place(t, ctx).and_then(|pl| {
             ctx.layout
                 .items
@@ -483,6 +523,8 @@ pub(crate) fn lower_free_stmt(
                     format!("target {idx1} of FREE is not a BASED data item"),
                 ));
             }
+        } else if ctx.layout.dyntbl_by_table_item.contains_key(&pl.item) {
+            lowered.push(HirFreeTarget::DynamicTable(pl.item));
         } else if pl.effective_ty == HirType::Pointer {
             lowered.push(HirFreeTarget::PointerPlace(pl));
         } else if is_based_root {
@@ -611,10 +653,11 @@ pub(crate) fn prepare_inherited_global_context(
     for (_, cand) in &global_cands {
         match cand.target {
             ResolvedSymbol::DataItem(did) => {
-                let _ = global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
+                let _ignored =
+                    global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
             }
             ResolvedSymbol::File(fid) => {
-                let _ = global_files.insert(fid);
+                let _ignored = global_files.insert(fid);
                 if cand.visibility == GlobalVisibility::Global {
                     for did in parent_hir
                         .files
@@ -622,7 +665,7 @@ pub(crate) fn prepare_inherited_global_context(
                         .into_iter()
                         .flat_map(crate::m14_fileio::collect_connector_referenced_items)
                     {
-                        let _ =
+                        let _ignored =
                             global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
                     }
                 }
@@ -636,7 +679,7 @@ pub(crate) fn prepare_inherited_global_context(
     for item in &parent_hir.data_items {
         let root_id = primary_root_in_slice(item.id, &parent_hir.data_items);
         if global_roots.contains(&root_id) {
-            let _ = id_map.insert(item.id, DataItemId::new(next_idx));
+            let _ignored = id_map.insert(item.id, DataItemId::new(next_idx));
             next_idx = next_idx.saturating_add(1);
         }
     }
@@ -672,6 +715,7 @@ pub(crate) fn prepare_inherited_global_context(
             total_byte_size: item.total_byte_size,
             dimensions: remap_inherited_dims(&item.dimensions, &id_map),
             redefines: item.redefines.and_then(|r| id_map.get(&r).copied()),
+            strong_typedef: item.strong_typedef,
             initial_value: item.initial_value.clone(),
             span: item.span,
         });
@@ -731,7 +775,7 @@ fn remap_inherited_conditions(
                 false_value: c88.false_value.clone(),
                 span: c88.span,
             });
-            let _ = c88_map.insert(old_c88, new_c88);
+            let _ignored = c88_map.insert(old_c88, new_c88);
         }
     }
     c88_map
@@ -770,7 +814,7 @@ fn remap_inherited_files(
             mapped_fc.span,
         ));
         layout.inherited_files.push(mapped_fc);
-        let _ = fc_map.insert(old_fid, new_fid);
+        let _ignored = fc_map.insert(old_fid, new_fid);
     }
     fc_map
 }
@@ -951,88 +995,207 @@ pub(crate) fn lower_m11_call_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    out.push(HirStmt::Call(build_m11_call_spec(
+        call_sig, handlers, span, ctx,
+    )));
+}
+
+/// Validates and lowers `CALL` operands, `STRONG` typedef contracts, and `ON EXCEPTION` blocks
+/// into a boxed [`HirCallSpec`].
+///
+/// # Arguments
+///
+/// * `call_sig` - `(callee, args, returning)` tuple.
+/// * `handlers` - `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
+/// * `span` - Statement span.
+/// * `ctx` - Unit lowering context.
+pub(crate) fn build_m11_call_spec(
+    call_sig: (&Expr, &[CallArg], &CallReturning),
+    handlers: &EventHandlers,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Box<HirCallSpec> {
     let (callee, args, returning) = call_sig;
     let c_hir = try_resolve_repo_program_expr(callee, RepoProgramSite::CallOrCancel, ctx)
         .unwrap_or_else(|| lower_expr_with_cat(callee, ctx).0);
     validate_literal_call_target_and_arity(&c_hir, args.len(), span, ctx);
+    let formal_strong_sig = lookup_callee_formal_strong_sig(&c_hir, ctx);
     let is_gnu = ctx.dialect.base_dialect == Dialect::Gnu;
     let lowered_args = args
         .iter()
-        .map(|arg| match arg {
-            CallArg::Omitted(_) => HirCallArg::Omitted,
-            CallArg::Value { mode, expr, .. } => {
-                if let Some(fd_arg) = try_lower_file_connector_call_arg(expr, ctx) {
-                    return fd_arg;
-                }
-                let (e_hir, _) = lower_expr_with_cat(expr, ctx);
-                match mode {
-                    PassingMode::ByValue => {
-                        if let HirExpr::Place(ref pl) = e_hir
-                            && !matches!(
-                                pl.effective_ty.category(),
-                                DataCategory::Numeric | DataCategory::Index
-                            )
-                            && !matches!(
-                                pl.effective_ty,
-                                HirType::Pointer | HirType::ProgramPointer
-                            )
-                        {
-                            if is_gnu {
-                                let item_name = ctx
-                                    .layout
-                                    .items
-                                    .get(pl.item.as_u32() as usize)
-                                    .and_then(|it| it.name)
-                                    .and_then(|sym| ctx.interner.resolve_original(sym).ok())
-                                    .unwrap_or("ITEM");
-                                ctx.sink.emit(Diagnostic::warning(
-                                    DiagnosticCode::W0006GeneralWarning,
-                                    WarningGroup::CallParams,
-                                    Some(span),
-                                    format!(
-                                        "BY CONTENT assumed for alphanumeric item '{item_name}'"
-                                    ),
-                                ));
-                            }
-                            return HirCallArg::ByContent(e_hir);
-                        }
-                        if matches!(
-                            e_hir,
-                            HirExpr::Const {
-                                value: HirConstValue::Bytes(_) | HirConstValue::Figurative(_),
-                                ..
-                            }
-                        ) {
-                            return HirCallArg::ByContent(e_hir);
-                        }
-                        HirCallArg::ByValue(e_hir)
-                    }
-                    PassingMode::ByContent => HirCallArg::ByContent(e_hir),
-                    PassingMode::ByReference => match e_hir {
-                        HirExpr::Place(pl) => HirCallArg::ByReference(pl),
-                        other => HirCallArg::ByContent(other),
-                    },
-                }
-            }
+        .enumerate()
+        .map(|(idx, arg)| {
+            let formal_strong = formal_strong_sig.as_ref().map_or(
+                FormalStrongConstraint::UnknownCallee,
+                |(ps, _)| {
+                    ps.get(idx).and_then(Option::as_deref).map_or(
+                        FormalStrongConstraint::NonStrong,
+                        FormalStrongConstraint::Strong,
+                    )
+                },
+            );
+            lower_single_m11_call_arg(arg, formal_strong, is_gnu, span, ctx)
         })
         .collect();
     let ret = match returning {
         CallReturning::Implicit => HirCallReturning::ImplicitReturnCode,
         CallReturning::Omitted => HirCallReturning::Omitted,
-        CallReturning::Target(r) => resolve_place(r, ctx).map_or(
-            HirCallReturning::ImplicitReturnCode,
-            HirCallReturning::Place,
-        ),
+        CallReturning::Target(r) => {
+            resolve_place(r, ctx).map_or(HirCallReturning::ImplicitReturnCode, |pl| {
+                if let Some((_, formal_ret)) = &formal_strong_sig {
+                    let actual_ret = crate::typecheck::resolve_item_strong_type(
+                        pl.item,
+                        &ctx.layout.items,
+                        ctx.interner,
+                    );
+                    crate::typecheck::validate_strong_typedef_pair(
+                        actual_ret.as_deref(),
+                        formal_ret.as_deref(),
+                        "CALL RETURNING",
+                        r.span,
+                        ctx.sink,
+                    );
+                }
+                HirCallReturning::Place(pl)
+            })
+        }
     };
     let (on_exception, not_on_exception) = lower_event_handlers(handlers, ctx);
-    out.push(HirStmt::Call(Box::new(HirCallSpec {
+    Box::new(HirCallSpec {
         callee: c_hir,
         args: lowered_args,
         returning: ret,
         on_exception,
         not_on_exception,
         span,
-    })));
+    })
+}
+
+/// Compile-time `TYPEDEF IS STRONG` constraint on a `CALL USING` formal parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormalStrongConstraint<'a> {
+    /// Target callee signature is dynamic or external without an in-group definition/prototype.
+    UnknownCallee,
+    /// Formal parameter exists and is not a `STRONG`-typed item.
+    NonStrong,
+    /// Formal parameter requires nominal `STRONG` type `0`.
+    Strong(&'a str),
+}
+
+/// Lowers and validates a single `CALL USING` [`CallArg`] into a [`HirCallArg`].
+///
+/// # Arguments
+///
+/// * `arg` - Parsed `CALL` argument AST node.
+/// * `formal_strong` - [`FormalStrongConstraint`] from the target program prototype/definition.
+/// * `is_gnu` - `true` when `Dialect::Gnu` `BY VALUE` alphanumeric fallback warnings apply.
+/// * `span` - Enclosing `CALL` statement span.
+/// * `ctx` - Unit lowering context.
+fn lower_single_m11_call_arg(
+    arg: &CallArg,
+    formal_strong: FormalStrongConstraint<'_>,
+    is_gnu: bool,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirCallArg {
+    match arg {
+        CallArg::Omitted(_) => HirCallArg::Omitted,
+        CallArg::Value { mode, expr, .. } => {
+            if let Some(fd_arg) = try_lower_file_connector_call_arg(expr, ctx) {
+                return fd_arg;
+            }
+            let (e_hir, _) = lower_expr_with_cat(expr, ctx);
+            if let FormalStrongConstraint::NonStrong | FormalStrongConstraint::Strong(_) =
+                formal_strong
+            {
+                let expected_strong = match formal_strong {
+                    FormalStrongConstraint::Strong(s) => Some(s),
+                    _ => None,
+                };
+                let actual_strong = crate::typecheck::resolve_hir_expr_strong_type(
+                    &e_hir,
+                    &ctx.layout.items,
+                    ctx.udf_sigs,
+                    ctx.interner,
+                );
+                crate::typecheck::validate_strong_typedef_pair(
+                    actual_strong.as_deref(),
+                    expected_strong,
+                    "CALL",
+                    expr.span(),
+                    ctx.sink,
+                );
+            }
+            match mode {
+                PassingMode::ByValue => {
+                    if let HirExpr::Place(ref pl) = e_hir
+                        && !matches!(
+                            pl.effective_ty.category(),
+                            DataCategory::Numeric | DataCategory::Index
+                        )
+                        && !matches!(pl.effective_ty, HirType::Pointer | HirType::ProgramPointer)
+                    {
+                        if is_gnu {
+                            let item_name = ctx
+                                .layout
+                                .items
+                                .get(pl.item.as_u32() as usize)
+                                .and_then(|it| it.name)
+                                .and_then(|sym| ctx.interner.resolve_original(sym).ok())
+                                .unwrap_or("ITEM");
+                            ctx.sink.emit(Diagnostic::warning(
+                                DiagnosticCode::W0006GeneralWarning,
+                                WarningGroup::CallParams,
+                                Some(span),
+                                format!("BY CONTENT assumed for alphanumeric item '{item_name}'"),
+                            ));
+                        }
+                        return HirCallArg::ByContent(e_hir);
+                    }
+                    if matches!(
+                        e_hir,
+                        HirExpr::Const {
+                            value: HirConstValue::Bytes(_) | HirConstValue::Figurative(_),
+                            ..
+                        }
+                    ) {
+                        return HirCallArg::ByContent(e_hir);
+                    }
+                    HirCallArg::ByValue(e_hir)
+                }
+                PassingMode::ByContent => HirCallArg::ByContent(e_hir),
+                PassingMode::ByReference => match e_hir {
+                    HirExpr::Place(pl) => HirCallArg::ByReference(pl),
+                    other => HirCallArg::ByContent(other),
+                },
+            }
+        }
+    }
+}
+
+/// Looks up a target program's `(param_strong_types, return_strong_type)` signature when `c_hir` is a constant program name.
+///
+/// # Arguments
+///
+/// * `c_hir` - Lowered callee [`HirExpr`].
+/// * `ctx` - Unit lowering context.
+#[must_use]
+fn lookup_callee_formal_strong_sig(
+    c_hir: &HirExpr,
+    ctx: &UnitLowerCtx<'_>,
+) -> Option<(Vec<Option<String>>, Option<String>)> {
+    let HirExpr::Const {
+        value: HirConstValue::Bytes(bytes),
+        ..
+    } = c_hir
+    else {
+        return None;
+    };
+    let key = core::str::from_utf8(bytes)
+        .ok()?
+        .trim()
+        .to_ascii_uppercase();
+    ctx.prog_strong_sigs.get(&key).cloned()
 }
 
 /// Lowers `Stmt::Cancel` into [`HirStmt::Cancel`].
@@ -1097,9 +1260,9 @@ mod track_10g_tests {
         };
         let mut sm = SourceMap::new();
         let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wall");
         let mut sink = DiagnosticSink::new(pol, max_diags);
-        let _ =
+        let _ignored =
             preprocess_source_file("t10g.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
                 .ok()
                 .and_then(|unit| {
@@ -1119,7 +1282,7 @@ mod track_10g_tests {
     ///
     /// * `cond` - Condition that must hold.
     fn must(cond: bool) {
-        let _ = 1_usize / usize::from(cond);
+        let _ignored = 1_usize / usize::from(cond);
     }
 
     /// Exercises `builtin_call_arity_bounds`, `validate_literal_call_target_and_arity`, `FD` sentinel
@@ -1190,7 +1353,7 @@ END PROGRAM P10G.
         let iso_sink = compile_src(src, Dialect::Cobol2023, 500);
         must(iso_sink.error_count() >= 1);
 
-        let _ = compile_src("COPY NO_SUCH_COPYBOOK_10G.\n", Dialect::Gnu, 0);
-        let _ = compile_src("@@@ INVALID_HEADER_TOKEN\n", Dialect::Gnu, 0);
+        let _ignored = compile_src("COPY NO_SUCH_COPYBOOK_10G.\n", Dialect::Gnu, 0);
+        let _ignored = compile_src("@@@ INVALID_HEADER_TOKEN\n", Dialect::Gnu, 0);
     }
 }

@@ -91,24 +91,24 @@ pub enum FastIntExpr<'a> {
         sign: Signedness,
     },
     /// Checked unary negation (`0 - inner`).
-    Neg(Box<FastIntExpr<'a>>),
+    Neg(Box<Self>),
     /// Binary integer operation.
     Binary {
         /// Operator kind.
         op: FastIntBinOp,
         /// Left operand.
-        lhs: Box<FastIntExpr<'a>>,
+        lhs: Box<Self>,
         /// Right operand.
-        rhs: Box<FastIntExpr<'a>>,
+        rhs: Box<Self>,
     },
     /// Inline unscaled integer `FUNCTION MOD(dividend, divisor)` or `FUNCTION REM(dividend, divisor)`.
     IntModRem {
         /// Floored (`MOD`) vs truncating (`REM`) remainder semantics.
         semantics: ModuloSemantics,
         /// Unscaled integer dividend expression.
-        dividend: Box<FastIntExpr<'a>>,
+        dividend: Box<Self>,
         /// Unscaled integer divisor expression.
-        divisor: Box<FastIntExpr<'a>>,
+        divisor: Box<Self>,
         /// Interned ISO exception location (`"<unit>; <proc>; <line>"`) for `EC-ARGUMENT-FUNCTION` on zero divisor.
         location_sym: SymbolId,
         /// Source span of the intrinsic call.
@@ -685,8 +685,8 @@ fn expr_bounds_i64_safe(expr: &FastIntExpr<'_>) -> Option<(i128, i128)> {
         FastIntExpr::LoadBinary {
             byte_width, sign, ..
         } => {
-            let (lo, hi) =
-                hardware_bounds(*byte_width, *sign).unwrap_or((I64_MIN_128, i128::from(u64::MAX)));
+            let default_bounds = (I64_MIN_128, i128::from(u64::MAX));
+            let (lo, hi) = hardware_bounds(*byte_width, *sign).unwrap_or(default_bounds);
             check_i64_interval(lo, hi)
         }
         FastIntExpr::Neg(inner) => {
@@ -715,7 +715,7 @@ fn expr_bounds_i64_safe(expr: &FastIntExpr<'_>) -> Option<(i128, i128)> {
         FastIntExpr::IntModRem {
             dividend, divisor, ..
         } => {
-            let _ = expr_bounds_i64_safe(dividend)?;
+            let _ignored = expr_bounds_i64_safe(dividend)?;
             let (r_lo, r_hi) = expr_bounds_i64_safe(divisor)?;
             let max_div = r_lo.unsigned_abs().max(r_hi.unsigned_abs());
             let max_rem = i128::try_from(max_div.saturating_sub(1)).unwrap_or(0);
@@ -739,12 +739,15 @@ fn const_to_scaled_i128(
     match val {
         HirConstValue::Figurative(HirFigurative::Zero) => Some(0),
         HirConstValue::Decimal { text, scale, sign } => {
-            let raw_txt = interner.resolve_original(*text).ok()?.trim();
-            let is_neg = *sign == HirDecimalSign::Negative || raw_txt.starts_with('-');
-            let clean = raw_txt.trim_start_matches(['+', '-']);
-            let mag: i128 = clean.parse().ok()?;
-            let signed_raw = if is_neg { -mag } else { mag };
-            apply_scale_shift(signed_raw, scale.get(), expected_scale)
+            interner.resolve_original(*text).ok().and_then(|raw| {
+                let raw_txt = raw.trim();
+                let is_neg = *sign == HirDecimalSign::Negative || raw_txt.starts_with('-');
+                let clean = raw_txt.trim_start_matches(['+', '-']);
+                clean.parse::<i128>().ok().and_then(|mag| {
+                    let signed_raw = if is_neg { -mag } else { mag };
+                    apply_scale_shift(signed_raw, scale.get(), expected_scale)
+                })
+            })
         }
         _ => None,
     }
@@ -761,19 +764,15 @@ fn apply_scale_shift(mantissa: i128, src_scale: i16, expected_scale: i16) -> Opt
     let diff = i32::from(expected_scale) - i32::from(src_scale);
     match diff.cmp(&0) {
         core::cmp::Ordering::Equal => Some(mantissa),
-        core::cmp::Ordering::Greater => {
-            let shift = u8::try_from(diff).ok()?;
-            let factor = pow10_i128(shift)?;
-            mantissa.checked_mul(factor)
-        }
-        core::cmp::Ordering::Less => {
-            let shift = u8::try_from(-diff).ok()?;
-            let factor = pow10_i128(shift)?;
-            if mantissa % factor != 0 {
-                return None;
-            }
-            Some(mantissa / factor)
-        }
+        core::cmp::Ordering::Greater => u8::try_from(diff)
+            .ok()
+            .and_then(pow10_i128)
+            .and_then(|factor| mantissa.checked_mul(factor)),
+        core::cmp::Ordering::Less => u8::try_from(-diff)
+            .ok()
+            .and_then(pow10_i128)
+            .filter(|&factor| mantissa % factor == 0)
+            .map(|factor| mantissa / factor),
     }
 }
 

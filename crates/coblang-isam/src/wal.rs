@@ -98,7 +98,7 @@ impl WalHeader {
         }
         let raw_gen = read_le_u64(bytes, 16);
         let base_tx_generation = WalGeneration::try_new(raw_gen)
-            .map_err(|_| wal_err(wal_label, 0, "COBLWAL1 header has zero base_tx_generation"))?;
+            .map_err(|_err| wal_err(wal_label, 0, "COBLWAL1 header has zero base_tx_generation"))?;
         Ok(Self {
             is_active: active_raw == 1,
             base_tx_generation,
@@ -175,7 +175,7 @@ impl WalUndoFrame {
 }
 
 /// Trait port abstracting byte-addressable `<datafile>.wal` persistence (OS filesystem vs `MemoryVfs`).
-pub trait WalStoragePort: Send + Sync {
+pub trait WalStoragePort: std::fmt::Debug + Send + Sync {
     /// Returns the human-readable journal path label for diagnostics.
     fn label(&self) -> &str;
 
@@ -371,17 +371,20 @@ impl WalStoragePort for InMemoryWalStorage {
             .ok_or_else(|| wal_err(&self.wal_label, 0, "WAL end offset overflow"))?;
         let start = usize::try_from(offset).unwrap_or(0);
         let end = usize::try_from(end_u64).unwrap_or(0);
-        let mut guard = self
-            .buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let buf = guard.get_or_insert_with(Vec::new);
-        if buf.len() < end {
-            buf.resize(end, 0_u8);
-        }
-        for (i, &byte_val) in bytes.iter().enumerate() {
-            let mut dummy = 0_u8;
-            *buf.get_mut(start + i).unwrap_or(&mut dummy) = byte_val;
+        {
+            let mut guard = self
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let buf = guard.get_or_insert_with(Vec::new);
+            if buf.len() < end {
+                buf.resize(end, 0_u8);
+            }
+            for (i, &byte_val) in bytes.iter().enumerate() {
+                let mut dummy = 0_u8;
+                *buf.get_mut(start + i).unwrap_or(&mut dummy) = byte_val;
+            }
+            drop(guard);
         }
         Ok(())
     }
@@ -406,6 +409,7 @@ impl WalStoragePort for InMemoryWalStorage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
+        drop(guard);
         Ok(())
     }
 }
@@ -448,6 +452,10 @@ impl OsWalStorage {
     /// # Arguments
     ///
     /// * `res` - Underlying filesystem operation result.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
     fn map_io_unit(&self, res: std::io::Result<()>) -> Result<()> {
         match res {
             Ok(()) => Ok(()),
@@ -456,6 +464,10 @@ impl OsWalStorage {
     }
 
     /// Opens or creates `self.wal_path` for read/write positioning.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if an underlying filesystem or I/O stream operation fails.
     fn open_rw_io(&self) -> std::io::Result<File> {
         OpenOptions::new()
             .read(true)
@@ -471,13 +483,21 @@ impl OsWalStorage {
     ///
     /// * `offset` - Zero-based byte offset.
     /// * `bytes` - Byte slice to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if an underlying filesystem or I/O stream operation fails.
     fn write_at_io(&self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = self.open_rw_io()?;
-        let _ = f.seek(SeekFrom::Start(offset))?;
+        let _ignored = f.seek(SeekFrom::Start(offset))?;
         f.write_all(bytes)
     }
 
     /// Opens `self.wal_path` and invokes `sync_data` as a single `std::io::Result<()>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if an underlying filesystem or I/O stream operation fails.
     fn sync_io(&self) -> std::io::Result<()> {
         let f = self.open_rw_io()?;
         f.sync_data()
@@ -639,21 +659,13 @@ impl<S: WalStoragePort> WalJournal<S> {
         base_tx_generation: WalGeneration,
         original_page_count: u64,
     ) -> Result<()> {
-        if self.active_header.is_some() {
-            return Ok(());
-        }
-        let hdr = WalHeader {
-            is_active: true,
+        begin_transaction_dyn(
+            &self.storage,
+            &mut self.active_header,
+            &mut self.logged_pages,
             base_tx_generation,
             original_page_count,
-            frame_count: 0,
-        };
-        self.storage.clear()?;
-        self.storage.write_at(0, &hdr.encode())?;
-        self.storage.sync()?;
-        self.active_header = Some(hdr);
-        self.logged_pages.clear();
-        Ok(())
+        )
     }
 
     /// Logs `before_image` for `page_id` at most once per active transaction.
@@ -675,35 +687,13 @@ impl<S: WalStoragePort> WalJournal<S> {
         page_id: PageId,
         before_image: &[u8; PAGE_SIZE],
     ) -> Result<bool> {
-        let Some(mut hdr) = self.active_header else {
-            return Err(wal_err(
-                self.storage.label(),
-                0,
-                "cannot record WAL before-image without an active transaction",
-            ));
-        };
-        if page_id.as_u64() >= hdr.original_page_count || !self.logged_pages.insert(page_id) {
-            return Ok(false);
-        }
-        let Ok(pid_u32) = u32::try_from(page_id.as_u64()) else {
-            return Err(wal_err(
-                self.storage.label(),
-                hdr.frame_count + 1,
-                "page_id exceeds u32 WAL frame limit",
-            ));
-        };
-        let frame = WalUndoFrame {
-            page_id: pid_u32,
-            before_image: Box::new(*before_image),
-        };
-        let frame_offset = (WAL_HEADER_BYTES as u64)
-            .saturating_add(hdr.frame_count.saturating_mul(WAL_FRAME_BYTES as u64));
-        self.storage.write_at(frame_offset, &frame.encode())?;
-        hdr.frame_count = hdr.frame_count.saturating_add(1);
-        self.storage.write_at(0, &hdr.encode())?;
-        self.storage.sync()?;
-        self.active_header = Some(hdr);
-        Ok(true)
+        record_before_image_dyn(
+            &self.storage,
+            &mut self.active_header,
+            &mut self.logged_pages,
+            page_id,
+            before_image,
+        )
     }
 
     /// Checkpoints and removes the `.wal` journal after the `COBLISAM` data file has been synced (`COMMIT`).
@@ -758,25 +748,135 @@ impl<S: WalStoragePort> WalJournal<S> {
     ///
     /// Returns [`CoblangError::IsamWalJournal`] if an existing `.wal` file is corrupt or truncated.
     pub fn resume_if_active(&mut self) -> Result<bool> {
-        self.active_header = None;
-        self.logged_pages.clear();
-        if !self.storage.exists()? {
-            return Ok(false);
-        }
-        let raw = self.storage.read_all()?;
-        let hdr = WalHeader::decode(&raw, self.storage.label())?;
-        if !hdr.is_active {
-            self.storage.clear()?;
-            return Ok(false);
-        }
-        let frames = decode_verified_frames(&raw, &hdr, self.storage.label())?;
-        for frame in &frames {
-            self.logged_pages
-                .insert(PageId::new(u64::from(frame.page_id)));
-        }
-        self.active_header = Some(hdr);
-        Ok(true)
+        resume_if_active_dyn(
+            &self.storage,
+            &mut self.active_header,
+            &mut self.logged_pages,
+        )
     }
+}
+
+/// Non-generic dynamic implementation of [`WalJournal::begin_transaction`].
+///
+/// # Arguments
+///
+/// * `storage` - Active `.wal` storage port.
+/// * `active_header` - Mutable transaction header slot.
+/// * `logged_pages` - Mutable deduplicated page-id set.
+/// * `base_tx_generation` - Committed [`WalGeneration`] prior to this transaction.
+/// * `original_page_count` - Committed 4096-byte page count.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::IsamWalJournal`] if clearing, writing, or syncing `storage` fails.
+fn begin_transaction_dyn(
+    storage: &dyn WalStoragePort,
+    active_header: &mut Option<WalHeader>,
+    logged_pages: &mut BTreeSet<PageId>,
+    base_tx_generation: WalGeneration,
+    original_page_count: u64,
+) -> Result<()> {
+    if active_header.is_some() {
+        return Ok(());
+    }
+    let hdr = WalHeader {
+        is_active: true,
+        base_tx_generation,
+        original_page_count,
+        frame_count: 0,
+    };
+    storage.clear()?;
+    storage.write_at(0, &hdr.encode())?;
+    storage.sync()?;
+    *active_header = Some(hdr);
+    logged_pages.clear();
+    Ok(())
+}
+
+/// Non-generic dynamic implementation of [`WalJournal::record_before_image`].
+///
+/// # Arguments
+///
+/// * `storage` - Active `.wal` storage port.
+/// * `active_header` - Mutable transaction header slot.
+/// * `logged_pages` - Mutable deduplicated page-id set.
+/// * `page_id` - Pre-existing [`PageId`] about to be dirtied.
+/// * `before_image` - Exact 4096-byte committed page image before mutation.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::IsamWalJournal`] if inactive, `page_id` exceeds `u32`, or I/O fails.
+fn record_before_image_dyn(
+    storage: &dyn WalStoragePort,
+    active_header: &mut Option<WalHeader>,
+    logged_pages: &mut BTreeSet<PageId>,
+    page_id: PageId,
+    before_image: &[u8; PAGE_SIZE],
+) -> Result<bool> {
+    let Some(mut hdr) = *active_header else {
+        return Err(wal_err(
+            storage.label(),
+            0,
+            "cannot record WAL before-image without an active transaction",
+        ));
+    };
+    if page_id.as_u64() >= hdr.original_page_count || !logged_pages.insert(page_id) {
+        return Ok(false);
+    }
+    let Ok(pid_u32) = u32::try_from(page_id.as_u64()) else {
+        return Err(wal_err(
+            storage.label(),
+            hdr.frame_count + 1,
+            "page_id exceeds u32 WAL frame limit",
+        ));
+    };
+    let frame = WalUndoFrame {
+        page_id: pid_u32,
+        before_image: Box::new(*before_image),
+    };
+    let frame_offset = (WAL_HEADER_BYTES as u64)
+        .saturating_add(hdr.frame_count.saturating_mul(WAL_FRAME_BYTES as u64));
+    storage.write_at(frame_offset, &frame.encode())?;
+    hdr.frame_count = hdr.frame_count.saturating_add(1);
+    storage.write_at(0, &hdr.encode())?;
+    storage.sync()?;
+    *active_header = Some(hdr);
+    Ok(true)
+}
+
+/// Non-generic dynamic implementation of [`WalJournal::resume_if_active`].
+///
+/// # Arguments
+///
+/// * `storage` - Active `.wal` storage port.
+/// * `active_header` - Mutable transaction header slot.
+/// * `logged_pages` - Mutable deduplicated page-id set.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::IsamWalJournal`] if an existing `.wal` file is corrupt or truncated.
+fn resume_if_active_dyn(
+    storage: &dyn WalStoragePort,
+    active_header: &mut Option<WalHeader>,
+    logged_pages: &mut BTreeSet<PageId>,
+) -> Result<bool> {
+    *active_header = None;
+    logged_pages.clear();
+    if !storage.exists()? {
+        return Ok(false);
+    }
+    let raw = storage.read_all()?;
+    let hdr = WalHeader::decode(&raw, storage.label())?;
+    if !hdr.is_active {
+        storage.clear()?;
+        return Ok(false);
+    }
+    let frames = decode_verified_frames(&raw, &hdr, storage.label())?;
+    for frame in &frames {
+        logged_pages.insert(PageId::new(u64::from(frame.page_id)));
+    }
+    *active_header = Some(hdr);
+    Ok(true)
 }
 
 /// Decodes and CRC32-verifies all `hdr.frame_count` undo frames from `raw`.

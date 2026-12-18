@@ -62,6 +62,14 @@ impl SystemCodepageFallbackPort for MockReverseFallbackPort {
 }
 
 /// Verifies `NoFallbackCodepagePort`, `SystemCodepageFallbackPort`, and `resolve_codepage_or_err`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fallback_ports_and_named_codepages_roundtrip() -> Result<()> {
     assert_eq!(resolve_codepage_or_err("ibm1140")?, CodepageId::Ibm1140);
@@ -126,6 +134,14 @@ fn fallback_ports_and_named_codepages_roundtrip() -> Result<()> {
 }
 
 /// Verifies all 19 SBCS tables, `transcode_codepage_bytes`, and unmapped single-byte policies.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sbcs_codepages_and_unmapped_policies_roundtrip() -> Result<()> {
     assert!(ebcdic_translation_tables_for_codepage(CodepageId::Utf8).is_none());
@@ -190,6 +206,14 @@ fn sbcs_codepages_and_unmapped_policies_roundtrip() -> Result<()> {
 }
 
 /// Verifies `UTF-8`, `UTF-16BE`/`LE`, and `UTF-32BE`/`LE` roundtrips and all malformed-input branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn unicode_multibyte_codecs_and_error_branches() -> Result<()> {
     let sample = "COBOL€\u{1F600}";
@@ -282,6 +306,14 @@ fn unicode_multibyte_codecs_and_error_branches() -> Result<()> {
 }
 
 /// Verifies `Shift_JIS` and `EUC-JP` multi-byte codecs and invalid-sequence branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn japanese_multibyte_codecs_and_error_branches() -> Result<()> {
     let jp_sample = "ABC\u{FF71}あア０Ａａ日本漢字熙";
@@ -349,6 +381,14 @@ fn japanese_multibyte_codecs_and_error_branches() -> Result<()> {
 }
 
 /// Verifies `GB18030` and `Big5` multi-byte codecs and invalid-sequence branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn chinese_multibyte_codecs_and_error_branches() -> Result<()> {
     let gb_sample = "COBOL你好世界中文Ａ€¥\u{1F600}";
@@ -440,6 +480,14 @@ fn chinese_multibyte_codecs_and_error_branches() -> Result<()> {
 }
 
 /// Verifies `StandardEraProfile::for_era` and `DialectConfig` across all 10 formal standards and charset keys.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn standard_era_profile_matrix_and_charset_conf_keys() -> Result<()> {
     for &era in StandardEra::ALL {
@@ -452,8 +500,8 @@ fn standard_era_profile_matrix_and_charset_conf_keys() -> Result<()> {
             assert_eq!(prof.screen_section_rules, ScreenSectionRules::Gc);
         } else {
             assert_eq!(prof.area_check, AreaCheckMode::Disabled);
-            assert_eq!(prof.max_word_length, 63);
-            assert_eq!(prof.max_pic_digits, 38);
+            assert_eq!(prof.max_word_length, 31);
+            assert_eq!(prof.max_pic_digits, 31);
             assert_eq!(prof.screen_section_rules, ScreenSectionRules::Std);
         }
     }
@@ -467,11 +515,11 @@ fn standard_era_profile_matrix_and_charset_conf_keys() -> Result<()> {
         FeatureDisposition::Ok
     );
     assert_eq!(
-        StandardEraProfile::for_era(StandardEra::Cobol65).copy_statement,
+        StandardEraProfile::for_era(StandardEra::Cobol61Extended).copy_statement,
         FeatureDisposition::Unconformable
     );
     assert_eq!(
-        StandardEraProfile::for_era(StandardEra::Cobol68).copy_statement,
+        StandardEraProfile::for_era(StandardEra::Cobol65).copy_statement,
         FeatureDisposition::Ok
     );
     assert_eq!(
@@ -523,6 +571,14 @@ fn standard_era_profile_matrix_and_charset_conf_keys() -> Result<()> {
 
 /// Covers out-of-range JIS `ku`/`ten` cells, `Shift_JIS` lead/trail boundary bytes, `GBK` `0xA3` non-fullwidth trail bytes,
 /// and `ref-mod-group-bounds` configuration directives.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn codepage_kuten_sjis_gbk_and_ref_mod_group_bounds_branches() -> Result<()> {
     for euc_unmapped in [&[0xA4_u8, 0xF4][..], &[0xA5, 0xF7], &[0xA3, 0xFB]] {
@@ -572,4 +628,202 @@ fn codepage_kuten_sjis_gbk_and_ref_mod_group_bounds_branches() -> Result<()> {
             .is_err()
     );
     Ok(())
+}
+
+/// Verifies all 10 per-standard reserved/context-sensitive word tables, `.conf` `reserved-words:` profiles,
+/// and exact era-partitioned intrinsic function counts (`0`, `42`, `79`, `90`, `102`, plus vendor gating).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `.conf` profile application fails unexpectedly.
+///
+/// # Panics
+///
+/// Panics if any era word-table or intrinsic-gating assertion fails.
+#[test]
+fn standard_word_tables_and_intrinsic_era_matrix() -> Result<()> {
+    let c60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    assert!(c60.is_reserved_word("MOVE"));
+    assert!(c60.is_reserved_word("INCLUDE"));
+    assert!(!c60.is_reserved_word("PICTURE"));
+    assert!(!c60.is_reserved_word("SORT"));
+    assert!(!c60.is_reserved_word("COPY"));
+    assert!(!c60.is_reserved_word("STRING"));
+    assert!(!c60.is_reserved_word("EVALUATE"));
+    assert!(!c60.is_intrinsic_enabled("ACOS"));
+
+    let c61 = DialectConfig::for_dialect(Dialect::Cobol61);
+    assert!(c61.is_reserved_word("PICTURE"));
+    assert!(c61.is_reserved_word("RENAMES"));
+    assert!(!c61.is_reserved_word("SORT"));
+
+    let c61e = DialectConfig::for_dialect(Dialect::Cobol61Extended);
+    assert!(c61e.is_reserved_word("SORT"));
+    assert!(c61e.is_reserved_word("REPORT"));
+    assert!(!c61e.is_reserved_word("COPY"));
+
+    let c65 = DialectConfig::for_dialect(Dialect::Cobol65);
+    assert!(c65.is_reserved_word("COPY"));
+    assert!(c65.is_reserved_word("SEARCH"));
+    assert!(c65.is_reserved_word("ACTUAL"));
+    assert!(!c65.is_reserved_word("CALL"));
+
+    let c68 = DialectConfig::for_dialect(Dialect::Cobol68);
+    assert!(c68.is_reserved_word("CALL"));
+    assert!(c68.is_reserved_word("COMMUNICATION"));
+    assert!(!c68.is_reserved_word("CONSTANT"));
+    assert!(!c68.is_reserved_word("STRING"));
+
+    let c74 = DialectConfig::for_dialect(Dialect::Cobol74);
+    assert!(c74.is_reserved_word("STRING"));
+    assert!(c74.is_reserved_word("INSPECT"));
+    assert!(!c74.is_reserved_word("NOTE"));
+    assert!(!c74.is_reserved_word("EVALUATE"));
+    assert!(!c74.is_reserved_word("FUNCTION"));
+    assert!(!c74.is_intrinsic_enabled("LENGTH"));
+
+    let c85 = DialectConfig::for_dialect(Dialect::Cobol85);
+    assert!(c85.is_reserved_word("EVALUATE"));
+    assert!(c85.is_reserved_word("FUNCTION"));
+    assert!(!c85.is_reserved_word("ALLOCATE"));
+    assert!(!c85.is_reserved_word("TYPEDEF"));
+    assert!(!c85.is_reserved_word("LOCAL-STORAGE"));
+    assert!(c85.is_intrinsic_enabled("ACOS"));
+    assert!(c85.is_intrinsic_enabled("WHEN-COMPILED"));
+    assert!(!c85.is_intrinsic_enabled("ABS"));
+    assert!(!c85.is_intrinsic_enabled("TRIM"));
+
+    let c02 = DialectConfig::for_dialect(Dialect::Cobol2002);
+    assert!(c02.is_reserved_word("ALLOCATE"));
+    assert!(c02.is_reserved_word("TYPEDEF"));
+    assert!(c02.is_reserved_word("SEND"));
+    assert!(c02.is_context_sensitive_word("STRONG"));
+    assert!(c02.is_intrinsic_enabled("ABS"));
+    assert!(c02.is_intrinsic_enabled("LOCALE-DATE"));
+    assert!(!c02.is_intrinsic_enabled("TRIM"));
+
+    let c14 = DialectConfig::for_dialect(Dialect::Cobol2014);
+    assert!(!c14.is_reserved_word("SEND"));
+    assert!(!c14.is_reserved_word("TERMINAL"));
+    assert!(c14.is_reserved_word("FLOAT-DECIMAL-34"));
+    assert!(c14.is_context_sensitive_word("CAPACITY"));
+    assert!(c14.is_intrinsic_enabled("TRIM"));
+    assert!(c14.is_intrinsic_enabled("CONCATENATE"));
+    assert!(!c14.is_intrinsic_enabled("CONCAT"));
+    assert!(!c14.is_intrinsic_enabled("SUBSTITUTE"));
+
+    let mut c23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+    assert!(c23.is_strict_standard_cobol());
+    assert!(c23.is_reserved_word("JSON"));
+    assert!(c23.is_reserved_word("COMMIT"));
+    assert!(c23.is_reserved_word("SEND"));
+    assert!(c23.is_context_sensitive_word("ASYNC"));
+    assert!(c23.is_intrinsic_enabled("CONCAT"));
+    assert!(c23.is_intrinsic_enabled("MODULE-NAME"));
+    assert!(c23.is_intrinsic_enabled("SUBSTITUTE"));
+    assert!(!c23.is_intrinsic_enabled("UUID4"));
+    assert!(!c23.is_intrinsic_enabled("MODULE-ID"));
+    assert!(!c23.is_intrinsic_enabled("ULENGTH"));
+    assert!(!c23.is_intrinsic_enabled("MAXX"));
+
+    c23.enable_gcobol_flavor();
+    assert!(c23.is_gcobol_flavor());
+    assert!(!c23.is_strict_standard_cobol());
+    assert_eq!(c23.max_word_length, 63);
+    assert_eq!(c23.max_pic_digits, 38);
+    assert!(c23.is_intrinsic_enabled("UUID4"));
+
+    verify_reserved_word_conf_profiles()
+}
+
+/// Verifies `.conf` `reserved-words:` profile loading across all 10 standards and `"no"`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if a valid profile unexpectedly fails to load.
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn verify_reserved_word_conf_profiles() -> Result<()> {
+    let mut conf_cfg = DialectConfig::for_dialect(Dialect::Default);
+    for prof in [
+        "cobol60",
+        "cobol61",
+        "cobol61ext",
+        "cobol65",
+        "cobol68",
+        "cobol74",
+        "cobol85",
+        "cobol2002",
+        "cobol2014",
+        "cobol2023",
+        "default",
+        "no",
+    ] {
+        conf_cfg.apply_conf_key_value("reserved-words", prof, "<test>", 1)?;
+    }
+    assert!(conf_cfg.reserved_words.is_empty());
+    assert!(
+        conf_cfg
+            .apply_conf_key_value("reserved-words", "unknown-std", "<test>", 2)
+            .is_err()
+    );
+    Ok(())
+}
+
+/// Covers strict truncated `UTF-32`, `"acu"` word-table profile, per-era word membership, and `not-reserved` overrides.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn utf32_truncation_acu_profile_era_tables_and_not_reserved_overrides() {
+    use coblang_diag::{is_word_in_any_standard_or_vendor_table, word_tables_for_conf_profile};
+
+    assert!(
+        decode_codepage_to_utf8(
+            CodepageId::Utf32Le,
+            &[0x41, 0x00, 0x00, 0x00, 0xFF],
+            UnmappedCodepagePolicy::StrictError
+        )
+        .is_err()
+    );
+
+    let acu_tables = word_tables_for_conf_profile("acu");
+    assert!(
+        acu_tables.is_some_and(|(res, _)| res.contains("INQUIRE") && !res.contains("REFERENCES"))
+    );
+
+    for era_word in [
+        "ABOUT",
+        "COMP",
+        "ASCENDING",
+        "ACCESS",
+        "CALL",
+        "ALSO",
+        "ALPHABET",
+        "ACTIVE-CLASS",
+        "ARITHMETIC",
+        "FARTHEST-FROM-ZERO",
+        "CAPACITY",
+        "ASYNC-HANDLE",
+        "ASYNC",
+        "COMP-1",
+    ] {
+        assert!(
+            is_word_in_any_standard_or_vendor_table(era_word),
+            "expected {era_word} in standard/vendor table"
+        );
+    }
+    assert!(!is_word_in_any_standard_or_vendor_table(
+        "DEFINITELY-USER-IDENT"
+    ));
+
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    assert!(cfg.is_reserved_word("MOVE"));
+    assert!(cfg.is_context_sensitive_word("ASYNC"));
+    cfg.apply_not_reserved_words_spec("MOVE, ASYNC");
+    assert!(!cfg.is_reserved_word("MOVE"));
+    assert!(!cfg.is_context_sensitive_word("ASYNC"));
 }

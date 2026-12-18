@@ -674,7 +674,7 @@ impl CompositeKeyFastPrefix {
 
     /// Returns `true` when at least one prefix segment was compiled.
     #[must_use]
-    pub fn is_enabled(&self) -> bool {
+    pub const fn is_enabled(&self) -> bool {
         !self.segments.is_empty()
     }
 
@@ -769,7 +769,6 @@ fn extract_composite_segment(
                 };
             }
             *cursor += take_n;
-            true
         }
         CompositePrefixSegment::PackedComp3 {
             offset,
@@ -782,7 +781,6 @@ fn extract_composite_segment(
                 return false;
             };
             write_signed_i64_prefix(out, cursor, val, width, direction);
-            true
         }
         CompositePrefixSegment::BinaryInt {
             offset,
@@ -796,7 +794,6 @@ fn extract_composite_segment(
             };
             let be = compact_ord.to_be_bytes();
             write_directed_prefix_bytes(out, cursor, be.get(8 - bw..).unwrap_or(&[]), direction);
-            true
         }
         CompositePrefixSegment::UnsignedAsciiZoned {
             offset,
@@ -815,9 +812,9 @@ fn extract_composite_segment(
                 mag = mag * 10 + i64::from(b - b'0');
             }
             write_signed_i64_prefix(out, cursor, mag, width, direction);
-            true
         }
     }
+    true
 }
 
 /// Multi-key record comparator for COBOL file `SORT`, `MERGE`, and table `SORT`.
@@ -1053,6 +1050,10 @@ impl SortComparator {
 ///
 /// * `length` - Non-zero declared key byte width.
 /// * `key_type` - Key codec variant.
+///
+/// # Errors
+///
+/// Returns `CoblangError::SortMerge` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn validate_key_type_length(length: usize, key_type: SortKeyType) -> Result<()> {
     match key_type {
         SortKeyType::Alphanumeric { .. } => Ok(()),
@@ -1123,6 +1124,10 @@ fn validate_key_type_length(length: usize, key_type: SortKeyType) -> Result<()> 
 /// * `actual` - Provided key length in bytes.
 /// * `expected` - Required IEEE floating-point storage width (`4`, `8`, or `16`).
 /// * `label` - Diagnostic type name.
+///
+/// # Errors
+///
+/// Returns `CoblangError::SortMerge` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn require_exact_key_len(actual: usize, expected: usize, label: &str) -> Result<()> {
     if actual != expected {
         return Err(CoblangError::SortMerge {
@@ -1195,6 +1200,10 @@ const fn classify_key_type(key_type: SortKeyType) -> KeyDispatchKind {
 /// * `rhs` - Right record slice.
 /// * `key` - Validated key specification.
 /// * `alphabet` - Collating sequence table.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `decode_numeric_key_exact` or a downstream fallible operation fails.
 fn compare_single_key_checked(
     lhs: &[u8],
     rhs: &[u8],
@@ -1357,25 +1366,29 @@ fn slice_bounded(record: &[u8], offset: usize, length: usize) -> &[u8] {
 ///
 /// * `bytes` - Raw key slice extracted from a record.
 /// * `codec` - [`NumericKeyCodec`] variant.
+///
+/// # Errors
+///
+/// Returns `CoblangError::SortMerge` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn decode_numeric_key_exact(bytes: &[u8], codec: NumericKeyCodec) -> Result<FixedDecimal> {
     let decoded = match codec {
         NumericKeyCodec::Zoned(layout) => decode_zoned(bytes, layout),
         NumericKeyCodec::Packed(layout) => decode_packed(bytes, layout),
         NumericKeyCodec::Binary(layout) => decode_binary(bytes, layout),
         NumericKeyCodec::FloatShort => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::SortMerge {
+            let arr: [u8; 4] = bytes.try_into().map_err(|_err| CoblangError::SortMerge {
                 message: format!("expected 4 COMP-1 bytes, found {}", bytes.len()),
             })?;
             decode_comp1_ne(arr, 18, RoundingMode::NearestEven).map(|(dec, _)| dec)
         }
         NumericKeyCodec::FloatLong => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::SortMerge {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_err| CoblangError::SortMerge {
                 message: format!("expected 8 COMP-2 bytes, found {}", bytes.len()),
             })?;
             decode_comp2_ne(arr, 18, RoundingMode::NearestEven).map(|(dec, _)| dec)
         }
         NumericKeyCodec::FloatExtended => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::SortMerge {
+            let arr: [u8; 16] = bytes.try_into().map_err(|_err| CoblangError::SortMerge {
                 message: format!("expected 16 FLOAT-EXTENDED bytes, found {}", bytes.len()),
             })?;
             let val = FloatBinary128::from_ne_bytes(arr).to_f64().map_err(|err| {
@@ -1386,13 +1399,13 @@ fn decode_numeric_key_exact(bytes: &[u8], codec: NumericKeyCodec) -> Result<Fixe
             FixedDecimal::from_f64(val, 18, RoundingMode::NearestEven).map(|(dec, _)| dec)
         }
         NumericKeyCodec::FloatDecimal16 => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::SortMerge {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_err| CoblangError::SortMerge {
                 message: format!("expected 8 FLOAT-DECIMAL-16 bytes, found {}", bytes.len()),
             })?;
             Decimal64Bid::from_ne_bytes(arr).to_fixed_decimal()
         }
         NumericKeyCodec::FloatDecimal34 => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::SortMerge {
+            let arr: [u8; 16] = bytes.try_into().map_err(|_err| CoblangError::SortMerge {
                 message: format!("expected 16 FLOAT-DECIMAL-34 bytes, found {}", bytes.len()),
             })?;
             Decimal128Bid::from_ne_bytes(arr).to_fixed_decimal()

@@ -99,16 +99,20 @@ struct RustExternSignature {
 ///
 /// * `raw_ty` - Trimmed Rust parameter or return type token.
 /// * `symbol` - Enclosing symbol name for diagnostic reporting.
+///
+/// # Errors
+///
+/// Returns `CoblangError::WasmAbiSignatureMismatch` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn classify_rust_ffi_type(raw_ty: &str, symbol: &str) -> Result<RustAbiTypeClass> {
     let norm = raw_ty.split_whitespace().collect::<Vec<_>>().join(" ");
     if norm.starts_with('*') || norm.starts_with("Option<") {
         return Ok(RustAbiTypeClass::Ptr);
     }
     match norm.as_str() {
-        "i8" | "u8" => Ok(RustAbiTypeClass::I8),
-        "i32" | "u32" | "c_int" => Ok(RustAbiTypeClass::I32),
+        "i8" | "u8" | "c_char" | "c_uchar" => Ok(RustAbiTypeClass::I8),
+        "i32" | "u32" | "c_int" | "c_uint" => Ok(RustAbiTypeClass::I32),
         "i64" | "u64" => Ok(RustAbiTypeClass::I64),
-        "usize" | "isize" => Ok(RustAbiTypeClass::Usize),
+        "usize" | "isize" | "c_long" | "c_ulong" => Ok(RustAbiTypeClass::Usize),
         other => Err(CoblangError::WasmAbiSignatureMismatch {
             symbol: String::from(symbol),
             expected_sig: String::from("FFI-safe scalar or pointer"),
@@ -122,6 +126,10 @@ fn classify_rust_ffi_type(raw_ty: &str, symbol: &str) -> Result<RustAbiTypeClass
 /// # Arguments
 ///
 /// * `rt_abi_src_dir` - Path to `crates/coblang-rt-abi/src`.
+///
+/// # Errors
+///
+/// Returns `CoblangError::WasmAbiSignatureMismatch` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn collect_rt_abi_extern_signatures(
     rt_abi_src_dir: &Path,
 ) -> Result<BTreeMap<String, RustExternSignature>> {
@@ -333,6 +341,14 @@ fn parse_wasm_asm_functypes(wasm_asm: &str) -> BTreeMap<String, (Vec<String>, Op
 ///
 /// * `triple` - Target WebAssembly triple (`wasm32-wasip1`, `wasm32-unknown-unknown`, or `wasm64-unknown-unknown`).
 /// * `rt_sigs` - Ground-truth `coblang-rt-abi` FFI signature table.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_preprocessed_unit`, `lower_compilation_group` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_target_abi_parity(
     triple: &str,
     rt_sigs: &BTreeMap<String, RustExternSignature>,
@@ -406,7 +422,7 @@ fn verify_target_abi_parity(
         "expected >= 180 runtime declarations, found {}",
         ir_decls.len()
     );
-    if triple.ends_with("unknown-unknown") {
+    if triple.starts_with("wasm") {
         assert!(!ir_decls.contains_key("exit"));
         assert!(ir_decls.contains_key("posix_exit"));
     } else {
@@ -429,6 +445,14 @@ fn verify_target_abi_parity(
 /// * `ir_decls` - Parsed LLVM IR `declare` signature table.
 /// * `wasm_asm` - Emitted WebAssembly assembly text.
 /// * `rt_sigs` - Ground-truth `coblang-rt-abi` FFI signature table.
+///
+/// # Errors
+///
+/// Returns `CoblangError::WasmAbiSignatureMismatch` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn cross_check_ir_and_wasm_functypes(
     ptr_width: PointerByteWidth,
     ir_decls: &BTreeMap<String, (Vec<String>, Option<String>)>,
@@ -484,6 +508,14 @@ fn cross_check_ir_and_wasm_functypes(
 }
 
 /// Cross-checks all 182 MLIR-emitted runtime declarations against `coblang-rt-abi` across `wasm32` and `wasm64`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_abi_declarations_match_rt_abi_across_wasm32_and_wasm64() -> Result<()> {
     let rt_abi_src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -507,6 +539,10 @@ fn wasm_abi_declarations_match_rt_abi_across_wasm32_and_wasm64() -> Result<()> {
 }
 
 /// Exercises `decode_upper_hex_nibble`, `decode_mangled_cobol_prog_suffix`, and `build_global_ctors_attrs` (`V20` & `V23`).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn mangled_prog_decoder_and_dual_llvm_global_ctors_attrs() {
     assert_eq!(decode_upper_hex_nibble(b'0'), Some(0));

@@ -54,7 +54,7 @@ fn run_syntax(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<D
         &mut sink,
     )?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
     Ok(sink)
 }
 
@@ -88,7 +88,7 @@ fn sweep_pp_unit_interner_caps(
     for cap in 0..=18 {
         let mut capped = SymbolInterner::with_limit(cap);
         let mut s2 = DiagnosticSink::new(WarningPolicy::new(), 128);
-        let _ = parse_preprocessed_unit_with_limits(
+        let _ignored = parse_preprocessed_unit_with_limits(
             &unit,
             dialect,
             ParserLimits::default(),
@@ -125,7 +125,7 @@ fn close_lexer_lib_and_mod_100() -> Result<()> {
 
     let mut interner = SymbolInterner::new();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 256);
-    let _ = lex_tokens(
+    let _ignored = lex_tokens(
         &[
             mk_pp(PpTokenKind::Word, "PIC", SpacingHint::Space),
             mk_pp(PpTokenKind::Word, "X", SpacingHint::Space),
@@ -143,17 +143,17 @@ fn close_lexer_lib_and_mod_100() -> Result<()> {
         &mut sink,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. \"   \".\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 X PIC N VALUE N\"\".\n",
         SourceFormat::Free,
         &gnu,
     )?;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. \" P1 \".\nIDENTIFICATION DIVISION.\nPROGRAM-ID. INNER1.\nEND PROGRAM \"\".\nIDENTIFICATION DIVISION.\nPROGRAM-ID. INNER2.\nEND PROGRAM \"   \".\nEND PROGRAM P1.\n",
         SourceFormat::Free,
         &gnu,
     )?;
-    let _ = run_syntax("PROGRAM-ID. \"P2\".\n", SourceFormat::Free, &c23)?;
+    let _ignored = run_syntax("PROGRAM-ID. \"P2\".\n", SourceFormat::Free, &c23)?;
     Ok(())
 }
 
@@ -214,7 +214,7 @@ fn close_word_directives_and_raw_name_100() -> Result<()> {
         }
     }
     let mut int_raw = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, &gnu, &mut int_raw, &mut s_raw)?;
+    let _ignored = parse_preprocessed_unit(&unit, &gnu, &mut int_raw, &mut s_raw)?;
 
     let mut rsv_cfg = gnu.clone();
     rsv_cfg
@@ -272,7 +272,7 @@ fn close_parser_data_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
     let c85 = DialectConfig::for_dialect(Dialect::Cobol85);
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. DG1.
 ENVIRONMENT DIVISION.
@@ -302,12 +302,12 @@ MY-SEC SECTION.
         &gnu,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. DG2.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 A PIC X.\n<\n",
         SourceFormat::Free,
         &gnu,
     )?;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. DG3.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n78 K8 VALUE 1 + 2,\nPROCEDURE DIVISION.\nSTOP RUN.\n",
         SourceFormat::Free,
         &gnu,
@@ -316,17 +316,17 @@ MY-SEC SECTION.
     // Micro Focus `01 CONSTANT` branches.
     let mut mf_const = DialectConfig::for_dialect(Dialect::MicroFocus);
     mf_const.reserved_words.insert(String::from("CONSTANT"));
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFC1.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n78 K78 VALUE 1.\n01 C1 CONSTANT IS GLOBAL AS 5.\n01 C2 CONSTANT AS (K78 + FOO) BAR.\n01 C3 CONSTANT AS 5\nPROCEDURE DIVISION.\nSTOP RUN.\n",
         SourceFormat::Free,
         &mf_const,
     )?;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFC2.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 C4 CONSTANT AS (FOO.\n01 AFTER-P PIC X.\nPROCEDURE DIVISION.\nSTOP RUN.\n",
         SourceFormat::Free,
         &mf_const,
     )?;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFC3.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 C5 CONSTANT AS (FOO.\n01 AFTER-EOF PIC X.\n",
         SourceFormat::Free,
         &mf_const,
@@ -334,24 +334,25 @@ MY-SEC SECTION.
 
     let mut mf_relaxed = mf_const.clone();
     mf_relaxed.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFC4.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 C6 CONSTANT AS 5.\n",
         SourceFormat::Free,
         &mf_relaxed,
     )?;
 
     let mut mf_allowed = mf_const;
-    mf_allowed
-        .feature_rules
-        .insert(String::from("constant-01"), FeatureDisposition::Ok);
-    let _ = run_syntax(
+    mf_allowed.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::Constant01,
+        FeatureDisposition::Ok,
+    );
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFC5.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 C7 CONSTANT AS 5.\n",
         SourceFormat::Free,
         &mf_allowed,
     )?;
 
     // Strict COBOL-85 `HANDLE` fallback branches.
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. H85.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 H1 PIC X HANDLE.\n01 H2 USAGE COMP HANDLE.\n01 H3 HANDLE\nPROCEDURE DIVISION.\nSTOP RUN.\n",
         SourceFormat::Free,
         &c85,
@@ -415,14 +416,14 @@ fn close_ident_env_100() -> Result<()> {
             span: sp,
         },
     ];
-    let _ = parse_tokens(&toks_no_eof, sp, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_tokens(&toks_no_eof, sp, &gnu, &mut interner, &mut sink)?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFS1.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSPECIAL-NAMES.\n    SYMBOLIC CONSTANT C1 IS 65.\n",
         SourceFormat::Free,
         &mf,
     )?;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. MFS2.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSPECIAL-NAMES.\n    SYMBOLIC CONSTANT C1 IS \"A\" C2 IS \"B\".\n",
         SourceFormat::Free,
         &mf,
@@ -438,7 +439,7 @@ fn close_ident_env_100() -> Result<()> {
 #[test]
 fn close_select_and_report_screen_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. IOGAP.
 ENVIRONMENT DIVISION.
@@ -498,7 +499,7 @@ PROCEDURE DIVISION.
     for steps in 1..=45 {
         let mut int_d = SymbolInterner::new();
         let mut sd = DiagnosticSink::new(WarningPolicy::new(), 128);
-        let _ = parse_preprocessed_unit_with_limits(
+        let _ignored = parse_preprocessed_unit_with_limits(
             &disp_unit,
             &gnu,
             ParserLimits {
@@ -528,19 +529,19 @@ fn close_parser_stmt_goto_entry_open_search_100() -> Result<()> {
     no_refs
         .explicit_not_reserved_words
         .insert(String::from("REFERENCES"));
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. DREF.\nPROCEDURE DIVISION.\nDECLARATIVES.\nD1 SECTION.\n    USE FOR DEBUGGING ON ALL REFERENCES.\nEND DECLARATIVES.\n",
         SourceFormat::Free,
         &no_refs,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. TRSEC.\nPROCEDURE DIVISION.\n    TRANSFORM SECTION FOO.\n    PIC.\n",
         SourceFormat::Free,
         &c85,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. STGAP.
 DATA DIVISION.
@@ -569,43 +570,46 @@ S2 SECTION.
         &gnu,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. GTEOF.\nPROCEDURE DIVISION.\n    GO TO ENTRY \"E1\"",
         SourceFormat::Free,
         &gnu,
     )?;
 
     let mut wno_d = gnu.clone();
-    wno_d
-        .feature_rules
-        .insert(String::from("__wno_dialect"), FeatureDisposition::Ignore);
-    let _ = run_syntax(
+    wno_d.driver_flags.set(
+        coblang_diag::DriverDialectFlag::SuppressDialectWarnings,
+        true,
+    );
+    let _ignored = run_syntax(
         "PROGRAM-ID. GTWNO.\nPROCEDURE DIVISION.\n    ENTRY FOR GO TO E1.\n",
         SourceFormat::Free,
         &wno_d,
     )?;
 
     let mut gt_ok = gnu.clone();
-    gt_ok
-        .feature_rules
-        .insert(String::from("goto-entry"), FeatureDisposition::Ok);
-    let _ = run_syntax(
+    gt_ok.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::GotoEntry,
+        FeatureDisposition::Ok,
+    );
+    let _ignored = run_syntax(
         "PROGRAM-ID. GTOK.\nPROCEDURE DIVISION.\n    ENTRY FOR GO TO E1.\n",
         SourceFormat::Free,
         &gt_ok,
     )?;
 
     let mut efg_err = gnu;
-    efg_err
-        .feature_rules
-        .insert(String::from("entry-for-goto"), FeatureDisposition::Error);
-    let _ = run_syntax(
+    efg_err.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::EntryForGoto,
+        FeatureDisposition::Error,
+    );
+    let _ignored = run_syntax(
         "PROGRAM-ID. GTERR.\nPROCEDURE DIVISION.\n    ENTRY FOR GO TO E1.\n",
         SourceFormat::Free,
         &efg_err,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. GT23S.\nPROCEDURE DIVISION.\n    ENTRY FOR GO TO E1.\n",
         SourceFormat::Free,
         &c23,
@@ -613,7 +617,7 @@ S2 SECTION.
 
     let mut c23_rel = c23;
     c23_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. GT23R.\nPROCEDURE DIVISION.\n    ENTRY FOR GO TO E1.\n",
         SourceFormat::Free,
         &c23_rel,
@@ -631,18 +635,18 @@ fn close_parser_stmt_transform_and_int_para_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
     let mut all_intr = gnu.clone();
     all_intr.cli_intrinsics_mode = CliIntrinsicImportMode::All;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "PROGRAM-ID. TRINTR.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 G.\n   05 SIN PIC X(4).\nPROCEDURE DIVISION.\n    TRANSFORM SIN IN G FROM \"a\" TO \"A\".\n    TRANSFORM SIN OF G FROM \"a\" TO \"A\".\n",
         SourceFormat::Free,
         &all_intr,
     )?;
 
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "       100.\n           STOP RUN.\n",
         SourceFormat::Fixed,
         &gnu,
     )?;
-    let _ = run_syntax(
+    let _ignored = run_syntax(
         "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. IP1.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 X PIC 9.\n       PROCEDURE DIVISION.\n       P1.\n           MOVE 1 TO X\n       100.\n           STOP RUN.\n",
         SourceFormat::Fixed,
         &gnu,
@@ -673,7 +677,7 @@ fn close_parser_stmt_transform_and_int_para_100() -> Result<()> {
         &mut sink,
     )?;
     let mut interner = SymbolInterner::new();
-    let _ = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
+    let _ignored = parse_preprocessed_unit(&unit, &gnu, &mut interner, &mut sink)?;
 
     Ok(())
 }

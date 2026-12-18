@@ -4,6 +4,10 @@ use coblang_common::{ByteLength, ByteOffset, ExpansionId, FileId, ReportId, Sour
 use coblang_hir::{HirM18Stmt, HirM19Stmt, HirScreenOverrides};
 
 /// Verifies `HirM18Stmt::span` and `HirM19Stmt::span` at runtime across all statement variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m18_and_m19_stmt_span_accessors() {
     let sp = SourceSpan::new(
@@ -67,7 +71,11 @@ fn m18_and_m19_stmt_span_accessors() {
     }
 }
 
-/// Verifies `HirM20Stmt::span`, `HirM20Expr::span`, and `HirProgramFormatting::default` across all variants.
+/// Verifies `HirM20Stmt::span` across XML, JSON, and OO variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_stmt_and_expr_span_and_formatting_default_coverage() {
     use coblang_common::{DataItemId, ProcedureId};
@@ -93,7 +101,7 @@ fn m20_stmt_and_expr_span_and_formatting_default_coverage() {
         static_offset: ByteOffset::ZERO,
         subscripts: Vec::new(),
         refmod: None,
-        effective_ty: ty.clone(),
+        effective_ty: ty,
         check_mask: ExceptionCheckMask::NONE,
         span: sp,
     };
@@ -172,7 +180,157 @@ fn m20_stmt_and_expr_span_and_formatting_default_coverage() {
     }
 }
 
+/// Verifies `HirM20Stmt::span` across ISO-2014 (`OCCURS DYNAMIC`, `RAISING`) variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn m20_iso2014_stmt_span_coverage() {
+    use coblang_common::DataItemId;
+    use coblang_hir::{HirConstValue, HirExpr, HirFigurative, HirM20Stmt};
+
+    let sp = SourceSpan::new(
+        FileId::new(4),
+        ByteOffset::new(20),
+        ByteLength::new(10),
+        ExpansionId::ROOT,
+    );
+    let ex = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
+        span: sp,
+    };
+
+    for st in [
+        HirM20Stmt::DynTableInit(Box::new(coblang_hir::HirDynamicTableSpec {
+            table_item: DataItemId::new(0),
+            dim_index: 0,
+            capacity_item: DataItemId::new(1),
+            elem_byte_len: 4,
+            min_from: 0,
+            max_to: 10,
+            init_prototype_bytes: Vec::new(),
+            span: sp,
+        })),
+        HirM20Stmt::DynTableResize(Box::new(coblang_hir::HirDynTableResizeStmt {
+            table_item: DataItemId::new(0),
+            mode: coblang_hir::HirDynTableResizeMode::Absolute,
+            operand: ex,
+            span: sp,
+        })),
+        HirM20Stmt::UnitRaisingContract(Box::new(coblang_hir::HirRaisingSpec {
+            ec_codes: vec![0],
+            oo_classes: Vec::new(),
+            span: sp,
+        })),
+    ] {
+        assert_eq!(std::hint::black_box(&st).span(), sp);
+    }
+}
+
+/// Verifies `HirM20Stmt::span` across ISO-2023 (`APPLY COMMIT`, `MCS`, `ASYNC`) variants.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn m20_iso2023_stmt_span_coverage() {
+    use coblang_common::DataItemId;
+    use coblang_hir::{
+        ExceptionCheckMask, HirAsyncBinding, HirAsyncCallStmt, HirAsyncPerformStmt,
+        HirAsyncWaitStmt, HirCallReturning, HirCallSpec, HirConstValue, HirExpr, HirFigurative,
+        HirM20Stmt, HirMcsConvAction, HirMcsReceiveStmt, HirMcsSendStmt, HirMcsWaitMode, HirPlace,
+        HirTxControlKind, HirTxControlStmt, HirTxEnrollScopeStmt, HirType, JustifiedSpec,
+    };
+
+    let sp = SourceSpan::new(
+        FileId::new(4),
+        ByteOffset::new(20),
+        ByteLength::new(10),
+        ExpansionId::ROOT,
+    );
+    let pl = HirPlace {
+        item: DataItemId::new(0),
+        static_offset: ByteOffset::ZERO,
+        subscripts: Vec::new(),
+        refmod: None,
+        effective_ty: HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        },
+        check_mask: ExceptionCheckMask::NONE,
+        span: sp,
+    };
+    let ex = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
+        span: sp,
+    };
+
+    for st in [
+        HirM20Stmt::TxEnrollScope(Box::new(HirTxEnrollScopeStmt {
+            file_entries: Vec::new(),
+            ws_items: Vec::new(),
+            span: sp,
+        })),
+        HirM20Stmt::TxControl(HirTxControlStmt {
+            kind: HirTxControlKind::Commit,
+            span: sp,
+        }),
+        HirM20Stmt::McsSend(Box::new(HirMcsSendStmt {
+            destination: None,
+            source: ex.clone(),
+            conversation: None,
+            conv_action: HirMcsConvAction::None,
+            wait_mode: HirMcsWaitMode::NoWait,
+            on_exception: Vec::new(),
+            not_on_exception: Vec::new(),
+            span: sp,
+        })),
+        HirM20Stmt::McsReceive(Box::new(HirMcsReceiveStmt {
+            source: None,
+            destination: pl.clone(),
+            conversation: None,
+            conv_action: HirMcsConvAction::None,
+            wait_mode: HirMcsWaitMode::NoWait,
+            on_exception: Vec::new(),
+            not_on_exception: Vec::new(),
+            span: sp,
+        })),
+        HirM20Stmt::AsyncCall(Box::new(HirAsyncCallStmt {
+            call: Box::new(HirCallSpec {
+                callee: ex,
+                args: Vec::new(),
+                returning: HirCallReturning::ImplicitReturnCode,
+                on_exception: Vec::new(),
+                not_on_exception: Vec::new(),
+                span: sp,
+            }),
+            binding: HirAsyncBinding::Detached,
+            span: sp,
+        })),
+        HirM20Stmt::AsyncPerform(Box::new(HirAsyncPerformStmt {
+            body: Vec::new(),
+            binding: HirAsyncBinding::Detached,
+            span: sp,
+        })),
+        HirM20Stmt::AsyncWait(Box::new(HirAsyncWaitStmt {
+            handles: vec![pl],
+            count_into: None,
+            completed_into: None,
+            on_exception: Vec::new(),
+            not_on_exception: Vec::new(),
+            span: sp,
+        })),
+    ] {
+        assert_eq!(std::hint::black_box(&st).span(), sp);
+    }
+}
+
 /// Verifies `HirM20Expr::span` and `HirProgramFormatting::default`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_expr_span_and_formatting_default_coverage() {
     use coblang_hir::{

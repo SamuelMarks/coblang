@@ -30,6 +30,7 @@ coblang-xml-json.workspace = true
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "forbid"
+missing_debug_implementations = "deny"
 unused_qualifications = "deny"
 unreachable_pub = "deny"
 
@@ -41,12 +42,20 @@ missing_crate_level_docs = "forbid"
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+allow_attributes = "forbid"
 unwrap_used = "forbid"
+unwrap_in_result = "forbid"
 expect_used = "forbid"
 panic = "deny"
 todo = "forbid"
 unimplemented = "forbid"
 dbg_macro = "forbid"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+map_err_ignore = "deny"
+mem_forget = "deny"
 missing_docs_in_private_items = "deny"
 missing_errors_doc = "deny"
 missing_panics_doc = "deny"

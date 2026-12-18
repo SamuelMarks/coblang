@@ -385,6 +385,14 @@ def register_gdb_hooks(gdb_module: object) -> bool:
         return False
 
     def lookup_coblang_printer(val: object) -> object | None:
+        """Resolves a `_GdbCobolValuePrinter` when `val` carries a `__cobol_*` DWARF typedef.
+
+        Args:
+            val: Candidate `gdb.Value` inspected during GDB value printing.
+
+        Returns:
+            `_GdbCobolValuePrinter` instance for `__cobol_*` values, or `None` otherwise.
+        """
         val_type = getattr(val, "type", None)
         type_tag = str(
             getattr(val_type, "name", "") or getattr(val_type, "tag", "") or ""
@@ -411,7 +419,11 @@ def register_gdb_hooks(gdb_module: object) -> bool:
                 self._val = gdb_val
 
             def to_string(self) -> str:
-                """Reads inferior memory for `self._val` and returns the formatted COBOL string."""
+                """Reads inferior memory for `self._val` and formats the COBOL value.
+
+                Returns:
+                    Decoded COBOL display string, or `str(self._val)` fallback.
+                """
                 inferior_fn = getattr(gdb_module, "selected_inferior", None)
                 addr = getattr(self._val, "address", None)
                 size = int(getattr(getattr(self._val, "type", None), "sizeof", 0))
@@ -574,8 +586,39 @@ def run_self_test() -> int:
             self.pretty_printers: list[object] = []
 
         def selected_inferior(self) -> _FakeInferior:
-            """Returns a `_FakeInferior` instance."""
+            """Returns a simulated GDB inferior handle.
+
+            Returns:
+                Fresh `_FakeInferior` instance.
+            """
             return _FakeInferior()
+
+    assert (
+        decode_comp3_bytes(b"\x12\x3f", DecimalDwarfSpec("comp3", False, 0, 0, False))
+        == "123"
+    )
+    assert (
+        decode_comp3_bytes(b"\x12", DecimalDwarfSpec("comp6", False, 0, 0, False))
+        == "12"
+    )
+    assert decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0", b"12") == "12"
+    assert decode_cobol_typed_bytes(
+        "__cobol_zoned_trail_s2v0_ebcdic", b"\xf1\x00"
+    ).startswith(  # type: ignore[union-attr]
+        "<invalid-zoned:"
+    )
+    assert decode_cobol_typed_bytes(
+        "__cobol_zoned_sep_trail_s4v2", b"1234!"
+    ).startswith(  # type: ignore[union-attr]
+        "<invalid-zoned:"
+    )
+    assert decode_cobol_typed_bytes("__cobol_zoned_sep_lead_s4v2", b"!1234").startswith(  # type: ignore[union-attr]
+        "<invalid-zoned:"
+    )
+    assert evaluate_level88_conditions("10", conds) == {
+        "STATUS-OK": False,
+        "STATUS-EOF": True,
+    }
 
     fake_gdb = _FakeGdb()
     assert not register_gdb_hooks(object())
@@ -585,6 +628,24 @@ def run_self_test() -> int:
     assert lookup_fn(_FakeValue(_FakeType("int", 4), 0x1000)) is None
     printer = lookup_fn(_FakeValue(_FakeType("__cobol_comp3_s5v2", 3), 0x1000))
     assert printer is not None and printer.to_string() == "-123.45"
+    zero_printer = lookup_fn(_FakeValue(_FakeType("__cobol_comp3_s5v2", 0), 0x1000))
+    assert zero_printer is not None and isinstance(zero_printer.to_string(), str)
+    printer._type_tag = "not_a_cobol_tag"
+    assert isinstance(printer.to_string(), str)
+
+    import types
+    import unittest.mock
+
+    clean_mods = {k: v for k, v in sys.modules.items() if k != "gdb"}
+    with unittest.mock.patch.dict(sys.modules, clean_mods, clear=True):
+        assert main([]) == 0
+
+    fake_gdb_mod = types.ModuleType("gdb")
+    fake_gdb_mod.pretty_printers = []  # type: ignore[attr-defined]
+    with unittest.mock.patch.dict(sys.modules, {"gdb": fake_gdb_mod}):
+        assert main([]) == 0
+        assert len(fake_gdb_mod.pretty_printers) == 1
+
     print("coblang_gdb.py: self-test passed.")
     return 0
 
@@ -607,10 +668,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
-    try:
-        import gdb  # type: ignore[import-not-found]
+    import importlib
 
-        register_gdb_hooks(gdb)
+    try:
+        gdb_mod = importlib.import_module("gdb")
+        register_gdb_hooks(gdb_mod)
     except ImportError:
         pass
     return 0

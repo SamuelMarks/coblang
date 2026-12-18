@@ -243,7 +243,7 @@ impl SequentialFileEngine {
     /// # Arguments
     ///
     /// * `next_params` - Newly sampled [`LinageParams`] for subsequent pages.
-    pub fn set_next_linage_params(&mut self, next_params: LinageParams) {
+    pub const fn set_next_linage_params(&mut self, next_params: LinageParams) {
         self.config.linage = Some(next_params);
         if let Some(linage) = self.linage_state.as_mut() {
             linage.set_next_page_params(next_params);
@@ -641,10 +641,10 @@ impl SequentialFileEngine {
         if let Some(session) = self.session.as_mut()
             && let ActiveSequentialHandle::Stream(stream) = &mut session.handle
         {
-            let slab_res = match session.write_buf.as_mut() {
-                Some(wb) => wb.flush_to(stream.as_mut()),
-                None => Ok(()),
-            };
+            let slab_res = session
+                .write_buf
+                .as_mut()
+                .map_or(Ok(()), |wb| wb.flush_to(stream.as_mut()));
             if let Err(err) = slab_res.and_then(|()| stream.flush_bytes()) {
                 let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
                 return self.state.record_status(kind);
@@ -691,7 +691,7 @@ impl SequentialFileEngine {
                 .record_status(FileStatusKind::Success00)
                 .as_bytes(),
             Err(CoblangError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self
+                let _ignored = self
                     .state
                     .record_status(FileStatusKind::SuccessOptionalFile05);
                 policy.missing_status_bytes()

@@ -15,6 +15,14 @@ use coblang_decimal::{
 };
 
 /// Verifies `DecimalSign` helpers, `Uint256` limb arithmetic, borrow/carry chains, division, and decimal formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wide_int_uint256_and_sign_operations() -> Result<()> {
     assert!(DecimalSign::Positive.is_positive());
@@ -89,6 +97,14 @@ fn wide_int_uint256_and_sign_operations() -> Result<()> {
 }
 
 /// Verifies `Uint256` multiplication overflow paths, binary long division across all 4 limbs, `pow10`, and `SignedInt256`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `pow10`, `from_decimal_digits` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn wide_int_mul_div_and_pow10() -> Result<()> {
     assert_eq!(Uint256::ZERO.checked_mul(Uint256::ONE), Some(Uint256::ZERO));
     assert_eq!(Uint256::ONE.checked_mul(Uint256::ZERO), Some(Uint256::ZERO));
@@ -172,6 +188,14 @@ fn wide_int_mul_div_and_pow10() -> Result<()> {
 }
 
 /// Verifies all `SignedInt256` constructors, conversions, arithmetic signs, and ordering branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn signed_int256_edge_cases() -> Result<()> {
     assert_eq!(
         SignedInt256::from_parts(Uint256::ZERO, DecimalSign::Negative),
@@ -271,6 +295,10 @@ fn signed_int256_edge_cases() -> Result<()> {
 }
 
 /// Verifies all 8 ISO/IEC 1989:2023 `RoundingMode`s across positive, negative, tie, even/odd, exact, and MAX overflow cases.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn all_eight_iso2023_rounding_modes() {
     let d10 = Uint256::from_u64(10);
@@ -342,6 +370,14 @@ fn all_eight_iso2023_rounding_modes() {
 }
 
 /// Verifies `FixedDecimal` parsing, rescaling, 38/76-digit arithmetic, `DIVIDE ... REMAINDER`, `**`, `f64`, and `cmp_numeric`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fixed_decimal_arithmetic_and_edge_cases() -> Result<()> {
     assert!(FixedDecimal::try_new(SignedInt256::ONE, 77).is_err());
@@ -410,6 +446,14 @@ fn fixed_decimal_arithmetic_and_edge_cases() -> Result<()> {
 }
 
 /// Verifies `FixedDecimal` extreme scale bounds, `fit_to_picture`, `checked_div`, `checked_pow`, and `cmp_numeric`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `rescale` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn fixed_decimal_rescale_div_pow_and_cmp() -> Result<()> {
     assert!(
         FixedDecimal::ZERO
@@ -516,6 +560,14 @@ fn fixed_decimal_rescale_div_pow_and_cmp() -> Result<()> {
 /// * `max_d` - Test `FixedDecimal` max d argument.
 /// * `d2` - Test `DigitCount` d2 argument.
 /// * `sc0` - Test `ScaleFactor` sc0 argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `checked_div`, `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn fixed_decimal_div_pow_f64_and_cmp(
     max_d: FixedDecimal,
     d2: DigitCount,
@@ -630,6 +682,14 @@ fn fixed_decimal_div_pow_f64_and_cmp(
 /// # Arguments
 ///
 /// * `max_d` - Maximum unscaled `FixedDecimal`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `checked_pow`, `pow10` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn fixed_decimal_pow_f64_and_cmp(max_d: FixedDecimal) -> Result<()> {
     assert_eq!(
         FixedDecimal::from_i64(42).negated(),
@@ -720,6 +780,14 @@ fn fixed_decimal_pow_f64_and_cmp(max_d: FixedDecimal) -> Result<()> {
 }
 
 /// Verifies `cmp_numeric` across signs, equal scales, aligned scales, and >76 scale spans.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `parse_str` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn fixed_decimal_cmp_edges() -> Result<()> {
     let z0 = FixedDecimal::ZERO;
     let z2 = FixedDecimal::try_new(SignedInt256::ZERO, 2)?;
@@ -753,6 +821,14 @@ fn fixed_decimal_cmp_edges() -> Result<()> {
 }
 
 /// Verifies zoned decimal (`USAGE DISPLAY`) encoding, decoding, and `IS NUMERIC` across all 4 dialects & 5 sign placements.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn zoned_decimal_all_dialects_and_placements() -> Result<()> {
     let d3 = DigitCount::try_new(3)?;
@@ -852,6 +928,14 @@ fn zoned_decimal_all_dialects_and_placements() -> Result<()> {
 }
 
 /// Verifies `COMP-3` (signed/unsigned) and `COMP-6` encoding, decoding, and `GnuCOBOL` vs IBM `IS NUMERIC` validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn packed_bcd_comp3_and_comp6_codecs() -> Result<()> {
     let sc0 = ScaleFactor::ZERO;
@@ -894,6 +978,14 @@ fn packed_bcd_comp3_and_comp6_codecs() -> Result<()> {
 /// # Arguments
 ///
 /// * `sc0` - Zero scale factor.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `decode_packed` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn packed_bcd_invalid_and_sign_policy_edges(sc0: ScaleFactor) -> Result<()> {
     let s3 = PackedLayout {
         digits: DigitCount::try_new(3)?,
@@ -991,6 +1083,14 @@ fn packed_bcd_invalid_and_sign_policy_edges(sc0: ScaleFactor) -> Result<()> {
 }
 
 /// Verifies `1..=16` byte `BINARY` / `COMP-5` big-endian and native-endian codecs under both truncation policies.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn binary_1_to_16_byte_codecs() -> Result<()> {
     let bad = BinaryLayout {
@@ -1046,6 +1146,14 @@ fn binary_1_to_16_byte_codecs() -> Result<()> {
 }
 
 /// Verifies `TruncateToPic`, `Prohibited` rounding, and hardware overflow/wrap edges on `encode_binary`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `try_new`, `decode_binary` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn binary_overflow_and_trunc_edges() -> Result<()> {
     // TruncateToPic, Prohibited rounding error, and hardware overflow (1-byte signed/unsigned & >128-bit).
     let pic2 = BinaryLayout {
@@ -1137,13 +1245,13 @@ fn binary_overflow_and_trunc_edges() -> Result<()> {
         SignedInt256::from_parts(Uint256::from_limbs([1, 0, 1, 0]), DecimalSign::Positive),
         0,
     )?;
-    let _ = encode_binary(
+    let _ignored = encode_binary(
         &gt128,
         full1_s,
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
     )?;
-    let _ = encode_binary(
+    let _ignored = encode_binary(
         &gt128,
         full1_u,
         RoundingMode::Truncation,
@@ -1153,6 +1261,14 @@ fn binary_overflow_and_trunc_edges() -> Result<()> {
 }
 
 /// Verifies `COMP-1`, `COMP-2`, `FloatBinary128`, `Decimal64Bid`, `Decimal128Bid`, and all 1,000 `DPD` declets.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn float_binary_and_ieee754_decimal_bid_dpd_codecs() -> Result<()> {
     let sample = FixedDecimal::parse_str("-12.5")?;
@@ -1196,7 +1312,7 @@ fn float_binary_and_ieee754_decimal_bid_dpd_codecs() -> Result<()> {
     for txt in ["123.45", "-9999999999999999", "12345678901234567890"] {
         let d = FixedDecimal::parse_str(txt)?;
         let b64 = Decimal64Bid::from_fixed_decimal(&d, RoundingMode::NearestAwayFromZero)?;
-        let _ = b64.to_fixed_decimal()?;
+        let _ignored = b64.to_fixed_decimal()?;
     }
     // Non-canonical (> MAX_COEFF -> 0), NaN, and extreme exponent decode errors on BID64.
     let noncanon64 = Decimal64Bid::from_ne_bytes(
@@ -1215,7 +1331,7 @@ fn float_binary_and_ieee754_decimal_bid_dpd_codecs() -> Result<()> {
     ] {
         let d = FixedDecimal::parse_str(txt)?;
         let b128 = Decimal128Bid::from_fixed_decimal(&d, RoundingMode::NearestAwayFromZero)?;
-        let _ = b128.to_fixed_decimal()?;
+        let _ignored = b128.to_fixed_decimal()?;
     }
     let noncanon128 = Decimal128Bid::from_ne_bytes(
         ((0b11_u128 << 125) | (6176_u128 << 111) | ((1_u128 << 111) - 1)).to_ne_bytes(),
@@ -1243,6 +1359,14 @@ fn float_binary_and_ieee754_decimal_bid_dpd_codecs() -> Result<()> {
 }
 
 /// Verifies `Codepage` parsing, `TextEncoding` conversion, and 256-byte bijective round-trips.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_codepages_and_bijective_ebcdic_round_trips_coverage() -> Result<()> {
     use coblang_common::TextEncoding;
@@ -1307,6 +1431,14 @@ fn m17_codepages_and_bijective_ebcdic_round_trips_coverage() -> Result<()> {
 }
 
 /// Verifies `CP1252`, `UTF-8`, and `UTF-16BE`/`UTF-16LE` strict vs substitution error handling.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_charset_utf8_utf16_and_sbcs_error_recovery_coverage() -> Result<()> {
     use coblang_decimal::charset::{
@@ -1370,6 +1502,14 @@ fn m17_charset_utf8_utf16_and_sbcs_error_recovery_coverage() -> Result<()> {
 }
 
 /// Verifies `UnmappedCharPolicy`, UTF-16 surrogate/odd-byte recovery, `national_of`, `display_of`, and `PIC N`/`PIC U` moves.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_charset_substitution_national_and_utf8_moves_coverage() -> Result<()> {
     use coblang_decimal::charset::{
@@ -1447,6 +1587,14 @@ fn m17_charset_substitution_national_and_utf8_moves_coverage() -> Result<()> {
 }
 
 /// Verifies `EbcdicCodepage` bijective tables, `ORD`/`CHAR`, EBCDIC/`NATIONAL` comparisons, and figurative units.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m17_ebcdic_bijective_collation_ordinals_and_figuratives_coverage() -> Result<()> {
     use coblang_decimal::charset::{
@@ -1559,12 +1707,27 @@ fn m17_ebcdic_bijective_collation_ordinals_and_figuratives_coverage() -> Result<
 
 /// Verifies `ArithmeticDialectMode::division_intermediate_scale`, `SignedInt256::to_i128_saturating`,
 /// and `FixedDecimal` 256-bit rescaling multiplication and `DIVIDE ... REMAINDER` edge cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_osvs_dialect_saturating_i128_and_fixed_decimal_edges() -> Result<()> {
     assert_eq!(
         ArithmeticDialectMode::Default.division_intermediate_scale(2, 4, false),
         38
     );
+    for iso_m in [
+        ArithmeticDialectMode::IsoStandard,
+        ArithmeticDialectMode::IsoStandardBinary,
+        ArithmeticDialectMode::IsoStandardDecimal,
+    ] {
+        assert_eq!(iso_m.division_intermediate_scale(2, 4, false), 38);
+    }
     assert_eq!(
         ArithmeticDialectMode::Osvs.division_intermediate_scale(6, 2, false),
         6
@@ -1649,6 +1812,14 @@ fn m10e_osvs_dialect_saturating_i128_and_fixed_decimal_edges() -> Result<()> {
 }
 
 /// Verifies `FloatBinary128` parsing, rounding, subnormals, arithmetic, comparisons, and `%G` formatting.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_float_binary128_arithmetic_and_formatting_coverage() -> Result<()> {
     assert!(FloatBinary128::parse_str("").is_err());
@@ -1741,6 +1912,14 @@ fn m10e_float_binary128_arithmetic_and_formatting_coverage() -> Result<()> {
 /// * `inf_b` - Test `FloatBinary128` inf b argument.
 /// * `z_pos` - Test `FloatBinary128` z pos argument.
 /// * `z_neg` - Test `FloatBinary128` z neg argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_str` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn m10e_float_binary128_ops_and_cmp(
     inf_b: FloatBinary128,
     z_pos: FloatBinary128,
@@ -1764,13 +1943,13 @@ fn m10e_float_binary128_ops_and_cmp(
     assert_eq!(a.checked_mul(z_pos).1, SizeErrorStatus::Exact);
     let all_ones =
         FloatBinary128::from_ne_bytes(((0x3FFF_u128 << 112) | ((1_u128 << 112) - 1)).to_ne_bytes());
-    let _ = all_ones.checked_mul(all_ones);
+    let _ignored = all_ones.checked_mul(all_ones);
 
     assert_eq!(inf_b.checked_div(a).1, SizeErrorStatus::Overflowed);
     assert_eq!(a.checked_div(z_pos).1, SizeErrorStatus::DivisionByZero);
     assert_eq!(z_neg.checked_div(a).1, SizeErrorStatus::Exact);
     assert_eq!(z_pos.checked_div(a).1, SizeErrorStatus::Exact);
-    let _ = FloatBinary128::parse_str("1")?.checked_div(FloatBinary128::parse_str("3")?);
+    let _ignored = FloatBinary128::parse_str("1")?.checked_div(FloatBinary128::parse_str("3")?);
 
     let neg_a = a.negated();
     let neg_b = b.negated();
@@ -1788,6 +1967,14 @@ fn m10e_float_binary128_ops_and_cmp(
 }
 
 /// Verifies `Decimal64Bid`, `Decimal128Bid`, and `format_f32_general`/`format_f64_general`/`format_f64_ibm_hfp`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_decimal_bid_and_general_hfp_formatters_coverage() -> Result<()> {
     let nan64 = Decimal64Bid::from_ne_bytes((0x1F_u64 << 59).to_ne_bytes());
@@ -1818,16 +2005,17 @@ fn m10e_decimal_bid_and_general_hfp_formatters_coverage() -> Result<()> {
         RoundingMode::Prohibited,
     )?;
     assert_eq!(st_l, SizeErrorStatus::Overflowed);
-    let _ = long128.format_general(2, b',')?;
+    let _ignored = long128.format_general(2, b',')?;
     let (_, st_d64_p) = Decimal64Bid::parse_str("12345678901234567", RoundingMode::Prohibited)?;
     assert_eq!(st_d64_p, SizeErrorStatus::Overflowed);
 
-    let _ = Decimal128Bid::pack_parts(false, 0, Uint256::MAX, RoundingMode::AwayFromZero);
-    let _ = Decimal128Bid::pack_parts(true, 0, Uint256::pow10(35)?, RoundingMode::Truncation);
+    let _ignored = Decimal128Bid::pack_parts(false, 0, Uint256::MAX, RoundingMode::AwayFromZero);
+    let _ignored =
+        Decimal128Bid::pack_parts(true, 0, Uint256::pow10(35)?, RoundingMode::Truncation);
     let all9_35 = Uint256::pow10(35)?
         .checked_sub(Uint256::ONE)
         .unwrap_or(Uint256::ONE);
-    let _ = Decimal128Bid::pack_parts(false, 0, all9_35, RoundingMode::AwayFromZero);
+    let _ignored = Decimal128Bid::pack_parts(false, 0, all9_35, RoundingMode::AwayFromZero);
     assert_eq!(
         Decimal128Bid::pack_parts(true, -7000, Uint256::ONE, RoundingMode::NearestEven).1,
         SizeErrorStatus::Exact
@@ -1837,12 +2025,12 @@ fn m10e_decimal_bid_and_general_hfp_formatters_coverage() -> Result<()> {
         SizeErrorStatus::Overflowed
     );
 
-    let _ = Decimal64Bid::pack_parts(false, 0, Uint256::MAX, RoundingMode::AwayFromZero);
-    let _ = Decimal64Bid::pack_parts(true, 0, Uint256::pow10(18)?, RoundingMode::Truncation);
+    let _ignored = Decimal64Bid::pack_parts(false, 0, Uint256::MAX, RoundingMode::AwayFromZero);
+    let _ignored = Decimal64Bid::pack_parts(true, 0, Uint256::pow10(18)?, RoundingMode::Truncation);
     let all9_17 = Uint256::pow10(17)?
         .checked_sub(Uint256::ONE)
         .unwrap_or(Uint256::ONE);
-    let _ = Decimal64Bid::pack_parts(false, 0, all9_17, RoundingMode::AwayFromZero);
+    let _ignored = Decimal64Bid::pack_parts(false, 0, all9_17, RoundingMode::AwayFromZero);
     let big54 = Decimal64Bid::pack_parts(
         true,
         0,
@@ -1871,6 +2059,14 @@ fn m10e_decimal_bid_and_general_hfp_formatters_coverage() -> Result<()> {
 ///
 /// * `nan128` - Test `Decimal128Bid` nan128 argument.
 /// * `z128` - Test `Decimal128Bid` z128 argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `parse_str`, `format_general` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128Bid) -> Result<()> {
     let mode = RoundingMode::NearestEven;
     let (a, _) = Decimal128Bid::parse_str("125.50", mode)?;
@@ -1883,18 +2079,18 @@ fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128B
     assert_eq!(nan128.checked_add(a, mode).1, SizeErrorStatus::Overflowed);
     assert_eq!(z128.checked_add(a, mode).0, a);
     assert_eq!(a.checked_add(z128, mode).0, a);
-    let _ = b.checked_add(a, mode);
-    let _ = a.checked_add(b, mode);
-    let _ = a.checked_sub(a, mode);
-    let _ = huge.checked_add(tiny, mode);
-    let _ = mid.checked_add(one, mode);
+    let _ignored = b.checked_add(a, mode);
+    let _ignored = a.checked_add(b, mode);
+    let _ignored = a.checked_sub(a, mode);
+    let _ignored = huge.checked_add(tiny, mode);
+    let _ignored = mid.checked_add(one, mode);
 
     assert_eq!(nan128.checked_mul(a, mode).1, SizeErrorStatus::Overflowed);
-    let _ = a.checked_mul(b, mode);
+    let _ignored = a.checked_mul(b, mode);
     assert_eq!(nan128.checked_div(a, mode).1, SizeErrorStatus::Overflowed);
     assert_eq!(a.checked_div(z128, mode).1, SizeErrorStatus::DivisionByZero);
     assert_eq!(z128.checked_div(a, mode).1, SizeErrorStatus::Exact);
-    let _ = one.checked_div(a, mode);
+    let _ignored = one.checked_div(a, mode);
 
     assert_eq!(nan128.cmp_numeric(a), Ordering::Equal);
     assert_eq!(a.cmp_numeric(nan128), Ordering::Equal);
@@ -1904,8 +2100,8 @@ fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128B
 
     for lit in ["1200", "12E2", "12.34", "0.00012", "-1E-9", "5E-6", "1E25"] {
         let (d, _) = Decimal128Bid::parse_str(lit, mode)?;
-        let _ = d.format_general(1, b'.')?;
-        let _ = d.format_general(2, b',')?;
+        let _ignored = d.format_general(1, b'.')?;
+        let _ignored = d.format_general(2, b',')?;
     }
 
     assert_eq!(format_f32_general(f32::INFINITY, 8, 1, b'.'), b"inf");
@@ -1931,6 +2127,14 @@ fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128B
 }
 
 /// Covers binary128 subnormal/carry rounding and `FixedDecimal` remainder-product overflow.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_float_binary128_subnormal_and_carry_coverage() -> Result<()> {
     let max_n76 = FixedDecimal::try_new(
@@ -1967,7 +2171,7 @@ fn m10e_float_binary128_subnormal_and_carry_coverage() -> Result<()> {
 
     let num_es = FloatBinary128::from_ne_bytes((exp0_bits | 0x3).to_ne_bytes());
     let den_es = FloatBinary128::from_ne_bytes((exp0_bits | 0x2).to_ne_bytes());
-    let _ = num_es.checked_div(den_es);
+    let _ignored = num_es.checked_div(den_es);
 
     let one_plus_eighth = FloatBinary128::from_f64(1.125)?;
     let minus_one = FloatBinary128::from_f64(-1.0)?;
@@ -1992,22 +2196,30 @@ fn m10e_float_binary128_subnormal_and_carry_coverage() -> Result<()> {
     let (sub_even, _) = min_norm_even.checked_div(two);
     assert_eq!(u128::from_ne_bytes(sub_even.to_ne_bytes()) >> 112, 0);
     let pow2_64 = FloatBinary128::from_ne_bytes(((0x3FFF_u128 + 64) << 112).to_ne_bytes());
-    let _ = min_norm_all1.checked_div(pow2_64);
+    let _ignored = min_norm_all1.checked_div(pow2_64);
     let diff4_small =
         FloatBinary128::from_ne_bytes((((0x3FFF_u128 - 4) << 112) | 0x1).to_ne_bytes());
-    let _ = even_113.checked_add(diff4_small);
+    let _ignored = even_113.checked_add(diff4_small);
 
     let sub_51 = FloatBinary128::from_ne_bytes((1_u128 << 50).to_ne_bytes());
     let sub_64 = FloatBinary128::from_ne_bytes((1_u128 << 63).to_ne_bytes());
     let sub_65 = FloatBinary128::from_ne_bytes((1_u128 << 64).to_ne_bytes());
     let big_norm = FloatBinary128::from_ne_bytes(((0x7530_u128 << 112) | 0x1).to_ne_bytes());
-    let _ = sub_51.checked_mul(big_norm);
-    let _ = sub_64.checked_mul(big_norm);
-    let _ = sub_65.checked_mul(big_norm);
+    let _ignored = sub_51.checked_mul(big_norm);
+    let _ignored = sub_64.checked_mul(big_norm);
+    let _ignored = sub_65.checked_mul(big_norm);
     Ok(())
 }
 
 /// Covers binary128 string parsing, overflow conversion, and `format_general` rounding edges.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_float_binary128_parse_and_format_coverage() -> Result<()> {
     let mode = RoundingMode::NearestEven;
@@ -2030,8 +2242,8 @@ fn m10e_float_binary128_parse_and_format_coverage() -> Result<()> {
             .1,
         SizeErrorStatus::Overflowed
     );
-    let _ = FloatBinary128::parse_str("900000000000000000000000000000000000000000000000")?;
-    let _ = FloatBinary128::parse_str(&((1_u128 << 127).to_string() + "0"))?;
+    let _ignored = FloatBinary128::parse_str("900000000000000000000000000000000000000000000000")?;
+    let _ignored = FloatBinary128::parse_str(&((1_u128 << 127).to_string() + "0"))?;
     assert!(FloatBinary128::parse_str("1.2.3").is_err());
 
     assert_eq!(two.format_general(10, 1, b'.')?, b"2");
@@ -2055,6 +2267,14 @@ fn m10e_float_binary128_parse_and_format_coverage() -> Result<()> {
 }
 
 /// Covers BID64/BID128 wide `FixedDecimal` conversion, `parse_str` edges, signed division, and non-canonical cohorts.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_decimal_bid_cohort_and_parse_edges_coverage() -> Result<()> {
     let mode = RoundingMode::NearestEven;
@@ -2062,8 +2282,8 @@ fn m10e_decimal_bid_cohort_and_parse_edges_coverage() -> Result<()> {
         SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
         40,
     )?;
-    let _ = Decimal64Bid::from_fixed_decimal(&big_fd, mode)?;
-    let _ = Decimal128Bid::from_fixed_decimal(&big_fd, mode)?;
+    let _ignored = Decimal64Bid::from_fixed_decimal(&big_fd, mode)?;
+    let _ignored = Decimal128Bid::from_fixed_decimal(&big_fd, mode)?;
     let max_n76 = FixedDecimal::try_new(
         SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
         -76,
@@ -2084,19 +2304,19 @@ fn m10e_decimal_bid_cohort_and_parse_edges_coverage() -> Result<()> {
         (d64_v.format_general(1, b'.')?, st64),
         (b"12.5".to_vec(), SizeErrorStatus::Exact)
     );
-    let _ = Decimal128Bid::parse_str("1000000000000000000000000000000000000", mode)?;
-    let _ = Decimal128Bid::parse_str("1111111111111111111111111111111111111", mode)?;
+    let _ignored = Decimal128Bid::parse_str("1000000000000000000000000000000000000", mode)?;
+    let _ignored = Decimal128Bid::parse_str("1111111111111111111111111111111111111", mode)?;
     let (small_bid, _) = Decimal128Bid::parse_str("1.23", mode)?;
     let (large_bid, _) = Decimal128Bid::parse_str("100", mode)?;
-    let _ = small_bid.checked_add(large_bid, mode);
+    let _ignored = small_bid.checked_add(large_bid, mode);
     let (p38_a, _) = Decimal128Bid::parse_str("1000000000000000000000000000000000", mode)?;
     let (p38_b, _) = Decimal128Bid::parse_str("0.000012", mode)?;
-    let _ = p38_a.checked_add(p38_b, mode);
+    let _ignored = p38_a.checked_add(p38_b, mode);
     let p38_exact_b = Decimal128Bid::from_fixed_decimal(
         &FixedDecimal::try_new(SignedInt256::from_i128(1000), 6)?,
         mode,
     )?;
-    let _ = p38_a.checked_add(p38_exact_b, mode);
+    let _ignored = p38_a.checked_add(p38_exact_b, mode);
     let (neg_six, _) = Decimal128Bid::parse_str("-6", mode)?;
     let (pos_two, _) = Decimal128Bid::parse_str("2", mode)?;
     assert_eq!(
@@ -2133,6 +2353,14 @@ impl core::fmt::Write for AlwaysFailFmtWriter {
 }
 
 /// Covers all `FloatBinary128::to_f64_with_rounding` overflow/subnormal/tie/carry branches and `wide_int` edges.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m10e_float_binary128_to_f64_and_wide_int_closure() -> Result<()> {
     use core::fmt::Write as _;
@@ -2200,6 +2428,10 @@ fn m10e_float_binary128_to_f64_and_wide_int_closure() -> Result<()> {
 }
 
 /// Verifies 16-byte (`WASM simd128`) chunked BCD and plain zoned-digit validators across chunk and remainder boundaries.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn simd128_16_byte_packed_and_zoned_digit_validation_coverage() {
     use coblang_decimal::{
@@ -2232,4 +2464,72 @@ fn simd128_16_byte_packed_and_zoned_digit_validation_coverage() {
             assert!(!all_plain_zoned_digits_valid_16(&bad, dialect));
         }
     }
+}
+
+/// Verifies invalid embedded-leading overpunch decoding and >128-bit `to_exact_i32` rejection.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new`, `ScaleFactor::try_new`, or `FixedDecimal::try_new` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn embedded_leading_bad_overpunch_and_wide_to_exact_i32_none() -> Result<()> {
+    let lead_layout = ZonedLayout {
+        digits: DigitCount::try_new(3)?,
+        scale: ScaleFactor::ZERO,
+        sign: SignPlacement::EmbeddedLeading,
+        blank_zero: BlankZeroMode::RetainZero,
+        dialect: OverpunchDialect::AsciiGnu,
+    };
+    assert!(decode_zoned(b"~12", lead_layout).is_err());
+
+    let wide = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
+        0,
+    )?;
+    assert_eq!(wide.to_exact_i32(), None);
+    Ok(())
+}
+
+/// Verifies zoned digit/sign decode error propagation across all `SignPlacement` variants and `transcode_bytes` decode errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `DigitCount::try_new` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn zoned_digit_sign_and_charset_transcode_error_regions() -> Result<()> {
+    use coblang_decimal::charset::{Codepage, UnmappedCharPolicy, transcode_bytes};
+
+    let d2 = DigitCount::try_new(2)?;
+    let mk_layout = |sign: SignPlacement| ZonedLayout {
+        digits: d2,
+        scale: ScaleFactor::ZERO,
+        sign,
+        blank_zero: BlankZeroMode::RetainZero,
+        dialect: OverpunchDialect::AsciiGnu,
+    };
+
+    assert!(decode_zoned(b"1X", mk_layout(SignPlacement::Unsigned)).is_err());
+    assert!(decode_zoned(b"+1X", mk_layout(SignPlacement::SeparateLeading)).is_err());
+    assert!(decode_zoned(b"12?", mk_layout(SignPlacement::SeparateTrailing)).is_err());
+    assert!(decode_zoned(b"1X+", mk_layout(SignPlacement::SeparateTrailing)).is_err());
+    assert!(decode_zoned(b"0X", mk_layout(SignPlacement::EmbeddedLeading)).is_err());
+
+    assert!(
+        transcode_bytes(
+            &[0xFF],
+            Codepage::Utf8,
+            Codepage::Iso8859_1,
+            UnmappedCharPolicy::StrictError,
+        )
+        .is_err()
+    );
+    Ok(())
 }

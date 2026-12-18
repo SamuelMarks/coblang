@@ -25,6 +25,10 @@ use coblang_sema as _;
 use coblang_syntax as _;
 
 /// Verifies `EC-BOUNDS` alias parsing and `DebugTriggerKind` static labels.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ec_bounds_alias_and_debug_trigger_kinds() {
     assert_eq!(
@@ -58,6 +62,10 @@ fn ec_bounds_alias_and_debug_trigger_kinds() {
 }
 
 /// Verifies `READY TRACE` / `RESET TRACE` state transitions and trace event formatting.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_trace_tracker_formatting_and_toggles() {
     let mut ex = ExceptionRuntimeState::default();
@@ -128,6 +136,10 @@ Program-Id:  sub                  Entry:"
 }
 
 /// Verifies `-fdump` section formatting and `same as` run-length compression.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dump_section_formatting_and_rle_compression() {
     assert_eq!(
@@ -223,6 +235,10 @@ fn dump_section_formatting_and_rle_compression() {
 }
 
 /// Verifies profiler call-stack overflow warnings, live stack trace lines, and legacy CSV output.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_profiler_stack_overflow_trace_and_csv() {
     let mut prof = RuntimeProfiler::default();
@@ -285,7 +301,7 @@ fn runtime_profiler_stack_overflow_trace_and_csv() {
 
     let mut ex = ExceptionRuntimeState::new();
     assert!(!ex.profiler().can_emit_csv());
-    let _ = ex
+    let _ignored = ex
         .profiler_mut()
         .register_frame("p", "p", "p.cob", 1, ProfileNodeKind::Module);
     ex.reset();
@@ -293,6 +309,10 @@ fn runtime_profiler_stack_overflow_trace_and_csv() {
 }
 
 /// Verifies deterministic synthetic tick profiling and `COB_PROF_FORMAT` CSV template expansion.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_profiler_structured_ticks_and_csv_templates() {
     let mut prof = RuntimeProfiler::new();
@@ -374,6 +394,10 @@ fn runtime_profiler_structured_ticks_and_csv_templates() {
 }
 
 /// Covers edge branches across exception masks, `DEBUG-ITEM`, and `READY TRACE` header caching.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exhaustive_exceptions_and_debug_item_edge_branches() {
     assert!(ExceptionCode::from_abi_id(999).is_err());
@@ -452,7 +476,7 @@ fn exhaustive_exceptions_and_debug_item_edge_branches() {
 
     let mut tr = RuntimeTraceTracker::new();
     tr.ready_trace();
-    let _ = tr.format_event("a.cob", "m1", TraceItemKind::Entry, "m1", 1);
+    let _ignored = tr.format_event("a.cob", "m1", TraceItemKind::Entry, "m1", 1);
     let same_mod = tr
         .format_event("a.cob", "m1", TraceItemKind::Statement, "DISPLAY", 2)
         .unwrap_or_default();
@@ -463,13 +487,12 @@ fn exhaustive_exceptions_and_debug_item_edge_branches() {
     ));
 }
 
-/// Covers `-fdump` sections and raw byte notation edge branches.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustively checks all DumpSectionKind ABI codes and raw byte formatting branches."
-)]
-fn exhaustive_dump_section_and_raw_byte_branches() {
+/// Verifies [`DumpSectionKind`] ABI code roundtrips, [`resolve_dump_destination`], and [`format_dump_raw_bytes`].
+///
+/// # Panics
+///
+/// Panics if any assertion in this helper fails.
+fn assert_dump_section_abi_and_raw_bytes() {
     assert_eq!(DumpSectionKind::FileSection.header_title(), "FILE");
     assert_eq!(DumpSectionKind::Linkage.header_title(), "LINKAGE");
     assert_eq!(DumpSectionKind::FileSection.to_abi_code(), 0);
@@ -510,6 +533,16 @@ fn exhaustive_dump_section_and_raw_byte_branches() {
     assert_eq!(format_dump_raw_bytes(b"\xFF\xFF"), "ALL HIGH-VALUES");
     assert_eq!(format_dump_raw_bytes(b"AB"), "'AB'");
     assert_eq!(format_dump_raw_bytes(b"\x01\x7F"), "0x017f");
+}
+
+/// Covers `-fdump` sections and raw byte notation edge branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn exhaustive_dump_section_and_raw_byte_branches() {
+    assert_dump_section_abi_and_raw_bytes();
 
     let row_tmp = DumpItemRow {
         level: 1,
@@ -582,6 +615,10 @@ fn exhaustive_dump_section_and_raw_byte_branches() {
 }
 
 /// Covers `format_cob_stacktrace`, `format_module_dump_report`, and `verify_memory_canary` edge branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn stacktrace_report_and_memory_canary_formatting() {
     assert_eq!(format_cob_stacktrace(&[], ""), "");
@@ -651,6 +688,10 @@ fn stacktrace_report_and_memory_canary_formatting() {
 }
 
 /// Covers `RuntimeProfiler` section lookup and orphan paragraph parent resolution.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exhaustive_profiler_lookup_branches() {
     let mut prof = RuntimeProfiler::new();
@@ -726,6 +767,10 @@ fn exhaustive_profiler_lookup_branches() {
 }
 
 /// Covers `RuntimeProfiler` zero-line deduplication, bogus frame IDs, format edge cases, and depth overflow.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exhaustive_profiler_bogus_id_and_overflow_branches() {
     let mut prof = RuntimeProfiler::new();
@@ -770,7 +815,7 @@ fn exhaustive_profiler_bogus_id_and_overflow_branches() {
     let bogus = ProfileFrameId::new(999);
     prof.record_hit(bogus);
     assert!(prof.enter_frame_tick(bogus, "m1.cob", 1).is_ok());
-    let _ = prof.format_stack_trace_line("ENTER");
+    let _ignored = prof.format_stack_trace_line("ENTER");
     prof.leave_frame_tick(m1);
     assert!(prof.enter_frame_tick(m2_lookup, "m2.cob", 9).is_ok());
     prof.leave_frame(bogus, 10_000_000);
@@ -785,6 +830,10 @@ fn exhaustive_profiler_bogus_id_and_overflow_branches() {
 }
 
 /// Covers `RuntimeProfiler` section-parent matching across multiple modules and max-depth overflow.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exhaustive_profiler_section_parent_and_depth_overflow() {
     let mut prof = RuntimeProfiler::new();

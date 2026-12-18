@@ -732,6 +732,10 @@ const fn mix_seed_to_state(seed: u64) -> u64 {
 /// # Arguments
 ///
 /// * `seed_dec` - Candidate `RANDOM` seed operand.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn extract_non_negative_u64_seed(seed_dec: &FixedDecimal) -> Result<u64> {
     if seed_dec.is_negative() {
         return Err(ec_argument_function(
@@ -757,7 +761,7 @@ fn extract_non_negative_u64_seed(seed_dec: &FixedDecimal) -> Result<u64> {
             "RANDOM seed exceeds u64::MAX",
         ));
     };
-    u64::try_from(v128).map_err(|_| {
+    u64::try_from(v128).map_err(|_range_err| {
         ec_argument_function(
             "RANDOM",
             seed_dec.to_string(),
@@ -773,6 +777,10 @@ fn extract_non_negative_u64_seed(seed_dec: &FixedDecimal) -> Result<u64> {
 /// * `a` - Left operand.
 /// * `b` - Right operand.
 /// * `fn_name` - Intrinsic name for overflow diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn average_pair(a: &FixedDecimal, b: &FixedDecimal, fn_name: &'static str) -> Result<FixedDecimal> {
     let (sum, status) = a
         .checked_add(b)
@@ -797,6 +805,10 @@ fn average_pair(a: &FixedDecimal, b: &FixedDecimal, fn_name: &'static str) -> Re
 ///
 /// * `fn_name` - Calling intrinsic name.
 /// * `val` - Computed `f64` value.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn quantize_checked_f64(fn_name: &'static str, val: f64) -> Result<FixedDecimal> {
     if !val.is_finite() || val.abs() >= 1.0e57 {
         return Err(ec_argument_function(
@@ -841,6 +853,10 @@ fn cmp_alpha_space_padded(lhs: &[u8], rhs: &[u8]) -> Ordering {
 /// # Arguments
 ///
 /// * `values` - Flattened alphanumeric operand slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn stats_ord_max_alpha_slice(values: &[&[u8]]) -> Result<usize> {
     let Some((first, rest)) = values.split_first() else {
         return Err(ec_argument_function(
@@ -865,6 +881,10 @@ fn stats_ord_max_alpha_slice(values: &[&[u8]]) -> Result<usize> {
 /// # Arguments
 ///
 /// * `values` - Flattened alphanumeric operand slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn stats_ord_min_alpha_slice(values: &[&[u8]]) -> Result<usize> {
     let Some((first, rest)) = values.split_first() else {
         return Err(ec_argument_function(

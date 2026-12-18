@@ -435,6 +435,39 @@ pub fn resolve_output_path(
 /// # Errors
 ///
 /// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker_bin` fails or exits non-zero.
+/// Overrides `TMPDIR`, `TMP`, and `TEMP` on `cmd` with `fallback_dir` whenever `lookup_env` reports no existing directory.
+///
+/// # Arguments
+///
+/// * `cmd` - Child process [`Command`] to sanitize.
+/// * `fallback_dir` - Valid scratch directory used when ambient temp variables are empty or invalid.
+/// * `lookup_env` - Environment lookup callback for `"TMPDIR"`, `"TMP"`, and `"TEMP"`.
+pub fn ensure_valid_child_temp_env_with(
+    cmd: &mut Command,
+    fallback_dir: &Path,
+    lookup_env: &dyn Fn(&str) -> Option<String>,
+) {
+    let has_valid = ["TMPDIR", "TMP", "TEMP"]
+        .into_iter()
+        .find_map(|key| lookup_env(key).filter(|v| !v.is_empty()))
+        .is_some_and(|val| Path::new(&val).is_dir());
+    if !has_valid {
+        cmd.env("TMPDIR", fallback_dir)
+            .env("TMP", fallback_dir)
+            .env("TEMP", fallback_dir);
+    }
+}
+
+/// Overrides `TMPDIR`, `TMP`, and `TEMP` on `cmd` with `fallback_dir` when the process environment points to an invalid directory.
+///
+/// # Arguments
+///
+/// * `cmd` - Child process [`Command`] to sanitize.
+/// * `fallback_dir` - Valid scratch directory used when ambient temp variables are empty or invalid.
+pub fn ensure_valid_child_temp_env(cmd: &mut Command, fallback_dir: &Path) {
+    ensure_valid_child_temp_env_with(cmd, fallback_dir, &|k| std::env::var(k).ok());
+}
+
 /// Spawns `linker_bin` with `args` producing `output_path` (ad-hoc codesigning on macOS).
 ///
 /// # Arguments
@@ -447,15 +480,17 @@ pub fn resolve_output_path(
 ///
 /// Returns [`CoblangError::LinkerInvocation`] if spawning `linker_bin` fails or exits non-zero.
 fn run_unix_cc_driver(linker_bin: &str, args: &[String], output_path: &Path) -> Result<()> {
-    let _ = std::fs::remove_file(output_path);
-    let output = Command::new(linker_bin)
-        .args(args)
-        .output()
-        .map_err(|err| CoblangError::LinkerInvocation {
-            linker_bin: String::from(linker_bin),
-            exit_code: None,
-            stderr: err.to_string(),
-        })?;
+    let _ignored = std::fs::remove_file(output_path);
+    let dot = Path::new(".");
+    let fallback_dir = output_path.parent().unwrap_or(dot);
+    let mut cmd = Command::new(linker_bin);
+    cmd.args(args);
+    ensure_valid_child_temp_env(&mut cmd, fallback_dir);
+    let output = cmd.output().map_err(|err| CoblangError::LinkerInvocation {
+        linker_bin: String::from(linker_bin),
+        exit_code: None,
+        stderr: err.to_string(),
+    })?;
 
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
@@ -466,10 +501,41 @@ fn run_unix_cc_driver(linker_bin: &str, args: &[String], output_path: &Path) -> 
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("codesign")
-            .args(["-f", "-s", "-"])
-            .arg(output_path)
-            .output();
+        run_macos_codesign_with_bin("codesign", output_path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+/// Ad-hoc signs a Mach-O output binary or dylib via `codesign_bin -f -s - <output_path>`,
+/// propagating spawn or non-zero exit failures as [`CoblangError::LinkerInvocation`].
+///
+/// # Arguments
+///
+/// * `codesign_bin` - `codesign` executable name or path.
+/// * `output_path` - Linked Mach-O binary or dynamic library path.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if `codesign_bin` fails to spawn or exits non-zero.
+pub fn run_macos_codesign_with_bin(codesign_bin: &str, output_path: &Path) -> Result<()> {
+    let cs_out = Command::new(codesign_bin)
+        .args(["-f", "-s", "-"])
+        .arg(output_path)
+        .output()
+        .map_err(|err| CoblangError::LinkerInvocation {
+            linker_bin: String::from(codesign_bin),
+            exit_code: None,
+            stderr: err.to_string(),
+        })?;
+    if !cs_out.status.success() {
+        return Err(CoblangError::LinkerInvocation {
+            linker_bin: String::from(codesign_bin),
+            exit_code: cs_out.status.code(),
+            stderr: format_combined_command_error(&cs_out.stdout, &cs_out.stderr),
+        });
     }
     Ok(())
 }
@@ -514,16 +580,18 @@ pub fn invoke_unix_linker(spec: &UnixLinkerSpec) -> Result<()> {
 ///
 /// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker_bin` fails or exits non-zero.
 pub fn invoke_msvc_linker(spec: &MsvcLinkerSpec) -> Result<()> {
-    let _ = std::fs::remove_file(&spec.output_path);
+    let _ignored = std::fs::remove_file(&spec.output_path);
     let args = spec.build_args();
-    let output = Command::new(&spec.linker_bin)
-        .args(&args)
-        .output()
-        .map_err(|err| CoblangError::LinkerInvocation {
-            linker_bin: spec.linker_bin.clone(),
-            exit_code: None,
-            stderr: err.to_string(),
-        })?;
+    let dot = Path::new(".");
+    let fallback_dir = spec.output_path.parent().unwrap_or(dot);
+    let mut cmd = Command::new(&spec.linker_bin);
+    cmd.args(&args);
+    ensure_valid_child_temp_env(&mut cmd, fallback_dir);
+    let output = cmd.output().map_err(|err| CoblangError::LinkerInvocation {
+        linker_bin: spec.linker_bin.clone(),
+        exit_code: None,
+        stderr: err.to_string(),
+    })?;
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
             linker_bin: spec.linker_bin.clone(),
@@ -585,6 +653,7 @@ fn decode_coff_symbol_name<'a>(name_field: &'a [u8; 8], strtab: &'a [u8]) -> Opt
 }
 
 /// Returns `true` when a defined external COFF function `name` is a user C symbol eligible for `/EXPORT:`
+///
 /// so COBOL dynamic/static `CALL` (`GetProcAddress`) resolves companion C functions without `__declspec(dllexport)`.
 ///
 /// # Arguments
@@ -700,7 +769,7 @@ pub fn extract_coff_defined_c_exports(obj_bytes: &[u8]) -> Vec<String> {
         if let Some(sym_name) = decode_coff_symbol_name(&name_bytes, strtab_slice)
             && is_auto_exportable_coff_c_function(sym_name)
         {
-            let _ = exports.insert(String::from(sym_name));
+            let _ignored = exports.insert(String::from(sym_name));
         }
     }
     exports.into_iter().collect()
@@ -717,7 +786,7 @@ pub fn collect_coff_object_c_exports(object_paths: &[PathBuf]) -> Vec<String> {
     for path in object_paths {
         if let Ok(bytes) = std::fs::read(path) {
             for sym in extract_coff_defined_c_exports(&bytes) {
-                let _ = merged.insert(sym);
+                let _ignored = merged.insert(sym);
             }
         }
     }

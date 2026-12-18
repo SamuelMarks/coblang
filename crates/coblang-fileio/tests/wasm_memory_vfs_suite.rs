@@ -17,6 +17,14 @@ use coblang_fileio::{
 };
 
 /// Exercises [`normalize_vfs_path`], [`MemoryVfs`] equality, and paged `read_at`/`write_at`/`truncate`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn memory_vfs_paged_random_access_and_normalization() -> Result<()> {
     assert_eq!(normalize_vfs_path(Path::new("")), PathBuf::from("."));
@@ -68,6 +76,14 @@ fn memory_vfs_paged_random_access_and_normalization() -> Result<()> {
 }
 
 /// Exercises directory listing, rename, unlink, reset, and [`global_memory_vfs`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn memory_vfs_dir_listing_rename_unlink_and_reset() -> Result<()> {
     let vfs = MemoryVfs::new();
@@ -116,6 +132,14 @@ fn memory_vfs_dir_listing_rename_unlink_and_reset() -> Result<()> {
 }
 
 /// Exercises [`StorageBackend`] open dispositions and [`MemoryVfsStream`] seek/read/write error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn memory_vfs_storage_backend_all_dispositions() -> Result<()> {
     let mut vfs = MemoryVfs::new();
@@ -156,7 +180,7 @@ fn memory_vfs_storage_backend_all_dispositions() -> Result<()> {
 
     {
         let mut rw = vfs.open_stream(p, StorageOpenRequest::ReadWriteExisting)?;
-        let _ = rw.seek_pos(SeekFrom::Start(1))?;
+        let _ignored = rw.seek_pos(SeekFrom::Start(1))?;
         rw.write_bytes(b"A")?;
     }
     assert_eq!(vfs.read_file(p), Some(b"HALLO".to_vec()));
@@ -168,8 +192,8 @@ fn memory_vfs_storage_backend_all_dispositions() -> Result<()> {
     assert_eq!(vfs.read_file(p), Some(b"HALLO!".to_vec()));
 
     let p2 = Path::new("created_rw.dat");
-    let _ = vfs.open_stream(p2, StorageOpenRequest::ReadWriteCreate)?;
-    let _ = vfs.open_stream(p2, StorageOpenRequest::CreateTruncateReadWrite)?;
+    let _ignored = vfs.open_stream(p2, StorageOpenRequest::ReadWriteCreate)?;
+    let _ignored = vfs.open_stream(p2, StorageOpenRequest::CreateTruncateReadWrite)?;
     let p3 = Path::new("created_ap.dat");
     let mut ap_new = vfs.open_stream(p3, StorageOpenRequest::AppendCreate)?;
     ap_new.write_bytes(b"Z")?;
@@ -180,6 +204,14 @@ fn memory_vfs_storage_backend_all_dispositions() -> Result<()> {
 }
 
 /// Exercises `SEQUENTIAL` and `LINE SEQUENTIAL` engines end-to-end over [`MemoryVfs`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_engines_sequential_and_line_over_memory_vfs() -> Result<()> {
     let vfs = MemoryVfs::new();
@@ -258,6 +290,14 @@ fn fileio_engines_sequential_and_line_over_memory_vfs() -> Result<()> {
 }
 
 /// Exercises `RELATIVE` dynamic random and sequential slot operations over [`MemoryVfs`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn fileio_engine_relative_over_memory_vfs() -> Result<()> {
     let vfs = MemoryVfs::new();
@@ -322,7 +362,222 @@ fn fileio_engine_relative_over_memory_vfs() -> Result<()> {
         Path::new("/vfs/big.bin"),
         StorageOpenRequest::ReadWriteExisting,
     )?;
-    let _ = rw_st.seek_pos(SeekFrom::Start(u64::from(u32::MAX)))?;
+    let _ignored = rw_st.seek_pos(SeekFrom::Start(u64::from(u32::MAX)))?;
     assert!(rw_st.write_bytes(b"X").is_err());
+
+    // Ancestor regular-file (`ENOTDIR`) guard on `write_at`, `append_bytes`, `truncate_file`, and `open_stream`:
+    assert!(
+        vfs2.write_at(Path::new("/vfs/big.bin/child.dat"), 0, b"X")
+            .is_err()
+    );
+    assert!(
+        vfs2.append_bytes(Path::new("/vfs/big.bin/child.dat"), b"X")
+            .is_err()
+    );
+    assert!(
+        vfs2.truncate_file(Path::new("/vfs/big.bin/child.dat"), 0)
+            .is_err()
+    );
+    assert!(
+        vfs2.open_stream(
+            Path::new("/vfs/big.bin/child.dat"),
+            StorageOpenRequest::CreateTruncateWrite,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Forwarding [`HostFsDelegate`] backed by an isolated [`MemoryVfs`] for host-delegation tests.
+#[derive(Debug, Default)]
+struct ForwardingHostDelegate {
+    /// Backing in-memory virtual store receiving forwarded calls.
+    inner: MemoryVfs,
+}
+
+impl VirtualFsBackend for ForwardingHostDelegate {
+    /// Mounts `bytes` at `path` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    /// * `bytes` - Payload bytes.
+    fn mount_file(&self, path: &Path, bytes: &[u8]) {
+        self.inner.mount_file(path, bytes);
+    }
+
+    /// Reads `path` from `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
+        self.inner.read_file(path)
+    }
+
+    /// Checks whether `path` exists in `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    fn file_exists(&self, path: &Path) -> bool {
+        self.inner.file_exists(path)
+    }
+
+    /// Queries the byte length of `path` in `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    fn file_len(&self, path: &Path) -> Option<u64> {
+        self.inner.file_len(path)
+    }
+
+    /// Reads bytes from `path` at `offset` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    /// * `offset` - Zero-based byte offset.
+    /// * `dst` - Destination buffer.
+    fn read_at(&self, path: &Path, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(path, offset, dst)
+    }
+
+    /// Writes `src` to `path` at `offset` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    /// * `offset` - Zero-based byte offset.
+    /// * `src` - Source bytes.
+    fn write_at(&self, path: &Path, offset: u64, src: &[u8]) -> Result<()> {
+        self.inner.write_at(path, offset, src)
+    }
+
+    /// Appends `src` to `path` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    /// * `src` - Bytes to append.
+    fn append_bytes(&self, path: &Path, src: &[u8]) -> Result<u64> {
+        self.inner.append_bytes(path, src)
+    }
+
+    /// Truncates `path` to `new_len` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    /// * `new_len` - Target byte length.
+    fn truncate_file(&self, path: &Path, new_len: u64) -> Result<()> {
+        self.inner.truncate_file(path, new_len)
+    }
+
+    /// Unlinks `path` from `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    fn unlink_file(&self, path: &Path) -> Result<()> {
+        self.inner.unlink_file(path)
+    }
+
+    /// Renames `from` to `to` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - Source virtual path.
+    /// * `to` - Destination virtual path.
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        self.inner.rename_file(from, to)
+    }
+
+    /// Lists files under `dir` inside `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - Directory prefix.
+    fn list_dir(&self, dir: &Path) -> Vec<PathBuf> {
+        self.inner.list_dir(dir)
+    }
+
+    /// Clears all entries in `self.inner`.
+    fn reset_all(&self) {
+        self.inner.reset_all();
+    }
+}
+
+impl coblang_fileio::HostFsDelegate for ForwardingHostDelegate {
+    /// Opens a delegated stream on a cloned handle of `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target file path.
+    /// * `request` - Open request mode.
+    fn open_host_stream(
+        &self,
+        path: &Path,
+        request: StorageOpenRequest,
+    ) -> Result<Box<dyn coblang_fileio::RandomAccessStream>> {
+        let mut handle = self.inner.clone();
+        handle.open_stream(path, request)
+    }
+}
+
+/// Exercises `MemoryVfs` host-delegate forwarding, small-ceiling append overflow, and FCD/varying guards.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any expected-ok VFS or stream operation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn memory_vfs_host_delegate_append_ceiling_and_fcd_varying_guards() -> Result<()> {
+    use coblang_fileio::{DecodedFcd, VaryingHeaderFormat};
+    use std::sync::Arc;
+
+    assert!(DecodedFcd::decode(&[0_u8; 4]).is_err());
+    assert!(RecordLayout::varying(4, 0, VaryingHeaderFormat::TwoByteBigEndian).is_err());
+
+    let mut vfs = MemoryVfs::new();
+    let delegate = Arc::new(ForwardingHostDelegate::default());
+    vfs.install_host_delegate(Some(delegate));
+    assert_eq!(
+        vfs.default_write_buffering(),
+        BackendWriteBuffering::SlabBuffered
+    );
+
+    let p1 = Path::new("/host/a.dat");
+    let p2 = Path::new("/host/b.dat");
+    vfs.mount_file(p1, b"AB");
+    assert!(vfs.file_exists(p1));
+    assert_eq!(vfs.file_len(p1), Some(2));
+    assert_eq!(vfs.read_file(p1).as_deref(), Some(b"AB".as_slice()));
+    let mut rbuf = [0_u8; 2];
+    assert_eq!(vfs.read_at(p1, 0, &mut rbuf)?, 2);
+    assert_eq!(&rbuf, b"AB");
+    vfs.write_at(p1, 2, b"CD")?;
+    assert_eq!(vfs.append_bytes(p1, b"EF")?, 6);
+    vfs.truncate_file(p1, 4)?;
+    vfs.rename_file(p1, p2)?;
+    assert_eq!(vfs.list_dir(Path::new("/host")).len(), 1);
+    let mut stream = vfs.open_stream(p2, StorageOpenRequest::ReadOnly)?;
+    assert_eq!(stream.read_bytes(&mut rbuf)?, 2);
+    vfs.unlink_file(p2)?;
+    vfs.mount_file(p1, b"Z");
+    vfs.reset_all();
+    assert!(!vfs.file_exists(p1));
+    vfs.install_host_delegate(None);
+
+    let mut capped = MemoryVfs::with_max_file_bytes(6);
+    let cp = Path::new("/cap.dat");
+    capped.mount_file(cp, b"12345");
+    assert!(capped.append_bytes(cp, b"67").is_err());
+    let mut app_st = capped.open_stream(cp, StorageOpenRequest::AppendExisting)?;
+    assert!(app_st.write_bytes(b"67").is_err());
     Ok(())
 }

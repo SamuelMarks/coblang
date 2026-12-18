@@ -15,23 +15,31 @@ use coblang_isam::{
     CleanPageCacheCapacity, CloseDisposition, CollatingSequence, DuplicateKeyPolicy,
     FileHeaderState, FileOptionality, InMemoryWalStorage, IsamAccessMode, IsamFile, IsamOpenMode,
     IsamSchema, KeyIndexId, KeySegmentSpec, KeySpec, MemoryDisk, OsWalStorage, PAGE_SIZE, PageId,
-    PageWritePolicy, RecordBounds, SharedCacheCoherency, WAL_FRAME_BYTES, WAL_HEADER_BYTES,
-    WalAttachMode, WalHeader, WalJournal, WalStoragePort, WalUndoFrame,
+    PageIo as _, PageWritePolicy, RecordBounds, SharedCacheCoherency, WAL_FRAME_BYTES,
+    WAL_HEADER_BYTES, WalAttachMode, WalHeader, WalJournal, WalStoragePort, WalUndoFrame,
 };
 
 /// Monotonic sequence number for isolated temporary test directories.
 static WAL_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates an isolated temporary directory for `COBLISAM` + `COBLWAL1` disk tests.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn make_wal_temp_dir() -> Result<PathBuf> {
     let seq = WAL_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-isam-wal-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ignored = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// Builds a standard 16-byte fixed-record `IsamSchema` with a 4-byte primary key at offset `0`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed`, `try_new` or a downstream fallible operation fails.
 fn sample_schema() -> Result<IsamSchema> {
     let bounds = RecordBounds::fixed(16)?;
     let seg = KeySegmentSpec::try_new(0, 4)?;
@@ -40,6 +48,14 @@ fn sample_schema() -> Result<IsamSchema> {
 }
 
 /// Verifies `WalHeader`, `WalUndoFrame`, `InMemoryWalStorage`, `OsWalStorage`, and `WalJournal` error & corruption branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wal_codec_and_storage_error_branches() -> Result<()> {
     assert!(WalHeader::decode(&[0_u8; 10], "short.wal").is_err());
@@ -155,6 +171,14 @@ fn wal_codec_and_storage_error_branches() -> Result<()> {
 }
 
 /// Verifies `OsWalStorage`-backed `COMMIT`, `ROLLBACK`, leaf-split page truncation, and crash-safe `OPEN` recovery.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn isam_wal_commit_rollback_and_crash_recovery_on_disk() -> Result<()> {
     let dir = make_wal_temp_dir()?;
@@ -183,7 +207,8 @@ fn isam_wal_commit_rollback_and_crash_recovery_on_disk() -> Result<()> {
         FileOptionality::Required,
     );
     assert_eq!(rw.open(IsamOpenMode::Io)?, FileStatusKind::Success00);
-    let _ = rw.attach_wal_to_active_session(Box::new(OsWalStorage::for_data_path(&data_path)))?;
+    let _ignored =
+        rw.attach_wal_to_active_session(Box::new(OsWalStorage::for_data_path(&data_path)))?;
     assert!(!rw.has_active_wal_transaction());
 
     assert_eq!(rw.rewrite(b"K001MODIFIED-999")?, FileStatusKind::Success00);
@@ -242,6 +267,14 @@ fn isam_wal_commit_rollback_and_crash_recovery_on_disk() -> Result<()> {
 }
 
 /// Verifies cross-handle `tx_generation` cache invalidation, `write_coalescing`, and `"51"` record locking.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn isam_cross_handle_tx_generation_coalescing_and_record_locks() -> Result<()> {
     let dir = make_wal_temp_dir()?;
@@ -339,6 +372,14 @@ fn isam_cross_handle_tx_generation_coalescing_and_record_locks() -> Result<()> {
 }
 
 /// Verifies `WalJournal::resume_if_active` and `IsamFile::attach_wal_with_mode` across `CLOSE` + re-`OPEN` cycles.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wal_resume_live_transaction_across_reopen() -> Result<()> {
     let mem = InMemoryWalStorage::new("resume.wal");
@@ -444,7 +485,7 @@ impl coblang_fileio::OsRecordLockPort for RaceContendedLockPort {
         slot: coblang_common::RecordLockSlotOffset,
         kind: coblang_fileio::RecordLockKind,
     ) -> Result<coblang_fileio::RecordLockAttempt> {
-        let _ = (path, slot, kind);
+        _ = (path, slot, kind);
         let prev = self.calls.fetch_add(1, Ordering::Relaxed);
         if prev == 0 {
             Ok(coblang_fileio::RecordLockAttempt::Granted)
@@ -464,12 +505,13 @@ impl coblang_fileio::OsRecordLockPort for RaceContendedLockPort {
         path: &std::path::Path,
         slot: coblang_common::RecordLockSlotOffset,
     ) -> Result<()> {
-        let _ = (path, slot);
+        _ = (path, slot);
         Ok(())
     }
 }
 
 /// Minimal [`coblang_isam::PageIo`] using default `truncate_pages` / `sync_data` and toggleable write failure.
+#[derive(Debug)]
 struct ToggleFailPageIo {
     /// Backing [`coblang_isam::MemoryPageIo`].
     inner: coblang_isam::MemoryPageIo,
@@ -517,6 +559,7 @@ impl coblang_isam::PageIo for ToggleFailPageIo {
 }
 
 /// Factory creating [`ToggleFailPageIo`] handles over a shared [`MemoryDisk`].
+#[derive(Debug)]
 struct ToggleFailFactory {
     /// Backing [`MemoryDisk`].
     disk: MemoryDisk,
@@ -539,7 +582,7 @@ impl coblang_isam::PageIoFactory for ToggleFailFactory {
         &self,
         writable: coblang_isam::DiskAccessPerm,
     ) -> Result<Box<dyn coblang_isam::PageIo>> {
-        let _ = writable;
+        _ = writable;
         Ok(Box::new(ToggleFailPageIo {
             inner: self.disk.open_io()?,
             fail_writes: std::sync::Arc::clone(&self.fail_writes),
@@ -557,6 +600,7 @@ impl coblang_isam::PageIoFactory for ToggleFailFactory {
 }
 
 /// [`WalStoragePort`] whose `write_at` always fails, exercising `Pager::commit_tx` WAL error rollback.
+#[derive(Debug)]
 struct FailingWalStorage {
     /// Diagnostic label string.
     label_text: String,
@@ -585,7 +629,7 @@ impl WalStoragePort for FailingWalStorage {
     /// * `offset` - Byte offset.
     /// * `bytes` - Payload slice.
     fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
-        let _ = (offset, bytes);
+        _ = (offset, bytes);
         Err(coblang_common::CoblangError::IsamWalJournal {
             path: String::from("fail.wal"),
             frame_index: 0,
@@ -606,6 +650,14 @@ impl WalStoragePort for FailingWalStorage {
 
 /// Covers `btree.rs` `WithNoLock` auto-release, `WithKeptLock`, `Manual` `delete_sequential`,
 /// active session setters, and idle/closed WAL transaction queries.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn isam_btree_lock_policies_and_active_session_setters() -> Result<()> {
     use std::path::Path;
@@ -613,8 +665,8 @@ fn isam_btree_lock_policies_and_active_session_setters() -> Result<()> {
     let disk = MemoryDisk::new("locks.isam");
     let schema = sample_schema()?;
     let mut f = IsamFile::new_memory(
-        disk.clone(),
-        schema.clone(),
+        disk,
+        schema,
         IsamAccessMode::Sequential,
         FileOptionality::Required,
     );
@@ -650,7 +702,7 @@ fn isam_btree_lock_policies_and_active_session_setters() -> Result<()> {
     assert!(!f.rollback_wal_transaction()?);
 
     let mem_wal = InMemoryWalStorage::new("idle.wal");
-    let _ = f.attach_wal_to_active_session(Box::new(mem_wal))?;
+    let _ignored = f.attach_wal_to_active_session(Box::new(mem_wal))?;
     assert!(!f.rollback_wal_transaction()?);
     f.commit_wal_transaction()?;
 
@@ -705,6 +757,14 @@ fn isam_btree_lock_policies_and_active_session_setters() -> Result<()> {
 }
 
 /// Covers `WithKeptLock` and `Manual` `delete_sequential` without a held automatic lock slot.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn isam_btree_manual_sequential_kept_lock_and_delete() -> Result<()> {
     use std::path::Path;
@@ -770,6 +830,14 @@ fn isam_btree_manual_sequential_kept_lock_and_delete() -> Result<()> {
 }
 
 /// Covers cross-process TOCTOU lock contention in `apply_isam_read_lock` and coalesced `close` flush error `"30"`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn isam_btree_race_lock_contention_and_close_flush_error() -> Result<()> {
     use std::path::Path;
@@ -870,6 +938,14 @@ fn isam_btree_race_lock_contention_and_close_flush_error() -> Result<()> {
 
 /// Covers `PageIo` default trait methods, uncreated `MemoryPageIo::truncate_pages`, and `Pager`
 /// coherency, coalesced-cache reads, uncached/deferred WAL before-images, and WAL write-error rollback.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn pager_default_traits_coherency_and_wal_before_image_branches() -> Result<()> {
     use coblang_isam::{MemoryPageIo, PageIo, PageKind, Pager, build_framed_page};
@@ -931,7 +1007,7 @@ fn pager_default_traits_coherency_and_wal_before_image_branches() -> Result<()> 
     pager.commit_tx()?;
     pager.commit_wal_transaction()?;
 
-    let _ = pager.attach_wal(Box::new(FailingWalStorage {
+    let _ignored = pager.attach_wal(Box::new(FailingWalStorage {
         label_text: String::from("fail.wal"),
     }))?;
     let leaf4 = build_framed_page(
@@ -946,6 +1022,14 @@ fn pager_default_traits_coherency_and_wal_before_image_branches() -> Result<()> 
 }
 
 /// Covers `WalHeader` zero-generation error, `u32` `page_id` limit, `frame_count` overflow, and `OsWalStorage` errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wal_zero_generation_frame_overflow_and_os_error_branches() -> Result<()> {
     use coblang_isam::crc32_update;
@@ -1005,7 +1089,654 @@ fn wal_zero_generation_frame_overflow_and_os_error_branches() -> Result<()> {
     let enotdir_wal = OsWalStorage::for_data_path(&blocker.join("child.isam"));
     assert!(enotdir_wal.exists().is_err());
     assert!(enotdir_wal.write_at(0, b"x").is_err());
+    assert!(enotdir_wal.sync().is_err());
     assert!(enotdir_wal.clear().is_err());
+
+    let seek_wal = OsWalStorage::for_data_path(&dir.join("seek_ovf.isam"));
+    assert!(seek_wal.write_at(u64::MAX, b"x").is_err());
+
+    let ro_base = dir.join("ro_sync.isam");
+    let ro_wal = OsWalStorage::for_data_path(&ro_base);
+    ro_wal.write_at(0, b"seed")?;
+    let ro_wal_file = dir.join("ro_sync.isam.wal");
+    if let Ok(meta) = std::fs::metadata(&ro_wal_file) {
+        let orig_perms = meta.permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&ro_wal_file, ro_perms)?;
+        let sync_res = ro_wal.sync();
+        std::fs::set_permissions(&ro_wal_file, orig_perms)?;
+        assert!(sync_res.is_err());
+    }
+
+    let mut disk_io = coblang_isam::DiskPageIo::create_truncated(&dir.join("trunc_err.isam"))?;
+    assert!(coblang_isam::PageIo::truncate_pages(&mut disk_io, u64::MAX).is_err());
+    assert!(
+        coblang_isam::PageIo::truncate_pages(&mut disk_io, u64::MAX / (PAGE_SIZE as u64)).is_err()
+    );
+    drop(disk_io);
     std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Lock-free thread-safe fault-injection countdown (`0` = disabled, `n >= 1` = `Some(n - 1)`).
+#[derive(Debug, Default)]
+struct FaultCountdown(std::sync::atomic::AtomicUsize);
+
+impl FaultCountdown {
+    /// Arms (`Some(step)`) or disarms (`None`) the fault countdown.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Optional zero-based call count remaining before injecting a fault.
+    fn set(&self, val: Option<usize>) {
+        self.0.store(val.map_or(0, |v| v + 1), Ordering::Relaxed);
+    }
+
+    /// Decrements the countdown if armed, returning `true` when the current call must fail.
+    fn should_fail(&self) -> bool {
+        let cur = self.0.load(Ordering::Relaxed);
+        if cur == 0 {
+            return false;
+        }
+        self.0.store(cur - 1, Ordering::Relaxed);
+        cur == 1
+    }
+}
+
+/// Step-counting [`WalStoragePort`] wrapper around [`InMemoryWalStorage`] for WAL fault injection.
+#[derive(Debug)]
+struct FaultyWalStorage {
+    /// Backing in-memory `.wal` storage.
+    inner: InMemoryWalStorage,
+    /// Shared countdown (`Some(0)` fails current call; `Some(n)` decrements to `n - 1`).
+    countdown: std::sync::Arc<FaultCountdown>,
+}
+
+impl FaultyWalStorage {
+    /// Decrements `self.countdown` and injects an error when reaching `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError::IsamWalJournal`] when the countdown reaches `0`.
+    fn tick(&self) -> Result<()> {
+        if self.countdown.should_fail() {
+            return Err(coblang_common::CoblangError::IsamWalJournal {
+                path: String::from(self.inner.label()),
+                frame_index: 0,
+                reason: String::from("injected WAL storage fault"),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl WalStoragePort for FaultyWalStorage {
+    /// Returns the `.wal` label.
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    /// Injects a fault or queries `self.inner.exists()`.
+    fn exists(&self) -> Result<bool> {
+        self.tick()?;
+        self.inner.exists()
+    }
+
+    /// Injects a fault or reads all `.wal` bytes.
+    fn read_all(&self) -> Result<Vec<u8>> {
+        self.tick()?;
+        self.inner.read_all()
+    }
+
+    /// Injects a fault or writes `bytes` at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Byte offset.
+    /// * `bytes` - Payload bytes.
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.tick()?;
+        self.inner.write_at(offset, bytes)
+    }
+
+    /// Injects a fault or syncs `self.inner`.
+    fn sync(&self) -> Result<()> {
+        self.tick()?;
+        self.inner.sync()
+    }
+
+    /// Injects a fault or clears `self.inner`.
+    fn clear(&self) -> Result<()> {
+        self.tick()?;
+        self.inner.clear()
+    }
+}
+
+/// Step-counting [`coblang_isam::WalRollbackTarget`] for `rollback` and `recover_on_open` fault tests.
+struct FaultyWalTarget {
+    /// Zero-based call ordinal at which to fail.
+    fail_at: usize,
+    /// Observed target call counter.
+    step: usize,
+}
+
+impl coblang_isam::WalRollbackTarget for FaultyWalTarget {
+    /// Injects a fault at `self.fail_at` during `restore_page`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Target [`PageId`].
+    /// * `_raw_page` - Before-image page bytes.
+    fn restore_page(&mut self, page_id: PageId, _raw_page: &[u8; PAGE_SIZE]) -> Result<()> {
+        let cur = self.step;
+        self.step += 1;
+        if cur == self.fail_at {
+            return Err(coblang_common::CoblangError::IsamStorage {
+                path: String::from("fault_target"),
+                page_id: page_id.as_u64(),
+                message: String::from("injected restore_page fault"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Injects a fault at `self.fail_at` during `truncate_to_pages`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_page_count` - Original committed page count.
+    fn truncate_to_pages(&mut self, _page_count: u64) -> Result<()> {
+        let cur = self.step;
+        self.step += 1;
+        if cur == self.fail_at {
+            return Err(coblang_common::CoblangError::IsamStorage {
+                path: String::from("fault_target"),
+                page_id: 0,
+                message: String::from("injected truncate_to_pages fault"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Step-counting [`coblang_isam::PageIo`] wrapper around [`coblang_isam::MemoryPageIo`].
+#[derive(Debug)]
+struct FaultyPageIo {
+    /// Underlying in-memory page I/O handle.
+    inner: coblang_isam::MemoryPageIo,
+    /// Shared countdown (`Some(0)` fails current call; `Some(n)` decrements to `n - 1`).
+    countdown: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+}
+
+impl FaultyPageIo {
+    /// Decrements `self.countdown` and injects an I/O fault when reaching `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError::IsamStorage`] when the countdown reaches `0`.
+    fn tick(&self) -> Result<()> {
+        if let Some(rem) = self.countdown.get() {
+            if rem == 0 {
+                self.countdown.set(None);
+                return Err(coblang_common::CoblangError::IsamStorage {
+                    path: String::from(self.inner.path_label()),
+                    page_id: 0,
+                    message: String::from("injected PageIo fault"),
+                });
+            }
+            self.countdown.set(Some(rem - 1));
+        }
+        Ok(())
+    }
+}
+
+impl coblang_isam::PageIo for FaultyPageIo {
+    /// Returns the diagnostic path label.
+    fn path_label(&self) -> &str {
+        self.inner.path_label()
+    }
+
+    /// Injects a fault or queries `self.inner.page_count()`.
+    fn page_count(&mut self) -> Result<u64> {
+        self.tick()?;
+        self.inner.page_count()
+    }
+
+    /// Injects a fault or reads `page_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Target [`PageId`].
+    /// * `buf` - Output 4096-byte buffer.
+    fn read_raw_page(&mut self, page_id: PageId, buf: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        self.tick()?;
+        self.inner.read_raw_page(page_id, buf)
+    }
+
+    /// Injects a fault or writes `page_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Target [`PageId`].
+    /// * `buf` - Input 4096-byte buffer.
+    fn write_raw_page(&mut self, page_id: PageId, buf: &[u8; PAGE_SIZE]) -> Result<()> {
+        self.tick()?;
+        self.inner.write_raw_page(page_id, buf)
+    }
+
+    /// Injects a fault or truncates `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_count` - Target page count.
+    fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
+        self.tick()?;
+        self.inner.truncate_pages(page_count)
+    }
+
+    /// Injects a fault or syncs `self.inner`.
+    fn sync_data(&mut self) -> Result<()> {
+        self.tick()?;
+        self.inner.sync_data()
+    }
+}
+
+/// [`coblang_isam::PageIoFactory`] producing [`FaultyPageIo`] handles over a shared [`MemoryDisk`].
+#[derive(Debug, Clone)]
+struct FaultyMemoryIoFactory {
+    /// Backing in-memory disk.
+    disk: MemoryDisk,
+    /// Shared fault countdown controller.
+    countdown: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+}
+
+impl coblang_isam::PageIoFactory for FaultyMemoryIoFactory {
+    /// Checks whether `self.disk` exists.
+    fn exists(&self) -> bool {
+        self.disk.exists()
+    }
+
+    /// Opens an existing [`FaultyPageIo`] over `self.disk`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_perm` - Access permission witness.
+    fn open_existing(
+        &self,
+        _perm: coblang_isam::DiskAccessPerm,
+    ) -> Result<Box<dyn coblang_isam::PageIo>> {
+        Ok(Box::new(FaultyPageIo {
+            inner: self.disk.open_io()?,
+            countdown: self.countdown.clone(),
+        }))
+    }
+
+    /// Creates a truncated [`FaultyPageIo`] over `self.disk`.
+    fn create_truncated(&self) -> Result<Box<dyn coblang_isam::PageIo>> {
+        self.disk.create_truncated();
+        Ok(Box::new(FaultyPageIo {
+            inner: coblang_isam::MemoryPageIo::from_disk(self.disk.clone()),
+            countdown: self.countdown.clone(),
+        }))
+    }
+}
+
+/// Sweeps [`FaultyWalStorage`] and [`FaultyWalTarget`] across all `WalJournal` error propagation paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if baseline journal setup fails.
+///
+/// # Panics
+///
+/// Panics if any expected fault fails to surface as `Err`.
+#[test]
+fn wal_journal_storage_and_target_fault_injection_sweep() -> Result<()> {
+    use std::sync::Arc;
+
+    let cd = Arc::new(FaultCountdown::default());
+    for step in 0..3 {
+        let mut j = WalJournal::new(FaultyWalStorage {
+            inner: InMemoryWalStorage::new("b.wal"),
+            countdown: cd.clone(),
+        });
+        cd.set(Some(step));
+        assert!(j.begin_transaction(WalGeneration::INITIAL, 2).is_err());
+    }
+
+    for step in 0..3 {
+        let mut j = WalJournal::new(FaultyWalStorage {
+            inner: InMemoryWalStorage::new("r.wal"),
+            countdown: cd.clone(),
+        });
+        j.begin_transaction(WalGeneration::INITIAL, 4)?;
+        j.begin_transaction(WalGeneration::INITIAL, 4)?;
+        cd.set(Some(step));
+        assert!(
+            j.record_before_image(PageId::new(1), &[7; PAGE_SIZE])
+                .is_err()
+        );
+    }
+
+    let seed = InMemoryWalStorage::new("seed.wal");
+    let mut seed_j = WalJournal::new(seed.clone());
+    seed_j.begin_transaction(WalGeneration::INITIAL, 3)?;
+    assert!(seed_j.record_before_image(PageId::new(1), &[9; PAGE_SIZE])?);
+    let valid_wal_bytes = seed.read_all()?;
+
+    let inactive_bytes = WalHeader {
+        is_active: false,
+        base_tx_generation: WalGeneration::INITIAL,
+        original_page_count: 2,
+        frame_count: 0,
+    }
+    .encode();
+    let mut bad_frame_bytes = valid_wal_bytes.clone();
+    if let Some(last) = bad_frame_bytes.last_mut() {
+        *last ^= 0xFF;
+    }
+
+    for (raw, fail_step) in [
+        (valid_wal_bytes.clone(), Some(0)),
+        (valid_wal_bytes.clone(), Some(1)),
+        (vec![0_u8; WAL_HEADER_BYTES], None),
+        (inactive_bytes.clone(), Some(2)),
+        (bad_frame_bytes, None),
+    ] {
+        let mem = InMemoryWalStorage::new("res.wal");
+        mem.set_raw_bytes(raw);
+        let mut j = WalJournal::new(FaultyWalStorage {
+            inner: mem,
+            countdown: cd.clone(),
+        });
+        cd.set(fail_step);
+        assert!(j.resume_if_active().is_err());
+    }
+
+    for (raw, wal_step, target_fail) in [
+        (valid_wal_bytes.clone(), Some(0), 99),
+        (valid_wal_bytes.clone(), Some(1), 99),
+        (vec![0_u8; WAL_HEADER_BYTES], None, 99),
+        (inactive_bytes, Some(2), 99),
+        (valid_wal_bytes.clone(), None, 0),
+        (valid_wal_bytes.clone(), None, 1),
+        (valid_wal_bytes, Some(2), 99),
+    ] {
+        let mem = InMemoryWalStorage::new("rep.wal");
+        mem.set_raw_bytes(raw);
+        let mut j = WalJournal::new(FaultyWalStorage {
+            inner: mem,
+            countdown: cd.clone(),
+        });
+        let mut tgt = FaultyWalTarget {
+            fail_at: target_fail,
+            step: 0,
+        };
+        cd.set(wal_step);
+        assert!(j.rollback(&mut tgt).is_err());
+    }
+    Ok(())
+}
+
+/// Exercises [`coblang_isam::Pager`] coherency, coalesced flush, freelist, and overflow error paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if baseline pager creation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn pager_coherency_coalesced_and_overflow_fault_paths() -> Result<()> {
+    use coblang_isam::{
+        PageKind, Pager, build_framed_page, decode_free_page, decode_overflow_page,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    assert!(decode_free_page(&[0; PAGE_SIZE], PageId::new(1), "t").is_err());
+    assert!(decode_overflow_page(&[0; PAGE_SIZE], PageId::new(1), "t").is_err());
+
+    let schema = sample_schema()?;
+    let io_cd = Rc::new(Cell::new(None));
+    let disk = MemoryDisk::new("p.isam");
+    let mut pager = Pager::create_new(
+        Box::new(FaultyPageIo {
+            inner: coblang_isam::MemoryPageIo::from_disk(disk.clone()),
+            countdown: io_cd.clone(),
+        }),
+        schema,
+    )?;
+    pager.set_clean_page_cache_capacity(CleanPageCacheCapacity::DISABLED);
+    pager.set_shared_coherency(SharedCacheCoherency::CrossProcessGeneration);
+    io_cd.set(Some(0));
+    assert!(pager.refresh_if_generation_changed().is_err());
+    let orig_hdr = pager.header().encode_page();
+    disk.mutate_raw_page(PageId::HEADER, &mut |p| p.fill(0xEE))?;
+    assert!(pager.refresh_if_generation_changed().is_err());
+    disk.mutate_raw_page(PageId::HEADER, &mut |p| *p = orig_hdr)?;
+
+    pager.set_write_policy(PageWritePolicy::CoalesceDirtyPages);
+    pager.begin_tx();
+    let p1 = pager.alloc_page()?;
+    pager.stage_raw_page(p1, [0xCC; PAGE_SIZE]);
+    assert!(pager.read_verified_page(p1, PageKind::Free).is_err());
+    pager.commit_tx()?;
+    assert!(pager.read_verified_page(p1, PageKind::Free).is_err());
+    io_cd.set(Some(1));
+    assert!(pager.sync_storage().is_err());
+    pager.stage_raw_page(p1, coblang_isam::encode_free_page(p1, None));
+    pager.commit_tx()?;
+    pager.sync_storage()?;
+
+    disk.mutate_raw_page(p1, &mut |p| p.fill(0xAA))?;
+    assert!(pager.read_verified_page(p1, PageKind::Free).is_err());
+    pager.header_mut().free_head = Some(p1);
+    assert!(pager.write_overflow_chain(b"payload").is_err());
+    pager.header_mut().free_head = None;
+
+    let zero_ovf = build_framed_page(PageKind::RecordPayload, p1, &[0_u8; 10]);
+    disk.mutate_raw_page(p1, &mut |p| *p = zero_ovf)?;
+    assert!(pager.read_overflow_chain(p1, 5).is_err());
+    assert!(pager.free_overflow_chain(p1).is_err());
+    Ok(())
+}
+
+/// Exercises [`coblang_isam::Pager`] WAL attach, before-image logging, commit, and rollback fault paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if baseline pager creation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn pager_wal_attach_commit_and_rollback_fault_paths() -> Result<()> {
+    use coblang_isam::Pager;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let schema = sample_schema()?;
+    let io_cd = Rc::new(Cell::new(None));
+    let wal_cd = Arc::new(FaultCountdown::default());
+    let disk = MemoryDisk::new("pw.isam");
+    let mut pager = Pager::create_new(
+        Box::new(FaultyPageIo {
+            inner: coblang_isam::MemoryPageIo::from_disk(disk.clone()),
+            countdown: io_cd.clone(),
+        }),
+        schema,
+    )?;
+    pager.set_clean_page_cache_capacity(CleanPageCacheCapacity::DISABLED);
+    pager.begin_tx();
+    let p1 = pager.alloc_page()?;
+    pager.stage_raw_page(p1, coblang_isam::encode_free_page(p1, None));
+    pager.commit_tx()?;
+    let orig_hdr = pager.header().encode_page();
+
+    let bad_wal = InMemoryWalStorage::new("bad.wal");
+    bad_wal.set_raw_bytes(vec![0_u8; WAL_HEADER_BYTES]);
+    let resume_mode = WalAttachMode::ResumeLiveTransaction;
+    assert!(
+        pager
+            .attach_wal_with_mode(Box::new(bad_wal), resume_mode)
+            .is_err()
+    );
+
+    let seed_wal = InMemoryWalStorage::new("active.wal");
+    let mut sj = WalJournal::new(seed_wal.clone());
+    sj.begin_transaction(WalGeneration::INITIAL, 2)?;
+    assert!(sj.record_before_image(PageId::HEADER, &orig_hdr)?);
+    let active_bytes = seed_wal.read_all()?;
+    seed_wal.set_raw_bytes(active_bytes.clone());
+    io_cd.set(Some(2));
+    assert!(pager.attach_wal(Box::new(seed_wal)).is_err());
+
+    let corrupt_hdr_wal = InMemoryWalStorage::new("corrupt_hdr.wal");
+    let mut cj = WalJournal::new(corrupt_hdr_wal.clone());
+    cj.begin_transaction(WalGeneration::INITIAL, 2)?;
+    assert!(cj.record_before_image(PageId::HEADER, &[0x99; PAGE_SIZE])?);
+    assert!(pager.attach_wal(Box::new(corrupt_hdr_wal)).is_err());
+    disk.mutate_raw_page(PageId::HEADER, &mut |p| *p = orig_hdr)?;
+
+    for w_fail in [Some(3_usize), None] {
+        let inner = InMemoryWalStorage::new("tx.wal");
+        pager.set_write_policy(PageWritePolicy::WriteThrough);
+        pager.attach_wal(Box::new(FaultyWalStorage {
+            inner,
+            countdown: wal_cd.clone(),
+        }))?;
+        pager.begin_tx();
+        pager.stage_raw_page(p1, coblang_isam::encode_free_page(p1, None));
+        if let Some(wf) = w_fail {
+            wal_cd.set(Some(wf));
+        } else {
+            io_cd.set(Some(0));
+        }
+        assert!(pager.commit_tx().is_err());
+    }
+
+    let inner2 = InMemoryWalStorage::new("tx2.wal");
+    pager.attach_wal(Box::new(FaultyWalStorage {
+        inner: inner2,
+        countdown: wal_cd.clone(),
+    }))?;
+    pager.begin_tx();
+    let p2 = pager.alloc_page()?;
+    pager.stage_raw_page(p2, coblang_isam::encode_free_page(p2, None));
+    pager.commit_tx()?;
+    pager.begin_tx();
+    pager.stage_raw_page(p1, coblang_isam::encode_free_page(p1, None));
+    wal_cd.set(Some(0));
+    assert!(pager.commit_tx().is_err());
+
+    pager.set_write_policy(PageWritePolicy::CoalesceDirtyPages);
+    pager.begin_tx();
+    pager.stage_raw_page(p1, coblang_isam::encode_free_page(p1, None));
+    pager.commit_tx()?;
+    io_cd.set(Some(0));
+    assert!(pager.commit_wal_transaction().is_err());
+    pager.sync_storage()?;
+    io_cd.set(Some(0));
+    assert!(pager.commit_wal_transaction().is_err());
+    wal_cd.set(Some(0));
+    assert!(pager.commit_wal_transaction().is_err());
+
+    let rb_mem = InMemoryWalStorage::new("rb.wal");
+    rb_mem.set_raw_bytes(active_bytes.clone());
+    let rb_fw = FaultyWalStorage {
+        inner: rb_mem.clone(),
+        countdown: wal_cd.clone(),
+    };
+    pager.attach_wal_with_mode(Box::new(rb_fw), resume_mode)?;
+    wal_cd.set(Some(0));
+    assert!(pager.rollback_wal_transaction().is_err());
+    rb_mem.set_raw_bytes(active_bytes);
+    io_cd.set(Some(2));
+    assert!(pager.rollback_wal_transaction().is_err());
+    Ok(())
+}
+
+/// Exercises [`IsamFile`] WAL commit/rollback/sync fault propagation and `VerifyGenerationOnRead` refresh errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if baseline ISAM setup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn isam_file_wal_sync_and_generation_refresh_fault_paths() -> Result<()> {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let schema = sample_schema()?;
+    let io_cd = Rc::new(Cell::new(None));
+    let wal_cd = Arc::new(FaultCountdown::default());
+    let disk = MemoryDisk::uncreated("isam_flt.idx");
+    let factory = FaultyMemoryIoFactory {
+        disk,
+        countdown: io_cd.clone(),
+    };
+    let mut f = IsamFile::new_with_factory(
+        Box::new(factory.clone()),
+        schema.clone(),
+        IsamAccessMode::Dynamic,
+        FileOptionality::Required,
+    );
+    assert_eq!(f.open(IsamOpenMode::Output)?, FileStatusKind::Success00);
+    assert_eq!(f.write(b"K001PAYLOAD-0001")?, FileStatusKind::Success00);
+    assert_eq!(f.close(CloseDisposition::Normal), FileStatusKind::Success00);
+
+    assert_eq!(f.open(IsamOpenMode::Io)?, FileStatusKind::Success00);
+    f.attach_wal_to_active_session(Box::new(FaultyWalStorage {
+        inner: InMemoryWalStorage::new("if.wal"),
+        countdown: wal_cd.clone(),
+    }))?;
+    io_cd.set(Some(0));
+    assert!(f.sync_flush().is_err());
+    wal_cd.set(Some(0));
+    assert!(f.commit_wal_transaction().is_err());
+    wal_cd.set(Some(0));
+    assert!(f.rollback_wal_transaction().is_err());
+
+    f.set_shared_coherency(SharedCacheCoherency::CrossProcessGeneration);
+    io_cd.set(Some(0));
+    assert!(
+        f.start(
+            KeyIndexId::PRIMARY,
+            coblang_isam::StartRelation::Equal,
+            b"K001"
+        )
+        .is_err()
+    );
+    io_cd.set(Some(0));
+    assert!(f.read_next().is_err());
+    io_cd.set(Some(0));
+    assert!(f.read_by_key(KeyIndexId::PRIMARY, b"K001").is_err());
+    io_cd.set(Some(0));
+    assert!(f.write(b"K002PAYLOAD-0002").is_err());
+    io_cd.set(Some(0));
+    assert!(f.rewrite(b"K001PAYLOAD-9999").is_err());
+    io_cd.set(Some(0));
+    assert!(f.delete_by_primary_key(b"K001").is_err());
+    assert_eq!(f.close(CloseDisposition::Normal), FileStatusKind::Success00);
+
+    let mut seq_f = IsamFile::new_with_factory(
+        Box::new(factory),
+        schema,
+        IsamAccessMode::Sequential,
+        FileOptionality::Required,
+    );
+    seq_f.set_shared_coherency(SharedCacheCoherency::CrossProcessGeneration);
+    assert_eq!(seq_f.open(IsamOpenMode::Io)?, FileStatusKind::Success00);
+    io_cd.set(Some(0));
+    assert!(seq_f.delete_sequential().is_err());
     Ok(())
 }

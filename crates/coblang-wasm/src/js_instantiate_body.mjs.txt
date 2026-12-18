@@ -1,104 +1,191 @@
+/**
+ * @typedef {object} CoblangInstantiateOptions
+ * @property {MemoryVfs | undefined} [vfs] - Optional pre-populated virtual filesystem.
+ * @property {readonly string[] | undefined} [args] - Optional guest `argv` array.
+ * @property {Readonly<Record<string, string | undefined>> | undefined} [env] - Optional guest environment map.
+ * @property {WebAssembly.Imports | undefined} [imports] - Optional extra WebAssembly import namespaces.
+ */
+
+/**
+ * Checks whether `src` is a `PromiseLike<Response>` rather than a synchronous `BufferSource` or `WebAssembly.Module`.
+ * @param {BufferSource | WebAssembly.Module | Response | PromiseLike<Response>} src - Candidate WASM source.
+ * @returns {src is PromiseLike<Response>} `true` when `src` exposes a `.then` method.
+ */
+function isPromiseLikeResponse(src) {
+  return typeof (/** @type {{ then?: unknown }} */ (src)).then === "function";
+}
+
+/**
+ * Instantiates a `coblang`-compiled WebAssembly module with `MemoryVfs`, virtual stdio, and typed COBOL entrypoints.
+ * @param {BufferSource | WebAssembly.Module | Response | PromiseLike<Response>} wasmSource - WASM bytes, compiled `WebAssembly.Module`, or fetch `Response`.
+ * @param {CoblangInstantiateOptions | undefined} [options] - Optional VFS, CLI args, environment, and host imports.
+ * @returns {Promise<object>} Resolved `CoblangWasmInstance` handle.
+ */
 export async function instantiateCoblangModule(wasmSource, options = {}) {
   const vfs = options.vfs instanceof MemoryVfs ? options.vfs : new MemoryVfs();
+  /** @type {WebAssembly.Memory} */
+  let wasmMemory;
+  /** @type {WasiRuntimeState} */
   const state = {
-    memory: null,
+    getMemory: () => wasmMemory,
     args: Array.isArray(options.args) ? options.args.map(String) : ["coblang.wasm"],
-    env: options.env && typeof options.env === "object" ? { ...options.env } : {},
+    envEntries: normalizeEnvEntries(options.env),
     stdinBuf: new Uint8Array(0),
     stdinOffset: 0,
     stdoutChunks: [],
     stderrChunks: [],
     fixedClockNs: null,
+    reactorInit: false,
   };
+  /** @type {WebAssembly.Imports} */
   const imports = {
     wasi_snapshot_preview1: createWasiPreview1Imports(state),
-    ...(options.imports || {}),
+    ...(options.imports ?? {}),
   };
 
-  let instantiated;
-  if (typeof Response !== "undefined" && (wasmSource instanceof Response || (wasmSource && typeof wasmSource.then === "function"))) {
-    instantiated = await WebAssembly.instantiateStreaming(wasmSource, imports);
+  /** @type {WebAssembly.Instance} */
+  let instance;
+  if ((typeof Response !== "undefined" && wasmSource instanceof Response) || isPromiseLikeResponse(wasmSource)) {
+    const res = await WebAssembly.instantiateStreaming(wasmSource, imports);
+    instance = res.instance;
   } else if (wasmSource instanceof WebAssembly.Module) {
-    const instance = await WebAssembly.instantiate(wasmSource, imports);
-    instantiated = { module: wasmSource, instance };
+    instance = await WebAssembly.instantiate(wasmSource, imports);
   } else {
-    instantiated = await WebAssembly.instantiate(wasmSource, imports);
+    const res = await WebAssembly.instantiate(/** @type {BufferSource} */ (wasmSource), imports);
+    instance = res.instance;
   }
 
-  const instance = instantiated.instance || instantiated;
-  const exports = instance.exports;
-  state.memory = exports.memory;
+  const exports = /** @type {Record<string, unknown>} */ (instance.exports);
+  if (!(exports.memory instanceof WebAssembly.Memory)) {
+    throw new Error("WASM module does not export a valid WebAssembly.Memory as `memory`");
+  }
+  wasmMemory = exports.memory;
 
+  /**
+   * Allocates `len` bytes in guest linear memory via `coblang_wasm_alloc`.
+   * @param {number} len - Byte count to allocate.
+   * @returns {number} Unsigned 32-bit guest linear-memory pointer.
+   */
   const alloc = (len) => {
-    if (typeof exports.coblang_wasm_alloc !== "function") {
+    const fn = exports.coblang_wasm_alloc;
+    if (typeof fn !== "function") {
       throw new Error("WASM module does not export coblang_wasm_alloc");
     }
-    return exports.coblang_wasm_alloc(len >>> 0) >>> 0;
+    return Number(fn(len >>> 0)) >>> 0;
   };
+
+  /**
+   * Releases `len` bytes at `ptr` in guest linear memory via `coblang_wasm_dealloc`.
+   * @param {number} ptr - Guest pointer previously returned by `alloc`.
+   * @param {number} len - Byte length originally allocated.
+   * @returns {void}
+   */
   const dealloc = (ptr, len) => {
-    if (typeof exports.coblang_wasm_dealloc === "function" && ptr !== 0) {
-      exports.coblang_wasm_dealloc(ptr >>> 0, len >>> 0);
+    const fn = exports.coblang_wasm_dealloc;
+    if (typeof fn === "function" && ptr !== 0) {
+      fn(ptr >>> 0, len >>> 0);
     }
   };
+
+  /**
+   * Copies `bytes` into a temporary guest allocation, invokes `fn(ptr, len)`, and frees the buffer.
+   * @template T
+   * @param {Uint8Array} bytes - Host byte slice to stage into guest memory.
+   * @param {(ptr: number, len: number) => T} fn - Callback receiving `(guestPtr, byteLen)`.
+   * @returns {T} Callback return value.
+   */
   const withGuestBytes = (bytes, fn) => {
-    const ptr = alloc(bytes.length || 1);
+    const cap = bytes.length || 1;
+    const ptr = alloc(cap);
     try {
-      new Uint8Array(state.memory.buffer, ptr, bytes.length).set(bytes);
+      new Uint8Array(wasmMemory.buffer, ptr, bytes.length).set(bytes);
       return fn(ptr, bytes.length);
     } finally {
-      dealloc(ptr, bytes.length || 1);
+      dealloc(ptr, cap);
     }
   };
 
   const api = {
     instance,
     exports,
-    memory: state.memory,
+    memory: wasmMemory,
     vfs,
     alloc,
     dealloc,
+    /**
+     * Mounts `data` at virtual `path` in both host `MemoryVfs` and guest runtime VFS.
+     * @param {string} path - Virtual file path.
+     * @param {Uint8Array | string} data - UTF-8 text or raw byte payload.
+     * @returns {void}
+     */
     mountFile(path, data) {
       const bytes = typeof data === "string" ? UTF8_ENCODER.encode(data) : new Uint8Array(data);
       vfs.mountFile(path, bytes);
-      if (typeof exports.coblang_wasm_vfs_mount === "function") {
+      const mountFn = exports.coblang_wasm_vfs_mount;
+      if (typeof mountFn === "function") {
         const pathBytes = UTF8_ENCODER.encode(String(path));
         withGuestBytes(pathBytes, (pPtr, pLen) =>
-          withGuestBytes(bytes, (dPtr, dLen) => exports.coblang_wasm_vfs_mount(pPtr, pLen, dPtr, dLen))
+          withGuestBytes(bytes, (dPtr, dLen) => mountFn(pPtr, pLen, dPtr, dLen))
         );
       }
     },
+    /**
+     * Reads virtual `path` from guest runtime VFS (if exported) or host `MemoryVfs`.
+     * @param {string} path - Virtual file path.
+     * @returns {Uint8Array | null} File bytes or `null` when missing.
+     */
     readFile(path) {
-      if (typeof exports.coblang_wasm_vfs_read_len === "function" && typeof exports.coblang_wasm_vfs_read_copy === "function") {
+      const lenFn = exports.coblang_wasm_vfs_read_len;
+      const copyFn = exports.coblang_wasm_vfs_read_copy;
+      if (typeof lenFn === "function" && typeof copyFn === "function") {
         const pathBytes = UTF8_ENCODER.encode(String(path));
-        const len = withGuestBytes(pathBytes, (pPtr, pLen) => exports.coblang_wasm_vfs_read_len(pPtr, pLen));
+        const len = Number(withGuestBytes(pathBytes, (pPtr, pLen) => lenFn(pPtr, pLen)));
         if (len < 0) return null;
         if (len === 0) return new Uint8Array(0);
         const outPtr = alloc(len);
         try {
-          withGuestBytes(pathBytes, (pPtr, pLen) => exports.coblang_wasm_vfs_read_copy(pPtr, pLen, outPtr, len));
-          return new Uint8Array(state.memory.buffer.slice(outPtr, outPtr + len));
+          withGuestBytes(pathBytes, (pPtr, pLen) => copyFn(pPtr, pLen, outPtr, len));
+          return new Uint8Array(wasmMemory.buffer.slice(outPtr, outPtr + len));
         } finally {
           dealloc(outPtr, len);
         }
       }
       return vfs.readFile(path);
     },
+    /**
+     * Unlinks virtual `path` from both host `MemoryVfs` and guest runtime VFS.
+     * @param {string} path - Virtual file path.
+     * @returns {boolean} `true` if the file was removed.
+     */
     unlinkFile(path) {
       const removed = vfs.unlinkFile(path);
-      if (typeof exports.coblang_wasm_vfs_unlink === "function") {
+      const unlinkFn = exports.coblang_wasm_vfs_unlink;
+      if (typeof unlinkFn === "function") {
         const pathBytes = UTF8_ENCODER.encode(String(path));
-        return withGuestBytes(pathBytes, (pPtr, pLen) => exports.coblang_wasm_vfs_unlink(pPtr, pLen) === 0) || removed;
+        const guestRemoved = withGuestBytes(pathBytes, (pPtr, pLen) => Number(unlinkFn(pPtr, pLen)) === 0);
+        return guestRemoved || removed;
       }
       return removed;
     },
+    /**
+     * Clears all files in both host `MemoryVfs` and guest runtime VFS.
+     * @returns {void}
+     */
     resetVfs() {
       vfs.reset();
-      if (typeof exports.coblang_wasm_vfs_reset === "function") exports.coblang_wasm_vfs_reset();
+      const resetFn = exports.coblang_wasm_vfs_reset;
+      if (typeof resetFn === "function") resetFn();
     },
+    /**
+     * Appends UTF-8 text or raw bytes to the guest's virtual `stdin` stream.
+     * @param {Uint8Array | string} data - Input payload to enqueue.
+     * @returns {void}
+     */
     feedStdin(data) {
       const bytes = typeof data === "string" ? UTF8_ENCODER.encode(data) : new Uint8Array(data);
-      if (typeof exports.coblang_wasm_stdin_feed === "function") {
-        withGuestBytes(bytes, (ptr, len) => exports.coblang_wasm_stdin_feed(ptr, len));
+      const feedFn = exports.coblang_wasm_stdin_feed;
+      if (typeof feedFn === "function") {
+        withGuestBytes(bytes, (ptr, len) => feedFn(ptr, len));
       } else {
         const rem = state.stdinBuf.subarray(state.stdinOffset);
         const merged = new Uint8Array(rem.length + bytes.length);
@@ -108,54 +195,83 @@ export async function instantiateCoblangModule(wasmSource, options = {}) {
         state.stdinOffset = 0;
       }
     },
+    /**
+     * Drains and UTF-8 decodes all buffered guest `stdout` output.
+     * @returns {string} Drained `stdout` text.
+     */
     takeStdout() {
-      if (typeof exports.coblang_wasm_stdout_len === "function" && typeof exports.coblang_wasm_stdout_drain === "function") {
-        const len = exports.coblang_wasm_stdout_len() >>> 0;
+      const lenFn = exports.coblang_wasm_stdout_len;
+      const drainFn = exports.coblang_wasm_stdout_drain;
+      if (typeof lenFn === "function" && typeof drainFn === "function") {
+        const len = Number(lenFn()) >>> 0;
         if (len === 0) return "";
         const ptr = alloc(len);
         try {
-          const n = exports.coblang_wasm_stdout_drain(ptr, len) >>> 0;
-          return UTF8_DECODER.decode(new Uint8Array(state.memory.buffer, ptr, n));
+          const n = Number(drainFn(ptr, len)) >>> 0;
+          return UTF8_DECODER.decode(new Uint8Array(wasmMemory.buffer, ptr, n));
         } finally {
           dealloc(ptr, len);
         }
       }
       return UTF8_DECODER.decode(concatChunks(state.stdoutChunks));
     },
+    /**
+     * Drains and UTF-8 decodes all buffered guest `stderr` output.
+     * @returns {string} Drained `stderr` text.
+     */
     takeStderr() {
-      if (typeof exports.coblang_wasm_stderr_len === "function" && typeof exports.coblang_wasm_stderr_drain === "function") {
-        const len = exports.coblang_wasm_stderr_len() >>> 0;
+      const lenFn = exports.coblang_wasm_stderr_len;
+      const drainFn = exports.coblang_wasm_stderr_drain;
+      if (typeof lenFn === "function" && typeof drainFn === "function") {
+        const len = Number(lenFn()) >>> 0;
         if (len === 0) return "";
         const ptr = alloc(len);
         try {
-          const n = exports.coblang_wasm_stderr_drain(ptr, len) >>> 0;
-          return UTF8_DECODER.decode(new Uint8Array(state.memory.buffer, ptr, n));
+          const n = Number(drainFn(ptr, len)) >>> 0;
+          return UTF8_DECODER.decode(new Uint8Array(wasmMemory.buffer, ptr, n));
         } finally {
           dealloc(ptr, len);
         }
       }
       return UTF8_DECODER.decode(concatChunks(state.stderrChunks));
     },
+    /**
+     * Pins the guest UTC wall clock used by `ACCEPT FROM DATE/TIME` and `FUNCTION CURRENT-DATE`.
+     * @param {bigint | number} epochSecs - Seconds since `1970-01-01T00:00:00Z`.
+     * @param {number | undefined} [subsecNanos] - Optional subsecond nanoseconds (`0..999_999_999`).
+     * @returns {void}
+     */
     setUnixClock(epochSecs, subsecNanos = 0) {
       const secs = BigInt(epochSecs);
-      state.fixedClockNs = secs * 1000000000n + BigInt(subsecNanos >>> 0);
-      if (typeof exports.coblang_wasm_set_unix_epoch_secs === "function") {
-        exports.coblang_wasm_set_unix_epoch_secs(secs, subsecNanos >>> 0);
+      const nanos = subsecNanos >>> 0;
+      state.fixedClockNs = secs * 1000000000n + BigInt(nanos);
+      const clockFn = exports.coblang_wasm_set_unix_epoch_secs;
+      if (typeof clockFn === "function") {
+        clockFn(secs, nanos);
       }
     },
+    /**
+     * Captures the current `24x80` `SCREEN SECTION` UTF-8 framebuffer snapshot.
+     * @returns {string} 24 newline-separated 80-column rows.
+     */
     getScreenSnapshot() {
-      if (typeof exports.coblang_wasm_screen_snapshot !== "function") {
+      const snapFn = exports.coblang_wasm_screen_snapshot;
+      if (typeof snapFn !== "function") {
         return Array.from({ length: 24 }, () => " ".repeat(80)).join("\n");
       }
       const cap = 24 * 81;
       const ptr = alloc(cap);
       try {
-        const n = exports.coblang_wasm_screen_snapshot(ptr, cap) >>> 0;
-        return UTF8_DECODER.decode(new Uint8Array(state.memory.buffer, ptr, n));
+        const n = Number(snapFn(ptr, cap)) >>> 0;
+        return UTF8_DECODER.decode(new Uint8Array(wasmMemory.buffer, ptr, n));
       } finally {
         dealloc(ptr, cap);
       }
     },
+    /**
+     * Executes `_start` (WASI command) or `_initialize` + `main` (reactor), catching `WasiProcExit`.
+     * @returns {number} Guest exit status code.
+     */
     runMain() {
       try {
         if (typeof exports._start === "function") {
@@ -166,7 +282,7 @@ export async function instantiateCoblangModule(wasmSource, options = {}) {
           exports._initialize();
         }
         if (typeof exports.main === "function") {
-          return exports.main(0, 0) | 0;
+          return Number(exports.main(0, 0)) | 0;
         }
         return 0;
       } catch (err) {

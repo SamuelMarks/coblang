@@ -33,7 +33,7 @@ static ENG100_SEQ: AtomicU64 = AtomicU64::new(1);
 fn make_temp_dir() -> Result<PathBuf> {
     let seq = ENG100_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang-eng-100-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let _ignored = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -168,6 +168,10 @@ fn build_minimal_ar_archive(member_name: &str, member_bytes: &[u8]) -> Vec<u8> {
 /// # Errors
 ///
 /// Propagates I/O errors when assembling `libcoblang_rt.a` or compiling the `wasmtime` stub.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn build_self_contained_wasm32_env(tmp: &Path) -> Result<(PathBuf, PathBuf)> {
     let asm_dir = tmp.join("rt_asm");
     let sys_dir = tmp.join("stub_sysroot");
@@ -273,6 +277,10 @@ fn build_self_contained_wasm32_env(tmp: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// Covers [`normalize_upstream_draft_manifest`] for `0079` (`replace_manifest_file_text` UTF-8,
 /// non-UTF-8, and filename-mismatch branches) and `0138_turn_ec_i_o` stderr rewriting.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn normalize_upstream_run_file_0079_and_0138_arms() {
     let m0079 = build_manifest(
@@ -343,6 +351,10 @@ fn normalize_upstream_run_file_0079_and_0138_arms() {
 }
 
 /// Covers [`normalize_upstream_draft_manifest`] across `0106`, `0108`, and `0109` file-locking IDs.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn normalize_upstream_run_file_locking_arms() {
     for id in [
@@ -379,6 +391,10 @@ fn normalize_upstream_run_file_locking_arms() {
 
 /// Covers [`normalize_upstream_draft_manifest`] across all `run_manual_screen/*`, `run_misc/*`,
 /// and `run_refmod/*` IDs.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn normalize_upstream_screen_misc_and_refmod_draft_manifests_all_arms() {
     let diag = ExpectedDiagnostic {
@@ -425,6 +441,10 @@ fn normalize_upstream_screen_misc_and_refmod_draft_manifests_all_arms() {
 }
 
 /// Covers [`normalize_upstream_draft_manifest`] across all `syn_*` IDs and unmatched `Cow::Borrowed`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn normalize_upstream_syn_draft_manifests_and_borrowed_fallback() {
     let wf = WorkspaceFile {
@@ -511,6 +531,14 @@ fn normalize_upstream_syn_draft_manifests_and_borrowed_fallback() {
 
 /// Covers `execute_wasm_cross_c_companion` C-executable linking (`.o` discovery, `excluded` dedup)
 /// and `run_torture_iterations` `pending_wasm_relink` (`Passed` and `AssertionFailed`) + negative COBOL steps.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_cross_c_executable_and_pending_relink_state_machine_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -520,6 +548,7 @@ fn wasm_cross_c_executable_and_pending_relink_state_machine_coverage() -> Result
             target_triple: String::from("wasm32-unknown-unknown"),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: Some(ws_root),
+            runner_wrapper: None,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -610,6 +639,14 @@ fn wasm_cross_c_executable_and_pending_relink_state_machine_coverage() -> Result
 }
 
 /// Covers `execute_wasm_cross_c_companion` failure without `--wasm-sysroot` and empty `cc.output`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_cross_bad_c_companion_no_sysroot_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -618,6 +655,7 @@ fn wasm_cross_bad_c_companion_no_sysroot_coverage() -> Result<()> {
             target_triple: String::from("wasm32-unknown-unknown"),
             wasm_runner: WasmRunnerMode::Auto,
             wasm_sysroot: None,
+            runner_wrapper: None,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -648,6 +686,14 @@ fn wasm_cross_bad_c_companion_no_sysroot_coverage() -> Result<()> {
 }
 
 /// Covers failed WebAssembly relink before `RunBinary` (`relink_disp != Passed`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_cross_failed_relink_before_run_binary_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -657,6 +703,7 @@ fn wasm_cross_failed_relink_before_run_binary_coverage() -> Result<()> {
             target_triple: String::from("wasm32-unknown-unknown"),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: Some(ws_root),
+            runner_wrapper: None,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -722,6 +769,14 @@ fn wasm_cross_failed_relink_before_run_binary_coverage() -> Result<()> {
 
 /// Covers self-contained reactor `via_cobcrun` (`COB_LIBRARY_PATH`, return-line stripping,
 /// missing module, and missing `wasmtime`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_cross_reactor_via_cobcrun_and_missing_wasmtime_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -731,6 +786,7 @@ fn wasm_cross_reactor_via_cobcrun_and_missing_wasmtime_coverage() -> Result<()> 
             target_triple: String::from("wasm32-unknown-unknown"),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: Some(ws_root),
+            runner_wrapper: None,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -804,6 +860,14 @@ fn wasm_cross_reactor_via_cobcrun_and_missing_wasmtime_coverage() -> Result<()> 
 }
 
 /// Covers `CompileCobol` `SyntaxOnly` and `!expected_success` match arms under `is_wasm_cross`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wasm_cross_cobol_syntax_only_and_expected_fail_arms_coverage() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -812,6 +876,7 @@ fn wasm_cross_cobol_syntax_only_and_expected_fail_arms_coverage() -> Result<()> 
             target_triple: String::from("wasm32-wasip1"),
             wasm_runner: WasmRunnerMode::Wasmtime,
             wasm_sysroot: Some(tmp.join("dummy_sysroot")),
+            runner_wrapper: None,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -861,6 +926,14 @@ fn wasm_cross_cobol_syntax_only_and_expected_fail_arms_coverage() -> Result<()> 
 
 /// Covers `nist85/OB/OBNC1M` default `KILL` stdin injection and `SuiteId::Gcobol`
 /// `dg-xfail-run-if` / `dg-do xfail selector` exit-0, nonzero+empty-stdout, and nonzero+stdout arms.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn nist_obnc1m_stdin_and_gcobol_dg_xfail_run_output_branches() -> Result<()> {
     let tmp = make_temp_dir()?;
@@ -947,4 +1020,50 @@ fn nist_obnc1m_stdin_and_gcobol_dg_xfail_run_output_branches() -> Result<()> {
     }
     fs::remove_dir_all(&tmp)?;
     Ok(())
+}
+
+/// Covers `-C -o progalt.c` executable output normalization across all 5 `data_binary` / `data_packed` IDs.
+///
+/// # Panics
+///
+/// Panics if `progalt.c` output normalization fails to strip `.c` while leaving non-`.c` steps intact.
+#[test]
+fn normalize_c_intermediate_progalt_draft_branches() {
+    for id in [
+        "gnucobol/data_binary/0008_binary_64bit_unsigned_compare",
+        "gnucobol/data_packed/0009_packed_decimal_comparison",
+        "gnucobol/data_packed/0013_comp_6_used_with_move",
+        "gnucobol/data_packed/0016_comp_6_comparison",
+        "gnucobol/data_packed/0017_comp_3_vs_comp_6_bcd_comparison",
+    ] {
+        let m = build_manifest(
+            id,
+            SuiteId::GnuCobol,
+            Vec::new(),
+            vec![
+                TestStep::CompileCobol(make_cobol_step(
+                    CompilationMode::BuildExecutable,
+                    "prog.cob",
+                    "prog",
+                    true,
+                )),
+                TestStep::CompileCobol(make_cobol_step(
+                    CompilationMode::BuildExecutable,
+                    "prog.cob",
+                    "progalt.c",
+                    true,
+                )),
+                TestStep::RunBinary(make_run_step(
+                    "./progalt",
+                    OutputMatcher::Ignore,
+                    OutputMatcher::Ignore,
+                )),
+            ],
+        );
+        let norm = normalize_upstream_draft_manifest(&m);
+        assert!(matches!(
+            norm.steps.get(1),
+            Some(TestStep::CompileCobol(cb)) if cb.output == "progalt"
+        ));
+    }
 }

@@ -31,7 +31,7 @@ static GLOBAL_RT_LOCK: Mutex<()> = Mutex::new(());
 ///
 /// * `cond` - Condition that must evaluate to `true`.
 fn must(cond: bool) {
-    let _ = 1_usize / usize::from(cond);
+    let _ignored = 1_usize / usize::from(cond);
 }
 
 /// Constructs a validated [`DigitCount`].
@@ -75,8 +75,9 @@ impl io::Read for FailAfterFirst {
     ///
     /// * `buf` - Destination read buffer.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.first.take() {
-            Some(src) => {
+        self.first.take().map_or_else(
+            || Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock io err")),
+            |src| {
                 let n = src.len().min(buf.len());
                 if let Some(dst) = buf.get_mut(..n)
                     && let Some(s) = src.get(..n)
@@ -84,9 +85,8 @@ impl io::Read for FailAfterFirst {
                     dst.copy_from_slice(s);
                 }
                 Ok(n)
-            }
-            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock io err")),
-        }
+            },
+        )
     }
 }
 
@@ -312,7 +312,7 @@ fn track_10e_m10_abi_console_accept_branches() {
     let mut line80_eof = vec![b'1'; 80];
     line80_eof.push(LF);
     let mut cur_eof = io::Cursor::new(line80_eof.as_slice());
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut buf85,
         &z_spec,
         &mut cur_eof,
@@ -322,7 +322,7 @@ fn track_10e_m10_abi_console_accept_branches() {
     let mut cur_err2 = io::BufReader::new(FailAfterFirst {
         first: Some(&EIGHTY_NL),
     });
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut buf85,
         &z_spec,
         &mut cur_err2,
@@ -378,7 +378,7 @@ fn track_10e_m10_abi_inspect_str_and_utf8_refmod() {
 
     let alpha_in = [b'1', b'A', LF];
     let mut cur_alpha = io::Cursor::new(&alpha_in[..]);
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut buf2,
         &z_spec,
         &mut cur_alpha,
@@ -387,11 +387,11 @@ fn track_10e_m10_abi_inspect_str_and_utf8_refmod() {
     );
     let num_in = [b'1', b'2', LF];
     let mut empty_z = io::Cursor::new(&num_in[..]);
-    let _ =
+    let _ignored =
         execute_console_field_accept(&mut [], &z_spec, &mut empty_z, &mut err_sink, &mut env_fn);
     let hi_in = [b'H', b'I', LF];
     let mut plain_c = io::Cursor::new(&hi_in[..]);
-    let _ = execute_console_field_accept(
+    let _ignored = execute_console_field_accept(
         &mut buf2,
         &x2_spec,
         &mut plain_c,

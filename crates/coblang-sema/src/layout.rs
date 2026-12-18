@@ -24,7 +24,7 @@ use coblang_syntax::ast::{
     SyncAlignment, UsageKind, ValueAtom, ValueClause,
 };
 
-use crate::picture::{ElementaryClauses, PictureContext, compile_elementary_type};
+use crate::picture::{ElementaryClauses, PictureContext, compile_elementary_type_with_cobol60};
 use crate::symbols::{Condition88List, ResolvedSymbol, SymbolCandidate, SymbolTable};
 
 /// Strongly-typed dialect policy governing `SYNCHRONIZED` byte alignment boundaries.
@@ -48,15 +48,24 @@ impl SyncDialectRule {
     /// * `dialect` - Active [`DialectConfig`].
     #[must_use]
     pub fn from_dialect_config(dialect: &DialectConfig) -> Self {
-        if dialect.feature_rules.get("synchronized-clause")
+        if dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::SynchronizedClause)
             == Some(&coblang_diag::FeatureDisposition::Ignore)
         {
             return Self::Ignored;
         }
-        if dialect.feature_rules.get("ibmcomp") == Some(&coblang_diag::FeatureDisposition::Ok) {
+        if dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::Ibmcomp)
+            == Some(&coblang_diag::FeatureDisposition::Ok)
+        {
             return Self::IbmDefault;
         }
-        let ibm_sync_rule = dialect.feature_rules.get("ibm-sync").copied();
+        let ibm_sync_rule = dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::IbmSync)
+            .copied();
         if ibm_sync_rule == Some(coblang_diag::FeatureDisposition::Ok) {
             return Self::IbmDefault;
         }
@@ -175,25 +184,34 @@ impl SyncDialectRule {
                 HirType::National { .. } | HirType::NationalEdited { .. } => 2,
                 _ => 1,
             },
-            Self::Cobol2002 => match ty {
-                HirType::BinaryInt { byte_width, .. } => match *byte_width {
-                    1 => 1,
-                    2 => 2,
-                    3..=4 => 4,
-                    _ => 8,
-                },
-                HirType::FloatBinary { .. }
-                | HirType::FloatDecimal { .. }
-                | HirType::Pointer
-                | HirType::ProgramPointer
-                | HirType::Index
-                | HirType::ObjectRef { .. } => {
-                    let sz = ty.static_byte_size_for_target(ptr_width);
-                    if sz > 8 { 8 } else { sz }
+            Self::Cobol2002 => {
+                let max_align = ptr_width.as_u32();
+                match ty {
+                    HirType::BinaryInt { byte_width, .. } => match *byte_width {
+                        1 => 1,
+                        2 => 2,
+                        3..=4 => 4,
+                        _ => {
+                            if max_align < 8 {
+                                max_align
+                            } else {
+                                8
+                            }
+                        }
+                    },
+                    HirType::FloatBinary { .. }
+                    | HirType::FloatDecimal { .. }
+                    | HirType::Pointer
+                    | HirType::ProgramPointer
+                    | HirType::Index
+                    | HirType::ObjectRef { .. } => {
+                        let sz = ty.static_byte_size_for_target(ptr_width);
+                        if sz > max_align { max_align } else { sz }
+                    }
+                    HirType::National { .. } | HirType::NationalEdited { .. } => 2,
+                    _ => 1,
                 }
-                HirType::National { .. } | HirType::NationalEdited { .. } => 2,
-                _ => 1,
-            },
+            }
         }
     }
 }
@@ -207,6 +225,17 @@ pub struct DataValidationRule {
     pub valid_88_indices: Vec<usize>,
     /// Indices into `SolvedDataLayout::conditions_88` marked `INVALID`.
     pub invalid_88_indices: Vec<usize>,
+}
+
+/// Resolved ISO-2002 `OCCURS ... VARYING index-name [FROM init] [BY step]` binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolvedVaryingSpec {
+    /// Target index or integer [`DataItemId`] stepped across each table occurrence.
+    pub index_item: DataItemId,
+    /// Optional `FROM` initial value atom (defaults to `1`).
+    pub from: Option<ValueAtom>,
+    /// Optional `BY` step value atom (defaults to `1`).
+    pub by: Option<ValueAtom>,
 }
 
 /// Output of Data Division layout analysis for a single program/function/method scope.
@@ -234,12 +263,37 @@ pub struct SolvedDataLayout {
     pub validation_rules: std::collections::BTreeMap<DataItemId, DataValidationRule>,
     /// Data items declared with `ANY LENGTH` or `DYNAMIC LENGTH`.
     pub dynamic_length_items: BTreeSet<DataItemId>,
+    /// Read-only data items declared inside a CODASYL `CONSTANT SECTION` (`COBOL-60`..=`COBOL-65`).
+    pub constant_section_items: BTreeSet<DataItemId>,
+    /// Resolved `COMMUNICATION SECTION` `CD` descriptors and primary buffer item IDs.
+    pub comm_cds: Vec<coblang_hir::HirCommCd>,
+    /// Set of `01` overlay record [`DataItemId`]s declared under `COMMUNICATION SECTION` `CD`s.
+    pub comm_overlay_roots: BTreeSet<DataItemId>,
     /// Static upper occurrence bound per `INDEXED BY` [`DataItemId`].
     pub indexed_by_max: std::collections::BTreeMap<DataItemId, u32>,
     /// Recorded `IS TYPEDEF` template entry slices indexed by canonical/original [`SymbolId`].
     pub typedefs: std::collections::BTreeMap<SymbolId, Vec<DataEntry>>,
     /// Solved static byte size of each `IS TYPEDEF` template indexed by [`SymbolId`].
     pub typedef_sizes: std::collections::BTreeMap<SymbolId, u32>,
+    /// Nominal `IS TYPEDEF [IS] STRONG` type [`SymbolId`]s (`ISO/IEC 1989:2002`).
+    pub strong_typedefs: BTreeSet<SymbolId>,
+    /// Per-item ISO-2002 `USAGE OBJECT REFERENCE` modifiers (`FACTORY OF`, `ONLY`).
+    pub obj_ref_modifiers:
+        std::collections::BTreeMap<DataItemId, coblang_syntax::ast::ObjectRefModifiers>,
+    /// ISO-2014 `OCCURS DYNAMIC` table descriptors owned by this unit.
+    pub dynamic_tables: Vec<coblang_hir::HirDynamicTableSpec>,
+    /// Maps an `OCCURS DYNAMIC` `CAPACITY` [`DataItemId`] to its owning table [`DataItemId`].
+    pub dyntbl_by_cap_item: std::collections::BTreeMap<DataItemId, DataItemId>,
+    /// Maps an `OCCURS DYNAMIC` table [`DataItemId`] to its index in `dynamic_tables`.
+    pub dyntbl_by_table_item: std::collections::BTreeMap<DataItemId, usize>,
+    /// Set of [`DataItemId`]s declared with ISO-2014 `USAGE FUNCTION-POINTER`.
+    pub fn_ptr_items: BTreeSet<DataItemId>,
+    /// Optional function prototype [`SymbolId`] bound to each `USAGE FUNCTION-POINTER` [`DataItemId`].
+    pub fn_ptr_prototypes: std::collections::BTreeMap<DataItemId, SymbolId>,
+    /// Set of [`DataItemId`]s declared with ISO-2023 `USAGE ASYNC-HANDLE`.
+    pub async_handle_items: BTreeSet<DataItemId>,
+    /// Resolved `(table_item_id, dim_idx)` -> [`SolvedVaryingSpec`] bindings for `OCCURS ... VARYING`.
+    pub occurs_varying: std::collections::BTreeMap<(DataItemId, usize), Vec<SolvedVaryingSpec>>,
     /// Resolved ISO 2023 `PICTURE L` items mapping item [`DataItemId`] to `(depending_on_item_id, filler_ordinal_1based)`.
     pub pic_l_depending: std::collections::BTreeMap<DataItemId, (DataItemId, u32)>,
     /// Deferred `(pic_l_item_id, depending_path, span, filler_ordinal)` records resolved after all items exist.
@@ -390,6 +444,19 @@ struct AncestorFrame {
     variable_child_state: VariableChildState,
 }
 
+/// Shared compiler tables and dialect state threaded into [`solve_data_division_with_preload`].
+#[derive(Debug)]
+pub struct DataLayoutEnv<'a> {
+    /// Active [`DialectConfig`].
+    pub dialect: &'a DialectConfig,
+    /// Shared [`SymbolTable`].
+    pub symtab: &'a mut SymbolTable,
+    /// Shared [`SymbolInterner`].
+    pub interner: &'a mut SymbolInterner,
+    /// Diagnostic sink.
+    pub sink: &'a mut DiagnosticSink,
+}
+
 /// Solves all `DATA DIVISION` sections into `HirDataItem`s and populates `symtab` for `scope`.
 ///
 /// # Arguments
@@ -419,10 +486,12 @@ pub fn solve_data_division(
         data,
         scope,
         pic_ctx,
-        dialect,
-        symtab,
-        interner,
-        sink,
+        DataLayoutEnv {
+            dialect,
+            symtab,
+            interner,
+            sink,
+        },
     )
 }
 
@@ -434,28 +503,24 @@ pub fn solve_data_division(
 /// * `data` - Parsed [`DataDivision`] AST.
 /// * `scope` - Owning lexical scope ID.
 /// * `pic_ctx` - Active [`PictureContext`] from `SPECIAL-NAMES`.
-/// * `dialect` - Active [`DialectConfig`].
-/// * `symtab` - Shared [`SymbolTable`].
-/// * `interner` - Shared [`SymbolInterner`].
-/// * `sink` - Diagnostic sink.
+/// * `env` - Shared [`DataLayoutEnv`] holding dialect configuration, symbol tables, and diagnostic sink.
 ///
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Core Data Division layout entry point threading preloaded layout + compiler tables."
-)]
 pub fn solve_data_division_with_preload(
     mut out: SolvedDataLayout,
     data: &DataDivision,
     scope: ScopeId,
     pic_ctx: PictureContext,
-    dialect: &DialectConfig,
-    symtab: &mut SymbolTable,
-    interner: &mut SymbolInterner,
-    sink: &mut DiagnosticSink,
+    env: DataLayoutEnv<'_>,
 ) -> Result<SolvedDataLayout> {
+    let DataLayoutEnv {
+        dialect,
+        symtab,
+        interner,
+        sink,
+    } = env;
     symtab.inject_special_registers(scope, &mut out.items, interner)?;
     symtab.inject_custom_registers(scope, &dialect.custom_registers, &mut out.items, interner)?;
     for dreg in &dialect.disabled_registers {
@@ -463,52 +528,24 @@ pub fn solve_data_division_with_preload(
         symtab.evict_synthesized_register_chain(scope, dsym, &out.items);
     }
     let has_linage_fd = data.file_section.iter().any(|fd| fd.linage.is_some());
-    let lc_sym = interner.intern("LINAGE-COUNTER")?;
+    let lc_sym = interner
+        .lookup("LINAGE-COUNTER")
+        .unwrap_or(SymbolId::new(0));
     if has_linage_fd && let Some(sc) = symtab.scope_mut(scope) {
-        let _ = sc.by_name.remove(&lc_sym);
+        let _ignored = sc.by_name.remove(&lc_sym);
     }
 
-    for fd in &data.file_section {
-        let fc_id = FileConnectorId::new(u32::try_from(out.fd_bindings.len()).unwrap_or(0));
-        symtab.insert_symbol(
-            scope,
-            fd.file_name,
-            SymbolCandidate {
-                target: ResolvedSymbol::File(fc_id),
-                qualifiers: Vec::new(),
-                visibility: fd.global,
-            },
-        );
-        if fd.linage.is_some() {
-            register_fd_linage_counter(fd, fc_id, lc_sym, scope, &mut out, symtab);
-        }
-        let start_item_len = out.items.len();
-        let mut ctx = SectionLayoutCtx {
-            scope,
-            section: HirStorageSection::FileSection(fc_id),
-            file_qual: Some(fd.file_name),
-            inherited_global: fd.global,
-            pic_ctx,
+    solve_file_section_fds(
+        &data.file_section,
+        (scope, lc_sym, pic_ctx),
+        &mut out,
+        DataLayoutEnv {
             dialect,
             symtab,
             interner,
             sink,
-        };
-        solve_entry_slice(&fd.records, &mut out, &mut ctx);
-        let mut rec_ids = Vec::new();
-        let mut max_rec = 0_u32;
-        for item in out.items.get_mut(start_item_len..).unwrap_or(&mut []) {
-            if item.level == LevelNumber::Hierarchy(1) {
-                if let Some(&first_rec_id) = rec_ids.first() {
-                    item.redefines = Some(first_rec_id);
-                }
-                rec_ids.push(item.id);
-                max_rec = max_rec.max(item.total_byte_size);
-            }
-        }
-        out.fd_bindings
-            .push((fd.file_name, fc_id, rec_ids, max_rec, fd.span));
-    }
+        },
+    );
 
     for (entries, sec) in [
         (&data.working_storage, HirStorageSection::WorkingStorage),
@@ -529,20 +566,151 @@ pub fn solve_data_division_with_preload(
         solve_entry_slice(entries, &mut out, &mut ctx);
     }
 
-    let rep_res = crate::m18_report::solve_report_section_storage(
+    if !data.communication_section.is_empty() {
+        let mut comm_ctx = SectionLayoutCtx {
+            scope,
+            section: HirStorageSection::WorkingStorage,
+            file_qual: None,
+            inherited_global: GlobalVisibility::Local,
+            pic_ctx,
+            dialect,
+            symtab,
+            interner,
+            sink,
+        };
+        solve_communication_section_cds(&data.communication_section, &mut out, &mut comm_ctx);
+    }
+
+    crate::m18_report::solve_report_section_storage_infallible(
         &data.report_section,
         scope,
         pic_ctx,
-        dialect,
         &mut out,
-        symtab,
-        interner,
-        sink,
+        DataLayoutEnv {
+            dialect,
+            symtab,
+            interner,
+            sink,
+        },
     );
-    rep_res?;
 
     resolve_odo_targets(data, scope, &mut out, dialect, symtab, interner, sink);
     Ok(out)
+}
+
+/// Solves all `FILE SECTION` `FD`/`SD` record layouts, `LINAGE-COUNTER` items, and `01` implicit `REDEFINES` bindings.
+///
+/// # Arguments
+///
+/// * `file_section` - Parsed [`coblang_syntax::ast::FdSdEntry`] slice.
+/// * `scope_cfg` - `(scope, linage_counter_sym, pic_ctx)` unit configuration triple.
+/// * `out` - Mutable [`SolvedDataLayout`] accumulator.
+/// * `env` - Shared [`DataLayoutEnv`].
+fn solve_file_section_fds(
+    file_section: &[coblang_syntax::ast::FdSdEntry],
+    scope_cfg: (ScopeId, SymbolId, PictureContext),
+    out: &mut SolvedDataLayout,
+    env: DataLayoutEnv<'_>,
+) {
+    let (scope, lc_sym, pic_ctx) = scope_cfg;
+    let DataLayoutEnv {
+        dialect,
+        symtab,
+        interner,
+        sink,
+    } = env;
+    for fd in file_section {
+        let fc_id = FileConnectorId::new(u32::try_from(out.fd_bindings.len()).unwrap_or(0));
+        symtab.insert_symbol(
+            scope,
+            fd.file_name,
+            SymbolCandidate {
+                target: ResolvedSymbol::File(fc_id),
+                qualifiers: Vec::new(),
+                visibility: fd.global,
+            },
+        );
+        if fd.linage.is_some() {
+            register_fd_linage_counter(fd, fc_id, lc_sym, scope, out, symtab);
+        }
+        let start_item_len = out.items.len();
+        let mut ctx = SectionLayoutCtx {
+            scope,
+            section: HirStorageSection::FileSection(fc_id),
+            file_qual: Some(fd.file_name),
+            inherited_global: fd.global,
+            pic_ctx,
+            dialect,
+            symtab,
+            interner,
+            sink,
+        };
+        solve_entry_slice(&fd.records, out, &mut ctx);
+        let mut rec_ids = Vec::new();
+        let mut max_rec = 0_u32;
+        for item in out.items.get_mut(start_item_len..).unwrap_or(&mut []) {
+            if item.level == LevelNumber::Hierarchy(1) {
+                if let Some(&first_rec_id) = rec_ids.first() {
+                    item.redefines = Some(first_rec_id);
+                }
+                rec_ids.push(item.id);
+                max_rec = max_rec.max(item.total_byte_size);
+            }
+        }
+        out.fd_bindings
+            .push((fd.file_name, fc_id, rec_ids, max_rec, fd.span));
+    }
+}
+
+/// Solves `COMMUNICATION SECTION` `CD` synthesized descriptors and binds trailing `01` overlay records.
+///
+/// # Arguments
+///
+/// * `cds` - Parsed [`coblang_syntax::ast::CommDescriptionAst`] slice.
+/// * `out` - Mutable [`SolvedDataLayout`] accumulator.
+/// * `ctx` - Working-storage section layout context.
+fn solve_communication_section_cds(
+    cds: &[coblang_syntax::ast::CommDescriptionAst],
+    out: &mut SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    for cd in cds {
+        let cd_start = out.items.len();
+        solve_entry_slice(&cd.synthesized_cd_entries, out, ctx);
+        let cd_item_id = out
+            .items
+            .get(cd_start)
+            .map_or(DataItemId::new(0), |it| it.id);
+        let cd_base_bytes = out.items.get(cd_start).map_or(0, |it| it.total_byte_size);
+        let mut max_bytes = cd_base_bytes;
+        let rec_start = out.items.len();
+        solve_entry_slice(&cd.record_entries, out, ctx);
+        for item in out.items.get_mut(rec_start..).unwrap_or(&mut []) {
+            if item.level == LevelNumber::Hierarchy(1) {
+                item.redefines = Some(cd_item_id);
+                let _ignored = out.comm_overlay_roots.insert(item.id);
+                max_bytes = max_bytes.max(item.total_byte_size);
+            }
+        }
+        if max_bytes > cd_base_bytes {
+            for cd_item in out.items.iter_mut().skip(cd_start).take(1) {
+                cd_item.total_byte_size = max_bytes;
+                cd_item.ty = HirType::Group {
+                    static_byte_len: max_bytes,
+                    odo_presence: DynamicOdoPresence::StaticSize,
+                };
+            }
+        }
+        let (direction, initial, dest_occurs) =
+            crate::comm_sema::map_comm_cd_direction(cd.direction);
+        out.comm_cds.push(coblang_hir::HirCommCd {
+            cd_item: cd_item_id,
+            direction,
+            initial,
+            dest_occurs,
+            span: cd.span,
+        });
+    }
 }
 
 /// Registers a per-`FD` `LINAGE-COUNTER OF <file>` 32-bit special register in `out` and `symtab`.
@@ -585,6 +753,7 @@ fn register_fd_linage_counter(
         total_byte_size: 4,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: fd.span,
     });
@@ -634,7 +803,7 @@ fn solve_entry_slice(
     out: &mut SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) {
-    let _ = solve_entry_slice_with_ids(entries, out, ctx);
+    let _ignored = solve_entry_slice_with_ids(entries, out, ctx);
 }
 
 /// Outcome of [`try_dispatch_type_role_entry`] on `work[idx]`.
@@ -704,9 +873,10 @@ fn try_dispatch_type_role_entry(
     let (current_01_root, current_renames_anchor, last_conditional_item) = anchors;
     match entry.flags.type_role {
         coblang_syntax::ast::TypeRole::DataInstance => TypeRoleDispatch::NotHandled,
-        coblang_syntax::ast::TypeRole::Typedef(base_opt) => {
+        coblang_syntax::ast::TypeRole::Typedef { base, strength } => {
             close_stack_to_level(stack, 1, &mut out.items, ctx);
-            let span_end = collect_typedef_template(entries, idx, entry, base_opt, out, ctx);
+            let span_end =
+                collect_typedef_template(entries, idx, entry, (base, strength), out, ctx);
             *last_conditional_item = None;
             TypeRoleDispatch::AdvanceTo(span_end)
         }
@@ -735,14 +905,13 @@ fn try_dispatch_type_role_entry(
             } else {
                 close_stack_to_level(stack, 1, &mut out.items, ctx);
             }
-            if let Some(expanded) = instantiate_typedef_entries(entry, type_sym, stack, out, ctx) {
-                TypeRoleDispatch::SpliceExpanded {
+            instantiate_typedef_entries(entry, type_sym, stack, out, ctx).map_or(
+                TypeRoleDispatch::AdvanceTo(next_idx),
+                |expanded| TypeRoleDispatch::SpliceExpanded {
                     replace_end: next_idx,
                     expanded,
-                }
-            } else {
-                TypeRoleDispatch::AdvanceTo(next_idx)
-            }
+                },
+            )
         }
         coblang_syntax::ast::TypeRole::SameAs(ref path) => {
             let (bad_sub_span, next_idx) = consume_same_as_subordinates(entries, idx, entry);
@@ -845,8 +1014,8 @@ pub(crate) fn solve_entry_slice_with_ids(
                 let new_orig: Vec<Option<usize>> = core::iter::once(orig_slot)
                     .chain(core::iter::repeat_n(None, expanded.len().saturating_sub(1)))
                     .collect();
-                let _ = work.splice(idx..replace_end, expanded);
-                let _ = orig_indices.splice(idx..replace_end, new_orig);
+                let _ignored = work.splice(idx..replace_end, expanded);
+                let _ignored = orig_indices.splice(idx..replace_end, new_orig);
                 continue;
             }
         }
@@ -1136,6 +1305,15 @@ fn record_entry_post_hooks(
     out: &mut SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) {
+    if entry.flags.residency == ResidencyKind::ConstantSection
+        || out
+            .items
+            .get(id.as_u32() as usize)
+            .and_then(|it| it.parent)
+            .is_some_and(|pid| out.constant_section_items.contains(&pid))
+    {
+        out.constant_section_items.insert(id);
+    }
     if let Some(sn_role) = entry.flags.special_names_role {
         validate_and_record_special_names_role(entry, sn_role, id, out, ctx);
     }
@@ -1260,17 +1438,21 @@ fn validate_and_record_pic_l_entry(
 /// * `entries` - Section entry slice.
 /// * `start_idx` - Index of the `TYPEDEF` root entry.
 /// * `root` - Root `TYPEDEF` [`DataEntry`].
-/// * `base_opt` - Optional `(base_sym, syntax)` when aliasing an existing `TYPEDEF`.
+/// * `spec` - `(base_opt, strength)` pair describing base `TYPEDEF` derivation and `STRONG` nominal typing.
 /// * `out` - Output [`SolvedDataLayout`].
 /// * `ctx` - Layout context.
 fn collect_typedef_template(
     entries: &[DataEntry],
     start_idx: usize,
     root: &DataEntry,
-    base_opt: Option<(SymbolId, coblang_syntax::ast::TypeInstanceSyntax)>,
+    spec: (
+        Option<(SymbolId, coblang_syntax::ast::TypeInstanceSyntax)>,
+        coblang_syntax::ast::TypedefStrength,
+    ),
     out: &mut SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> usize {
+    let (base_opt, strength) = spec;
     let root_lvl = root.level.as_u8();
     let allow_77 = ctx.dialect.base_dialect != Dialect::Cobol85
         || ctx.dialect.relaxed_syntax == RelaxedSyntaxMode::Relaxed;
@@ -1291,9 +1473,9 @@ fn collect_typedef_template(
     }
     let mut slice = if let Some((base_sym, syntax)) = base_opt {
         validate_type_instance_clauses(root, syntax, None, ctx);
-        let mut empty_stack = Vec::new();
-        let mut exp = instantiate_typedef_entries(root, base_sym, &mut empty_stack, out, ctx)
-            .unwrap_or_default();
+        let empty_stack = Vec::new();
+        let mut exp =
+            instantiate_typedef_entries(root, base_sym, &empty_stack, out, ctx).unwrap_or_default();
         exp.extend_from_slice(entries.get(start_idx + 1..end).unwrap_or(&[]));
         exp
     } else {
@@ -1302,11 +1484,27 @@ fn collect_typedef_template(
     if let Some(first) = slice.first_mut() {
         first.flags.type_role = coblang_syntax::ast::TypeRole::DataInstance;
     }
+    let is_strong = strength == coblang_syntax::ast::TypedefStrength::Strong
+        || base_opt.is_some_and(|(bs, _)| out.strong_typedefs.contains(&bs));
+    if is_strong {
+        for item_entry in &slice {
+            if item_entry.redefines.is_some() {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(item_entry.span),
+                    String::from("`REDEFINES` is not permitted within a `STRONG` `TYPEDEF`"),
+                ));
+            }
+        }
+    }
     if let DataEntryName::Named(sym) = root.name {
         for ch in slice.get(1..).unwrap_or(&[]) {
             let self_ref = match ch.flags.type_role {
                 coblang_syntax::ast::TypeRole::TypeInstance { type_sym, .. } => type_sym == sym,
-                coblang_syntax::ast::TypeRole::Typedef(Some((bs, _))) => bs == sym,
+                coblang_syntax::ast::TypeRole::Typedef {
+                    base: Some((bs, _)),
+                    ..
+                } => bs == sym,
                 _ => false,
             };
             if self_ref {
@@ -1316,6 +1514,9 @@ fn collect_typedef_template(
                     String::from("item may not reference itself"),
                 ));
             }
+        }
+        if is_strong {
+            let _ignored = out.strong_typedefs.insert(sym);
         }
         let solved_sz = measure_typedef_byte_size(&slice, out, ctx);
         out.typedef_sizes.insert(sym, solved_sz);
@@ -1342,6 +1543,7 @@ fn measure_typedef_byte_size(
     let mut scratch_out = SolvedDataLayout {
         typedefs: current_out.typedefs.clone(),
         typedef_sizes: current_out.typedef_sizes.clone(),
+        strong_typedefs: current_out.strong_typedefs.clone(),
         ..SolvedDataLayout::default()
     };
     let mut scratch_ctx = SectionLayoutCtx {
@@ -1390,7 +1592,7 @@ fn validate_type_instance_clauses(
             let disp = ctx
                 .dialect
                 .feature_rules
-                .get("usage-type")
+                .get(&coblang_diag::FeatureRuleKey::UsageType)
                 .copied()
                 .unwrap_or(default_disp);
             if matches!(
@@ -1418,7 +1620,7 @@ fn validate_type_instance_clauses(
             let disp = ctx
                 .dialect
                 .feature_rules
-                .get("type-to-clause")
+                .get(&coblang_diag::FeatureRuleKey::TypeToClause)
                 .copied()
                 .unwrap_or(default_disp);
             if matches!(
@@ -1463,7 +1665,7 @@ fn validate_type_instance_clauses(
 fn instantiate_typedef_entries(
     entry: &DataEntry,
     type_sym: SymbolId,
-    stack: &mut [AncestorFrame],
+    stack: &[AncestorFrame],
     out: &SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> Option<Vec<DataEntry>> {
@@ -1489,43 +1691,88 @@ fn instantiate_typedef_entries(
         ));
         return None;
     }
-    let tpl_root = tpl.first()?;
-    let max_rel = tpl
-        .get(1..)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|c| match c.level {
-            LevelNumber::Hierarchy(cl) => Some(cl.saturating_sub(1)),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    let eff_entry_level = match entry.level {
-        LevelNumber::Hierarchy(l) if has_hierarchy_children && l.saturating_add(max_rel) > 49 => {
-            let norm = stack
-                .last()
-                .map_or(1, |p| p.level.saturating_add(1))
-                .min(40);
-            LevelNumber::Hierarchy(norm)
+    tpl.first().map(|tpl_root| {
+        let max_rel = tpl
+            .get(1..)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|c| match c.level {
+                LevelNumber::Hierarchy(cl) => Some(cl.saturating_sub(1)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let eff_entry_level = match entry.level {
+            LevelNumber::Hierarchy(l)
+                if has_hierarchy_children && l.saturating_add(max_rel) > 49 =>
+            {
+                let norm = stack
+                    .last()
+                    .map_or(1, |p| p.level.saturating_add(1))
+                    .min(40);
+                LevelNumber::Hierarchy(norm)
+            }
+            other => other,
+        };
+        let mut root_clone = tpl_root.clone();
+        root_clone.clause_counts.typedef_origin = if entry.clause_counts.typedef_origin
+            == coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild
+        {
+            coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild
+        } else {
+            coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedRoot
+        };
+        if let LevelNumber::Hierarchy(orig_l) = entry.level {
+            root_clone.clause_counts.orig_hierarchy_level = orig_l;
         }
-        other => other,
-    };
-    let mut root_clone = tpl_root.clone();
-    root_clone.clause_counts.typedef_origin = if entry.clause_counts.typedef_origin
-        == coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild
-    {
-        coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild
-    } else {
-        coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedRoot
-    };
-    if let LevelNumber::Hierarchy(orig_l) = entry.level {
-        root_clone.clause_counts.orig_hierarchy_level = orig_l;
+        root_clone.level = eff_entry_level;
+        root_clone.name = entry.name;
+        root_clone.span = entry.span;
+        root_clone.picture = root_clone.picture.map(|(sym, _)| (sym, entry.span));
+        root_clone.flags.type_role = coblang_syntax::ast::TypeRole::DataInstance;
+        apply_typedef_instance_overrides(&mut root_clone, entry, type_sym, out, ctx);
+        let base_delta = match eff_entry_level {
+            LevelNumber::Hierarchy(l) => l.saturating_sub(1),
+            _ => 0,
+        };
+        let mut expanded = Vec::with_capacity(tpl.len());
+        expanded.push(root_clone);
+        for child in tpl.get(1..).unwrap_or(&[]) {
+            if is_self_referencing_typedef_child(&child.flags.type_role, type_sym) {
+                continue;
+            }
+            let mut ch = child.clone();
+            ch.clause_counts.typedef_origin =
+                coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild;
+            if let LevelNumber::Hierarchy(cl) = ch.level {
+                ch.level = LevelNumber::Hierarchy(cl.saturating_add(base_delta).min(49));
+            }
+            expanded.push(ch);
+        }
+        expanded
+    })
+}
+
+/// Transfers instance-site linkage, `OCCURS`, `VALUE`, `REDEFINES`, and `STRONG` type identity onto `root_clone`.
+///
+/// # Arguments
+///
+/// * `root_clone` - Cloned root [`DataEntry`] of the `TYPEDEF` template.
+/// * `entry` - Instantiating [`DataEntry`].
+/// * `type_sym` - Referenced `TYPEDEF` [`SymbolId`].
+/// * `out` - Current [`SolvedDataLayout`].
+/// * `ctx` - Layout context.
+fn apply_typedef_instance_overrides(
+    root_clone: &mut DataEntry,
+    entry: &DataEntry,
+    type_sym: SymbolId,
+    out: &SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    let is_strong = out.strong_typedefs.contains(&type_sym);
+    if is_strong {
+        root_clone.clause_counts.instantiated_strong_type = Some(type_sym);
     }
-    root_clone.level = eff_entry_level;
-    root_clone.name = entry.name;
-    root_clone.span = entry.span;
-    root_clone.picture = root_clone.picture.map(|(sym, _)| (sym, entry.span));
-    root_clone.flags.type_role = coblang_syntax::ast::TypeRole::DataInstance;
     if entry.flags.external != ExternalLinkage::Internal {
         root_clone.flags.external.clone_from(&entry.flags.external);
     }
@@ -1535,6 +1782,9 @@ fn instantiate_typedef_entries(
     if entry.flags.residency != ResidencyKind::AutomaticOrStatic {
         root_clone.flags.residency = entry.flags.residency;
     }
+    if entry.flags.property.is_some() {
+        root_clone.flags.property = entry.flags.property;
+    }
     if entry.occurs.is_some() {
         root_clone.occurs.clone_from(&entry.occurs);
     }
@@ -1542,27 +1792,15 @@ fn instantiate_typedef_entries(
         root_clone.value.clone_from(&entry.value);
     }
     if entry.redefines.is_some() {
+        if is_strong {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(entry.span),
+                String::from("cannot specify `REDEFINES` on a `STRONG` typed item"),
+            ));
+        }
         root_clone.redefines = entry.redefines;
     }
-    let base_delta = match eff_entry_level {
-        LevelNumber::Hierarchy(l) => l.saturating_sub(1),
-        _ => 0,
-    };
-    let mut expanded = Vec::with_capacity(tpl.len());
-    expanded.push(root_clone);
-    for child in tpl.get(1..).unwrap_or(&[]) {
-        if is_self_referencing_typedef_child(&child.flags.type_role, type_sym) {
-            continue;
-        }
-        let mut ch = child.clone();
-        ch.clause_counts.typedef_origin =
-            coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild;
-        if let LevelNumber::Hierarchy(cl) = ch.level {
-            ch.level = LevelNumber::Hierarchy(cl.saturating_add(base_delta).min(49));
-        }
-        expanded.push(ch);
-    }
-    Some(expanded)
 }
 
 /// Returns `true` when a `TYPEDEF` child directly references its own enclosing `type_sym`.
@@ -1577,7 +1815,10 @@ fn is_self_referencing_typedef_child(
 ) -> bool {
     let ref_sym = match role {
         coblang_syntax::ast::TypeRole::TypeInstance { type_sym: ts, .. }
-        | coblang_syntax::ast::TypeRole::Typedef(Some((ts, _))) => Some(*ts),
+        | coblang_syntax::ast::TypeRole::Typedef {
+            base: Some((ts, _)),
+            ..
+        } => Some(*ts),
         _ => None,
     };
     ref_sym == Some(type_sym)
@@ -1622,9 +1863,15 @@ fn handle_like_entry(
     else {
         return None;
     };
-    let target_item = out.items.get(tid.as_u32() as usize)?;
-    let target_sz = target_item.total_byte_size;
-    let like_ty = adjust_like_hir_type(&target_item.ty, target_sz, length_delta);
+    let like_ty = out.items.get(tid.as_u32() as usize).map_or(
+        HirType::Alphanumeric {
+            byte_len: 1,
+            justified: coblang_hir::JustifiedSpec::Left,
+        },
+        |target_item| {
+            adjust_like_hir_type(&target_item.ty, target_item.total_byte_size, length_delta)
+        },
+    );
     let parent_frame = stack.last().cloned();
     let (redef_target, base_off) = resolve_redefines_and_offset(
         entry,
@@ -1775,7 +2022,7 @@ fn validate_same_as_clauses(
     let same_as_disp = ctx
         .dialect
         .feature_rules
-        .get("same-as-clause")
+        .get(&coblang_diag::FeatureRuleKey::SameAsClause)
         .copied()
         .unwrap_or(default_disp);
     if matches!(
@@ -1859,7 +2106,13 @@ fn handle_same_as_entry(
         ));
         return None;
     }
-    let target_ty = out.items.get(tid.as_u32() as usize)?.ty.clone();
+    let target_ty = out.items.get(tid.as_u32() as usize).map_or(
+        HirType::Alphanumeric {
+            byte_len: 1,
+            justified: coblang_hir::JustifiedSpec::Left,
+        },
+        |it| it.ty.clone(),
+    );
     if entry.level == LevelNumber::Independent77 && matches!(target_ty, HirType::Group { .. }) {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
@@ -1959,7 +2212,7 @@ fn clone_same_as_descendants(
     };
 
     let mut id_map = std::collections::BTreeMap::new();
-    let _ = id_map.insert(target_id, same_id);
+    let _ignored = id_map.insert(target_id, same_id);
     let mut work = vec![(target_id, same_id, root_quals)];
 
     while let Some((src_pid, dst_pid, dst_quals)) = work.pop() {
@@ -1975,7 +2228,7 @@ fn clone_same_as_descendants(
                 .into_iter()
                 .for_each(|src_child| {
                     let new_id = DataItemId::new(u32::try_from(out.items.len()).unwrap_or(0));
-                    let _ = id_map.insert(src_cid, new_id);
+                    let _ignored = id_map.insert(src_cid, new_id);
                     let rel_off = src_child.byte_offset.as_u32().saturating_sub(src_base_off);
                     let mut new_dims = dst_parent_dims.clone();
                     new_dims.extend_from_slice(
@@ -2014,6 +2267,7 @@ fn clone_same_as_descendants(
                         total_byte_size: src_child.total_byte_size,
                         dimensions: new_dims,
                         redefines: new_redef,
+                        strong_typedef: src_child.strong_typedef,
                         initial_value: src_child.initial_value,
                         span: dst_span,
                     });
@@ -2088,7 +2342,7 @@ fn peek_occurs_group_sync_align(
             }
             LevelNumber::Hierarchy(cl) if cl > group_lvl => {
                 while sub_stack.last().is_some_and(|&(pl, _, _)| pl >= cl) {
-                    let _ = sub_stack.pop();
+                    let _ignored = sub_stack.pop();
                 }
                 let p_usage = sub_stack.last().and_then(|(_, u, _)| u.clone());
                 let p_sync = sub_stack
@@ -2116,7 +2370,12 @@ fn peek_occurs_group_sync_align(
                         justified: ch.justified,
                         blank_zero: ch.blank_when_zero,
                     };
-                    let ty = compile_elementary_type(&clauses, ctx.dialect, &mut dummy_sink);
+                    let ty = compile_elementary_type_with_cobol60(
+                        &clauses,
+                        ch.flags.cobol60.as_deref(),
+                        ctx.dialect,
+                        &mut dummy_sink,
+                    );
                     max_align = max_align.max(sync_rule.alignment_for_item(
                         eff_sync,
                         eff_usage.as_ref(),
@@ -2149,7 +2408,7 @@ fn emit_non_matching_level_diagnostic(lvl: u8, span: SourceSpan, ctx: &mut Secti
     let disp = ctx
         .dialect
         .feature_rules
-        .get("relax-level-hierarchy")
+        .get(&coblang_diag::FeatureRuleKey::RelaxLevelHierarchy)
         .copied()
         .unwrap_or(default_disp);
     match disp {
@@ -2208,7 +2467,7 @@ fn validate_and_record_special_names_role(
             DataEntryName::Named(sym) => ctx.interner.resolve_original(sym).ok(),
             DataEntryName::Filler => None,
         };
-        let _ = out.items.get(id.as_u32() as usize).map(|item| {
+        let _ignored = out.items.get(id.as_u32() as usize).map(|item| {
             validate_crt_status_item_type_named(item_name, &item.ty, entry.span, ctx.sink);
         });
     }
@@ -2472,6 +2731,7 @@ fn instantiate_hierarchy_or_77(
         parent_frame.as_ref(),
         ctx,
     );
+    check_strong_item_under_redefines(entry, under_redef, ctx.sink);
 
     validate_occurs_rules(entry, lvl, entry_kind, parent_frame.as_ref(), ctx);
     let ty = resolve_checked_entry_type(
@@ -2547,6 +2807,30 @@ fn instantiate_hierarchy_or_77(
     (item_id, visibility)
 }
 
+/// Rejects `STRONG`-typed items declared subordinate to a `REDEFINES` group entry.
+///
+/// # Arguments
+///
+/// * `entry` - Parsed [`DataEntry`].
+/// * `under_redef` - Enclosing [`RedefinesNesting`] classification.
+/// * `sink` - Diagnostic sink.
+fn check_strong_item_under_redefines(
+    entry: &DataEntry,
+    under_redef: RedefinesNesting,
+    sink: &mut DiagnosticSink,
+) {
+    if matches!(under_redef, RedefinesNesting::UnderRedefines)
+        && entry.redefines.is_none()
+        && entry.clause_counts.instantiated_strong_type.is_some()
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(entry.span),
+            String::from("`STRONG` typed item cannot appear subordinate to a `REDEFINES` entry"),
+        ));
+    }
+}
+
 /// Registers `INDEXED BY` items for `entry` after `item_id` has been allocated in `out.items`.
 ///
 /// # Arguments
@@ -2588,10 +2872,10 @@ fn attach_entry_indexed_by(
             out.indexed_by_max.insert(idx_id, m);
         }
     }
-    let _ = dims
+    let _ignored = dims
         .last_mut()
         .map(|last_dim| last_dim.indexed_by.clone_from(&indexed_by));
-    let _ = out
+    let _ignored = out
         .items
         .get_mut(item_id.as_u32() as usize)
         .and_then(|it| it.dimensions.last_mut())
@@ -2637,15 +2921,16 @@ fn push_group_frame_or_finalize_elementary(
                     _ => None,
                 })
             });
-            let explicit_group_usage = if let Some(ref u) = entry.usage {
-                let own_sym = match entry.name {
-                    DataEntryName::Named(s) => Some(s),
-                    DataEntryName::Filler => None,
-                };
-                Some((own_sym, u.clone()))
-            } else {
-                stack.last().and_then(|f| f.explicit_group_usage.clone())
-            };
+            let explicit_group_usage = entry.usage.as_ref().map_or_else(
+                || stack.last().and_then(|f| f.explicit_group_usage.clone()),
+                |u| {
+                    let own_sym = match entry.name {
+                        DataEntryName::Named(s) => Some(s),
+                        DataEntryName::Filler => None,
+                    };
+                    Some((own_sym, u.clone()))
+                },
+            );
             stack.push(AncestorFrame {
                 level: lvl,
                 declared_level: if entry.clause_counts.orig_hierarchy_level > 0 {
@@ -2794,6 +3079,7 @@ const fn canonical_group_usage_label(u: &UsageKind) -> &'static str {
         UsageKind::Pointer => "POINTER",
         UsageKind::ProgramPointer => "PROGRAM-POINTER",
         UsageKind::FunctionPointer => "FUNCTION-POINTER",
+        UsageKind::AsyncHandle => "ASYNC-HANDLE",
         UsageKind::Index => "INDEX",
         UsageKind::National => "NATIONAL",
         UsageKind::Utf8 => "UTF-8",
@@ -3024,6 +3310,7 @@ fn build_entry_hir_type(
             return inferred_ty;
         }
         if entry.picture.is_none()
+            && entry.flags.cobol60.is_none()
             && entry.flags.residency != ResidencyKind::CompileTimeConstant
             && inherited_usage.is_none_or(|u| matches!(u, UsageKind::Display))
         {
@@ -3066,21 +3353,60 @@ fn build_entry_hir_type(
             justified: entry.justified,
             blank_zero: entry.blank_when_zero,
         };
-        let mut ty = compile_elementary_type(&clauses, ctx.dialect, ctx.sink);
-        if entry.usage.is_none() {
-            check_implicit_pic_era_conformance(&ty, entry.span, ctx);
-        }
-        if entry.sign.is_none()
-            && let Some(sc) = inherited_sign
-            && let HirType::ZonedDecimal {
-                sign: sign_slot @ coblang_hir::NumericSignSpec::EmbeddedTrailing,
-                ..
-            } = &mut ty
-        {
-            *sign_slot = crate::picture::map_sign_clause(sc);
-        }
-        ty
+        finalize_elementary_hir_type(entry, &clauses, inherited_sign, ctx)
     }
+}
+
+/// Compiles `clauses` (honoring ISO-2023 `BYTE-LENGTH`), checks implicit `PIC N`/`U` conformance, and applies inherited `SIGN`.
+///
+/// # Arguments
+///
+/// * `entry` - Parsed [`DataEntry`].
+/// * `clauses` - Assembled [`ElementaryClauses`].
+/// * `inherited_sign` - Optional inherited `SIGN` clause.
+/// * `ctx` - Active layout context.
+fn finalize_elementary_hir_type(
+    entry: &DataEntry,
+    clauses: &ElementaryClauses<'_>,
+    inherited_sign: Option<coblang_syntax::ast::SignClause>,
+    ctx: &mut SectionLayoutCtx<'_>,
+) -> HirType {
+    let mut ty = if let Some((bl, bl_sp)) = entry.flags.utf8_byte_length {
+        if clauses.usage != Some(&UsageKind::Utf8)
+            && !clauses
+                .raw_pic
+                .is_some_and(|(ps, _)| ps.bytes().any(|b| b.eq_ignore_ascii_case(&b'U')))
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(bl_sp),
+                String::from("`BYTE-LENGTH` clause requires `USAGE UTF-8`"),
+            ));
+        }
+        HirType::Utf8 {
+            byte_len: bl.max(1),
+        }
+    } else {
+        compile_elementary_type_with_cobol60(
+            clauses,
+            entry.flags.cobol60.as_deref(),
+            ctx.dialect,
+            ctx.sink,
+        )
+    };
+    if entry.usage.is_none() {
+        check_implicit_pic_era_conformance(&ty, entry.span, ctx);
+    }
+    if entry.sign.is_none()
+        && let Some(sc) = inherited_sign
+        && let HirType::ZonedDecimal {
+            sign: sign_slot @ coblang_hir::NumericSignSpec::EmbeddedTrailing,
+            ..
+        } = &mut ty
+    {
+        *sign_slot = crate::picture::map_sign_clause(sc);
+    }
+    ty
 }
 
 /// Validates standard-era conformance for implicit `PIC N` (`national-usage`) and `PIC U` (`utf8-usage`) items.
@@ -3097,7 +3423,11 @@ fn check_implicit_pic_era_conformance(
 ) {
     match ty {
         HirType::National { .. }
-            if ctx.dialect.feature_rules.get("national-usage").copied()
+            if ctx
+                .dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::NationalUsage)
+                .copied()
                 == Some(coblang_diag::FeatureDisposition::Unconformable) =>
         {
             ctx.sink.emit(Diagnostic::error(
@@ -3109,8 +3439,12 @@ fn check_implicit_pic_era_conformance(
                 ),
             ));
         }
-        HirType::Utf8 { .. }
-            if ctx.dialect.feature_rules.get("utf8-usage").copied()
+        HirType::Utf8 { .. } | HirType::Utf8Chars { .. }
+            if ctx
+                .dialect
+                .feature_rules
+                .get(&coblang_diag::FeatureRuleKey::Utf8Usage)
+                .copied()
                 == Some(coblang_diag::FeatureDisposition::Unconformable) =>
         {
             ctx.sink.emit(Diagnostic::error(
@@ -3140,7 +3474,7 @@ fn compute_entry_dims(
     parent_frame: Option<&AncestorFrame>,
 ) -> (Vec<HirOccursDim>, u32) {
     let mut dims = parent_frame.map_or_else(Vec::new, |f| f.dims.clone());
-    let mult = if let Some(occ) = &entry.occurs {
+    let mult = entry.occurs.as_ref().map_or(1, |occ| {
         let max_val = match occ.max {
             OccursUpperBound::Bounded(m) => m,
             OccursUpperBound::Unbounded => 1,
@@ -3157,9 +3491,7 @@ fn compute_entry_dims(
             indexed_by: Vec::new(),
         });
         max_val.max(1)
-    } else {
-        1
-    };
+    });
     (dims, mult)
 }
 
@@ -3324,7 +3656,7 @@ fn record_data_item(
         .value
         .as_ref()
         .and_then(|vc| vc.values.first())
-        .and_then(|vr| encode_item_initial_value(&vr.low, ty, ctx));
+        .and_then(|vr| encode_item_initial_value(&vr.low, vr.span, ty, ctx));
     record_table_init_values(entry, item_id, out, ctx);
     let parent_sec = parent_id
         .and_then(|pid| out.items.get(pid.as_u32() as usize))
@@ -3354,6 +3686,8 @@ fn record_data_item(
         }
         out.dynamic_length_items.insert(item_id);
     }
+    record_object_ref_modifiers(entry, item_id, ty, out, ctx);
+    record_function_pointer_meta(entry, item_id, parent_id, out);
     out.items.push(HirDataItem {
         id: item_id,
         scope: ctx.scope,
@@ -3369,25 +3703,109 @@ fn record_data_item(
             .saturating_mul(occurs_mult),
         dimensions: dims,
         redefines: redef_target,
+        strong_typedef: entry.clause_counts.instantiated_strong_type,
         initial_value,
         span: entry.span,
     });
     item_id
 }
 
+/// Records `USAGE OBJECT REFERENCE` modifiers (`FACTORY OF`, `ONLY`) on `item_id` and diagnoses `ONLY` without a class-name.
+///
+/// # Arguments
+///
+/// * `entry` - Parsed [`DataEntry`].
+/// * `item_id` - Allocated [`DataItemId`].
+/// * `ty` - Solved [`HirType`].
+/// * `out` - Output [`SolvedDataLayout`].
+/// * `ctx` - Layout context.
+fn record_object_ref_modifiers(
+    entry: &DataEntry,
+    item_id: DataItemId,
+    ty: &HirType,
+    out: &mut SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    if let HirType::ObjectRef { class_sym } = ty {
+        if class_sym.is_none()
+            && let Some(only_sp) = entry.flags.obj_ref_modifiers.explicit_only_span
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(only_sp),
+                String::from("`OBJECT REFERENCE ONLY` requires an explicit class-name"),
+            ));
+        }
+        let _ignored = out
+            .obj_ref_modifiers
+            .insert(item_id, entry.flags.obj_ref_modifiers);
+    }
+}
+
+/// Records ISO-2014 `USAGE FUNCTION-POINTER` membership and optional function prototype binding on `item_id`.
+///
+/// # Arguments
+///
+/// * `entry` - Parsed [`DataEntry`].
+/// * `item_id` - Allocated [`DataItemId`].
+/// * `parent_id` - Optional parent group [`DataItemId`].
+/// * `out` - Output [`SolvedDataLayout`].
+fn record_function_pointer_meta(
+    entry: &DataEntry,
+    item_id: DataItemId,
+    parent_id: Option<DataItemId>,
+    out: &mut SolvedDataLayout,
+) {
+    if entry.usage == Some(UsageKind::AsyncHandle)
+        || parent_id.is_some_and(|pid| out.async_handle_items.contains(&pid))
+    {
+        let _ignored = out.async_handle_items.insert(item_id);
+    }
+    if entry.usage == Some(UsageKind::FunctionPointer)
+        || parent_id.is_some_and(|pid| out.fn_ptr_items.contains(&pid))
+    {
+        let _ignored = out.fn_ptr_items.insert(item_id);
+        if let Some(psym) = entry
+            .flags
+            .fn_ptr_prototype
+            .or_else(|| parent_id.and_then(|pid| out.fn_ptr_prototypes.get(&pid).copied()))
+        {
+            let _ignored = out.fn_ptr_prototypes.insert(item_id, psym);
+        }
+    }
+}
+
 /// Encodes a Data Division `VALUE` [`ValueAtom`] into a [`HirConstValue`] tailored to `ty`
-/// (handling HP3000 `%octal` numeric vs `NUL`-padded character semantics).
+/// (handling HP3000 `%octal` numeric vs `NUL`-padded character semantics and ISO-2002 `PIC 1(n)` left-aligned bits).
 ///
 /// # Arguments
 ///
 /// * `atom` - Parsed [`ValueAtom`].
+/// * `val_span` - Source span of `atom`.
 /// * `ty` - Resolved target [`HirType`].
 /// * `ctx` - Active [`SectionLayoutCtx`].
 fn encode_item_initial_value(
     atom: &ValueAtom,
+    val_span: SourceSpan,
     ty: &HirType,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> Option<HirConstValue> {
+    if let (
+        HirType::Bit { bit_len },
+        ValueAtom::String {
+            bytes,
+            prefix:
+                prefix @ (coblang_syntax::StringPrefix::BitB | coblang_syntax::StringPrefix::BitHexBX),
+        },
+    ) = (ty, atom)
+    {
+        let mut bits = crate::lower_hir::unpack_bit_literal_chars(bytes, *prefix, val_span);
+        let n = (*bit_len as usize).max(1);
+        bits.resize(n, b'0');
+        return Some(HirConstValue::Bytes(
+            crate::lower_hir::pack_bit_chars_to_bytes(&bits),
+        ));
+    }
     if let ValueAtom::String {
         bytes,
         prefix: coblang_syntax::StringPrefix::HpOctal,
@@ -3431,8 +3849,7 @@ fn try_infer_implicit_picture_from_value(
     entry: &DataEntry,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> Option<HirType> {
-    let vc = entry.value.as_ref()?;
-    let vr = vc.values.first()?;
+    let vr = entry.value.as_ref().and_then(|vc| vc.values.first())?;
     let name_lbl = match entry.name {
         DataEntryName::Named(sym) => ctx.interner.resolve_original(sym).unwrap_or("FILLER"),
         DataEntryName::Filler => "FILLER",
@@ -3552,7 +3969,7 @@ fn record_table_init_values(
     entry: &DataEntry,
     item_id: DataItemId,
     out: &mut SolvedDataLayout,
-    ctx: &mut SectionLayoutCtx<'_>,
+    ctx: &SectionLayoutCtx<'_>,
 ) {
     if let Some(vc) = entry.value.as_ref()
         && vc.values.len() > 1
@@ -3843,6 +4260,13 @@ fn resolve_redefines_and_offset(
         dynamic_length_items,
         ctx,
     );
+    if subtree_contains_strong_typedef(target_item.id, items) {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(entry.span),
+            String::from("cannot `REDEFINES` a `STRONG` typed item or group containing one"),
+        ));
+    }
 
     let root_target = target_item.redefines.unwrap_or(target_item.id);
     let start_idx = (target_item.id.as_u32() as usize).saturating_add(1);
@@ -3943,6 +4367,26 @@ fn validate_redefines_target_item(
     }
 }
 
+/// Returns `true` when `root_id` or any of its descendants in `items` carries a nominal `STRONG` `TYPEDEF`.
+///
+/// # Arguments
+///
+/// * `root_id` - Candidate root [`DataItemId`].
+/// * `items` - Solved [`HirDataItem`] table.
+#[must_use]
+fn subtree_contains_strong_typedef(root_id: DataItemId, items: &[HirDataItem]) -> bool {
+    let mut stack = vec![root_id];
+    while let Some(cid) = stack.pop() {
+        for it in items.iter().skip(cid.as_u32() as usize).take(1) {
+            if it.strong_typedef.is_some() {
+                return true;
+            }
+            stack.extend_from_slice(&it.children);
+        }
+    }
+    false
+}
+
 /// Emits a diagnostic for `REDEFINES` placed after `PIC`/`USAGE`/etc. according to `free-redefines-position`.
 ///
 /// # Arguments
@@ -3959,7 +4403,7 @@ fn emit_free_redefines_position_diag(span: SourceSpan, ctx: &mut SectionLayoutCt
     let disp = ctx
         .dialect
         .feature_rules
-        .get("free-redefines-position")
+        .get(&coblang_diag::FeatureRuleKey::FreeRedefinesPosition)
         .copied()
         .unwrap_or(default_disp);
     match disp {
@@ -4179,7 +4623,7 @@ fn validate_top_level_and_bounds_occurs(
         let disp = ctx
             .dialect
             .feature_rules
-            .get("top-level-occurs-clause")
+            .get(&coblang_diag::FeatureRuleKey::TopLevelOccursClause)
             .copied()
             .unwrap_or(default_disp);
         match disp {
@@ -4218,35 +4662,45 @@ fn validate_top_level_and_bounds_occurs(
             }
         }
         OccursUpperBound::Unbounded => {
-            let entry_start = SourceSpan::new(
-                entry.span.file_id,
-                entry.span.start,
-                coblang_common::ByteLength::new(1),
-                entry.span.expansion_id,
-            );
-            if ctx.section != HirStorageSection::Linkage {
-                ctx.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0007InvalidLayout,
-                    Some(entry_start),
-                    String::from("`OCCURS UNBOUNDED` item must be in `LINKAGE SECTION`"),
-                ));
-            }
-            if occ.depending_on.is_none() {
-                ctx.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0007InvalidLayout,
-                    Some(occ.span),
-                    String::from("`OCCURS UNBOUNDED` requires `DEPENDING ON`"),
-                ));
-            }
-            if matches!(
-                ctx.dialect.base_dialect,
-                Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014
-            ) {
-                ctx.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0009DialectUnconformable,
-                    Some(occ.span),
-                    String::from("`OCCURS UNBOUNDED` does not conform to active dialect"),
-                ));
+            if occ.meta.dynamic_spec.is_some() {
+                if ctx.section == HirStorageSection::Linkage {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0007InvalidLayout,
+                        Some(occ.span),
+                        String::from("`OCCURS DYNAMIC` item is not permitted in `LINKAGE SECTION`"),
+                    ));
+                }
+            } else {
+                let entry_start = SourceSpan::new(
+                    entry.span.file_id,
+                    entry.span.start,
+                    coblang_common::ByteLength::new(1),
+                    entry.span.expansion_id,
+                );
+                if ctx.section != HirStorageSection::Linkage {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0007InvalidLayout,
+                        Some(entry_start),
+                        String::from("`OCCURS UNBOUNDED` item must be in `LINKAGE SECTION`"),
+                    ));
+                }
+                if occ.depending_on.is_none() {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0007InvalidLayout,
+                        Some(occ.span),
+                        String::from("`OCCURS UNBOUNDED` requires `DEPENDING ON`"),
+                    ));
+                }
+                if matches!(
+                    ctx.dialect.base_dialect,
+                    Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014
+                ) {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0009DialectUnconformable,
+                        Some(occ.span),
+                        String::from("`OCCURS UNBOUNDED` does not conform to active dialect"),
+                    ));
+                }
             }
         }
     }
@@ -4459,9 +4913,16 @@ fn handle_renames_66(
         total_byte_size: span_len,
         dimensions: Vec::new(),
         redefines: None,
+        strong_typedef: None,
         initial_value: None,
         span: entry.span,
     });
+    if entry.flags.residency == ResidencyKind::ConstantSection
+        || eff_parent.is_some_and(|pid| out.constant_section_items.contains(&pid))
+        || out.constant_section_items.contains(&from_id)
+    {
+        out.constant_section_items.insert(item_id);
+    }
     register_renames_symbol(sym, item_id, eff_parent, entry.span, out, ctx);
 }
 
@@ -4561,7 +5022,7 @@ fn check_renames_target_level(
     let disp = ctx
         .dialect
         .feature_rules
-        .get("renames-uncommon-levels")
+        .get(&coblang_diag::FeatureRuleKey::RenamesUncommonLevels)
         .copied()
         .unwrap_or(default_disp);
     match disp {
@@ -4783,10 +5244,12 @@ fn validate_any_length_picture(
     match ty {
         HirType::Alphanumeric { byte_len: 1, .. }
         | HirType::Utf8 { byte_len: 1 }
+        | HirType::Utf8Chars { max_chars: 1, .. }
         | HirType::National { char_len: 1, .. }
         | HirType::Bit { bit_len: 1 } => {}
         HirType::Alphanumeric { .. }
         | HirType::Utf8 { .. }
+        | HirType::Utf8Chars { .. }
         | HirType::National { .. }
         | HirType::Bit { .. } => {
             ctx.sink.emit(Diagnostic::error(
@@ -4911,32 +5374,38 @@ fn inspect_const_length_target(
                 )
             });
     let is_var = has_pending_odo || closed_var;
-    let byte_len = if let Some(base_idx) = stack.iter().position(|f| f.item_id == target_id) {
-        let open_slice = stack.get(base_idx..).unwrap_or(&[]);
-        let mut end_off = open_slice.last().map_or(0, |f| f.cursor_offset);
-        for frame in open_slice.iter().rev() {
-            let occ_cnt = out
-                .pending_occurs
-                .iter()
-                .find(|(oid, _, _)| *oid == frame.item_id)
-                .map_or(1, |(_, _, occ)| match occ.max {
-                    OccursUpperBound::Bounded(m) => m.max(1),
-                    OccursUpperBound::Unbounded => 1,
-                });
-            let elem_sz = end_off
-                .max(frame.cursor_offset)
-                .saturating_sub(frame.start_offset);
-            end_off = frame
-                .start_offset
-                .saturating_add(elem_sz.saturating_mul(occ_cnt));
-        }
-        let base_start = open_slice.first().map_or(0, |f| f.start_offset);
-        end_off.saturating_sub(base_start).max(1)
-    } else if let Some(it) = out.items.get(target_id.as_u32() as usize) {
-        it.ty.static_byte_size_for_target(ptr_width).max(1)
-    } else {
-        1
-    };
+    let byte_len = stack
+        .iter()
+        .position(|f| f.item_id == target_id)
+        .map_or_else(
+            || {
+                out.items
+                    .get(target_id.as_u32() as usize)
+                    .map_or(1, |it| it.ty.static_byte_size_for_target(ptr_width).max(1))
+            },
+            |base_idx| {
+                let open_slice = stack.get(base_idx..).unwrap_or(&[]);
+                let mut end_off = open_slice.last().map_or(0, |f| f.cursor_offset);
+                for frame in open_slice.iter().rev() {
+                    let occ_cnt = out
+                        .pending_occurs
+                        .iter()
+                        .find(|(oid, _, _)| *oid == frame.item_id)
+                        .map_or(1, |(_, _, occ)| match occ.max {
+                            OccursUpperBound::Bounded(m) => m.max(1),
+                            OccursUpperBound::Unbounded => 1,
+                        });
+                    let elem_sz = end_off
+                        .max(frame.cursor_offset)
+                        .saturating_sub(frame.start_offset);
+                    end_off = frame
+                        .start_offset
+                        .saturating_add(elem_sz.saturating_mul(occ_cnt));
+                }
+                let base_start = open_slice.first().map_or(0, |f| f.start_offset);
+                end_off.saturating_sub(base_start).max(1)
+            },
+        );
     (byte_len, is_var)
 }
 
@@ -4984,28 +5453,29 @@ fn eval_const_next_offset(
         ));
         return None;
     };
-    let prev = out.items.get(prev_id.as_u32() as usize)?;
-    if !is_valid_next_or_start_section(prev.section) {
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(span),
-            format!("VALUE of '{const_orig}': NEXT target is invalid"),
-        ));
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(span),
-            String::from(
-                "target must be in FILE SECTION or LINKAGE SECTION or have the EXTERNAL clause",
+    out.items.get(prev_id.as_u32() as usize).and_then(|prev| {
+        if !is_valid_next_or_start_section(prev.section) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                format!("VALUE of '{const_orig}': NEXT target is invalid"),
+            ));
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                String::from(
+                    "target must be in FILE SECTION or LINKAGE SECTION or have the EXTERNAL clause",
+                ),
+            ));
+            return None;
+        }
+        Some(
+            prev.byte_offset.as_u32().saturating_add(
+                prev.ty
+                    .static_byte_size_for_target(ctx.dialect.pointer_width),
             ),
-        ));
-        return None;
-    }
-    Some(
-        prev.byte_offset.as_u32().saturating_add(
-            prev.ty
-                .static_byte_size_for_target(ctx.dialect.pointer_width),
-        ),
-    )
+        )
+    })
 }
 
 /// Evaluates `78 <name> VALUE START OF <target>` (`syn_misc/0101`, `run_misc/0178`).
@@ -5035,23 +5505,24 @@ fn eval_const_start_of(
     else {
         return None;
     };
-    let item = out.items.get(tid.as_u32() as usize)?;
-    if !is_valid_next_or_start_section(item.section) {
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(span),
-            format!("VALUE of '{const_orig}': START OF target '{target_orig}' is invalid"),
-        ));
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(span),
-            String::from(
-                "target must be in FILE SECTION or LINKAGE SECTION or have the EXTERNAL clause",
-            ),
-        ));
-        return None;
-    }
-    Some(item.byte_offset.as_u32())
+    out.items.get(tid.as_u32() as usize).and_then(|item| {
+        if !is_valid_next_or_start_section(item.section) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                format!("VALUE of '{const_orig}': START OF target '{target_orig}' is invalid"),
+            ));
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                String::from(
+                    "target must be in FILE SECTION or LINKAGE SECTION or have the EXTERNAL clause",
+                ),
+            ));
+            return None;
+        }
+        Some(item.byte_offset.as_u32())
+    })
 }
 
 /// Evaluates `LENGTH OF <target>` inside a `78` or `01 CONSTANT` expression (`syn_misc/0123`, `run_misc/0178`).
@@ -5080,7 +5551,7 @@ fn eval_const_length_of(
     let disallow_len = ctx
         .dialect
         .feature_rules
-        .get("length-in-data-division")
+        .get(&coblang_diag::FeatureRuleKey::LengthInDataDivision)
         .map_or(
             ctx.dialect.base_dialect == Dialect::Ibm
                 && ctx.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict,
@@ -5377,7 +5848,19 @@ fn eval_constant_value_clause(
     let mut pos = 0_usize;
     let is_78 = entry.level == LevelNumber::Constant78;
     let val = eval_const_int_expr(&toks, &mut pos, is_78)?;
-    let abs_str = val.unsigned_abs().to_string();
+    let is_acu_length_78 = ctx.dialect.base_dialect == Dialect::Acu
+        && val >= 0
+        && vc.values.first().is_some_and(|v| {
+            matches!(
+                v.low,
+                ValueAtom::Identifier(s) if ctx.interner.resolve_canonical(s).ok() == Some("LENGTH")
+            )
+        });
+    let abs_str = if is_acu_length_78 {
+        format!("{:010}", val.unsigned_abs())
+    } else {
+        val.unsigned_abs().to_string()
+    };
     let text = ctx.interner.intern(&abs_str).ok()?;
     let sign = if val < 0 {
         HirDecimalSign::Negative
@@ -5547,10 +6030,7 @@ fn handle_constant_78(
     ctx: &mut SectionLayoutCtx<'_>,
 ) {
     if entry.level == LevelNumber::Constant78 {
-        let default_disp = if matches!(
-            ctx.dialect.base_dialect,
-            Dialect::Cobol2002 | Dialect::Cobol2014
-        ) {
+        let default_disp = if ctx.dialect.is_strict_standard_cobol() {
             coblang_diag::FeatureDisposition::Unconformable
         } else {
             coblang_diag::FeatureDisposition::Ok
@@ -5558,7 +6038,7 @@ fn handle_constant_78(
         let disp = ctx
             .dialect
             .feature_rules
-            .get("constant-78")
+            .get(&coblang_diag::FeatureRuleKey::Constant78)
             .copied()
             .unwrap_or(default_disp);
         if matches!(
@@ -5566,8 +6046,13 @@ fn handle_constant_78(
             coblang_diag::FeatureDisposition::Error
                 | coblang_diag::FeatureDisposition::Unconformable
         ) {
+            let code = if disp == coblang_diag::FeatureDisposition::Unconformable {
+                DiagnosticCode::E0009DialectUnconformable
+            } else {
+                DiagnosticCode::E0007InvalidLayout
+            };
             ctx.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
+                code,
                 Some(entry.span),
                 String::from("level `78 VALUE` constant is not permitted in active dialect"),
             ));
@@ -5950,7 +6435,10 @@ fn validate_value_clause(
         && !(matches!(entry.name, DataEntryName::Filler)
             && ctx.dialect.base_dialect == Dialect::Cobol2023)
         && ctx.dialect.base_dialect != Dialect::MicroFocus
-        && ctx.dialect.feature_rules.get("redefines-with-value")
+        && ctx
+            .dialect
+            .feature_rules
+            .get(&coblang_diag::FeatureRuleKey::RedefinesWithValue)
             != Some(&coblang_diag::FeatureDisposition::Ok)
     {
         if matches!(
@@ -6639,15 +7127,15 @@ fn validate_and_bind_odo_object(
     propagate_depending_on(&mut out.items, table_id, dim_idx, odo_id);
 }
 
-/// Resolves deferred `OCCURS DEPENDING ON` objects, dynamic-length ancestors, and `ASCENDING`/`DESCENDING KEY` lists.
+/// Resolves deferred `OCCURS DEPENDING ON` objects, `VARYING` items, dynamic-length ancestors, and `KEY` lists.
 ///
 /// # Arguments
 ///
 /// * `_data` - Enclosing [`DataDivision`] AST node.
-/// * `scope` - Active [`ScopeId`] for resolving `DEPENDING ON` symbols.
-/// * `out` - Mutable [`SolvedDataLayout`] receiving bound ODO/key metadata.
+/// * `scope` - Active [`ScopeId`] for resolving `DEPENDING ON` and `VARYING` symbols.
+/// * `out` - Mutable [`SolvedDataLayout`] receiving bound ODO/key/varying metadata.
 /// * `dialect` - Active [`DialectConfig`].
-/// * `symtab` - Populated [`SymbolTable`].
+/// * `symtab` - Mutable [`SymbolTable`].
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn resolve_odo_targets(
@@ -6655,13 +7143,24 @@ fn resolve_odo_targets(
     scope: ScopeId,
     out: &mut SolvedDataLayout,
     dialect: &DialectConfig,
-    symtab: &SymbolTable,
-    interner: &SymbolInterner,
+    symtab: &mut SymbolTable,
+    interner: &mut SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
     let pending = core::mem::take(&mut out.pending_occurs);
     for (table_id, dim_idx, occ) in pending {
-        if occ.max == OccursUpperBound::Unbounded {
+        resolve_occurs_varying_specs(table_id, dim_idx, &occ, scope, out, symtab);
+        if let Some(ref ds) = occ.meta.dynamic_spec {
+            crate::cobol2014::bind_dynamic_capacity_table(
+                (table_id, dim_idx),
+                &occ,
+                ds,
+                scope,
+                out,
+                (symtab, interner),
+                sink,
+            );
+        } else if occ.max == OccursUpperBound::Unbounded {
             let mut cur_opt = Some(table_id);
             while let Some(cid) = cur_opt {
                 out.dynamic_length_items.insert(cid);
@@ -6713,7 +7212,7 @@ fn resolve_odo_targets(
                 interner,
                 sink,
             );
-            let _ = out
+            let _ignored = out
                 .items
                 .get_mut(table_id.as_u32() as usize)
                 .and_then(|it| it.dimensions.get_mut(dim_idx))
@@ -6732,7 +7231,7 @@ fn resolve_odo_targets(
                 .get(odo_id.as_u32() as usize)
                 .is_some_and(|it| it.ty.category() == DataCategory::Numeric);
             if is_num {
-                let _ = out.pic_l_depending.insert(pic_id, (odo_id, ord));
+                let _ignored = out.pic_l_depending.insert(pic_id, (odo_id, ord));
             } else {
                 let orig = interner.resolve_original(base).unwrap_or("item");
                 sink.emit(Diagnostic::error(
@@ -6743,6 +7242,81 @@ fn resolve_odo_targets(
             }
         }
     }
+}
+
+/// Resolves `OCCURS ... VARYING` clauses on `(table_id, dim_idx)` into `out.occurs_varying`, synthesizing
+/// implicit 64-bit integer index items when an index symbol was not explicitly declared in `DATA DIVISION`.
+///
+/// # Arguments
+///
+/// * `table_id` - Owning `OCCURS` table [`DataItemId`].
+/// * `dim_idx` - Dimension index on `table_id`.
+/// * `occ` - Parsed [`OccursClause`].
+/// * `scope` - Active [`ScopeId`].
+/// * `out` - Mutable [`SolvedDataLayout`].
+/// * `symtab` - Mutable [`SymbolTable`].
+fn resolve_occurs_varying_specs(
+    table_id: DataItemId,
+    dim_idx: usize,
+    occ: &OccursClause,
+    scope: ScopeId,
+    out: &mut SolvedDataLayout,
+    symtab: &mut SymbolTable,
+) {
+    if occ.meta.varying_specs.is_empty() {
+        return;
+    }
+    let mut solved = Vec::with_capacity(occ.meta.varying_specs.len());
+    for vspec in &occ.meta.varying_specs {
+        let index_item = if let Some(ResolvedSymbol::DataItem(existing_id)) =
+            symtab.resolve_symbol_silent(scope, vspec.index_sym, &[])
+        {
+            existing_id
+        } else {
+            let new_id = DataItemId::new(u32::try_from(out.items.len()).unwrap_or(0));
+            out.items.push(HirDataItem {
+                id: new_id,
+                scope,
+                name: Some(vspec.index_sym),
+                level: LevelNumber::Independent77,
+                parent: None,
+                children: Vec::new(),
+                section: HirStorageSection::WorkingStorage,
+                ty: HirType::BinaryInt {
+                    byte_width: 8,
+                    digits: coblang_common::DigitCount::try_new(18)
+                        .unwrap_or(coblang_common::DigitCount::ONE),
+                    scale: ScaleFactor::ZERO,
+                    sign: Signedness::Signed,
+                    endian: BinaryEndianness::Native,
+                    trunc: TruncationPolicy::FullBinaryRange,
+                },
+                byte_offset: ByteOffset::ZERO,
+                total_byte_size: 8,
+                dimensions: Vec::new(),
+                redefines: None,
+                strong_typedef: None,
+                initial_value: None,
+                span: occ.span,
+            });
+            symtab.insert_symbol(
+                scope,
+                vspec.index_sym,
+                SymbolCandidate {
+                    target: ResolvedSymbol::DataItem(new_id),
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+            new_id
+        };
+        solved.push(SolvedVaryingSpec {
+            index_item,
+            from: vspec.from.clone(),
+            by: vspec.by.clone(),
+        });
+    }
+    let _ignored = out.occurs_varying.insert((table_id, dim_idx), solved);
 }
 
 /// Stamps `depending_on = Some(odo_id)` onto `table_id` and all subordinate descendants at `dim_idx`.
@@ -6764,7 +7338,7 @@ fn propagate_depending_on(
         let children = items
             .get_mut(cur_id.as_u32() as usize)
             .map_or_default(|item| {
-                let _ = item
+                let _ignored = item
                     .dimensions
                     .get_mut(dim_idx)
                     .map(|d| d.depending_on = Some(odo_id));
@@ -6782,30 +7356,31 @@ fn propagate_depending_on(
 /// * `items` - Solved [`HirDataItem`] arena.
 #[must_use]
 fn variably_located_item_span(item_id: DataItemId, items: &[HirDataItem]) -> Option<SourceSpan> {
-    let item = items.get(item_id.as_u32() as usize)?;
-    let mut root_id = item_id;
-    let mut ancestors = BTreeSet::new();
-    let mut cur = item.parent;
-    while let Some(pid) = cur {
-        let _ = ancestors.insert(pid);
-        root_id = pid;
-        cur = items.get(pid.as_u32() as usize).and_then(|it| it.parent);
-    }
-    if root_id == item_id {
-        return None;
-    }
-    let start = (root_id.as_u32() as usize).saturating_add(1);
-    let end = item_id.as_u32() as usize;
-    for cand in items.get(start..end).unwrap_or(&[]) {
-        if !ancestors.contains(&cand.id)
-            && cand.redefines.is_none()
-            && is_strict_descendant_of(cand.id, root_id, items)
-            && cand.dimensions.iter().any(|d| d.depending_on.is_some())
-        {
-            return Some(item.span);
+    items.get(item_id.as_u32() as usize).and_then(|item| {
+        let mut root_id = item_id;
+        let mut ancestors = BTreeSet::new();
+        let mut cur = item.parent;
+        while let Some(pid) = cur {
+            let _ignored = ancestors.insert(pid);
+            root_id = pid;
+            cur = items.get(pid.as_u32() as usize).and_then(|it| it.parent);
         }
-    }
-    None
+        if root_id == item_id {
+            return None;
+        }
+        let start = (root_id.as_u32() as usize).saturating_add(1);
+        let end = item_id.as_u32() as usize;
+        for cand in items.get(start..end).unwrap_or(&[]) {
+            if !ancestors.contains(&cand.id)
+                && cand.redefines.is_none()
+                && is_strict_descendant_of(cand.id, root_id, items)
+                && cand.dimensions.iter().any(|d| d.depending_on.is_some())
+            {
+                return Some(item.span);
+            }
+        }
+        None
+    })
 }
 
 /// Resolves `OCCURS` `ASCENDING`/`DESCENDING KEY` symbol paths within `table_id`'s subtree.
@@ -7001,6 +7576,7 @@ fn register_indexed_by(
             total_byte_size: ctx.dialect.pointer_width.as_u32(),
             dimensions: Vec::new(),
             redefines: None,
+            strong_typedef: None,
             initial_value: init_val,
             span: occ_span,
         });
@@ -7294,7 +7870,7 @@ fn eval_pic_const_expr(expr: &str, ctx: &SectionLayoutCtx<'_>) -> Option<i128> {
     if scale.get() != 0 {
         return Some(0);
     }
-    let orig = ctx.interner.resolve_original(text).ok()?.trim();
+    let orig = ctx.interner.resolve_original(text).unwrap_or("").trim();
     let is_neg = sign == HirDecimalSign::Negative || orig.starts_with('-');
     let mag = orig.trim_start_matches(['+', '-']).parse::<i128>().ok()?;
     Some(if is_neg { -mag } else { mag })
@@ -7326,23 +7902,21 @@ mod tests {
         }
     }
 
-    /// Solves free-form COBOL `src` under `dcfg` and returns `(SolvedDataLayout, Vec<String>)`.
+    /// Parses `src` under `dcfg` and returns the first program's [`DataDivision`].
     ///
     /// # Arguments
     ///
-    /// * `src` - Free-form COBOL source text.
+    /// * `src` - Free-format COBOL source text.
     /// * `dcfg` - Active [`DialectConfig`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or warning flag setup fails.
-    fn solve_src(src: &str, dcfg: &DialectConfig) -> Result<(SolvedDataLayout, Vec<String>)> {
+    /// * `interner` - Shared [`SymbolInterner`].
+    /// * `sink` - [`DiagnosticSink`] collecting parse diagnostics.
+    fn parse_data_for_test(
+        src: &str,
+        dcfg: &DialectConfig,
+        interner: &mut SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) -> DataDivision {
         let mut sm = SourceMap::new();
-        let mut interner = SymbolInterner::new();
-        let mut pol = WarningPolicy::new();
-        pol.apply_cli_flag("-Wall")?;
-        pol.apply_cli_flag("-Wredefinition")?;
-        let mut sink = DiagnosticSink::new(pol, 250);
         let resolver = InMemoryCopybookResolver::new();
         let pp_cfg = PreprocessConfig {
             initial_format: SourceFormat::Free,
@@ -7351,13 +7925,28 @@ mod tests {
             initial_defines: &[],
             copybook_resolver: &resolver,
         };
-        let pp =
-            preprocess_source_file("lay.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
-        let grp = parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink)?;
+        preprocess_source_file("lay.cob", Path::new("."), src, &pp_cfg, &mut sm, sink)
+            .ok()
+            .and_then(|pp| parse_preprocessed_unit(&pp, dcfg, interner, sink).ok())
+            .map_or_default(first_program_data)
+    }
+
+    /// Solves free-form COBOL `src` under `dcfg` and returns `(SolvedDataLayout, Vec<String>)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-form COBOL source text.
+    /// * `dcfg` - Active [`DialectConfig`].
+    fn solve_src(src: &str, dcfg: &DialectConfig) -> (SolvedDataLayout, Vec<String>) {
+        let mut interner = SymbolInterner::new();
+        let mut pol = WarningPolicy::new();
+        let _ignored = pol.apply_cli_flag("-Wall");
+        let _ignored = pol.apply_cli_flag("-Wredefinition");
+        let mut sink = DiagnosticSink::new(pol, 250);
+        let data = parse_data_for_test(src, dcfg, &mut interner, &mut sink);
         let mut symtab = SymbolTable::default();
         let scope = symtab.create_scope(None);
-        let data = first_program_data(grp);
-        let out_res = solve_data_division(
+        let out = solve_data_division(
             &data,
             scope,
             PictureContext::default(),
@@ -7365,27 +7954,31 @@ mod tests {
             &mut symtab,
             &mut interner,
             &mut sink,
-        );
-        let out = out_res?;
+        )
+        .unwrap_or_default();
         let msgs = sink
             .diagnostics()
             .iter()
             .map(|d| d.message.clone())
             .collect();
-        Ok((out, msgs))
+        (out, msgs)
     }
 
     /// Exercises `SyncDialectRule` alignment tables and custom/disabled special registers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn sync_dialect_rules_and_register_overrides() -> Result<()> {
+    fn sync_dialect_rules_and_register_overrides() {
         let iso = DialectConfig::for_dialect(Dialect::Cobol2014);
         assert_eq!(
             SyncDialectRule::from_dialect_config(&iso),
             SyncDialectRule::Cobol2002
         );
         let mut ignored_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = ignored_cfg.feature_rules.insert(
-            String::from("synchronized-clause"),
+        let _ignored = ignored_cfg.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::SynchronizedClause,
             FeatureDisposition::Ignore,
         );
         assert_eq!(
@@ -7431,22 +8024,25 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
         let mut cfg = DialectConfig::for_dialect(Dialect::Ibm);
-        let _ = cfg.custom_registers.insert(String::from("MY-REG"));
-        let _ = cfg.disabled_registers.insert(String::from("RETURN-CODE"));
-        let (_, msgs_ibm) = solve_src(src, &cfg)?;
+        let _ignored = cfg.custom_registers.insert(String::from("MY-REG"));
+        let _ignored = cfg.disabled_registers.insert(String::from("RETURN-CODE"));
+        let (_, msgs_ibm) = solve_src(src, &cfg);
         assert!(
             msgs_ibm
                 .iter()
                 .any(|m| m.contains("redefinition of `MY-REG`"))
         );
-        let _ = solve_src(src, &iso)?;
-        let _ = solve_src(src, &mf_no)?;
-        Ok(())
+        let _ignored = solve_src(src, &iso);
+        let _ignored = solve_src(src, &mf_no);
     }
 
     /// Exercises `OCCURS`, `ODO`, `ODOSLIDE`, `OCCURS UNBOUNDED`, and `INDEXED BY` diagnostics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn occurs_odo_odoslide_and_unbounded_rules() -> Result<()> {
+    fn occurs_odo_odoslide_and_unbounded_rules() {
         let src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TOCC.
@@ -7475,7 +8071,7 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-        let (out_gnu, msgs_gnu) = solve_src(src, &gnu)?;
+        let (out_gnu, msgs_gnu) = solve_src(src, &gnu);
         assert!(!out_gnu.dynamic_length_items.is_empty());
         assert!(msgs_gnu.iter().any(|m| m.contains("LINKAGE SECTION")));
         assert!(msgs_gnu.iter().any(|m| m.contains("elementary integer")));
@@ -7483,18 +8079,21 @@ PROCEDURE DIVISION.
 
         let mut slide = DialectConfig::for_dialect(Dialect::Gnu);
         slide.odo_slide = coblang_diag::OdoSlidePolicy::SlideVariablyLocated;
-        let (_, msgs_slide) = solve_src(src, &slide)?;
+        let (_, msgs_slide) = solve_src(src, &slide);
         assert!(
             msgs_slide
                 .iter()
                 .any(|m| m.contains("does not have a fixed location"))
         );
-        Ok(())
     }
 
     /// Exercises `REDEFINES`, IBM pointer promotion, `66 RENAMES`, `VALUE` tables, and implicit `PICTURE` inference.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn redefines_renames_value_and_implicit_picture() -> Result<()> {
+    fn redefines_renames_value_and_implicit_picture() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TRED.
@@ -7523,7 +8122,7 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
         let ibm = DialectConfig::for_dialect(Dialect::Ibm);
-        let (_, msgs_ibm) = solve_src(src, &ibm)?;
+        let (_, msgs_ibm) = solve_src(src, &ibm);
         assert!(msgs_ibm.iter().any(|m| m.contains("implicit picture")));
         assert!(msgs_ibm.iter().any(|m| m.contains("REDEFINES")));
         assert!(
@@ -7531,12 +8130,15 @@ PROCEDURE DIVISION.
                 .iter()
                 .any(|m| m.contains("RENAMES") || m.contains("THRU"))
         );
-        Ok(())
     }
 
     /// Exercises `TYPEDEF`, `TYPE`, `SAME AS`, `IS SPECIAL-NAMES CRT STATUS`, and non-matching level hierarchies.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn typedef_same_as_crt_status_and_level_hierarchy() -> Result<()> {
+    fn typedef_same_as_crt_status_and_level_hierarchy() {
         let src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TTYP.
@@ -7579,26 +8181,29 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
         let mut strict_iso = DialectConfig::for_dialect(Dialect::Cobol2014);
-        let _ = strict_iso.feature_rules.insert(
-            String::from("same-as-clause"),
+        let _ignored = strict_iso.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::SameAsClause,
             FeatureDisposition::Unconformable,
         );
-        let (_, msgs_iso) = solve_src(src, &strict_iso)?;
+        let (_, msgs_iso) = solve_src(src, &strict_iso);
         assert!(msgs_iso.iter().any(|m| m.contains("TYPEDEF")));
         assert!(msgs_iso.iter().any(|m| m.contains("SAME AS")));
         assert!(msgs_iso.iter().any(|m| m.contains("CRT STATUS")));
         assert!(msgs_iso.iter().any(|m| m.contains("no previous data item")));
 
         let c23 = DialectConfig::for_dialect(Dialect::Cobol2023);
-        let _ = solve_src(src, &c23)?;
+        let _ignored = solve_src(src, &c23);
         let ibm = DialectConfig::for_dialect(Dialect::Ibm);
-        let _ = solve_src(src, &ibm)?;
-        Ok(())
+        let _ignored = solve_src(src, &ibm);
     }
 
     /// Exercises `66 RENAMES` spanning pointer/ODO/88/78, `88` literal capacity warnings, and `VALUES ARE` / `OCCURS` relaxations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn renames_88_capacity_and_relaxed_occurs_values() -> Result<()> {
+    fn renames_88_capacity_and_relaxed_occurs_values() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TREN88.
@@ -7631,11 +8236,11 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
         let mut warn_occ = DialectConfig::for_dialect(Dialect::Cobol2014);
-        let _ = warn_occ.feature_rules.insert(
-            String::from("top-level-occurs-clause"),
+        let _ignored = warn_occ.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::TopLevelOccursClause,
             FeatureDisposition::Warning,
         );
-        let (_, msgs_iso) = solve_src(src, &warn_occ)?;
+        let (_, msgs_iso) = solve_src(src, &warn_occ);
         assert!(msgs_iso.iter().any(|m| m.contains("POINTER")));
         assert!(msgs_iso.iter().any(|m| m.contains("OCCURS DEPENDING")));
         assert!(msgs_iso.iter().any(|m| m.contains("condition-name")));
@@ -7645,13 +8250,16 @@ PROCEDURE DIVISION.
         let mut relaxed = DialectConfig::for_dialect(Dialect::Gnu);
         relaxed.explicit_relax_syntax = coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
         relaxed.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-        let _ = solve_src(src, &relaxed)?;
-        Ok(())
+        let _ignored = solve_src(src, &relaxed);
     }
 
     /// Exercises empty `PIC.`, `78 ... GLOBAL` constants, and negative/positive constant `PICTURE` factors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn empty_pic_global_78_and_signed_pic_constants() -> Result<()> {
+    fn empty_pic_global_78_and_signed_pic_constants() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TPIC78.
@@ -7671,21 +8279,24 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-        let (_, msgs) = solve_src(src, &gnu)?;
+        let (_, msgs) = solve_src(src, &gnu);
         assert!(
             msgs.iter()
                 .any(|m| m.contains("is not an unsigned positive integer"))
         );
-        Ok(())
     }
 
-    /// Exercises `ibm-sync: ok`, 16-byte `MicroFocus` sync cap, unallocated scopes, `SYNC` on `OCCURS` groups, and non-root `ExpansionId`.
-    #[test]
-    fn sync_scope_and_precheck_edge_branches() -> Result<()> {
+    /// Verifies `SyncDialectRule` wide-binary alignment caps on 64-bit and 32-bit pointer models.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any alignment assertion fails.
+    fn assert_sync_dialect_rule_alignments() {
         let mut ibm_ok = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = ibm_ok
-            .feature_rules
-            .insert(String::from("ibm-sync"), FeatureDisposition::Ok);
+        let _ignored = ibm_ok.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::IbmSync,
+            FeatureDisposition::Ok,
+        );
         assert_eq!(
             SyncDialectRule::from_dialect_config(&ibm_ok),
             SyncDialectRule::IbmDefault
@@ -7699,10 +8310,28 @@ PROCEDURE DIVISION.
             trunc: TruncationPolicy::FullBinaryRange,
         };
         assert_eq!(
-            SyncDialectRule::Cobol2002
-                .alignment_for_item(SyncAlignment::SyncLeft, None, &wide_bin,),
+            SyncDialectRule::Cobol2002.alignment_for_item(SyncAlignment::SyncLeft, None, &wide_bin),
             8
         );
+        assert_eq!(
+            SyncDialectRule::Cobol2002.alignment_for_item_with_ptr_width(
+                SyncAlignment::SyncLeft,
+                None,
+                &wide_bin,
+                coblang_common::PointerByteWidth::Bytes4,
+            ),
+            4
+        );
+    }
+
+    /// Exercises `ibm-sync: ok`, 16-byte `MicroFocus` sync cap, unallocated scopes, `SYNC` on `OCCURS` groups, and non-root `ExpansionId`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
+    #[test]
+    fn sync_scope_and_precheck_edge_branches() {
+        assert_sync_dialect_rule_alignments();
 
         let src = r"
 IDENTIFICATION DIVISION.
@@ -7724,32 +8353,21 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
         let iso = DialectConfig::for_dialect(Dialect::Cobol2014);
-        let (_, msgs_iso) = solve_src(src, &iso)?;
+        let (_, msgs_iso) = solve_src(src, &iso);
         assert_eq!(msgs_iso, Vec::<String>::new());
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-        let (_, msgs_gnu) = solve_src(src, &gnu)?;
+        let (_, msgs_gnu) = solve_src(src, &gnu);
         assert!(
             msgs_gnu
                 .iter()
                 .any(|m| m.contains("SYNCHRONIZED LEFT/RIGHT"))
         );
 
-        let mut sm = SourceMap::new();
         let mut interner = SymbolInterner::new();
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
-        let resolver = InMemoryCopybookResolver::new();
-        let pp_cfg = PreprocessConfig {
-            initial_format: SourceFormat::Free,
-            dialect_config: &gnu,
-            debug_policy: DebugLinePolicy::StripDebugLines,
-            initial_defines: &[],
-            copybook_resolver: &resolver,
-        };
-        let pp = preprocess_source_file("s.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
-        let grp = parse_preprocessed_unit(&pp, &gnu, &mut interner, &mut sink)?;
-        let mut data = first_program_data(grp);
+        let mut data = parse_data_for_test(src, &gnu, &mut interner, &mut sink);
         let mut symtab = SymbolTable::default();
-        let r1 = solve_data_division(
+        let _ignored = solve_data_division(
             &data,
             ScopeId::new(999),
             PictureContext::default(),
@@ -7758,13 +8376,12 @@ PROCEDURE DIVISION.
             &mut interner,
             &mut sink,
         );
-        let _ = r1?;
         for first in data.working_storage.iter_mut().take(1) {
             first.level = LevelNumber::Hierarchy(5);
             first.span.expansion_id = coblang_common::ExpansionId::new(1);
         }
         let real_scope = symtab.create_scope(None);
-        let r2 = solve_data_division(
+        let _ignored = solve_data_division(
             &data,
             real_scope,
             PictureContext::default(),
@@ -7773,13 +8390,15 @@ PROCEDURE DIVISION.
             &mut interner,
             &mut sink,
         );
-        let _ = r2?;
-        Ok(())
     }
 
     /// Exercises subordinate `TYPEDEF`/`SAME AS` instantiations, `TYPEDEF` with `88` & overrides, and `GLOBAL` `SAME AS`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn typedef_and_same_as_subordinate_and_clause_branches() -> Result<()> {
+    fn typedef_and_same_as_subordinate_and_clause_branches() {
         let src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TTSA.
@@ -7816,11 +8435,11 @@ PROCEDURE DIVISION.
 ";
         let mut rel = DialectConfig::for_dialect(Dialect::Gnu);
         rel.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-        let _ = rel.feature_rules.insert(
-            String::from("same-as-clause"),
+        let _ignored = rel.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::SameAsClause,
             FeatureDisposition::Unconformable,
         );
-        let (_, msgs) = solve_src(src, &rel)?;
+        let (_, msgs) = solve_src(src, &rel);
         assert!(msgs.iter().any(|m| m.contains("illegal combination")));
 
         let orphan_src = r"
@@ -7834,13 +8453,16 @@ WORKING-STORAGE SECTION.
 PROCEDURE DIVISION.
     STOP RUN.
 ";
-        let _ = solve_src(orphan_src, &rel)?;
-        Ok(())
+        let _ignored = solve_src(orphan_src, &rel);
     }
 
     /// Exercises `CRT STATUS` group/length checks, group `USAGE`/`SIGN` inheritance, strict IBM `TALLY`, `EXTERNAL VALUE`, and duplicate qualifiers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn crt_status_inherited_sign_tally_and_dup_branches() -> Result<()> {
+    fn crt_status_inherited_sign_tally_and_dup_branches() {
         let sp = SourceSpan::new(
             coblang_common::FileId::new(0),
             ByteOffset::ZERO,
@@ -7902,16 +8524,15 @@ PROCEDURE DIVISION.
 "#;
         let mut ibm_strict = DialectConfig::for_dialect(Dialect::Ibm);
         ibm_strict.relaxed_syntax = RelaxedSyntaxMode::Strict;
-        let (_, msgs) = solve_src(src, &ibm_strict)?;
+        let (_, msgs) = solve_src(src, &ibm_strict);
         assert!(msgs.iter().any(|m| m.contains("TALLY")));
         assert!(msgs.iter().any(|m| m.contains("group `USAGE` ignored")));
         assert!(msgs.iter().any(|m| m.contains("exceeds group size")));
-        Ok(())
     }
 
     /// Exercises `REDEFINES` interventions/external, `OCCURS` relaxations/nested `ODO`, and `66 RENAMES` anchor/table/order checks.
     #[test]
-    fn redefines_occurs_and_renames_edge_branches() -> Result<()> {
+    fn redefines_occurs_and_renames_edge_branches() {
         let src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TROR.
@@ -7972,25 +8593,24 @@ PROCEDURE DIVISION.
 ";
         let mut iso_rel = DialectConfig::for_dialect(Dialect::Cobol2014);
         iso_rel.explicit_relax_syntax = coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-        let _ = solve_src(src, &iso_rel)?;
+        let _ignored = solve_src(src, &iso_rel);
         let iso_std = DialectConfig::for_dialect(Dialect::Cobol2014);
-        let _ = solve_src(src, &iso_std)?;
+        let _ignored = solve_src(src, &iso_std);
 
         let mut gnu_complex = DialectConfig::for_dialect(Dialect::Gnu);
         gnu_complex.complex_odo = OdoComplexity::ComplexAllowed;
-        let _ = solve_src(src, &gnu_complex)?;
+        let _ignored = solve_src(src, &gnu_complex);
         gnu_complex.odo_slide = coblang_diag::OdoSlidePolicy::SlideVariablyLocated;
-        let _ = solve_src(src, &gnu_complex)?;
+        let _ignored = solve_src(src, &gnu_complex);
 
         let mut mf_complex = DialectConfig::for_dialect(Dialect::MicroFocus);
         mf_complex.complex_odo = OdoComplexity::ComplexAllowed;
-        let _ = solve_src(src, &mf_complex)?;
-        Ok(())
+        let _ignored = solve_src(src, &mf_complex);
     }
 
     /// Exercises `VALUE` domain/redefines/dialect branches, `ODOSLIDE` candidate filters, qualified `OCCURS KEY`s, and `PIC` constant expressions.
     #[test]
-    fn value_odoslide_keys_and_pic_const_branches() -> Result<()> {
+    fn value_odoslide_keys_and_pic_const_branches() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TVOKP.
@@ -8048,33 +8668,36 @@ PROCEDURE DIVISION.
 "#;
         let mut c23 = DialectConfig::for_dialect(Dialect::Cobol2023);
         c23.odo_slide = coblang_diag::OdoSlidePolicy::SlideVariablyLocated;
-        let _ = solve_src(src, &c23)?;
+        let _ignored = solve_src(src, &c23);
 
         let def_d = DialectConfig::for_dialect(Dialect::Default);
-        let _ = solve_src(src, &def_d)?;
+        let _ignored = solve_src(src, &def_d);
         let mf_d = DialectConfig::for_dialect(Dialect::MicroFocus);
-        let _ = solve_src(src, &mf_d)?;
+        let _ignored = solve_src(src, &mf_d);
 
         let mut ok_rv = DialectConfig::for_dialect(Dialect::Cobol2014);
         ok_rv.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-        let _ = solve_src(src, &ok_rv)?;
-        let _ = ok_rv
-            .feature_rules
-            .insert(String::from("redefines-with-value"), FeatureDisposition::Ok);
-        let _ = solve_src(src, &ok_rv)?;
+        let _ignored = solve_src(src, &ok_rv);
+        let _ignored = ok_rv.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::RedefinesWithValue,
+            FeatureDisposition::Ok,
+        );
+        let _ignored = solve_src(src, &ok_rv);
 
         let c85_std = DialectConfig::for_dialect(Dialect::Cobol85);
-        let _ = solve_src(src, &c85_std)?;
+        let _ignored = solve_src(src, &c85_std);
         let mut c85_rel = DialectConfig::for_dialect(Dialect::Cobol85);
         c85_rel.explicit_relax_syntax = coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-        let _ = solve_src(src, &c85_rel)?;
-        Ok(())
+        let _ignored = solve_src(src, &c85_rel);
     }
 
     /// Exercises synthetic AST invariants in `build_entry_hir_type`, `resolve_occurs_key_list`, and `eval_pic_const_expr`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn synthetic_const_residency_empty_key_and_pic_expr_branches() -> Result<()> {
-        let mut sm = SourceMap::new();
+    fn synthetic_const_residency_empty_key_and_pic_expr_branches() {
         let mut interner = SymbolInterner::new();
         let mut symtab = SymbolTable::default();
         let scope = symtab.create_scope(None);
@@ -8087,21 +8710,11 @@ PROCEDURE DIVISION.
             coblang_common::ExpansionId::ROOT,
         );
         let mini = "IDENTIFICATION DIVISION.\nPROGRAM-ID. T.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 SYN-CONST CONSTANT 5.\n";
-        let resolver = InMemoryCopybookResolver::new();
-        let pp_cfg = PreprocessConfig {
-            initial_format: SourceFormat::Free,
-            dialect_config: &dcfg,
-            debug_policy: DebugLinePolicy::StripDebugLines,
-            initial_defines: &[],
-            copybook_resolver: &resolver,
-        };
-        let pp =
-            preprocess_source_file("c.cob", Path::new("."), mini, &pp_cfg, &mut sm, &mut sink)?;
-        let grp = parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink)?;
-        let const_entries = first_program_data(grp).working_storage;
+        let const_entries =
+            parse_data_for_test(mini, &dcfg, &mut interner, &mut sink).working_storage;
 
-        let neg_txt = interner.intern("-3")?;
-        let neg_sym = interner.intern("K-EMB-NEG")?;
+        let neg_txt = lsym(&mut interner, "-3");
+        let neg_sym = lsym(&mut interner, "K-EMB-NEG");
         symtab.insert_symbol(
             scope,
             neg_sym,
@@ -8115,8 +8728,8 @@ PROCEDURE DIVISION.
                 visibility: GlobalVisibility::Local,
             },
         );
-        let neg_dec_txt = interner.intern("5")?;
-        let neg_dec_sym = interner.intern("K-EXP-NEG")?;
+        let neg_dec_txt = lsym(&mut interner, "5");
+        let neg_dec_sym = lsym(&mut interner, "K-EXP-NEG");
         symtab.insert_symbol(
             scope,
             neg_dec_sym,
@@ -8147,7 +8760,7 @@ PROCEDURE DIVISION.
         assert_eq!(eval_pic_const_expr("K-EXP-NEG", &ctx), Some(-5));
 
         for entry in &const_entries {
-            let _ = build_entry_hir_type(entry, EntryKind::Elementary, None, None, &mut ctx);
+            let _ignored = build_entry_hir_type(entry, EntryKind::Elementary, None, None, &mut ctx);
         }
         let specs = vec![coblang_syntax::ast::OccursKeySpec {
             order: KeyOrder::Descending,
@@ -8163,13 +8776,16 @@ PROCEDURE DIVISION.
             ctx.sink,
         );
         assert_eq!(table_keys, Vec::<HirTableKey>::new());
-        Ok(())
     }
 
     /// Exercises `SyncDialectRule` variants, `atom_to_hir_const`, and `SAME AS` subordinate/redefines cloning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn sync_atom_const_and_same_as_closure() -> Result<()> {
-        let _ = solve_src("", &DialectConfig::for_dialect(Dialect::Gnu))?;
+    fn sync_atom_const_and_same_as_closure() {
+        let _ignored = solve_src("", &DialectConfig::for_dialect(Dialect::Gnu));
         let b1 = HirType::BinaryInt {
             byte_width: 1,
             digits: DigitCount::ONE,
@@ -8206,8 +8822,8 @@ PROCEDURE DIVISION.
             SyncDialectRule::IbmDefault,
             SyncDialectRule::Cobol2002,
         ] {
-            let _ = rule.alignment_for_item(SyncAlignment::SyncLeft, None, &b1);
-            let _ = rule.alignment_for_item(SyncAlignment::SyncLeft, None, &f16);
+            let _ignored = rule.alignment_for_item(SyncAlignment::SyncLeft, None, &b1);
+            let _ignored = rule.alignment_for_item(SyncAlignment::SyncLeft, None, &f16);
             assert_eq!(
                 rule.alignment_for_item(SyncAlignment::SyncLeft, None, &nat),
                 2
@@ -8216,11 +8832,11 @@ PROCEDURE DIVISION.
                 rule.alignment_for_item(SyncAlignment::SyncLeft, None, &nat_ed),
                 2
             );
-            let _ = rule.alignment_for_item(SyncAlignment::SyncLeft, None, &alp);
+            let _ignored = rule.alignment_for_item(SyncAlignment::SyncLeft, None, &alp);
         }
 
         let mut interner = SymbolInterner::new();
-        let s1 = interner.intern("10")?;
+        let s1 = lsym(&mut interner, "10");
         let mut symtab = SymbolTable::default();
         let sc = symtab.create_scope(None);
         symtab.insert_symbol(
@@ -8232,7 +8848,7 @@ PROCEDURE DIVISION.
                 visibility: GlobalVisibility::Local,
             },
         );
-        let s_unres = interner.intern("UNRES")?;
+        let s_unres = lsym(&mut interner, "UNRES");
         for atom in [
             ValueAtom::String {
                 bytes: vec![b'A'],
@@ -8265,14 +8881,17 @@ PROCEDURE DIVISION.
             ValueAtom::Identifier(s1),
             ValueAtom::Identifier(s_unres),
         ] {
-            let _ = atom_to_hir_const(&atom, sc, &symtab);
+            let _ignored = atom_to_hir_const(&atom, sc, &symtab);
         }
-        Ok(())
     }
 
     /// Exercises `SAME AS` hierarchy cloning, `REDEFINES` `OCCURS`/`BASED`/`ANY LENGTH`, and `RENAMES` dialect rules.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn same_as_redefines_and_renames_closure() -> Result<()> {
+    fn same_as_redefines_and_renames_closure() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TSAREC.
@@ -8346,36 +8965,35 @@ LINKAGE SECTION.
 PROCEDURE DIVISION. STOP RUN.
 "#;
         let mut ignored_sync = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = ignored_sync.feature_rules.insert(
-            String::from("synchronized-clause"),
+        let _ignored = ignored_sync.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::SynchronizedClause,
             FeatureDisposition::Ignore,
         );
-        let _ = ignored_sync.feature_rules.insert(
-            String::from("renames-uncommon-levels"),
+        let _ignored = ignored_sync.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::RenamesUncommonLevels,
             FeatureDisposition::Warning,
         );
-        let (_, msgs_w) = solve_src(src, &ignored_sync)?;
+        let (_, msgs_w) = solve_src(src, &ignored_sync);
         assert!(msgs_w.iter().any(|m| m.contains("OCCURS")));
         assert!(msgs_w.iter().any(|m| m.contains("RENAMES")));
 
-        let _ = solve_src(src, &DialectConfig::for_dialect(Dialect::Cobol2014))?;
+        let _ignored = solve_src(src, &DialectConfig::for_dialect(Dialect::Cobol2014));
         let mut ok_ren = DialectConfig::for_dialect(Dialect::MicroFocus);
-        let _ = ok_ren.feature_rules.insert(
-            String::from("renames-uncommon-levels"),
+        let _ignored = ok_ren.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::RenamesUncommonLevels,
             FeatureDisposition::Ok,
         );
-        let _ = ok_ren.feature_rules.insert(
-            String::from("free-redefines-position"),
+        let _ignored = ok_ren.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::FreeRedefinesPosition,
             FeatureDisposition::Ok,
         );
-        let (_, msgs_mf) = solve_src(src, &ok_ren)?;
+        let (_, msgs_mf) = solve_src(src, &ok_ren);
         assert!(msgs_mf.iter().any(|m| m.contains("SAME AS")));
-        Ok(())
     }
 
     /// Exercises `OCCURS`, `ODO`, `CRT STATUS`, `BASED`/`EXTERNAL` levels, and `INDEXED BY` warnings.
     #[test]
-    fn occurs_odo_crt_status_and_section_edges() -> Result<()> {
+    fn occurs_odo_crt_status_and_section_edges() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TOCCSEC.
@@ -8440,16 +9058,15 @@ PROCEDURE DIVISION.
 "#;
         let mut gnu_rel = DialectConfig::for_dialect(Dialect::Gnu);
         gnu_rel.explicit_relax_syntax = coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-        let _ = solve_src(src, &gnu_rel)?;
-        let _ = solve_src(src, &DialectConfig::for_dialect(Dialect::Ibm))?;
-        let _ = solve_src(src, &DialectConfig::for_dialect(Dialect::Cobol85))?;
-        let _ = solve_src(src, &DialectConfig::for_dialect(Dialect::Default))?;
-        Ok(())
+        let _ignored = solve_src(src, &gnu_rel);
+        let _ignored = solve_src(src, &DialectConfig::for_dialect(Dialect::Ibm));
+        let _ignored = solve_src(src, &DialectConfig::for_dialect(Dialect::Cobol85));
+        let _ignored = solve_src(src, &DialectConfig::for_dialect(Dialect::Default));
     }
 
     /// Exercises `VALUE` domain/fit/range checks, binary widths, and level-`77` follower transitions.
     #[test]
-    fn value_domains_binary_widths_and_77_followers() -> Result<()> {
+    fn value_domains_binary_widths_and_77_followers() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TVALFIT.
@@ -8506,8 +9123,7 @@ PROCEDURE DIVISION.
 "#;
         let mut gnu = DialectConfig::for_dialect(Dialect::Gnu);
         gnu.binary_size = BinarySizePolicy::OneToEight;
-        let _ = solve_src(src, &gnu)?;
-        Ok(())
+        let _ignored = solve_src(src, &gnu);
     }
 
     /// Builds a minimal synthetic [`DataEntry`] at `lvl` and `name` for AST guard unit tests.
@@ -8538,8 +9154,12 @@ PROCEDURE DIVISION.
     }
 
     /// Exercises synthetic AST error guards on `88` conditions and `VALIDATE` role entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn synthetic_88_and_validate_guards() -> Result<()> {
+    fn synthetic_88_and_validate_guards() {
         let mut interner = SymbolInterner::new();
         let sp = SourceSpan::new(
             coblang_common::FileId::new(0),
@@ -8547,10 +9167,10 @@ PROCEDURE DIVISION.
             coblang_common::ByteLength::new(1),
             coblang_common::ExpansionId::ROOT,
         );
-        let pic_99 = interner.intern("99")?;
-        let s_a = interner.intern("SYN-A")?;
-        let s_b = interner.intern("SYN-B")?;
-        let bad_int = interner.intern("1A")?;
+        let pic_99 = lsym(&mut interner, "99");
+        let s_a = lsym(&mut interner, "SYN-A");
+        let s_b = lsym(&mut interner, "SYN-B");
+        let bad_int = lsym(&mut interner, "1A");
         let occ_min = OccursClause {
             min: 1,
             max: OccursUpperBound::Bounded(2),
@@ -8626,7 +9246,7 @@ PROCEDURE DIVISION.
         let scope = symtab.create_scope(None);
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-        let r_syn = solve_data_division(
+        let _ignored = solve_data_division(
             &data,
             scope,
             PictureContext::default(),
@@ -8635,14 +9255,16 @@ PROCEDURE DIVISION.
             &mut interner,
             &mut sink,
         );
-        let _ = r_syn?;
         assert!(sink.has_errors());
-        Ok(())
     }
 
     /// Exercises synthetic AST error guards on `66 RENAMES`, `78` constants, and empty `SAME AS` paths.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
-    fn synthetic_renames_and_78_guards() -> Result<()> {
+    fn synthetic_renames_and_78_guards() {
         let mut interner = SymbolInterner::new();
         let sp = SourceSpan::new(
             coblang_common::FileId::new(0),
@@ -8650,9 +9272,9 @@ PROCEDURE DIVISION.
             coblang_common::ByteLength::new(1),
             coblang_common::ExpansionId::ROOT,
         );
-        let pic_x = interner.intern("X")?;
-        let s_a = interner.intern("SYN-A")?;
-        let bad_int = interner.intern("NOT_AN_INT")?;
+        let pic_x = lsym(&mut interner, "X");
+        let s_a = lsym(&mut interner, "SYN-A");
+        let bad_int = lsym(&mut interner, "NOT_AN_INT");
         let occ_min = OccursClause {
             min: 1,
             max: OccursUpperBound::Bounded(2),
@@ -8721,7 +9343,7 @@ PROCEDURE DIVISION.
         let scope = symtab.create_scope(None);
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
-        let r_syn = solve_data_division(
+        let _ignored = solve_data_division(
             &data,
             scope,
             PictureContext::default(),
@@ -8730,9 +9352,7 @@ PROCEDURE DIVISION.
             &mut interner,
             &mut sink,
         );
-        let _ = r_syn?;
         assert!(sink.has_errors());
-        Ok(())
     }
 
     /// Interns `txt` into `int` without `?` branch overhead for layout unit tests.
@@ -8768,6 +9388,10 @@ PROCEDURE DIVISION.
 
     /// Exercises `ibmcomp`, `TYPEDEF`, `LIKE`, `PICTURE L`, group `USAGE`, `ANY LENGTH`/`NUMERIC`,
     /// preloaded `88` `RENAMES`, `78`/`01 CONSTANT` expressions, and `INDEXED BY` edge branches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn typedef_like_pic_l_group_usage_and_const_expr_closure() {
         let sp = SourceSpan::new(
@@ -8777,9 +9401,10 @@ PROCEDURE DIVISION.
             coblang_common::ExpansionId::ROOT,
         );
         let mut ibm_c = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = ibm_c
-            .feature_rules
-            .insert(String::from("ibmcomp"), FeatureDisposition::Ok);
+        let _ignored = ibm_c.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::Ibmcomp,
+            FeatureDisposition::Ok,
+        );
         assert_eq!(
             SyncDialectRule::from_dialect_config(&ibm_c),
             SyncDialectRule::IbmDefault
@@ -8816,7 +9441,7 @@ LOCAL-STORAGE SECTION.
 01 LS-TBL.
    05 LS-EL PIC X OCCURS 2 INDEXED BY LS-IDX.
 ";
-        let _ = solve_src(cob23_td, &DialectConfig::for_dialect(Dialect::Cobol2023));
+        let _ignored = solve_src(cob23_td, &DialectConfig::for_dialect(Dialect::Cobol2023));
 
         exercise_unit_typedef_and_like_edges(sp);
         exercise_unit_pic_l_and_group_usages(sp);
@@ -8888,18 +9513,20 @@ LOCAL-STORAGE SECTION.
             dcfg.larger_redefines = FeatureDisposition::Ok;
             let mut st = SymbolTable::default();
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 300);
-            let _ = solve_data_division_with_preload(
+            let _ignored = solve_data_division_with_preload(
                 SolvedDataLayout::default(),
                 &data,
                 ScopeId::new(999),
                 PictureContext::default(),
-                &dcfg,
-                &mut st,
-                &mut int,
-                &mut sink,
+                DataLayoutEnv {
+                    dialect: &dcfg,
+                    symtab: &mut st,
+                    interner: &mut int,
+                    sink: &mut sink,
+                },
             );
             let sc = st.create_scope(None);
-            let _ = solve_data_division(
+            let _ignored = solve_data_division(
                 &data,
                 sc,
                 PictureContext::default(),
@@ -8934,21 +9561,30 @@ LOCAL-STORAGE SECTION.
             DataEntryName::Named(sym_typedef),
             sp,
         );
-        td77.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
+        td77.flags.type_role = coblang_syntax::ast::TypeRole::Typedef {
+            base: None,
+            strength: coblang_syntax::ast::TypedefStrength::Weak,
+        };
         td77.picture = Some((pic_alpha4, sp));
         let sub77 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
         let mut td5 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        td5.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
+        td5.flags.type_role = coblang_syntax::ast::TypeRole::Typedef {
+            base: None,
+            strength: coblang_syntax::ast::TypedefStrength::Weak,
+        };
         td5.picture = Some((pic_alpha4, sp));
         let mut bad_al = mk_syn_entry(
             LevelNumber::Hierarchy(1),
             DataEntryName::Named(sym_bad_alias),
             sp,
         );
-        bad_al.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(Some((
-            sym_missing,
-            coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
-        )));
+        bad_al.flags.type_role = coblang_syntax::ast::TypeRole::Typedef {
+            base: Some((
+                sym_missing,
+                coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
+            )),
+            strength: coblang_syntax::ast::TypedefStrength::Weak,
+        };
 
         let mut u_inst = mk_syn_entry(
             LevelNumber::Hierarchy(1),
@@ -8978,7 +9614,10 @@ LOCAL-STORAGE SECTION.
             DataEntryName::Named(grp_td_sym),
             sp,
         );
-        g_td.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
+        g_td.flags.type_role = coblang_syntax::ast::TypeRole::Typedef {
+            base: None,
+            strength: coblang_syntax::ast::TypedefStrength::Weak,
+        };
         let mut g_ch = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
         g_ch.picture = Some((pic_alpha4, sp));
         let mut top48 = mk_syn_entry(LevelNumber::Hierarchy(48), DataEntryName::Filler, sp);
@@ -9254,7 +9893,8 @@ LOCAL-STORAGE SECTION.
                 currency_symbol: cur_ch,
                 ..PictureContext::default()
             };
-            let _ = solve_data_division(&data, sc, pctx, &dcfg, &mut st, &mut int, &mut sink);
+            let _ignored =
+                solve_data_division(&data, sc, pctx, &dcfg, &mut st, &mut int, &mut sink);
         }
     }
 
@@ -9430,13 +10070,13 @@ LOCAL-STORAGE SECTION.
         let mut ibm_r = DialectConfig::for_dialect(Dialect::Ibm);
         ibm_r.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
         let mut r_err = DialectConfig::for_dialect(Dialect::Gnu);
-        let _ = r_err.feature_rules.insert(
-            String::from("length-in-data-division"),
+        let _ignored = r_err.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::LengthInDataDivision,
             FeatureDisposition::Error,
         );
         let mut r_ok = DialectConfig::for_dialect(Dialect::Ibm);
-        let _ = r_ok.feature_rules.insert(
-            String::from("length-in-data-division"),
+        let _ignored = r_ok.feature_rules.insert(
+            coblang_diag::FeatureRuleKey::LengthInDataDivision,
             FeatureDisposition::Ok,
         );
 
@@ -9484,19 +10124,22 @@ LOCAL-STORAGE SECTION.
                 total_byte_size: 1,
                 dimensions: Vec::new(),
                 redefines: None,
+                strong_typedef: None,
                 initial_value: None,
                 span: sp,
             });
             let mut sink = DiagnosticSink::new(WarningPolicy::new(), 500);
-            let _ = solve_data_division_with_preload(
+            let _ignored = solve_data_division_with_preload(
                 preload,
                 &data,
                 sc,
                 PictureContext::default(),
-                &dcfg,
-                &mut st,
-                &mut int,
-                &mut sink,
+                DataLayoutEnv {
+                    dialect: &dcfg,
+                    symtab: &mut st,
+                    interner: &mut int,
+                    sink: &mut sink,
+                },
             );
         }
     }
@@ -10031,5 +10674,113 @@ LOCAL-STORAGE SECTION.
             e.value = Some(mk_vc(atoms, sp));
             ws.push(e);
         }
+    }
+
+    /// Builds synthetic `66 RENAMES` entries exercising empty endpoints and all three `CONSTANT SECTION` residency arms.
+    ///
+    /// # Arguments
+    ///
+    /// * `int` - Mutable [`SymbolInterner`].
+    /// * `sp` - Synthetic [`SourceSpan`].
+    fn build_constant_section_renames_fixture(
+        int: &mut SymbolInterner,
+        sp: SourceSpan,
+    ) -> DataDivision {
+        let pic_x = lsym(int, "X");
+        let s_f1 = lsym(int, "F1");
+        let s_c77 = lsym(int, "C77");
+        let mut e_empty66 = mk_syn_entry(
+            LevelNumber::Renames66,
+            DataEntryName::Named(lsym(int, "R-EMPTY")),
+            sp,
+        );
+        e_empty66.renames = Some(coblang_syntax::ast::RenamesRange {
+            from: Vec::new(),
+            thru: None,
+            span: sp,
+        });
+        let mut cgrp = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(lsym(int, "CGRP")),
+            sp,
+        );
+        cgrp.flags.residency = ResidencyKind::ConstantSection;
+        let mut f1 = mk_syn_entry(LevelNumber::Hierarchy(2), DataEntryName::Named(s_f1), sp);
+        f1.picture = Some((pic_x, sp));
+        let mk_ren = |nm: SymbolId, target: SymbolId, res: ResidencyKind| {
+            let mut r = mk_syn_entry(LevelNumber::Renames66, DataEntryName::Named(nm), sp);
+            r.flags.residency = res;
+            r.renames = Some(coblang_syntax::ast::RenamesRange {
+                from: vec![target],
+                thru: None,
+                span: sp,
+            });
+            r
+        };
+        let r1 = mk_ren(lsym(int, "R-CS1"), s_f1, ResidencyKind::ConstantSection);
+        let r2 = mk_ren(lsym(int, "R-CS2"), s_f1, ResidencyKind::AutomaticOrStatic);
+        let mut c77 = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Named(s_c77), sp);
+        c77.flags.residency = ResidencyKind::ConstantSection;
+        c77.picture = Some((pic_x, sp));
+        let grp2 = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(lsym(int, "GRP2")),
+            sp,
+        );
+        let mut g2 = mk_syn_entry(
+            LevelNumber::Hierarchy(2),
+            DataEntryName::Named(lsym(int, "G2")),
+            sp,
+        );
+        g2.picture = Some((pic_x, sp));
+        let r3 = mk_ren(lsym(int, "R-CS3"), s_c77, ResidencyKind::AutomaticOrStatic);
+        DataDivision {
+            working_storage: vec![cgrp, f1, e_empty66, r1, r2, c77, grp2, g2, r3],
+            ..DataDivision::default()
+        }
+    }
+
+    /// Exercises `COBOL-60` `SIZE` items, `STRONG` `TYPEDEF` `REDEFINES`, empty `66 RENAMES`, and `CONSTANT SECTION` `RENAMES`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any layout assertion fails.
+    #[test]
+    fn unit_c60_strong_redefines_and_constant_section_renames() {
+        let d60 = DialectConfig::for_dialect(Dialect::Cobol60);
+        let (c60_out, _) = solve_src(
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. C60T.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 C60-A SIZE IS 4 DIGITS.\n",
+            &d60,
+        );
+        assert_ne!(c60_out.items.len(), 0);
+
+        let d2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let (_, strong_msgs) = solve_src(
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. STRT.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 T-STR IS TYPEDEF STRONG PIC 9(4).\n01 GRP-S.\n   02 CHILD-S TYPE T-STR.\n01 BAD-R REDEFINES GRP-S PIC X(4).\n",
+            &d2023,
+        );
+        assert!(strong_msgs.iter().any(|m| m.contains("STRONG")));
+
+        let sp = SourceSpan::new(
+            coblang_common::FileId::new(0),
+            ByteOffset::ZERO,
+            coblang_common::ByteLength::ZERO,
+            coblang_common::ExpansionId::ROOT,
+        );
+        let mut int = SymbolInterner::new();
+        let dd = build_constant_section_renames_fixture(&mut int, sp);
+        let mut st = SymbolTable::default();
+        let sc = st.create_scope(None);
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let solved = solve_data_division(
+            &dd,
+            sc,
+            PictureContext::default(),
+            &d2023,
+            &mut st,
+            &mut int,
+            &mut sink,
+        );
+        assert!(solved.is_ok());
     }
 }

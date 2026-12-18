@@ -58,13 +58,13 @@ pub unsafe fn cob_display_to_writers(
         if let Ok((bytes, desc, _)) = field_res {
             let rendered =
                 format_field_for_display(bytes, &desc).unwrap_or_else(|_| bytes.to_vec());
-            let _ = target.write_all(&rendered);
+            let _ignored = target.write_all(&rendered);
         }
     }
     if newline != 0 {
-        let _ = target.write_all(&[0x0A]);
+        let _ignored = target.write_all(&[0x0A]);
     }
-    let _ = target.flush();
+    let _ignored = target.flush();
 }
 
 /// Displays `field_count` [`CobField`] items to `stdout` or `stderr` (`cob_display`).
@@ -139,8 +139,8 @@ pub unsafe fn cob_accept_from_with_io(
         packed_sign_rule: PackedSignPolicy::Gnu,
     });
     with_global_runtime(|rt| {
-        let mut env_fn = |k: &str| std::env::var(k).ok();
-        let _ = rt.execute_accept(
+        let mut env_fn = |k: &str| crate::rt_pal::rt_env_var(k);
+        let _ignored = rt.execute_accept(
             source,
             AcceptTargetDest::field(buf, &spec_bytes),
             stdin_reader,
@@ -162,7 +162,7 @@ pub unsafe fn cob_accept_from_with_io(
 #[unsafe(no_mangle)]
 #[expect(unsafe_code, reason = "Exported clean-room `cob_accept` C-ABI symbol.")]
 pub unsafe extern "C" fn cob_accept(f: *mut CobField) {
-    #[cfg(target_os = "wasi")]
+    #[cfg(target_family = "wasm")]
     if let Some(line_bytes) = crate::cob_lifecycle_abi::try_read_wasi_redirected_stdin_line() {
         let mut cursor = io::Cursor::new(line_bytes);
         let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
@@ -172,12 +172,24 @@ pub unsafe extern "C" fn cob_accept(f: *mut CobField) {
         }
         return;
     }
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
-    // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
-    unsafe {
-        cob_accept_from_with_io(RuntimeAcceptSource::ConsoleLine, f, &mut reader, &mut err);
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        let mut cursor = io::Cursor::new(crate::rt_pal::read_rt_stdin_line());
+        let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
+        // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
+        unsafe {
+            cob_accept_from_with_io(RuntimeAcceptSource::ConsoleLine, f, &mut cursor, &mut err);
+        }
+    }
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
+        // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
+        unsafe {
+            cob_accept_from_with_io(RuntimeAcceptSource::ConsoleLine, f, &mut reader, &mut err);
+        }
     }
 }
 
@@ -197,7 +209,7 @@ pub unsafe extern "C" fn cob_accept(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_date(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::DateYymmdd, f, &mut empty, &mut err);
@@ -220,7 +232,7 @@ pub unsafe extern "C" fn cob_accept_date(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_date_yyyymmdd(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::DateYyyymmdd, f, &mut empty, &mut err);
@@ -243,7 +255,7 @@ pub unsafe extern "C" fn cob_accept_date_yyyymmdd(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_day(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::DayYyddd, f, &mut empty, &mut err);
@@ -266,7 +278,7 @@ pub unsafe extern "C" fn cob_accept_day(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_day_yyyyddd(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::DayYyyyddd, f, &mut empty, &mut err);
@@ -289,7 +301,7 @@ pub unsafe extern "C" fn cob_accept_day_yyyyddd(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_day_of_week(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::DayOfWeek, f, &mut empty, &mut err);
@@ -312,7 +324,7 @@ pub unsafe extern "C" fn cob_accept_day_of_week(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_time(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::TimeStandard8, f, &mut empty, &mut err);
@@ -335,7 +347,7 @@ pub unsafe extern "C" fn cob_accept_time(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_arg_number(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::ArgumentNumber, f, &mut empty, &mut err);
@@ -358,7 +370,7 @@ pub unsafe extern "C" fn cob_accept_arg_number(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_arg_value(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::ArgumentValue, f, &mut empty, &mut err);
@@ -381,7 +393,7 @@ pub unsafe extern "C" fn cob_accept_arg_value(f: *mut CobField) {
 )]
 pub unsafe extern "C" fn cob_accept_command_line(f: *mut CobField) {
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::CommandLine, f, &mut empty, &mut err);
@@ -418,7 +430,7 @@ pub unsafe extern "C" fn cob_accept_environment(f: *mut CobField) {
         });
     }
     let mut empty = io::empty();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Validated non-null `f` above.
     unsafe {
         cob_accept_from_with_io(
@@ -602,10 +614,9 @@ pub unsafe extern "C" fn cob_string_finish() {
         .iter()
         .map(|(b, d)| StringSourcePiece {
             bytes: b.as_slice(),
-            delimiter: match d {
-                None => StringDelimiter::Size,
-                Some(pat) => StringDelimiter::Pattern(pat.as_slice()),
-            },
+            delimiter: d.as_ref().map_or(StringDelimiter::Size, |pat| {
+                StringDelimiter::Pattern(pat.as_slice())
+            }),
         })
         .collect();
     let outcome = execute_string(&refs, &mut dst_copy, &mut cursor);
@@ -839,10 +850,10 @@ pub unsafe extern "C" fn cob_unstring_finish() {
         let delta_i32 = i32::try_from(tally_delta).unwrap_or(i32::MAX);
         // SAFETY: Validated non-null `tally_p`.
         unsafe {
-            let _ = cob_add_int(tally_p, delta_i32, 0);
+            let _ignored = cob_add_int(tally_p, delta_i32, 0);
         }
     }
-    if let Ok(StringFlowOutcome::Overflowed) = outcome {
+    if matches!(outcome, Ok(StringFlowOutcome::Overflowed)) {
         with_global_runtime(|rt| {
             rt.exceptions_mut()
                 .raise_code(ExceptionCode::EcOverflowUnstring);
@@ -1318,7 +1329,7 @@ pub unsafe extern "C" fn cob_inspect_finish() {
         let cnt_p = addr as *mut CobField;
         // SAFETY: Validated non-null `cnt_p` when staged.
         unsafe {
-            let _ = cob_add_int(cnt_p, inc, 0);
+            let _ignored = cob_add_int(cnt_p, inc, 0);
         }
     }
 }

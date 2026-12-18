@@ -55,6 +55,10 @@ fn parse_stmt_prog(
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn procedure_header_and_declaratives_coverage() -> Result<()> {
     let src = concat!(
@@ -124,6 +128,10 @@ fn procedure_header_and_declaratives_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn procedure_sections_paragraphs_and_giving_header_coverage() -> Result<()> {
     let src = concat!(
@@ -158,6 +166,10 @@ fn procedure_sections_paragraphs_and_giving_header_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn accept_and_display_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -224,6 +236,10 @@ fn accept_and_display_verbs_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn arithmetic_and_compute_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -272,6 +288,10 @@ fn arithmetic_and_compute_verbs_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn control_flow_branch_and_perform_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -330,6 +350,10 @@ fn control_flow_branch_and_perform_verbs_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exit_stop_call_invoke_and_exception_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -402,6 +426,10 @@ fn exit_stop_call_invoke_and_exception_verbs_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn file_io_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -466,6 +494,10 @@ fn file_io_verbs_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sort_merge_memory_and_data_manipulation_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -534,6 +566,10 @@ fn sort_merge_memory_and_data_manipulation_verbs_coverage() -> Result<()> {
 /// # Errors
 ///
 /// Propagates preprocessing or parser resource errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn search_string_report_json_and_xml_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -659,9 +695,9 @@ fn remaining_stmt_branch_coverage() -> Result<()> {
         ),
     ];
     for c in cases {
-        let _ = parse_stmt_prog(c, SourceFormat::Free)?;
+        let _ignored = parse_stmt_prog(c, SourceFormat::Free)?;
     }
-    let _ = parse_stmt_prog(
+    let _ignored = parse_stmt_prog(
         concat!(
             "    STOP RUN ERROR 1.\u{000a}",
             "    STOP RUN ERROR.\u{000a}",
@@ -670,7 +706,7 @@ fn remaining_stmt_branch_coverage() -> Result<()> {
         ),
         SourceFormat::Free,
     )?;
-    let _ = parse_stmt_prog(
+    let _ignored = parse_stmt_prog(
         "P0.\u{000a}    DISPLAY X\u{000a}P1.\u{000a}    STOP RUN.\u{000a}",
         SourceFormat::Free,
     )?;

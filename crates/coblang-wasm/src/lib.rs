@@ -13,21 +13,32 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
-/// WASI Preview 2 Component Model packaging via `wasm-tools`.
+/// WASI Preview 2 Component Model packaging via
+///
+/// `wasm-tools`.
 pub mod component;
-/// Self-hosted compiler frontend SDK and `coblang-wasm` CLI implementation.
+/// Self-hosted compiler frontend SDK and `coblang-wasm` CLI
+///
+/// implementation.
 pub mod playground_sdk;
-/// Zero-dependency ESM `.mjs` and strict `.d.ts` TypeScript host glue generator.
+/// Zero-dependency ESM `.mjs` and strict `.d.ts` TypeScript host glue
+///
+/// generator.
 pub mod ts_bindgen;
-/// Pure-Rust WebAssembly Core & Component binary parser, validator, and section size profiler.
+/// Pure-Rust WebAssembly Core & Component binary parser, validator,
+///
+/// and section size profiler.
 pub mod wasm_binary;
-/// Automatic COBOL `LINKAGE SECTION` -> WASI Preview 2 `.wit` interface generator.
+/// Automatic COBOL `LINKAGE SECTION` -> WASI Preview 2 `.wit` interface
+///
+/// generator.
 pub mod wit_gen;
 
 pub use component::{
     ComponentAdapterFlavor, ComponentPackageSpec, ProcessWasmComponentToolRunner,
-    WasmComponentToolExit, WasmComponentToolPort, discover_wasi_p2_adapter, discover_wasm_tools,
-    discover_wasm_tools_with_candidates, package_wasip2_component,
+    WasmComponentToolExit, WasmComponentToolPort, collect_wasm_tools_cache_dirs,
+    discover_wasi_p2_adapter, discover_wasm_tools, discover_wasm_tools_with_candidates,
+    package_wasip2_component,
 };
 pub use playground_sdk::{
     FrontendCheckReport, coblang_wasm_check_source, coblang_wasm_emit_wit,

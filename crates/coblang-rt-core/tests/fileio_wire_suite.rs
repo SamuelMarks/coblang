@@ -47,6 +47,10 @@ fn sample_wire_spec() -> FileConnectorWireSpec {
 }
 
 /// Verifies wire-protocol `POST_IO_*` and `DECL_MASK_*` constant values.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wire_spec_constants() {
     assert_eq!(POST_IO_CONTINUE, 0);
@@ -110,6 +114,14 @@ fn sample_indexed_keys() -> (Vec<HirKeySegment>, Vec<WireAltKey>) {
 }
 
 /// Verifies round-trip encoding/decoding across all enum variants and optional payloads.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wire_spec_round_trip_all_variants() -> Result<()> {
     let mut ranks = [0_u8; 256];
@@ -203,6 +215,10 @@ fn wire_spec_round_trip_all_variants() -> Result<()> {
 }
 
 /// Verifies every truncation, bad-magic, bad-tag, and invalid-UTF-8 error branch in `decode_file_connector_spec`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wire_spec_error_branches() {
     assert!(decode_file_connector_spec(b"").is_err());
@@ -253,7 +269,7 @@ fn wire_spec_error_branches() {
         if let Some(slot) = mutated.get_mut(pos) {
             *slot = 0xFE;
         }
-        let _ = decode_file_connector_spec(&mutated);
+        let _ignored = decode_file_connector_spec(&mutated);
     }
 
     // Invalid UTF-8 inside `file_name` (`UnitOwned` layout: 4 magic + 1 id_tag + 8 u32s + 2 len = offset 15).
@@ -266,6 +282,10 @@ fn wire_spec_error_branches() {
 }
 
 /// Verifies `CobolRuntimeContext::lookup_env` overlays `SET ENVIRONMENT` before host env.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_context_lookup_env_overlay() {
     let mut ctx = CobolRuntimeContext::new();
@@ -283,6 +303,14 @@ fn runtime_context_lookup_env_overlay() {
 }
 
 /// Verifies baseline `encode_file_connector_spec` fallback decoding under `with_ext` and `with_key_col`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wire_base_fallback_decode() -> Result<()> {
     use coblang_rt_core::fileio_wire::{
@@ -305,6 +333,14 @@ fn wire_base_fallback_decode() -> Result<()> {
 
 /// Verifies `encode_file_connector_spec_with_key_col` and `encode_file_connector_spec_with_ext`
 /// across all dialect, assign-storage, and key-collation variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wire_ext_and_key_col_roundtrip() -> Result<()> {
     use coblang_rt_core::fileio_wire::{
@@ -353,7 +389,7 @@ fn wire_ext_and_key_col_roundtrip() -> Result<()> {
             false,
         ),
         (
-            FileDialectProfile::GnuStandard,
+            FileDialectProfile::Cobol74,
             DynamicAssignStorageKind::UnsetImplicit,
             Some(String::from("IMP-P")),
             true,
@@ -407,20 +443,159 @@ fn wire_ext_and_key_col_roundtrip() -> Result<()> {
     Ok(())
 }
 
+/// Verifies `FileConnectorWireExt` round-trips across all `FileDialectProfile` and `DynamicAssignStorageKind` variants.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn wire_ext_all_variants() -> Result<()> {
+    use coblang_rt_core::fileio_wire::{
+        DynamicAssignStorageKind, FileConnectorWireExt, FileDialectProfile,
+        decode_file_connector_spec_with_ext, encode_file_connector_spec_with_ext,
+    };
+
+    let spec = sample_wire_spec();
+    let base_only = encode_file_connector_spec(&spec);
+    let (dec_s, dec_e) = decode_file_connector_spec_with_ext(&base_only)?;
+    assert_eq!(dec_s, spec);
+    assert_eq!(dec_e.dialect, FileDialectProfile::IsoStandard);
+    assert!(dec_e.primary_apply_collation);
+    assert!(dec_e.has_source_location);
+
+    for (dialect, dyn_storage, var_opt, loc_flag) in [
+        (
+            FileDialectProfile::GnuStandard,
+            DynamicAssignStorageKind::None,
+            None,
+            false,
+        ),
+        (
+            FileDialectProfile::MicroFocus,
+            DynamicAssignStorageKind::WorkingOrLocal,
+            Some(String::from("WS-PATH")),
+            true,
+        ),
+        (
+            FileDialectProfile::IsoStandard,
+            DynamicAssignStorageKind::Based,
+            None,
+            true,
+        ),
+        (
+            FileDialectProfile::GnuStandard,
+            DynamicAssignStorageKind::Linkage,
+            None,
+            false,
+        ),
+        (
+            FileDialectProfile::Cobol74,
+            DynamicAssignStorageKind::UnsetImplicit,
+            Some(String::from("IMP-P")),
+            true,
+        ),
+        (
+            FileDialectProfile::GcIsam,
+            DynamicAssignStorageKind::None,
+            None,
+            true,
+        ),
+        (
+            FileDialectProfile::Cobol74,
+            DynamicAssignStorageKind::None,
+            None,
+            true,
+        ),
+    ] {
+        let ext = FileConnectorWireExt {
+            dialect,
+            dyn_storage,
+            dyn_var_name: var_opt,
+            primary_apply_collation: loc_flag,
+            alt_apply_collation: vec![true, false],
+            has_source_location: loc_flag,
+        };
+        let bytes = encode_file_connector_spec_with_ext(&spec, &ext);
+        let (rs, re) = decode_file_connector_spec_with_ext(&bytes)?;
+        assert_eq!(rs, spec);
+        assert_eq!(re, ext);
+    }
+    Ok(())
+}
+
+/// Verifies `append_wire_lock_batch_hint` and `decode_wire_lock_batch_hint` trailer round-trips.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn wire_lock_batch_hint_roundtrip_and_invalid_tag() {
+    use coblang_common::FileLockBatchHint;
+    use coblang_rt_core::fileio_wire::{append_wire_lock_batch_hint, decode_wire_lock_batch_hint};
+
+    let base_only = encode_file_connector_spec(&sample_wire_spec());
+    assert_eq!(
+        decode_wire_lock_batch_hint(b"tiny"),
+        FileLockBatchHint::None
+    );
+    assert_eq!(
+        decode_wire_lock_batch_hint(&base_only),
+        FileLockBatchHint::None
+    );
+    let mut with_mass = base_only.clone();
+    append_wire_lock_batch_hint(&mut with_mass, FileLockBatchHint::None);
+    assert_eq!(with_mass.len(), base_only.len());
+    append_wire_lock_batch_hint(&mut with_mass, FileLockBatchHint::MassUpdate);
+    assert_eq!(
+        decode_wire_lock_batch_hint(&with_mass),
+        FileLockBatchHint::MassUpdate
+    );
+    let mut with_bulk = base_only;
+    append_wire_lock_batch_hint(&mut with_bulk, FileLockBatchHint::BulkAddition);
+    assert_eq!(
+        decode_wire_lock_batch_hint(&with_bulk),
+        FileLockBatchHint::BulkAddition
+    );
+    assert_eq!(
+        decode_wire_lock_batch_hint(b"0123LBHT\x09"),
+        FileLockBatchHint::None
+    );
+}
+
 /// Verifies legacy wire truncation and corrupted-tag error paths for `fileio_wire` extension trailers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn wire_ext_and_key_col_error_branches() -> Result<()> {
     use coblang_rt_core::fileio_wire::{
-        FileConnectorWireExt, WireKeyCollationOverride, decode_file_connector_spec_with_ext,
+        DynamicAssignStorageKind, FileConnectorWireExt, FileDialectProfile,
+        WireKeyCollationOverride, decode_file_connector_spec_with_ext,
         decode_file_connector_spec_with_key_col, encode_file_connector_spec_with_ext,
         encode_file_connector_spec_with_key_col,
     };
 
     let spec = sample_wire_spec();
     let base_only = encode_file_connector_spec(&spec);
-    let sample_ext = FileConnectorWireExt::default();
+    let sample_ext = FileConnectorWireExt {
+        dialect: FileDialectProfile::MicroFocus,
+        dyn_storage: DynamicAssignStorageKind::WorkingOrLocal,
+        dyn_var_name: Some(String::from("WS-PATH")),
+        primary_apply_collation: true,
+        alt_apply_collation: vec![true, false],
+        has_source_location: false,
+    };
     let mut legacy_no_loc = encode_file_connector_spec_with_ext(&spec, &sample_ext);
-    let _ = legacy_no_loc.pop();
+    let _ignored = legacy_no_loc.pop();
     assert!(
         decode_file_connector_spec_with_ext(&legacy_no_loc)?
             .1
@@ -443,8 +618,8 @@ fn wire_ext_and_key_col_error_branches() -> Result<()> {
     );
     for cut in base_only.len()..full_kcol.len() {
         let prefix = full_kcol.get(..cut).unwrap_or(&[]);
-        let _ = decode_file_connector_spec_with_ext(prefix);
-        let _ = decode_file_connector_spec_with_key_col(prefix);
+        let _ignored = decode_file_connector_spec_with_ext(prefix);
+        let _ignored = decode_file_connector_spec_with_key_col(prefix);
     }
     let ext_pos = base_only.len() + 4;
     for off in [ext_pos, ext_pos + 1, ext_pos + 2, full_kcol.len() - 1] {
@@ -453,7 +628,7 @@ fn wire_ext_and_key_col_error_branches() -> Result<()> {
             *b = 99;
         }
         assert!(decode_file_connector_spec_with_key_col(&bad).is_err());
-        let _ = decode_file_connector_spec_with_ext(&bad);
+        let _ignored = decode_file_connector_spec_with_ext(&bad);
     }
     Ok(())
 }

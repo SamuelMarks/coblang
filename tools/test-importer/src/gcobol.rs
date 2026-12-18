@@ -171,7 +171,7 @@ fn read_quoted_tcl_word(
     }
     Err(CoblangError::ImportParse {
         source_file: String::from(source_file),
-        line,
+        line: coblang_common::LineNumber::from_one_based_clamped(line),
         message: String::from("unterminated double-quoted Tcl argument in dg-* directive"),
     })
 }
@@ -200,21 +200,18 @@ fn read_braced_tcl_word(
     while let Some(&ch) = chars.get(i) {
         if ch == '{' {
             depth += 1;
-            out.push(ch);
         } else if ch == '}' {
             depth -= 1;
             if depth == 0 {
                 return Ok((out, i + 1));
             }
-            out.push(ch);
-        } else {
-            out.push(ch);
         }
+        out.push(ch);
         i += 1;
     }
     Err(CoblangError::ImportParse {
         source_file: String::from(source_file),
-        line,
+        line: coblang_common::LineNumber::from_one_based_clamped(line),
         message: String::from("unterminated `{...}` group in dg-* directive"),
     })
 }
@@ -391,7 +388,7 @@ fn apply_dg_do(
     let Some(kind) = words.get(1).map(String::as_str) else {
         return Err(CoblangError::ImportParse {
             source_file: String::from(source_file),
-            line: line_no,
+            line: coblang_common::LineNumber::from_one_based_clamped(line_no),
             message: String::from("missing action in dg-do"),
         });
     };
@@ -404,7 +401,7 @@ fn apply_dg_do(
         other => {
             return Err(CoblangError::ImportParse {
                 source_file: String::from(source_file),
-                line: line_no,
+                line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                 message: format!("unknown dg-do action `{other}`"),
             });
         }
@@ -870,8 +867,8 @@ fn import_dg_dir(
     rel_prefix: &str,
 ) -> Result<Vec<TestManifest>> {
     let mut cob_paths = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
+    for entry in std::fs::read_dir(dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>)? {
+        let path = entry.path();
         if path.is_file() && path.extension().is_some_and(|e| e == "cob") {
             cob_paths.push(path);
         }
@@ -921,8 +918,10 @@ fn import_libgcobol_tests(libgcobol_root: &Path) -> Result<Vec<TestManifest>> {
     let mut cbl_entries = Vec::new();
     for sub in ["compat/t", "posix/t"] {
         let dir = libgcobol_root.join(sub);
-        for entry in std::fs::read_dir(&dir)? {
-            let p = entry?.path();
+        for entry in
+            std::fs::read_dir(&dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>)?
+        {
+            let p = entry.path();
             if p.extension().is_some_and(|e| e == "cbl") {
                 cbl_entries.push((sub, p));
             }
@@ -950,10 +949,11 @@ fn collect_libgcobol_support_files(libgcobol_root: &Path) -> Result<Vec<Workspac
     let mut support = Vec::new();
     for sub in ["compat/gnu/cpy", "posix/cpy", "posix/udf"] {
         let dir = libgcobol_root.join(sub);
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            entries.push(entry?.path());
-        }
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
         entries.sort();
         for p in entries {
             let (fname, _) = path_name_and_stem(&p);

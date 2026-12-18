@@ -322,7 +322,7 @@ impl VirtualGridBackend {
     /// * `raw_bytes` - Raw terminal/PTY input byte sequence.
     pub fn push_ansi_bytes(&mut self, raw_bytes: &[u8]) {
         let mut cursor = Cursor::new(raw_bytes);
-        let _ = self.read_ansi_keys(&mut cursor);
+        let _ignored = self.read_ansi_keys(&mut cursor);
     }
 
     /// Returns the [`ScreenCell`] at 1-based `pos`.
@@ -581,7 +581,8 @@ impl TerminalBackend for VirtualGridBackend {
             *slot = ScreenCell::new(rendered, style);
             written = written.saturating_add(1);
         }
-        let advance = u16::try_from(written).unwrap_or(self.dims.cols.get());
+        let max_cols = self.dims.cols.get();
+        let advance = u16::try_from(written).unwrap_or(max_cols);
         let next_col = clamped.col.advance_clamped(advance, self.dims.cols);
         let next_pos = CursorPosition::new(clamped.row, next_col);
         self.cursor = next_pos;
@@ -657,6 +658,28 @@ pub struct AnsiVt100Backend {
     terminfo: TerminfoProfile,
     /// Active `COB_MOUSE_FLAGS` mouse reporting bitmask (`DISABLED` by default).
     mouse_mask: MouseButtonMask,
+}
+
+impl std::fmt::Debug for AnsiVt100Backend {
+    /// Formats [`AnsiVt100Backend`] dimensions, cursor state, lookahead queue, terminfo profile, and mouse mask.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`std::fmt::Error`] if formatting into `f` fails.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnsiVt100Backend")
+            .field("dims", &self.dims)
+            .field("cursor", &self.cursor)
+            .field("visibility", &self.visibility)
+            .field("lookahead", &self.lookahead)
+            .field("terminfo", &self.terminfo)
+            .field("mouse_mask", &self.mouse_mask)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AnsiVt100Backend {
@@ -740,6 +763,10 @@ impl AnsiVt100Backend {
     /// # Arguments
     ///
     /// * `bytes` - Raw VT100/UTF-8 bytes to emit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoblangError::from` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
     fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
         self.writer.write_all(bytes).map_err(CoblangError::from)
     }
@@ -886,7 +913,8 @@ impl TerminalBackend for AnsiVt100Backend {
         }
         out.push_str("\x1b[0m");
         self.write_raw(out.as_bytes())?;
-        let advance = u16::try_from(written).unwrap_or(self.dims.cols.get());
+        let max_cols = self.dims.cols.get();
+        let advance = u16::try_from(written).unwrap_or(max_cols);
         let next_col = clamped.col.advance_clamped(advance, self.dims.cols);
         let next_pos = CursorPosition::new(clamped.row, next_col);
         self.cursor = next_pos;
@@ -910,6 +938,10 @@ impl TerminalBackend for AnsiVt100Backend {
 ///
 /// * `reader` - Underlying input stream.
 /// * `lookahead` - Buffered lookahead queue.
+///
+/// # Errors
+///
+/// Returns `CoblangError::from` (or a propagated `CoblangError`) if validation, parsing, or execution fails.
 fn read_next_byte(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result<Option<u8>> {
     if let Some(b) = lookahead.pop_front() {
         return Ok(Some(b));
@@ -986,6 +1018,10 @@ pub fn decode_next_key_event_with_mouse(
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
 /// * `mouse_mask` - Active [`MouseButtonMask`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_next_byte` or a downstream fallible operation fails.
 fn decode_escape_key(
     reader: &mut dyn Read,
     lookahead: &mut VecDeque<u8>,
@@ -1011,6 +1047,10 @@ fn decode_escape_key(
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
 /// * `mouse_mask` - Active [`MouseButtonMask`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_next_byte` or a downstream fallible operation fails.
 fn decode_csi_key(
     reader: &mut dyn Read,
     lookahead: &mut VecDeque<u8>,
@@ -1094,6 +1134,10 @@ enum CsiModifier {
 /// * `first_digit` - Initial ASCII digit byte (`b'0'..=b'9'`).
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_next_byte` or a downstream fallible operation fails.
 fn decode_csi_numeric(
     first_digit: u8,
     reader: &mut dyn Read,
@@ -1174,6 +1218,10 @@ fn map_csi_tilde_code(p1: u16, modifier: CsiModifier) -> KeyEvent {
 ///
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_next_byte` or a downstream fallible operation fails.
 fn decode_ss3_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result<KeyEvent> {
     let Some(code) = read_next_byte(reader, lookahead)? else {
         return Ok(KeyEvent::Escape);
@@ -1197,6 +1245,10 @@ fn decode_ss3_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result
 /// * `lead` - Leading UTF-8 byte (`>= 0x80`).
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `read_next_byte` or a downstream fallible operation fails.
 fn decode_utf8_char_key(
     lead: u8,
     reader: &mut dyn Read,

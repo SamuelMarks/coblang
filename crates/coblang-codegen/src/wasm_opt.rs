@@ -151,17 +151,28 @@ pub fn invoke_wasm_opt(spec: &WasmOptSpec) -> Result<bool> {
     Ok(true)
 }
 
-/// Evaluates [`WasmOptMode`] (`Disabled`, `Auto`, or `Required`) and runs Binaryen `wasm-opt` in place on `wasm_path`.
+/// Post-link Binaryen `wasm-opt` request options evaluated by [`maybe_run_wasm_opt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmOptRunRequest<'a> {
+    /// Requested [`WasmOptMode`] (`Disabled`, `Auto`, or `Required`).
+    pub mode: WasmOptMode,
+    /// Linked `.wasm` artifact path optimized in place.
+    pub wasm_path: &'a Path,
+    /// Active [`OptimizationLevel`].
+    pub opt_level: OptimizationLevel,
+    /// Active [`WasmFeatureSet`].
+    pub features: WasmFeatureSet,
+    /// `true` when `-g` DWARF sections should be preserved (`--debuginfo`).
+    pub preserve_debug_info: bool,
+}
+
+/// Evaluates [`WasmOptMode`] (`Disabled`, `Auto`, or `Required`) and runs Binaryen `wasm-opt` in place on `request.wasm_path`.
 ///
 /// Returns `Ok(true)` when `wasm-opt` executed, `Ok(false)` when skipped (`Disabled`, `-O0`, or absent under `Auto`).
 ///
 /// # Arguments
 ///
-/// * `mode` - Requested [`WasmOptMode`].
-/// * `wasm_path` - Linked `.wasm` artifact path optimized in place.
-/// * `opt_level` - Active [`OptimizationLevel`].
-/// * `features` - Active [`WasmFeatureSet`].
-/// * `preserve_debug_info` - `true` when `-g` DWARF sections should be preserved (`--debuginfo`).
+/// * `request` - Post-link [`WasmOptRunRequest`] mode, path, optimization level, features, and debuginfo policy.
 /// * `coblang_exe` - Optional running `coblang` binary path.
 /// * `host_os` - Host [`TargetOsFamily`].
 /// * `env_lookup` - Environment variable reader callback.
@@ -169,23 +180,22 @@ pub fn invoke_wasm_opt(spec: &WasmOptSpec) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::WasmOptimizerInvocation`] if `mode == Required` and `wasm-opt` cannot be found,
+/// Returns [`CoblangError::WasmOptimizerInvocation`] if `request.mode == Required` and `wasm-opt` cannot be found,
 /// or if `wasm-opt` exits non-zero.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit dependency-injected environment and filesystem probe parameters for 100% deterministic testing."
-)]
 pub fn maybe_run_wasm_opt(
-    mode: WasmOptMode,
-    wasm_path: &Path,
-    opt_level: OptimizationLevel,
-    features: WasmFeatureSet,
-    preserve_debug_info: bool,
+    request: &WasmOptRunRequest<'_>,
     coblang_exe: Option<&Path>,
     host_os: TargetOsFamily,
     env_lookup: &dyn Fn(&str) -> Option<String>,
     fs_probe: &dyn WasmFsProbe,
 ) -> Result<bool> {
+    let WasmOptRunRequest {
+        mode,
+        wasm_path,
+        opt_level,
+        features,
+        preserve_debug_info,
+    } = *request;
     if mode == WasmOptMode::Disabled || opt_level == OptimizationLevel::O0 {
         return Ok(false);
     }

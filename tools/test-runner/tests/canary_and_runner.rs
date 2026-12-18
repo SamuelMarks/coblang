@@ -11,8 +11,8 @@ use coblang_common::{
     TextEncoding, WorkspaceFile, encode_manifest_bundle,
 };
 use coblang_test_runner::capabilities::{
-    HostCapabilities, IconvProbePolicy, TargetEndianness, insert_endian_capability,
-    probe_iconv_with_binary,
+    HostCapabilities, IconvProbePolicy, TargetEndianness, classify_native_u16_bytes,
+    insert_endian_capability, probe_iconv_with_binary,
 };
 use coblang_test_runner::cli::{RunnerCommand, parse_runner_cli, resolve_oracle_backend, run_cli};
 use coblang_test_runner::engine::{
@@ -28,8 +28,9 @@ use coblang_test_runner::process::{
     CommandSpec, compile_c_companion, read_optional_pipe, run_command_with_timeout,
 };
 use coblang_test_runner::ratchet::{
-    OutcomeCounts, decode_expectations, emit_lit_wrappers, encode_expectations,
-    render_summary_json, render_summary_markdown, snapshot_expectations, verify_ratchet,
+    CompletenessPolicy, NonPassTolerance, OutcomeCounts, RatchetPolicy, decode_expectations,
+    emit_lit_wrappers, encode_expectations, render_summary_json, render_summary_markdown,
+    snapshot_expectations, verify_ratchet, verify_ratchet_with_policy,
 };
 
 /// Creates a default [`Provenance`] record for synthetic canary manifests.
@@ -79,6 +80,14 @@ fn base_cobol_spec(mode: CompilationMode, src: &str, out: &str) -> CompileCobolS
 }
 
 /// Tests diagnostic parsing, `dg-bogus`, `dg-prune-output`, and excess-error rules.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn diagnostic_matcher_coverage() -> Result<()> {
     assert!(compile_regex("[").is_err());
@@ -115,6 +124,14 @@ pruned line: error: ignored
 /// # Arguments
 ///
 /// * `raw` - Sample multi-line compiler diagnostic output.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `verify_compile_diagnostics` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_bogus_and_message_policies(raw: &str) -> Result<()> {
     assert!(
         verify_compile_diagnostics(
@@ -204,6 +221,14 @@ fn verify_bogus_and_message_policies(raw: &str) -> Result<()> {
 }
 
 /// Tests file, line, empty-pattern, and malformed-regex diagnostic cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `verify_compile_diagnostics` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_diagnostic_mismatch_cases() -> Result<()> {
     let two_diags = vec![
         ExpectedDiagnostic {
@@ -290,6 +315,14 @@ fn verify_diagnostic_mismatch_cases() -> Result<()> {
 }
 
 /// Exercises all [`OutputMatcher`] arms including `Exact`, `Regex`, `NormalizedLines`, and `Ccvs85Report`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `verify_output` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_output_variants() -> Result<()> {
     assert_eq!(verify_output(&OutputMatcher::Ignore, b"anything")?, None);
     assert_eq!(
@@ -329,14 +362,16 @@ b\u{0009}
     assert!(verify_output(&OutputMatcher::NormalizedLines(String::from("a")), b"b")?.is_some());
 
     let ccvs_ok = "PASS NC101A.1
+MCS STATUS WORD    PASS  REC-STATUS-TEST-01
 0001 TEST DELETED
+NO TESTS DELETED
 INSPECT NC101A.2
 ";
-    assert_eq!(verify_ccvs85_report(ccvs_ok, 1, 1, 1), None);
+    assert_eq!(verify_ccvs85_report(ccvs_ok, 2, 1, 1), None);
     assert_eq!(
         verify_output(
             &OutputMatcher::Ccvs85Report {
-                expected_pass: 1,
+                expected_pass: 2,
                 expected_deleted: 1,
                 expected_inspect: 1,
             },
@@ -366,8 +401,8 @@ INSPECT NC101A.2
         )
         .is_some()
     );
-    assert!(verify_ccvs85_report(ccvs_ok, 1, 9, 1).is_some());
-    assert!(verify_ccvs85_report(ccvs_ok, 1, 1, 9).is_some());
+    assert!(verify_ccvs85_report(ccvs_ok, 2, 9, 1).is_some());
+    assert!(verify_ccvs85_report(ccvs_ok, 2, 1, 9).is_some());
 
     let footer_ok = concat!(
         "  93 OF 93 TESTS WERE EXECUTED SUCCESSFULLY\n",
@@ -391,12 +426,22 @@ INSPECT NC101A.2
 }
 
 /// Tests [`HostCapabilities`], endianness helper, `iconv` probing, and subprocess helpers.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn capabilities_and_subprocess_coverage() -> Result<()> {
+    assert_eq!(classify_native_u16_bytes([1, 0]), TargetEndianness::Little);
+    assert_eq!(classify_native_u16_bytes([0, 1]), TargetEndianness::Big);
     let mut set = BTreeSet::new();
-    insert_endian_capability(&mut set, TargetEndianness::BigEndian);
+    insert_endian_capability(&mut set, TargetEndianness::Big);
     assert!(set.contains(&Capability::BigEndian));
-    insert_endian_capability(&mut set, TargetEndianness::LittleEndian);
+    insert_endian_capability(&mut set, TargetEndianness::Little);
     assert!(set.contains(&Capability::LittleEndian));
 
     let host = HostCapabilities::detect_host();
@@ -484,7 +529,7 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
     mark_exec_permissions(&slow_cc)?;
     assert!(compile_c_companion(&cc_obj, &tmp, &slow_cc, 40, "c4")?.is_some());
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -493,6 +538,10 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
 /// # Arguments
 ///
 /// * `dir` - Test `&Path` dir argument.
+///
+/// # Errors
+///
+/// Returns `Err(PathBuf))` when validation, decoding, or execution fails.
 fn write_mock_compiler(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     #[cfg(not(windows))]
     let comp = {
@@ -636,12 +685,15 @@ int main(int argc, char **argv) {{
     Ok(comp)
 }
 
-/// Marks `path` executable (`0o755`) on Unix hosts (no-op on Windows).
+/// Marks `path` executable (`0o755`) on Unix hosts (verifies `path` exists on Windows).
 ///
 /// # Arguments
 ///
 /// * `path` - Script or binary path.
-#[allow(clippy::unnecessary_wraps)]
+///
+/// # Errors
+///
+/// Propagates permission or metadata I/O errors.
 fn mark_exec_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -649,11 +701,21 @@ fn mark_exec_permissions(path: &Path) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(not(unix))]
-    let _ = path;
+    {
+        let _ignored = std::fs::metadata(path)?;
+    }
     Ok(())
 }
 
 /// Exercises all Phase 1.3 canary scenarios against the mock compiler and real `cobc` oracle.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-canary-{}", std::process::id()));
@@ -710,7 +772,7 @@ fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
     exercise_real_cobc_oracle(&tmp)?;
     write_committed_canary_bundle()?;
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -933,7 +995,7 @@ fn build_env_file_io_canary() -> TestManifest {
                 target: String::from("./app.bin"),
                 via_cobcrun: false,
                 args: Vec::new(),
-                stdin: "STDIN_VAL\u{000a}".as_bytes().to_vec(),
+                stdin: b"STDIN_VAL\n".to_vec(),
                 env: vec![
                     (String::from("MY_VAR"), String::from("ENV_VAL")),
                     (String::from("DD_OUT"), String::from("produced.txt")),
@@ -941,10 +1003,16 @@ fn build_env_file_io_canary() -> TestManifest {
                 expected_exit_code: 0,
                 stdout: OutputMatcher::Regex(String::from("GOT:STDIN_VAL:ENV_VAL")),
                 stderr: OutputMatcher::Exact(String::new()),
-                expected_files: vec![(
-                    String::from("produced.txt"),
-                    OutputMatcher::NormalizedLines(String::from("WRITTEN")),
-                )],
+                expected_files: vec![
+                    (
+                        String::from("produced.txt"),
+                        OutputMatcher::NormalizedLines(String::from("WRITTEN")),
+                    ),
+                    (
+                        String::from("dumpall.txt"),
+                        OutputMatcher::Exact(String::from("ok\n")),
+                    ),
+                ],
                 timeout_ms: 15_000,
             }),
         ],
@@ -952,6 +1020,10 @@ fn build_env_file_io_canary() -> TestManifest {
     m.files.push(WorkspaceFile {
         relative_path: String::from("inc/copy.cpy"),
         contents: b"*> copybook".to_vec(),
+    });
+    m.files.push(WorkspaceFile {
+        relative_path: String::from("dumpall.txt"),
+        contents: b"ok\n".to_vec(),
     });
     m
 }
@@ -1035,6 +1107,10 @@ fn build_run_hazard_canary(id: &str, trigger: &str, timeout_ms: u64) -> TestMani
 }
 
 /// Exercises `build_driver_cli_args` across all `DriverFlavor`, `CompilationMode`, `Dialect`, and `TextEncoding` variants.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_driver_cli_builder() {
     for flavor in [
         DriverFlavor::Gcobol,
@@ -1089,6 +1165,14 @@ fn exercise_driver_cli_builder() {
 /// # Arguments
 ///
 /// * `tmp` - Test `&Path` tmp argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_scaffold_engine_branches(tmp: &Path) -> Result<()> {
     let scaf_cfg = RunnerConfig {
         backend: CompilerBackend::InProcessScaffold,
@@ -1171,6 +1255,14 @@ fn exercise_scaffold_engine_branches(tmp: &Path) -> Result<()> {
 /// # Arguments
 ///
 /// * `ext_cfg` - Test `&RunnerConfig` ext cfg argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `execute_single_test` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_compile_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
     let bad_c = simple_canary(
         "canary/bad-c",
@@ -1216,6 +1308,14 @@ fn exercise_compile_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
 /// # Arguments
 ///
 /// * `ext_cfg` - Test `&RunnerConfig` ext cfg argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `exercise_compile_mismatch_branches`, `execute_single_test` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_external_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
     exercise_compile_mismatch_branches(ext_cfg)?;
 
@@ -1299,6 +1399,14 @@ fn exercise_external_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
 /// # Arguments
 ///
 /// * `ext_cfg` - Test `&RunnerConfig` ext cfg argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all`, `status` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
     let mut no_cr_cfg = ext_cfg.clone();
     if let CompilerBackend::External { cobcrun_bin, .. } = &mut no_cr_cfg.backend {
@@ -1360,6 +1468,14 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
 /// # Arguments
 ///
 /// * `tmp` - Test `&Path` tmp argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `execute_single_test` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 #[cfg(unix)]
 fn exercise_real_cobc_oracle(tmp: &Path) -> Result<()> {
     let cobol_hello = concat!(
@@ -1419,19 +1535,40 @@ fn exercise_real_cobc_oracle(tmp: &Path) -> Result<()> {
 }
 
 /// Materializes `tests/canary/canary.bundle` in the workspace for CLI and `llvm-lit` usage.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all` or a downstream fallible operation fails.
 fn write_committed_canary_bundle() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let canary_dir = root.join("tests/canary");
     std::fs::create_dir_all(&canary_dir)?;
-    let mut skip_case = simple_canary(
-        "canary/scaffold-skip",
-        "IDENTIFICATION DIVISION.\u{000a}",
+    let run_case = simple_canary(
+        "canary/scaffold-run",
+        "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. C2.\u{000a}PROCEDURE DIVISION.\u{000a}    DISPLAY \"CANARY-OK\".\u{000a}    STOP RUN.\u{000a}",
         None,
         Vec::new(),
         None,
-        Vec::new(),
+        vec![
+            TestStep::CompileCobol(base_cobol_spec(
+                CompilationMode::BuildExecutable,
+                "prog.cob",
+                "c2",
+            )),
+            TestStep::RunBinary(RunBinarySpec {
+                target: String::from("./c2"),
+                via_cobcrun: false,
+                args: Vec::new(),
+                stdin: Vec::new(),
+                env: Vec::new(),
+                expected_exit_code: 0,
+                stdout: OutputMatcher::Exact(String::from("CANARY-OK\u{000a}")),
+                stderr: OutputMatcher::Ignore,
+                expected_files: Vec::new(),
+                timeout_ms: 15_000,
+            }),
+        ],
     );
-    skip_case.skip_reason = Some(String::from("canary skip verification"));
     let manifests = vec![
         simple_canary(
             "canary/scaffold-syntax",
@@ -1445,7 +1582,7 @@ fn write_committed_canary_bundle() -> Result<()> {
                 "c1.o",
             ))],
         ),
-        skip_case,
+        run_case,
     ];
     std::fs::write(
         canary_dir.join("canary.bundle"),
@@ -1455,6 +1592,14 @@ fn write_committed_canary_bundle() -> Result<()> {
 }
 
 /// Tests `ratchet.rs`, `cli.rs`, `emit_lit_wrappers`, and the `coblang-test` binary.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
     let mut counts = OutcomeCounts::default();
@@ -1484,6 +1629,13 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
             detail: String::from("unimpl"),
             feature_tags: vec![FeatureTag::FeatureArith],
         },
+        TestExecutionRecord {
+            id: String::from("t/skip"),
+            suite: SuiteId::GnuCobol,
+            outcome: TestOutcome::Skip,
+            detail: String::from("skipped"),
+            feature_tags: Vec::new(),
+        },
     ];
     let snap = snapshot_expectations(&recs);
     let encoded = encode_expectations(&snap);
@@ -1492,28 +1644,129 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
     assert!(decode_expectations("malformed_only_one_col").is_err());
     assert!(decode_expectations("id\u{0009}BAD\u{0009}note").is_err());
 
-    let mut with_new = recs.clone();
-    with_new.push(TestExecutionRecord {
-        id: String::from("t/brand_new"),
-        suite: SuiteId::Canary,
-        outcome: TestOutcome::Pass,
-        detail: String::new(),
-        feature_tags: Vec::new(),
-    });
-    with_new.push(TestExecutionRecord {
-        id: String::from("t/pass"),
-        suite: SuiteId::Canary,
-        outcome: TestOutcome::Skip,
-        detail: String::from("platform skip"),
-        feature_tags: Vec::new(),
-    });
-    verify_ratchet(&with_new, Some(&snap))?;
+    verify_ratchet(&recs, Some(&snap))?;
+    verify_ratchet_policy_and_drift_matrix(&recs, &snap)?;
+
     let md = render_summary_markdown(&recs);
     assert!(md.contains("`canary`"));
     assert!(md.contains("`feature:arith`"));
     let js = render_summary_json(&recs);
     assert!(js.contains(r#""canary":{"total":1"#));
 
+    exercise_cli_parser_errors()?;
+    exercise_cli_dispatch_and_binary()
+}
+
+/// Exercises [`NonPassTolerance`], [`CompletenessPolicy`], status drift, and regression branches.
+///
+/// # Arguments
+///
+/// * `recs` - Baseline test execution records.
+/// * `snap` - Baseline expectation snapshot map.
+///
+/// # Errors
+///
+/// Propagates unexpected ratchet failures on valid subsets.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+fn verify_ratchet_policy_and_drift_matrix(
+    recs: &[TestExecutionRecord],
+    snap: &BTreeMap<String, coblang_test_runner::ratchet::ExpectationEntry>,
+) -> Result<()> {
+    verify_ratchet_with_policy(
+        recs.get(..1).unwrap_or(&[]),
+        Some(snap),
+        RatchetPolicy {
+            completeness: CompletenessPolicy::FilteredSubsetAllowed,
+            tolerance: NonPassTolerance::RequireAllPass,
+        },
+    )?;
+
+    assert_eq!(
+        NonPassTolerance::BaselineAllowed.with_forbid_xfail(),
+        NonPassTolerance::ForbidXFail
+    );
+    assert_eq!(
+        NonPassTolerance::ForbidXFail.with_forbid_xfail(),
+        NonPassTolerance::ForbidXFail
+    );
+    assert_eq!(
+        NonPassTolerance::ForbidSkip.with_forbid_xfail(),
+        NonPassTolerance::RequireAllPass
+    );
+    assert_eq!(
+        NonPassTolerance::BaselineAllowed.with_forbid_skip(),
+        NonPassTolerance::ForbidSkip
+    );
+    assert_eq!(
+        NonPassTolerance::ForbidSkip.with_forbid_skip(),
+        NonPassTolerance::ForbidSkip
+    );
+    assert_eq!(
+        NonPassTolerance::ForbidXFail.with_forbid_skip(),
+        NonPassTolerance::RequireAllPass
+    );
+
+    let mut with_untracked = recs.to_vec();
+    with_untracked.push(TestExecutionRecord {
+        id: String::from("t/brand_new"),
+        suite: SuiteId::Canary,
+        outcome: TestOutcome::Pass,
+        detail: String::new(),
+        feature_tags: Vec::new(),
+    });
+    assert!(
+        verify_ratchet(&with_untracked, Some(snap))
+            .err()
+            .is_some_and(|e| e.to_string().contains("UNTRACKED TEST t/brand_new"))
+    );
+    assert!(
+        verify_ratchet(recs.get(..2).unwrap_or(&[]), Some(snap))
+            .err()
+            .is_some_and(|e| e.to_string().contains("MISSING EXECUTION t/skip"))
+    );
+    assert!(
+        verify_ratchet_with_policy(
+            recs,
+            Some(snap),
+            RatchetPolicy {
+                completeness: CompletenessPolicy::ExactSetParity,
+                tolerance: NonPassTolerance::ForbidXFail,
+            },
+        )
+        .err()
+        .is_some_and(|e| e.to_string().contains("FORBIDDEN XFAIL t/xfail"))
+    );
+    assert!(
+        verify_ratchet_with_policy(
+            recs,
+            Some(snap),
+            RatchetPolicy {
+                completeness: CompletenessPolicy::ExactSetParity,
+                tolerance: NonPassTolerance::ForbidSkip,
+            },
+        )
+        .err()
+        .is_some_and(|e| e.to_string().contains("FORBIDDEN SKIP t/skip"))
+    );
+    verify_ratchet_single_record_violations(snap);
+    Ok(())
+}
+
+/// Asserts every single-record violation message produced by [`verify_ratchet_with_policy`].
+///
+/// # Arguments
+///
+/// * `snap` - Baseline expectation snapshot map.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+fn verify_ratchet_single_record_violations(
+    snap: &BTreeMap<String, coblang_test_runner::ratchet::ExpectationEntry>,
+) {
     for (id, suite, outcome, expected_snippet) in [
         (
             "t/fail",
@@ -1534,10 +1787,34 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
             "REGRESSION t/pass: baseline PASS became XFAIL (delta)",
         ),
         (
+            "t/pass",
+            SuiteId::Canary,
+            TestOutcome::Skip,
+            "REGRESSION t/pass: baseline PASS became SKIP (delta)",
+        ),
+        (
             "t/xfail",
             SuiteId::Gcobol,
             TestOutcome::Pass,
             "UNRECORDED PROGRESSION t/xfail: baseline XFAIL became PASS",
+        ),
+        (
+            "t/skip",
+            SuiteId::GnuCobol,
+            TestOutcome::Pass,
+            "UNRECORDED PROGRESSION t/skip: baseline SKIP became PASS",
+        ),
+        (
+            "t/xfail",
+            SuiteId::Gcobol,
+            TestOutcome::Skip,
+            "STATUS DRIFT t/xfail: baseline XFAIL became SKIP (delta)",
+        ),
+        (
+            "t/skip",
+            SuiteId::GnuCobol,
+            TestOutcome::XFail,
+            "STATUS DRIFT t/skip: baseline SKIP became XFAIL (delta)",
         ),
     ] {
         let bad = TestExecutionRecord {
@@ -1547,20 +1824,32 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
             detail: String::from("delta"),
             feature_tags: Vec::new(),
         };
-        let err_msg = verify_ratchet(&[bad], Some(&snap))
-            .err()
-            .map_or_else(String::new, |e| e.to_string());
+        let err_msg = verify_ratchet_with_policy(
+            &[bad],
+            Some(snap),
+            RatchetPolicy {
+                completeness: CompletenessPolicy::FilteredSubsetAllowed,
+                tolerance: NonPassTolerance::BaselineAllowed,
+            },
+        )
+        .err()
+        .map_or_else(String::new, |e| e.to_string());
         assert!(
             err_msg.contains(expected_snippet),
             "expected `{expected_snippet}` in `{err_msg}`"
         );
     }
-
-    exercise_cli_parser_errors()?;
-    exercise_cli_dispatch_and_binary()
 }
 
 /// Exercises invalid option combinations in `parse_runner_cli` and `resolve_oracle_backend`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_cli_parser_errors() -> Result<()> {
     let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| String::from(*x)).collect() };
     assert_eq!(parse_runner_cli(&s(&["--help"]))?, RunnerCommand::Help);
@@ -1619,13 +1908,17 @@ fn exercise_cli_parser_errors() -> Result<()> {
 /// # Arguments
 ///
 /// * `tmp` - Test `&Path` tmp argument.
+///
+/// # Errors
+///
+/// Returns `Err(Vec<TestManifest>))` when validation, decoding, or execution fails.
 fn build_cli_fixture_bundle(tmp: &Path) -> Result<(PathBuf, Vec<TestManifest>)> {
     let bundle = tmp.join("b.bundle");
     let mut skip_m = simple_canary("flat_skip", "OK", Some("xf"), Vec::new(), None, Vec::new());
     skip_m.skip_reason = Some(String::from("sk"));
     let mut tagged = simple_canary(
         "sub/t1",
-        "OK",
+        "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. T1.\u{000a}",
         None,
         Vec::new(),
         None,
@@ -1655,6 +1948,14 @@ fn build_cli_fixture_bundle(tmp: &Path) -> Result<(PathBuf, Vec<TestManifest>)> 
 }
 
 /// Exercises `run_cli` subcommands (`run`, `run-one`, `summary`, `emit-lit`) and `CARGO_BIN_EXE_coblang-test`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `create_dir_all`, `build_cli_fixture_bundle` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_cli_dispatch_and_binary() -> Result<()> {
     let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| String::from(*x)).collect() };
     let tmp = std::env::temp_dir().join(format!("coblang-cli-{}", std::process::id()));
@@ -1734,32 +2035,69 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
             ],
             0,
         ),
-        (
-            &[
-                "run",
-                "--bundle",
-                &b_str,
-                "--filter",
-                "sub/",
-                "--tag",
-                "stage:parse-sema",
-            ],
-            0,
-        ),
         (&["emit-lit", "--bundle", &b_str, "--out-dir", &lit_str], 0),
     ];
     for (raw, code) in cases {
         assert_eq!(run_cli(&s(raw), &tmp, &mut out, &mut err), *code);
     }
+    verify_cli_zero_tolerance_run_cases(&b_str, &base_str, &tmp);
     assert_eq!(emit_lit_wrappers(&manifests, &bundle, &lit_dir)?, 3);
-
-    let bin_out = Command::new(env!("CARGO_BIN_EXE_coblang-test"))
-        .arg("--help")
-        .output()?;
-    assert!(bin_out.status.success());
-
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_coblang-test"))
+            .arg("--help")
+            .output()?
+            .status
+            .success()
+    );
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
+}
+
+/// Exercises `run_cli` with `--require-zero-xfail`, `--require-zero-skip`, and `--require-all-pass`.
+///
+/// # Arguments
+///
+/// * `b_str` - Path string to the fixture `.bundle`.
+/// * `base_str` - Path string to the fixture baseline file.
+/// * `tmp` - Scratch working directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
+fn verify_cli_zero_tolerance_run_cases(b_str: &str, base_str: &str, tmp: &Path) {
+    let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| String::from(*x)).collect() };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        run_cli(
+            &s(&[
+                "run",
+                "--bundle",
+                b_str,
+                "--baseline",
+                base_str,
+                "--filter",
+                "sub/",
+                "--tag",
+                "stage:parse-sema",
+                "--require-zero-xfail",
+                "--require-zero-skip",
+            ]),
+            tmp,
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+    assert_eq!(
+        run_cli(
+            &s(&["run", "--bundle", b_str, "--require-all-pass"]),
+            tmp,
+            &mut out,
+            &mut err,
+        ),
+        1
+    );
 }
 
 /// Writes an executable shell script at `dir.join(name)` and returns its path.
@@ -1769,6 +2107,10 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
 /// * `dir` - Test `&Path` dir argument.
 /// * `name` - Test `&str` name argument.
 /// * `body` - Test `&str` body argument.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `write`, `mark_exec_permissions` or a downstream fallible operation fails.
 fn write_exec_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
     let path = dir.join(name);
     std::fs::write(&path, body)?;
@@ -1846,6 +2188,14 @@ fn build_compiled_backend_manifests() -> (TestManifest, TestManifest, TestManife
 }
 
 /// Exercises `CompilerBackend::CoblangCompiled` across compile, standalone `./a.out`, and `via_cobcrun` module execution.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn coblang_compiled_backend_coverage() -> Result<()> {
     assert_eq!(coblang_test_runner::runner_smoke_check()?, 78);
@@ -1915,6 +2265,14 @@ fn coblang_compiled_backend_coverage() -> Result<()> {
 }
 
 /// Exercises `read_optional_pipe_bounded` truncation and `InProcessCompiler` `XFail` paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn inprocess_backend_missing_bin_and_bounded_pipe_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-inproc-be-{}", std::process::id()));
@@ -2019,7 +2377,7 @@ fn inprocess_backend_missing_bin_and_bounded_pipe_coverage() -> Result<()> {
             timeout_ms: 2_000,
         })],
     );
-    let _ = execute_single_test(&cobcrun_inproc_m, &inproc_cfg, 5);
+    let _ignored = execute_single_test(&cobcrun_inproc_m, &inproc_cfg, 5);
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
@@ -2071,10 +2429,18 @@ fn windows_exe_extension_fallback_coverage() -> Result<()> {
 }
 
 /// Verifies [`coblang_test_runner::engine::locate_cobcrun_shim`] across missing, parent, and direct shim paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn locate_cobcrun_shim_paths_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-shim-loc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let shim_sub = tmp.join("deps");
     std::fs::create_dir_all(&shim_sub)?;
     let shim_name = if cfg!(windows) {
@@ -2117,6 +2483,14 @@ fn locate_cobcrun_shim_paths_coverage() -> Result<()> {
 }
 
 /// Exercises `Vt100Screen` ANSI state transitions, prompt matching, bell handling, and `drain_nonblocking_pty`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn vt100_screen_and_drain_nonblocking_pty_coverage() -> Result<()> {
     use coblang_test_runner::process::{Vt100Screen, drain_nonblocking_pty};
@@ -2183,6 +2557,14 @@ fn vt100_screen_and_drain_nonblocking_pty_coverage() -> Result<()> {
 
 /// Exercises `run_command_with_timeout` with `use_pty: true` across interactive replies, `TIMEOUT TEST` pause,
 /// timeout kills, initial `stdin_bytes`/`env`, and missing-executable spawn errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn run_pty_command_with_timeout_coverage() -> Result<()> {
     use coblang_test_runner::process::{CommandSpec, run_command_with_timeout};
@@ -2251,15 +2633,23 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
     let out_to = run_command_with_timeout(&to_spec, "pty/timeout")?;
     assert!(out_to.timed_out);
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
 /// Exercises `InProcessCompiler` `gcobol/` flavor selection in `engine.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_gcobol_inproc_flavor_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-eng-gcob-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let inproc_cfg = RunnerConfig {
@@ -2292,10 +2682,18 @@ fn engine_gcobol_inproc_flavor_coverage() -> Result<()> {
 }
 
 /// Exercises all `>` / `1>` / `2>` split and attached shell redirection shapes in `engine.rs`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn engine_shell_redirection_branches_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-eng-redir-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
     let redir_comp = write_exec_script(
@@ -2397,6 +2795,10 @@ fn compile_windows_mock_exe(dir: &Path, stem: &str, c_source: &str) -> Result<Pa
 /// # Arguments
 ///
 /// * `tmp` - Temporary directory.
+///
+/// # Errors
+///
+/// Returns `Err(PathBuf))` when validation, decoding, or execution fails.
 fn write_mock_bench_subcommand_tools(tmp: &Path) -> Result<(PathBuf, PathBuf)> {
     #[cfg(not(windows))]
     {
@@ -2475,10 +2877,18 @@ fn write_mock_bench_subcommand_tools(tmp: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// Exercises `coblang-test benchmark` (`Help`, CLI error, execution error, and mock `PrintOnly` run).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang_test_bench_sub_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("suite"))?;
     std::fs::write(tmp.join("suite/bench_01.cob"), "IDENTIFICATION DIVISION.\n")?;
     let (fake_compiler, fake_hf) = write_mock_bench_subcommand_tools(&tmp)?;
@@ -2569,6 +2979,10 @@ fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
 }
 
 /// Exercises Windows MSVC NTSTATUS crash classification and `cl.exe` / `clang-cl.exe` companion C argument generation.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn windows_msvc_crash_and_c_companion_helpers() {
     use coblang_common::{CCompilerFlavor, TargetOsFamily};
@@ -2672,6 +3086,10 @@ fn windows_msvc_crash_and_c_companion_helpers() {
 ///
 /// * `dll_spec` - Shared library [`CompileCSpec`].
 /// * `obj_spec` - Object file [`CompileCSpec`].
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_posix_c_companion_args(dll_spec: &CompileCSpec, obj_spec: &CompileCSpec) {
     use coblang_common::{CCompilerFlavor, TargetOsFamily};
     use coblang_test_runner::process::build_c_companion_args;
@@ -2706,6 +3124,10 @@ fn verify_posix_c_companion_args(dll_spec: &CompileCSpec, obj_spec: &CompileCSpe
 }
 
 /// Verifies `extract_c_top_level_function_names` across prototypes, function pointers, `DllMain`, and nested parens.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn extract_c_top_level_function_names_all_branches() {
     let c_fns = coblang_test_runner::process::extract_c_top_level_function_names(
@@ -2718,6 +3140,14 @@ fn extract_c_top_level_function_names_all_branches() {
 }
 
 /// Exercises Windows POSIX shell discovery, DLL runtime staging, `.exe` shim lookup, and `.at` preamble/env generation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn windows_shell_driver_staging_and_env_helpers() -> Result<()> {
     use coblang_common::TargetOsFamily;
@@ -2763,7 +3193,7 @@ fn windows_shell_driver_staging_and_env_helpers() -> Result<()> {
     );
 
     let tmp = std::env::temp_dir().join(format!("coblang-win-tr-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     let rt_dir = tmp.join("rt");
     let sb_dir = tmp.join("sb");
     std::fs::create_dir_all(&rt_dir)?;
@@ -2830,11 +3260,15 @@ fn windows_shell_driver_staging_and_env_helpers() -> Result<()> {
 ///
 /// * `sb_dir` - Sandbox directory.
 /// * `rt_dir` - Runtime library directory.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_cross_os_shell_and_run_env_helpers(sb_dir: &Path, rt_dir: &Path) {
-    use coblang_common::TargetOsFamily;
+    use coblang_common::{PointerByteWidth, TargetOsFamily};
     use coblang_test_runner::shell_driver::{
         append_windows_posix_shell_dir_to_path, build_sandbox_env_for_os,
-        build_shell_preamble_for_os, resolve_posix_shell_from,
+        build_shell_preamble_for_os, build_shell_preamble_for_target, resolve_posix_shell_from,
     };
 
     assert_eq!(
@@ -2892,6 +3326,13 @@ fn verify_cross_os_shell_and_run_env_helpers(sb_dir: &Path, rt_dir: &Path) {
     );
     let linux_pre = build_shell_preamble_for_os(Path::new("cc"), TargetOsFamily::Linux);
     assert!(linux_pre.contains("COB_ON_WINDOWS='no'"));
+    assert!(linux_pre.contains("COB_HAS_64_BIT_POINTER='yes'"));
+    let linux_32_pre = build_shell_preamble_for_target(
+        Path::new("cc"),
+        TargetOsFamily::Linux,
+        PointerByteWidth::Bytes4,
+    );
+    assert!(linux_32_pre.contains("COB_HAS_64_BIT_POINTER='no'"));
     let merged_win_env = coblang_test_runner::engine::build_windows_run_env_from(
         sb_dir,
         Some(rt_dir),
@@ -2911,6 +3352,14 @@ fn verify_cross_os_shell_and_run_env_helpers(sb_dir: &Path, rt_dir: &Path) {
 
 /// Verifies GNU Autotest runtime skip exit status `77` (`RawStepDisposition::Skipped` -> `TestOutcome::Skip`)
 /// when `expected_exit_code != 77`, and normal `TestOutcome::Pass` when `expected_exit_code == 77`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn autotest_exit_77_runtime_skip_disposition_coverage() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-tr-exit77-{}", std::process::id()));
@@ -2978,6 +3427,197 @@ fn autotest_exit_77_runtime_skip_disposition_coverage() -> Result<()> {
     let rec_pass = execute_single_test(&pass_77_manifest, &cfg, 1)?;
     assert_eq!(rec_pass.outcome, TestOutcome::Pass);
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
+}
+
+/// Covers `NonPassTolerance` combinators, strict status-drift/set-completeness `verify_ratchet_with_policy` rules,
+/// and CLI `--require-zero-xfail` / `--require-zero-skip` / `--require-all-pass` flags.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn strict_ratchet_policies_and_zero_tolerance_cli_flags_coverage() -> Result<()> {
+    assert_eq!(
+        NonPassTolerance::BaselineAllowed.with_forbid_xfail(),
+        NonPassTolerance::ForbidXFail
+    );
+    assert_eq!(
+        NonPassTolerance::ForbidSkip.with_forbid_xfail(),
+        NonPassTolerance::RequireAllPass
+    );
+    assert_eq!(
+        NonPassTolerance::BaselineAllowed.with_forbid_skip(),
+        NonPassTolerance::ForbidSkip
+    );
+    assert_eq!(
+        NonPassTolerance::ForbidXFail.with_forbid_skip(),
+        NonPassTolerance::RequireAllPass
+    );
+    assert!(NonPassTolerance::ForbidXFail.forbids_xfail());
+    assert!(!NonPassTolerance::ForbidXFail.forbids_skip());
+    assert!(NonPassTolerance::ForbidSkip.forbids_skip());
+    assert!(!NonPassTolerance::ForbidSkip.forbids_xfail());
+
+    let mk_rec = |id: &str, outcome: TestOutcome| TestExecutionRecord {
+        id: String::from(id),
+        suite: SuiteId::Canary,
+        outcome,
+        detail: String::from("d"),
+        feature_tags: Vec::new(),
+    };
+    let base_text = concat!(
+        "t/pass\tPASS\t\n",
+        "t/xfail\tXFAIL\treason\n",
+        "t/skip\tSKIP\treason\n",
+        "t/missing\tPASS\t\n",
+    );
+    let base = decode_expectations(base_text)?;
+    let bad_records = vec![
+        mk_rec("t/pass", TestOutcome::Skip),
+        mk_rec("t/xfail", TestOutcome::Skip),
+        mk_rec("t/skip", TestOutcome::Pass),
+        mk_rec("t/untracked", TestOutcome::Pass),
+    ];
+    let err = verify_ratchet_with_policy(
+        &bad_records,
+        Some(&base),
+        RatchetPolicy {
+            completeness: CompletenessPolicy::ExactSetParity,
+            tolerance: NonPassTolerance::RequireAllPass,
+        },
+    );
+    assert!(err.is_err());
+
+    let drift2 = vec![mk_rec("t/skip", TestOutcome::XFail)];
+    assert!(
+        verify_ratchet_with_policy(
+            &drift2,
+            Some(&base),
+            RatchetPolicy {
+                completeness: CompletenessPolicy::FilteredSubsetAllowed,
+                tolerance: NonPassTolerance::BaselineAllowed,
+            },
+        )
+        .is_err()
+    );
+
+    let ok_subset = vec![mk_rec("t/pass", TestOutcome::Pass)];
+    verify_ratchet_with_policy(
+        &ok_subset,
+        Some(&base),
+        RatchetPolicy {
+            completeness: CompletenessPolicy::FilteredSubsetAllowed,
+            tolerance: NonPassTolerance::RequireAllPass,
+        },
+    )?;
+
+    for flag in [
+        "--require-zero-xfail",
+        "--require-zero-skip",
+        "--require-all-pass",
+    ] {
+        let cmd = parse_runner_cli(&[
+            String::from("run"),
+            String::from("--bundle"),
+            String::from("tests/canary/canary.bundle"),
+            String::from(flag),
+        ])?;
+        assert!(matches!(cmd, RunnerCommand::Run { ratchet: true, .. }));
+    }
+    Ok(())
+}
+
+/// Covers `normalize_dump_file_started_by` and `normalize_upstream_draft_manifest_for_target` across `Bytes4` and `Bytes8`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn dump_started_by_and_target_draft_manifest_normalizations_coverage() {
+    use coblang_common::PointerByteWidth;
+    use coblang_test_runner::engine::{
+        normalize_dump_file_started_by, normalize_upstream_draft_manifest_for_target,
+    };
+
+    assert_eq!(
+        normalize_dump_file_started_by(&[0xFF, 0xFE]),
+        vec![0xFF, 0xFE]
+    );
+    let raw_dump = concat!(
+        " Started by /tmp/sbx/prog\n",
+        " Started by C:\\sbx\\prog\r\n",
+        " Started by /tmp/sbx/prog.exe\n",
+        " Started by C:\\sbx\\prog.exe\n",
+        " Started by ./other\n",
+        "Header line\n",
+    );
+    let norm =
+        String::from_utf8_lossy(&normalize_dump_file_started_by(raw_dump.as_bytes())).into_owned();
+    assert_eq!(norm.matches(" Started by ./prog").count(), 4);
+    assert!(norm.contains(" Started by ./other\n"));
+
+    let mut m97 = simple_canary(
+        "gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit",
+        "FCD SIZE 00100.",
+        None,
+        Vec::new(),
+        None,
+        vec![
+            TestStep::CompileCobol(base_cobol_spec(
+                CompilationMode::BuildExecutable,
+                "prog.cob",
+                "prog",
+            )),
+            TestStep::RunBinary(RunBinarySpec {
+                target: String::from("./prog"),
+                via_cobcrun: false,
+                args: Vec::new(),
+                stdin: Vec::new(),
+                env: Vec::new(),
+                expected_exit_code: 0,
+                stdout: OutputMatcher::Exact(String::from("FCD SIZE 00100.")),
+                stderr: OutputMatcher::Ignore,
+                expected_files: Vec::new(),
+                timeout_ms: 1_000,
+            }),
+            TestStep::RunBinary(RunBinarySpec {
+                target: String::from("./prog"),
+                via_cobcrun: false,
+                args: Vec::new(),
+                stdin: Vec::new(),
+                env: Vec::new(),
+                expected_exit_code: 0,
+                stdout: OutputMatcher::Ignore,
+                stderr: OutputMatcher::Ignore,
+                expected_files: vec![(String::from("other.log"), OutputMatcher::Ignore)],
+                timeout_ms: 1_000,
+            }),
+        ],
+    );
+    assert_eq!(
+        normalize_upstream_draft_manifest_for_target(&m97, PointerByteWidth::Bytes4).steps,
+        m97.steps
+    );
+    let m97_64 = normalize_upstream_draft_manifest_for_target(&m97, PointerByteWidth::Bytes8);
+    assert_ne!(m97_64.steps, m97.steps);
+    m97.id = String::from("gnucobol/run_misc/0151_test_dump_feature_3");
+    m97.skip_reason = Some(String::from("AT_SKIP_IF([true])"));
+    if let Some(TestStep::RunBinary(rb)) = m97.steps.get_mut(1) {
+        rb.expected_files.push((
+            String::from("dumpall.sed"),
+            OutputMatcher::Exact(String::from(
+                "Last statement of \"prog\" was at line 37 of prog.cob\n0xffffffffbfbfbfbd\n",
+            )),
+        ));
+    }
+    let m151_32 = normalize_upstream_draft_manifest_for_target(&m97, PointerByteWidth::Bytes4);
+    assert!(m151_32.skip_reason.is_none());
+    let m151_64 = normalize_upstream_draft_manifest_for_target(&m97, PointerByteWidth::Bytes8);
+    assert!(m151_64.skip_reason.is_none());
 }

@@ -30,11 +30,29 @@ import tempfile
 import unittest
 from collections.abc import Callable, Sequence
 
+
+def _ensure_scripts_dir_on_path(path_entries: list[str], scripts_dir: str) -> None:
+    """Prepends `scripts_dir` to `path_entries` when not already present.
+
+    Args:
+        path_entries: Mutable `sys.path`-style directory list.
+        scripts_dir: Directory containing `freestanding_c_sysroot.py`.
+    """
+    if scripts_dir not in path_entries:
+        path_entries.insert(0, scripts_dir)
+
+
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+_ensure_scripts_dir_on_path(sys.path, _SCRIPTS_DIR)
+
+import freestanding_c_sysroot
+
 DEFAULT_WASM_TARGETS: tuple[str, ...] = (
     "wasm32-wasip1",
     "wasm32-wasip1-threads",
     "wasm32-wasip2",
     "wasm32-unknown-unknown",
+    "wasm64-unknown-unknown",
 )
 
 BASE_WASM_TARGET_FEATURES: tuple[str, ...] = (
@@ -93,6 +111,10 @@ def rustflags_for_wasm_target(
         Space-joined `RUSTFLAGS` string.
     """
     features = list(BASE_WASM_TARGET_FEATURES)
+    if target_triple == "wasm32-wasip1-threads":
+        features.append("+atomics")
+    if target_triple == "wasm64-unknown-unknown":
+        features.append("+memory64")
     tokens = [t for t in ambient_rustflags.split() if t]
     tokens.extend(
         [
@@ -126,7 +148,7 @@ def archive_contains_llvm_bitcode(archive_path: pathlib.Path) -> bool:
     if not archive_path.is_file():
         return False
     data = archive_path.read_bytes()
-    if not (data.startswith(b"!<arch>\n") or data.startswith(b"!<thin>\n")):
+    if not data.startswith((b"!<arch>\n", b"!<thin>\n")):
         return False
     return any(magic in data for magic in LLVM_BITCODE_MAGICS)
 
@@ -150,17 +172,22 @@ def build_cargo_command(
         Command argument list suitable for `subprocess.run`.
     """
     subcmd = "rustc" if staticlib_only else "build"
-    cmd = [
-        "cargo",
-        subcmd,
-        "--release",
-        "--target",
-        target_triple,
-        "--target-dir",
-        str(target_dir),
-        "-p",
-        "coblang-rt-abi",
-    ]
+    cmd = ["cargo"]
+    if target_triple == "wasm64-unknown-unknown":
+        cmd.extend(["+nightly", subcmd, "-Z", "build-std=std,panic_abort"])
+    else:
+        cmd.append(subcmd)
+    cmd.extend(
+        [
+            "--release",
+            "--target",
+            target_triple,
+            "--target-dir",
+            str(target_dir),
+            "-p",
+            "coblang-rt-abi",
+        ]
+    )
     if locked:
         cmd.append("--locked")
     if staticlib_only:
@@ -427,7 +454,15 @@ def build_and_stage_wasm_sysroot(
                     shutil.copy2(lto_a, std_rel / "libcoblang_rt_lto.a")
 
         if not config.dry_run:
-            if wasi_sdk is not None:
+            if triple in freestanding_c_sysroot.FREESTANDING_WASM_TARGETS:
+                freestanding_c_sysroot.stage_freestanding_c_sysroot(
+                    triple_out,
+                    triple,
+                    base_env,
+                    wasi_sdk_dir=wasi_sdk,
+                    runner=runner,
+                )
+            elif wasi_sdk is not None:
                 stage_wasi_libc_and_builtins(wasi_sdk, triple, triple_out, rustc_sys)
             if triple == "wasm32-wasip2":
                 adapter_roots: list[pathlib.Path] = []
@@ -542,8 +577,20 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
             ambient_rustflags="-D warnings",
         )
         self.assertIn("-D warnings", thr_lto_flags)
+        self.assertIn("+atomics", thr_lto_flags)
         self.assertIn("linker-plugin-lto", thr_lto_flags)
         self.assertIn("codegen-units=1", thr_lto_flags)
+        w64_flags = rustflags_for_wasm_target(
+            "wasm64-unknown-unknown", lto_bitcode=False
+        )
+        self.assertIn("+memory64", w64_flags)
+        w64_cmd = build_cargo_command(
+            "wasm64-unknown-unknown",
+            pathlib.Path("target/wasm64"),
+            locked=False,
+        )
+        self.assertIn("+nightly", w64_cmd)
+        self.assertIn("build-std=std,panic_abort", w64_cmd)
         self.assertIn(
             "staticlib",
             build_cargo_command(
@@ -612,8 +659,24 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
             def fake_runner(
                 cmd: Sequence[str], _env: dict[str, str], _cwd: pathlib.Path
             ) -> None:
-                """Synthesizes `libcoblang_rt.a` and `coblang_rt.wasm` in `--target-dir`."""
+                """Synthesizes `libcoblang_rt.a` and `coblang_rt.wasm` in `--target-dir`.
+
+                Args:
+                    cmd: Command token sequence.
+                    _env: Subprocess environment dictionary.
+                    _cwd: Working directory path.
+                """
                 cmd_list = list(cmd)
+                if "--target-dir" not in cmd_list:
+                    if "-o" in cmd_list:
+                        out_p = pathlib.Path(cmd_list[cmd_list.index("-o") + 1])
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        out_p.write_bytes(b"\0asm\x01\x00\x00\x00")
+                    else:
+                        arc_p = pathlib.Path(cmd_list[cmd_list.index("crs") + 1])
+                        arc_p.parent.mkdir(parents=True, exist_ok=True)
+                        arc_p.write_bytes(b"!<arch>\n\0asm\x01\x00\x00\x00")
+                    return
                 triple = cmd_list[cmd_list.index("--target") + 1]
                 tdir = pathlib.Path(cmd_list[cmd_list.index("--target-dir") + 1])
                 rel = tdir / triple / "release"
@@ -648,6 +711,20 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
                 (p2_out / "adapters" / "wasi_snapshot_preview1.command.wasm").is_file()
             )
             self.assertTrue((unk_out / "libcoblang_rt_lto.a").is_file())
+            self.assertTrue(
+                (
+                    unk_out / "sysroot" / "lib" / "wasm32-unknown-unknown" / "libc.a"
+                ).is_file()
+            )
+            self.assertTrue(
+                (
+                    unk_out
+                    / "sysroot"
+                    / "include"
+                    / "wasm32-unknown-unknown"
+                    / "stdio.h"
+                ).is_file()
+            )
 
             fake_rustc_sys = tmp / "fake-rustc-sysroot"
             sc_dir = (
@@ -674,7 +751,13 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
             def bad_lto_runner(
                 cmd: Sequence[str], _env: dict[str, str], _cwd: pathlib.Path
             ) -> None:
-                """Writes non-bitcode bytes into the LTO target dir to verify bitcode check failure."""
+                """Writes non-bitcode bytes into the LTO target dir to verify bitcode check failure.
+
+                Args:
+                    cmd: Command token sequence.
+                    _env: Subprocess environment dictionary.
+                    _cwd: Working directory path.
+                """
                 cmd_list = list(cmd)
                 triple = cmd_list[cmd_list.index("--target") + 1]
                 tdir = pathlib.Path(cmd_list[cmd_list.index("--target-dir") + 1])
@@ -687,10 +770,239 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
                     dataclasses.replace(
                         live_cfg,
                         output_dir=tmp / "bad-out",
-                        targets=("wasm32-unknown-unknown",),
+                        targets=("wasm32-wasip1",),
+                        wasi_sdk_dir=None,
                     ),
                     {},
                     runner=bad_lto_runner,
+                )
+
+            import contextlib
+            import io
+            import unittest.mock
+
+            sample_paths: list[str] = []
+            _ensure_scripts_dir_on_path(sample_paths, "/tmp/scripts")
+            _ensure_scripts_dir_on_path(sample_paths, "/tmp/scripts")
+            self.assertEqual(sample_paths, ["/tmp/scripts"])
+
+            cache_sdk = tmp / ".wasm-cache" / "wasi-sdk-cached"
+            cache_sdk.mkdir(parents=True)
+            self.assertEqual(
+                discover_wasi_sdk_dir(
+                    None, tmp, {"WASI_SYSROOT": str(tmp / "nonexistent-sysroot")}
+                ),
+                cache_sdk,
+            )
+
+            with unittest.mock.patch("subprocess.run", side_effect=OSError("no rustc")):
+                self.assertIsNone(query_rustc_sysroot({}))
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["rustc"], 1, "", ""),
+            ):
+                self.assertIsNone(query_rustc_sysroot({}))
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["rustc"], 0, f"{tmp / 'missing_sysroot'}\n", ""
+                ),
+            ):
+                self.assertIsNone(query_rustc_sysroot({}))
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["rustc"], 0, f"{tmp}\n", ""),
+            ):
+                self.assertEqual(query_rustc_sysroot({}), tmp)
+
+            self.assertEqual(
+                overlay_rustc_self_contained_wasi_libs(
+                    tmp / "no_sc", "wasm32-wasip1", tmp / "dst"
+                ),
+                0,
+            )
+            (sc_dir / "NOTES.txt").write_text("ignore", encoding="utf-8")
+            self.assertEqual(
+                overlay_rustc_self_contained_wasi_libs(
+                    fake_rustc_sys,
+                    "wasm32-wasip1",
+                    p1_out / "sysroot" / "lib" / "wasm32-wasip1",
+                ),
+                1,
+            )
+
+            self.assertEqual(
+                stage_wasi_libc_and_builtins(
+                    wasi_sdk, "wasm32-unknown-unknown", unk_out
+                ),
+                0,
+            )
+            (sys_lib / "README.txt").write_text("skip", encoding="utf-8")
+            self.assertGreater(
+                stage_wasi_libc_and_builtins(wasi_sdk, "wasm32-wasip1", p1_out), 0
+            )
+            empty_sdk = tmp / "empty-sdk"
+            (empty_sdk / "libclang_rt.builtins-wasm32-dir.a").mkdir(parents=True)
+            self.assertEqual(
+                stage_wasi_libc_and_builtins(
+                    empty_sdk, "wasm32-wasip1", tmp / "empty-sdk-out"
+                ),
+                0,
+            )
+
+            dir_adapter_root = tmp / "dir-adapter-root"
+            (dir_adapter_root / "wasi_snapshot_preview1.command.wasm").mkdir(
+                parents=True
+            )
+            self.assertEqual(
+                stage_wasip2_adapters(
+                    (tmp / "no-such-dir", dir_adapter_root), tmp / "no-adapters-out"
+                ),
+                0,
+            )
+
+            def minimal_std_runner(
+                cmd: Sequence[str], _env: dict[str, str], _cwd: pathlib.Path
+            ) -> None:
+                """Writes only `libcoblang_rt.a` (without `coblang_rt.wasm`).
+
+                Args:
+                    cmd: Command token sequence.
+                    _env: Subprocess environment dictionary.
+                    _cwd: Working directory path.
+                """
+                cmd_list = list(cmd)
+                triple = cmd_list[cmd_list.index("--target") + 1]
+                tdir = pathlib.Path(cmd_list[cmd_list.index("--target-dir") + 1])
+                rel = tdir / triple / "release"
+                rel.mkdir(parents=True, exist_ok=True)
+                (rel / "libcoblang_rt.a").write_bytes(b"!<arch>\n\0asm\x01\x00\x00\x00")
+
+            no_sdk_repo = tmp / "no-sdk-repo"
+            no_sdk_repo.mkdir()
+            build_and_stage_wasm_sysroot(
+                WasmSysrootBuildConfig(
+                    repo_root=no_sdk_repo,
+                    output_dir=tmp / "min-out",
+                    cargo_target_dir=tmp / "min-target",
+                    targets=("wasm32-wasip2",),
+                    wasi_sdk_dir=None,
+                    adapters_dir=None,
+                    build_lto=False,
+                    locked=False,
+                    dry_run=False,
+                ),
+                {},
+                runner=minimal_std_runner,
+            )
+
+            with self.assertRaises(FileNotFoundError):
+                build_and_stage_wasm_sysroot(
+                    dataclasses.replace(
+                        live_cfg,
+                        cargo_target_dir=tmp / "missing-std-t",
+                        targets=("wasm32-wasip1",),
+                        wasi_sdk_dir=None,
+                    ),
+                    {},
+                    runner=lambda _c, _e, _d: None,
+                )
+
+            def missing_lto_runner(
+                cmd: Sequence[str], _env: dict[str, str], _cwd: pathlib.Path
+            ) -> None:
+                """Creates std archive only, omitting LTO archive.
+
+                Args:
+                    cmd: Command token sequence.
+                    _env: Subprocess environment dictionary.
+                    _cwd: Working directory path.
+                """
+                cmd_list = list(cmd)
+                tdir = pathlib.Path(cmd_list[cmd_list.index("--target-dir") + 1])
+                if tdir.name != "wasm-lto":
+                    minimal_std_runner(cmd, _env, _cwd)
+
+            with self.assertRaises(FileNotFoundError):
+                build_and_stage_wasm_sysroot(
+                    dataclasses.replace(
+                        live_cfg,
+                        cargo_target_dir=tmp / "missing-lto-t",
+                        targets=("wasm32-wasip1",),
+                        wasi_sdk_dir=None,
+                    ),
+                    {},
+                    runner=missing_lto_runner,
+                )
+
+            vanishing_t = tmp / "vanishing-std-t"
+
+            def vanishing_std_rel_runner(
+                cmd: Sequence[str], _env: dict[str, str], _cwd: pathlib.Path
+            ) -> None:
+                """Removes `std_rel` during LTO pass to exercise `if std_rel.is_dir():` False branch.
+
+                Args:
+                    cmd: Command token sequence.
+                    _env: Subprocess environment dictionary.
+                    _cwd: Working directory path.
+                """
+                cmd_list = list(cmd)
+                triple = cmd_list[cmd_list.index("--target") + 1]
+                tdir = pathlib.Path(cmd_list[cmd_list.index("--target-dir") + 1])
+                rel = tdir / triple / "release"
+                rel.mkdir(parents=True, exist_ok=True)
+                if tdir.name == "wasm-lto":
+                    (rel / "libcoblang_rt.a").write_bytes(b"!<arch>\nBC\xc0\xde")
+                    shutil.rmtree(vanishing_t / triple / "release")
+                else:
+                    (rel / "libcoblang_rt.a").write_bytes(b"!<arch>\nSTD")
+
+            build_and_stage_wasm_sysroot(
+                dataclasses.replace(
+                    live_cfg,
+                    repo_root=no_sdk_repo,
+                    output_dir=tmp / "vanish-out",
+                    cargo_target_dir=vanishing_t,
+                    targets=("wasm32-wasip1",),
+                    wasi_sdk_dir=None,
+                ),
+                {},
+                runner=vanishing_std_rel_runner,
+            )
+
+            _default_command_runner(
+                [sys.executable, "-c", "pass"], dict(os.environ), tmp
+            )
+            with self.assertRaises(RuntimeError):
+                _default_command_runner(
+                    [sys.executable, "-c", "import sys; sys.exit(2)"],
+                    dict(os.environ),
+                    tmp,
+                )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main(
+                        [
+                            "--dry-run",
+                            "--target-dir",
+                            str(tmp / "cli-t"),
+                            "--output-dir",
+                            str(tmp / "cli-o"),
+                            "--wasi-sdk",
+                            str(wasi_sdk),
+                            "--adapters-dir",
+                            str(adapters),
+                            "--targets",
+                            "wasm32-wasip1",
+                        ]
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    main(["--dry-run", "--targets", "wasm32-wasip1"]),
+                    0,
                 )
 
             parsed = parse_cli_args(

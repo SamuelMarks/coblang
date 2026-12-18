@@ -12,7 +12,9 @@ use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap};
 pub mod cdf;
 /// `COPY ... IN/OF ... REPLACING` resolver and recursive expander.
 pub mod copy;
-/// Provenance-preserving `EXEC SQL ... END-EXEC` and `EXEC CICS ... END-EXEC` lowerer.
+/// Provenance-preserving `EXEC SQL ... END-EXEC` and `EXEC CICS ... END-EXEC`
+///
+/// lowerer.
 pub mod exec_block;
 /// Fixed, Free, and Auto reference-format line normalizer and continuation joiner.
 pub mod format;
@@ -23,7 +25,10 @@ pub mod pseudo_text;
 /// Phase-2 `REPLACE` / `REPLACE ALSO` / `REPLACE OFF` statement engine.
 pub mod replace;
 
-pub use cdf::{CdfEnv, CdfValue, DpcInDataRecord, TurnCheckingState, TurnDirectiveRecord};
+pub use cdf::{
+    CdfEnv, CdfValue, DpcInDataRecord, LeapSecondMode, PropagateMode, TurnCheckingState,
+    TurnDirectiveRecord,
+};
 pub use copy::{
     CopybookResolver, FilesystemCopybookResolver, InMemoryCopybookResolver,
     split_cob_copy_dir_segments,
@@ -44,6 +49,7 @@ pub use listing::{
 pub use pseudo_text::{
     PpToken, PpTokenKind, ReplacementPatternKind, ReplacementRule, SpacingHint,
     apply_replacement_rules, parse_replacing_clauses, tokenize_normalized_lines,
+    tokenize_normalized_lines_for_dialect,
 };
 pub use replace::{
     apply_replace_statements, apply_replace_statements_with_limit,
@@ -82,7 +88,37 @@ impl PreprocessLimits {
     }
 }
 
+/// Borrowed root source file metadata and decoded UTF-8 text passed to the preprocessor.
+#[derive(Debug, Clone, Copy)]
+pub struct PreprocessSourceInput<'a> {
+    /// Display path of the root source file.
+    pub path: &'a str,
+    /// Directory containing the root source file for relative `COPY` lookup.
+    pub caller_dir: &'a Path,
+    /// Decoded UTF-8 source text.
+    pub source_text: &'a str,
+}
+
+impl<'a> PreprocessSourceInput<'a> {
+    /// Constructs a [`PreprocessSourceInput`] from a display `path`, `caller_dir`, and `source_text`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Display path of the root source file.
+    /// * `caller_dir` - Directory containing the root source file for relative `COPY` lookup.
+    /// * `source_text` - Decoded UTF-8 source text.
+    #[must_use]
+    pub const fn new(path: &'a str, caller_dir: &'a Path, source_text: &'a str) -> Self {
+        Self {
+            path,
+            caller_dir,
+            source_text,
+        }
+    }
+}
+
 /// Complete configuration for running the multi-phase COBOL preprocessor on a root file.
+#[derive(Debug)]
 pub struct PreprocessConfig<'a> {
     /// Initial source reference format (`Fixed`, `Free`, or `Auto`).
     pub initial_format: SourceFormat,
@@ -172,9 +208,7 @@ pub fn preprocess_source_file_with_limits(
     sink: &mut DiagnosticSink,
 ) -> Result<PreprocessedUnit> {
     preprocess_source_file_with_env(
-        path,
-        caller_dir,
-        source_text,
+        PreprocessSourceInput::new(path, caller_dir, source_text),
         cfg,
         &[],
         limits,
@@ -187,9 +221,7 @@ pub fn preprocess_source_file_with_limits(
 ///
 /// # Arguments
 ///
-/// * `path` - Display path of the root source file.
-/// * `caller_dir` - Directory containing the root source file for relative `COPY` lookup.
-/// * `source_text` - Decoded UTF-8 source text.
+/// * `source` - Root [`PreprocessSourceInput`] containing display path, caller directory, and UTF-8 text.
 /// * `cfg` - Preprocessor configuration and copybook resolver.
 /// * `env_vars` - Ambient `(KEY, VALUE)` environment variables visible to `>>DEFINE ... AS PARAMETER`.
 /// * `limits` - Explicit [`PreprocessLimits`] budgets.
@@ -200,17 +232,19 @@ pub fn preprocess_source_file_with_limits(
 ///
 /// Returns [`coblang_common::CoblangError::ResourceLimitExceeded`] if `COPY` depth or expanded
 /// token budgets are exceeded, or propagates `SourceMap` capacity errors.
-#[allow(clippy::too_many_arguments)]
 pub fn preprocess_source_file_with_env(
-    path: &str,
-    caller_dir: &Path,
-    source_text: &str,
+    source: PreprocessSourceInput<'_>,
     cfg: &PreprocessConfig<'_>,
     env_vars: &[(String, String)],
     limits: PreprocessLimits,
     source_map: &mut SourceMap,
     sink: &mut DiagnosticSink,
 ) -> Result<PreprocessedUnit> {
+    let PreprocessSourceInput {
+        path,
+        caller_dir,
+        source_text,
+    } = source;
     let root_file_id = source_map.add_file(String::from(path), String::from(source_text))?;
     let mut cdf_env = CdfEnv::with_defines_and_env(cfg.initial_defines, env_vars);
     cdf_env.configure_dialect(cfg.dialect_config);
@@ -245,15 +279,22 @@ pub fn preprocess_source_file_with_env(
                 sink,
             );
             let book_cdf = cdf::process_cdf_lines(&book_lines, &mut cdf_env, sink);
-            initial_tokens.extend(tokenize_normalized_lines(&book_cdf, sink));
+            initial_tokens.extend(tokenize_normalized_lines_for_dialect(
+                &book_cdf,
+                cfg.dialect_config,
+                sink,
+            ));
         }
     }
-    initial_tokens.extend(tokenize_normalized_lines(&cdf_filtered, sink));
+    initial_tokens.extend(tokenize_normalized_lines_for_dialect(
+        &cdf_filtered,
+        cfg.dialect_config,
+        sink,
+    ));
     let invocation_cwd = derive_invocation_cwd(path, caller_dir);
-    let root_candidate = match Path::new(path).file_name() {
-        Some(fname) => caller_dir.join(fname),
-        None => caller_dir.join(path),
-    };
+    let root_candidate = Path::new(path)
+        .file_name()
+        .map_or_else(|| caller_dir.join(path), |fname| caller_dir.join(fname));
     let root_key = std::fs::canonicalize(&root_candidate)
         .map_or_else(|_| String::from(path), |p| p.to_string_lossy().to_string());
     let mut active_copy_stack = vec![root_key];
@@ -274,7 +315,7 @@ pub fn preprocess_source_file_with_env(
         source_map,
         sink,
     )?;
-    let _ = SourceSpan::new;
+    let _ignored = core::hint::black_box(&(SourceSpan::new));
     let root_eof_offset =
         coblang_common::ByteOffset::new(u32::try_from(source_text.len()).unwrap_or(0));
     Ok(PreprocessedUnit {
@@ -304,7 +345,7 @@ fn derive_invocation_cwd(path: &str, caller_dir: &Path) -> std::path::PathBuf {
     if let Some(parent) = rel.parent() {
         for comp in parent.components() {
             if matches!(comp, std::path::Component::Normal(_)) {
-                let _ = cur.pop();
+                let _ignored = cur.pop();
             }
         }
     }

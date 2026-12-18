@@ -240,6 +240,10 @@ fn build_rich_fixtures() -> RichFixtures {
 }
 
 /// Exercises registers, slice guards, count staging, and `XML GENERATE` C-ABI branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn track_10f_m20_abi_registers_and_xml_gen() {
     let _g = lock_m20();
@@ -261,7 +265,7 @@ fn track_10f_m20_abi_registers_and_xml_gen() {
         99,
     ] {
         assert!(!coblang_rt_m20_reg_ptr(rid).is_null());
-        let _ = coblang_rt_m20_reg_len(rid);
+        let _ignored = coblang_rt_m20_reg_len(rid);
     }
 
     let fx = build_rich_fixtures();
@@ -322,6 +326,10 @@ fn track_10f_m20_abi_registers_and_xml_gen() {
 ///
 /// * `fx` - Test `&RichFixtures` fx argument.
 /// * `full_xml_plan` - Test `&[u8]` full xml plan argument.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_xml_gen_edge_and_truncation_cases(fx: &RichFixtures, full_xml_plan: &[u8]) {
     let mut src_rec = [b' '; 32];
     set_byte(&mut src_rec, 27, b'1');
@@ -372,6 +380,10 @@ fn exercise_xml_gen_edge_and_truncation_cases(fx: &RichFixtures, full_xml_plan: 
 }
 
 /// Exercises `JSON GENERATE` C-ABI branches and plan truncation guards.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn track_10f_m20_abi_json_gen() {
     let _g = lock_m20();
@@ -413,6 +425,10 @@ fn track_10f_m20_abi_json_gen() {
 }
 
 /// Exercises `JSON PARSE` C-ABI branches, schema validation errors, and `apply_single_parsed_target`.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn track_10f_m20_abi_json_parse() {
     let _g = lock_m20();
@@ -453,7 +469,7 @@ fn track_10f_m20_abi_json_parse() {
             json_parse_slice(br#"{"A":"OK"}"#, &mut dst_rec, &exact_jp),
             0
         );
-        let _ = json_parse_slice(b"{}", &mut dst_rec, &exact_jp);
+        let _ignored = json_parse_slice(b"{}", &mut dst_rec, &exact_jp);
         let mut tbl_jp = vec![0_u8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         push_u32(&mut tbl_jp, 10);
         push_str16(&mut tbl_jp, "G");
@@ -556,6 +572,10 @@ fn exercise_parsed_target_leaf_guards(i32_sp: &[u8]) {
 }
 
 /// Exercises `XML PARSE` streaming C-ABI entrypoints (`Compat` & `Xmlss`, warnings, and `-1` exit).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn track_10f_m20_abi_xml_stream() {
     let _g = lock_m20();
@@ -570,7 +590,7 @@ fn track_10f_m20_abi_xml_stream() {
     xml_parse_feed_slice(sid_c, b"<a attr='1'>hi");
     while coblang_rt_m20_xml_parse_next(sid_c) == 1 {
         assert!(!coblang_rt_m20_reg_ptr(M20_REG_XML_TEXT).is_null());
-        let _ = coblang_rt_m20_reg_len(M20_REG_XML_TEXT);
+        let _ignored = coblang_rt_m20_reg_len(M20_REG_XML_TEXT);
         if coblang_rt_m20_xml_parse_after(sid_c) == 0 {
             break;
         }
@@ -607,6 +627,10 @@ fn track_10f_m20_abi_xml_stream() {
 }
 
 /// Exercises OO class/method registration, inheritance, cycle guard, `SUPER`, and `NUMVAL` C-ABI entrypoints.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn track_10f_m20_abi_oo_dispatch_and_numval() {
     let _g = lock_m20();

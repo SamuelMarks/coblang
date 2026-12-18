@@ -21,6 +21,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Test `&str` src argument.
 /// * `dialect` - Test `Dialect` dialect argument.
+///
+/// # Errors
+///
+/// Returns `Err(SymbolInterner, ResolvedHirModule))` when validation, decoding, or execution fails.
 fn compile_free_to_hir(
     src: &str,
     dialect: Dialect,
@@ -35,6 +39,14 @@ fn compile_free_to_hir(
 ///
 /// * `src` - Free-format COBOL source string.
 /// * `dialect_cfg` - Target-configured [`DialectConfig`].
+///
+/// # Errors
+///
+/// Returns `Err(SymbolInterner, ResolvedHirModule))` when validation, decoding, or execution fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn compile_free_to_hir_with_cfg(
     src: &str,
     dialect_cfg: &DialectConfig,
@@ -70,6 +82,14 @@ fn compile_free_to_hir_with_cfg(
 }
 
 /// Verifies `XML GENERATE`, `XML PARSE`, `JSON GENERATE`, `JSON PARSE`, and M20 special registers lower to LLVM MLIR.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_xml_and_json_verbs_lower_to_llvm_mlir() -> Result<()> {
     let src = r"
@@ -135,6 +155,14 @@ HANDLE-XML.
 }
 
 /// Verifies OO COBOL `CLASS-ID`, `INHERITS`, `FACTORY`, `OBJECT`, `INVOKE`, `SELF`, `SUPER`, and inline `::` lower to LLVM MLIR.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_oo_classes_invoke_and_inline_calls_lower_to_llvm_mlir() -> Result<()> {
     let src = r#"
@@ -234,6 +262,14 @@ END PROGRAM OO-DRIVER.
 
 /// Verifies `SPECIAL-NAMES. XML-SCHEMA` and `XML PARSE ... WITH ENCODING ... VALIDATING WITH [FILE]`
 /// lower all validation source modes into `@coblang_rt_xml_parse_validated`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn m20_xml_parse_validating_and_encoding_lower_to_llvm_mlir() -> Result<()> {
     let src = r#"

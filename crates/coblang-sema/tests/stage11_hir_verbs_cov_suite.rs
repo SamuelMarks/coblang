@@ -92,8 +92,13 @@ fn ensure_ok(cond: bool, msg: &str) -> Result<()> {
 }
 
 /// Covers `lower_hir` `PROGRAM-ID ... AS`, `EXIT PERFORM CYCLE`, multi-target in-place arithmetic
+///
 /// without `ON SIZE ERROR`, `INITIALIZE ... TO VALUE THEN TO DEFAULT`, `SELF` data expression, and
 /// literal concatenation `&`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn lower_hir_alias_cycle_init_self_and_concat() -> Result<()> {
     let src = "
@@ -128,6 +133,10 @@ END PROGRAM P-EXT-ALIAS.
 
 /// Covers `m10_strings` `AcceptSource::Screen` with `OMITTED` and `INSPECT ... CONVERTING` with a
 /// figurative source constant.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m10_strings_omitted_screen_and_converting_fig() -> Result<()> {
     let src = "
@@ -160,6 +169,10 @@ PROCEDURE DIVISION.
 
 /// Covers `m11_pointers` literal `CALL` whitespace diagnostics, empty literal `CALL`, `X'91'`
 /// arity checks, and `C$GETPID` / `C$NARG` builtin arity bounds in the `rlib` instantiation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m11_pointers_literal_call_padding_and_builtin_arity() -> Result<()> {
     let src = "
@@ -192,8 +205,13 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `m13_exceptions` multi-unit `>>TURN` `off > unit_end`, `MicroFocus` debugging label,
+///
 /// independent `implicit-goback-check` vs `section-exit-check` (`EXIT SECTION`), `Pow`/`Div`/`Neg`
 /// expression hoisting, and `stack-check` without `fdump`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m13_exceptions_turn_mf_flow_hoist_and_stackcheck() -> Result<()> {
     let multi_turn_src = "
@@ -222,10 +240,11 @@ PROCEDURE DIVISION.
 END PROGRAM PTURN2.
 ";
     let mut stack_cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    stack_cfg
-        .feature_rules
-        .insert(String::from("stack-check"), FeatureDisposition::Ok);
-    let _ = lower_with_cfg("m13_multi.cob", multi_turn_src, &stack_cfg)?;
+    stack_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::StackCheck,
+        FeatureDisposition::Ok,
+    );
+    let _ignored = lower_with_cfg("m13_multi.cob", multi_turn_src, &stack_cfg)?;
 
     let mf_dbg_src = "
 IDENTIFICATION DIVISION.
@@ -243,10 +262,10 @@ M-PARA.
 ";
     let mut mf_cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
     mf_cfg.feature_rules.insert(
-        String::from("use-for-debugging"),
+        coblang_diag::FeatureRuleKey::UseForDebugging,
         FeatureDisposition::Warning,
     );
-    let _ = lower_with_cfg("m13_mf.cob", mf_dbg_src, &mf_cfg)?;
+    let _ignored = lower_with_cfg("m13_mf.cob", mf_dbg_src, &mf_cfg)?;
 
     m13_flow_checks_split()?;
     Ok(())
@@ -274,15 +293,16 @@ P1.
 ";
     let mut imp_only = DialectConfig::for_dialect(Dialect::Gnu);
     imp_only.feature_rules.insert(
-        String::from("implicit-goback-check"),
+        coblang_diag::FeatureRuleKey::ImplicitGobackCheck,
         FeatureDisposition::Ok,
     );
-    let _ = lower_with_cfg("m13_imp_only.cob", sec_src, &imp_only)?;
+    let _ignored = lower_with_cfg("m13_imp_only.cob", sec_src, &imp_only)?;
 
     let mut sec_only = DialectConfig::for_dialect(Dialect::Gnu);
-    sec_only
-        .feature_rules
-        .insert(String::from("section-exit-check"), FeatureDisposition::Ok);
+    sec_only.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::SectionExitCheck,
+        FeatureDisposition::Ok,
+    );
     let sink = lower_with_cfg("m13_sec_only.cob", sec_src, &sec_only)?;
     ensure_ok(
         sink.error_count() == 0,
@@ -292,6 +312,10 @@ P1.
 
 /// Covers `m14_fileio` `ASSIGN` implicit variable rules, `S-`/`s-`/`AS-` prefixes, `External` and
 /// `MicroFocus` assign defaults, `SYSERR`/`PRINTER` device targets, and declared `VALUE OF`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m14_fileio_assign_implicit_and_devices() -> Result<()> {
     let dyn_src = "
@@ -331,9 +355,10 @@ PROCEDURE DIVISION.
 ";
     let mut dyn_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     dyn_cfg.assign_clause = AssignClauseDefault::Dynamic;
-    dyn_cfg
-        .feature_rules
-        .insert(String::from("assign-variable"), FeatureDisposition::Warning);
+    dyn_cfg.feature_rules.insert(
+        coblang_diag::FeatureRuleKey::AssignVariable,
+        FeatureDisposition::Warning,
+    );
     let (mut grp, mut interner, mut sink) = parse_group_with_cfg("m14_dyn.cob", dyn_src, &dyn_cfg)?;
     let syserr_sym = interner.intern("SYSERR")?;
     let printer_sym = interner.intern("PRINTER")?;
@@ -345,7 +370,7 @@ PROCEDURE DIVISION.
             sel2.assign_targets = vec![AssignTarget::Device(printer_sym)];
         }
     }
-    let _ = lower_compilation_group(&grp, &dyn_cfg, &mut interner, &mut sink);
+    let _ignored = lower_compilation_group(&grp, &dyn_cfg, &mut interner, &mut sink);
 
     m14_fileio_external_mf_and_dyn_err()?;
     Ok(())
@@ -386,16 +411,16 @@ PROCEDURE DIVISION.
 ";
     let mut ext_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     ext_cfg.assign_clause = AssignClauseDefault::External;
-    let _ = lower_with_cfg("m14_ext.cob", ext_mf_src, &ext_cfg)?;
+    let _ignored = lower_with_cfg("m14_ext.cob", ext_mf_src, &ext_cfg)?;
 
     let mut mf_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     mf_cfg.assign_clause = AssignClauseDefault::MicroFocus;
-    let _ = lower_with_cfg("m14_mf_asn.cob", ext_mf_src, &mf_cfg)?;
+    let _ignored = lower_with_cfg("m14_mf_asn.cob", ext_mf_src, &mf_cfg)?;
 
     let mut err_dyn_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     err_dyn_cfg.assign_clause = AssignClauseDefault::Dynamic;
     err_dyn_cfg.feature_rules.insert(
-        String::from("implicit-assign-dynamic-var"),
+        coblang_diag::FeatureRuleKey::ImplicitAssignDynamicVar,
         FeatureDisposition::Error,
     );
     let sink = lower_with_cfg("m14_err_dyn.cob", ext_mf_src, &err_dyn_cfg)?;
@@ -406,8 +431,13 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `m14_fileio` duplicate `FD`, valid sequential `RECORDING MODE IS U`, `LINAGE`/`REPORT`
+///
 /// print modes, varying `RECORD DELIMITER`, `CODE-SET` variants, key ownership/collation edges, and
 /// default sequential `READ`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn m14_fileio_fds_codeset_keys_and_collation() -> Result<()> {
     let src = "

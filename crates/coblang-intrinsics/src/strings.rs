@@ -1054,6 +1054,36 @@ pub fn str_convert(input: &[u8], spec: ConvertSpec<'_>) -> Result<Vec<u8>> {
     }
 }
 
+/// Compares `lhs` and `rhs` at an already-validated ISO 14651 `level` (`1..=4`).
+///
+/// # Arguments
+///
+/// * `lhs` - Left operand bytes.
+/// * `rhs` - Right operand bytes.
+/// * `collation` - Active [`CollatingTable`].
+/// * `level` - Validated comparison level (`1..=4`).
+#[must_use]
+fn standard_compare_valid_level(
+    lhs: &[u8],
+    rhs: &[u8],
+    collation: CollatingTable<'_>,
+    level: u8,
+) -> CompareIndicator {
+    let max_len = lhs.len().max(rhs.len());
+    for i in 0..max_len {
+        let a = lhs.get(i).copied().unwrap_or(b' ');
+        let b = rhs.get(i).copied().unwrap_or(b' ');
+        let wa = standard_level_key(a, level, collation);
+        let wb = standard_level_key(b, level, collation);
+        match wa.cmp(&wb) {
+            Ordering::Less => return CompareIndicator::Less,
+            Ordering::Greater => return CompareIndicator::Greater,
+            Ordering::Equal => {}
+        }
+    }
+    CompareIndicator::Equal
+}
+
 /// Evaluates ISO 2023 `FUNCTION STANDARD-COMPARE(lhs, rhs, collation, cultural_level)`.
 ///
 /// # Arguments
@@ -1080,19 +1110,7 @@ pub fn str_standard_compare(
             "comparison level must lie in 1..=4",
         ));
     }
-    let max_len = lhs.len().max(rhs.len());
-    for i in 0..max_len {
-        let a = lhs.get(i).copied().unwrap_or(b' ');
-        let b = rhs.get(i).copied().unwrap_or(b' ');
-        let wa = standard_level_key(a, level, collation);
-        let wb = standard_level_key(b, level, collation);
-        match wa.cmp(&wb) {
-            Ordering::Less => return Ok(CompareIndicator::Less),
-            Ordering::Greater => return Ok(CompareIndicator::Greater),
-            Ordering::Equal => {}
-        }
-    }
-    Ok(CompareIndicator::Equal)
+    Ok(standard_compare_valid_level(lhs, rhs, collation, level))
 }
 
 /// Evaluates `FUNCTION LOCALE-COMPARE(lhs, rhs, locale)`.
@@ -1125,14 +1143,24 @@ pub fn str_locale_compare(
         false
     };
     if is_posix {
-        return str_standard_compare(lhs, rhs, CollatingTable::NativeAscii, Some(4));
+        return Ok(standard_compare_valid_level(
+            lhs,
+            rhs,
+            CollatingTable::NativeAscii,
+            4,
+        ));
     }
     // Cultural multi-pass: primary case-folded, tertiary exact case tie-break.
-    let p1 = str_standard_compare(lhs, rhs, CollatingTable::NativeAscii, Some(1))?;
+    let p1 = standard_compare_valid_level(lhs, rhs, CollatingTable::NativeAscii, 1);
     if p1 != CompareIndicator::Equal {
         return Ok(p1);
     }
-    str_standard_compare(lhs, rhs, CollatingTable::NativeAscii, Some(3))
+    Ok(standard_compare_valid_level(
+        lhs,
+        rhs,
+        CollatingTable::NativeAscii,
+        3,
+    ))
 }
 
 /// Evaluates `GnuCOBOL` `FUNCTION STORED-CHAR-LENGTH(bytes)` (length excluding trailing spaces).
@@ -1154,6 +1182,10 @@ pub fn str_stored_char_length(bytes: &[u8]) -> usize {
 /// * `subject` - Input byte slice.
 /// * `pairs` - Non-empty `(search, replacement)` pairs.
 /// * `case_mode` - [`CaseSensitivity`] mode.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn substitute_impl(
     fn_name: &'static str,
     subject: &[u8],
@@ -1341,6 +1373,10 @@ const fn byte_eq_with_case(a: u8, b: u8, case_mode: CaseSensitivity) -> bool {
 ///
 /// * `fn_name` - Intrinsic name for diagnostics.
 /// * `currency` - Optional raw currency bytes.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn validate_currency_arg<'a>(
     fn_name: &'static str,
     currency: Option<&'a [u8]>,
@@ -1372,6 +1408,10 @@ fn validate_currency_arg<'a>(
 ///
 /// * `input` - Raw input bytes.
 /// * `dec_point` - Active [`DecimalPointKind`].
+///
+/// # Errors
+///
+/// Returns `Err(usize)` when validation, decoding, or execution fails.
 fn scan_numval_plain(
     input: &[u8],
     dec_point: DecimalPointKind,
@@ -1506,6 +1546,10 @@ pub fn str_numval_salvage(input: &[u8], dec_point: DecimalPointKind) -> FixedDec
 /// * `cs` - Validated non-empty currency symbol bytes.
 /// * `case_policy` - [`CurrencyCasePolicy`].
 /// * `dec_point` - Active [`DecimalPointKind`].
+///
+/// # Errors
+///
+/// Returns `Err(usize)` when validation, decoding, or execution fails.
 fn scan_numval_currency(
     input: &[u8],
     cs: &[u8],
@@ -1574,6 +1618,10 @@ enum ExponentSignPolicy {
 /// * `input` - Raw input bytes.
 /// * `dec_point` - Active [`DecimalPointKind`].
 /// * `sign_policy` - [`ExponentSignPolicy`] after `'E'`/`'e'`.
+///
+/// # Errors
+///
+/// Returns `Err(usize)` when validation, decoding, or execution fails.
 fn scan_numval_float(
     input: &[u8],
     dec_point: DecimalPointKind,
@@ -1658,6 +1706,10 @@ fn scan_numval_float(
 /// * `start` - 0-based cursor index.
 /// * `dec_b` - Active decimal separator byte (`b'.'` or `b','`).
 /// * `grp_b` - Optional grouping separator byte.
+///
+/// # Errors
+///
+/// Returns `Err(usize, usize), usize)` when validation, decoding, or execution fails.
 fn scan_mantissa_digits(
     input: &[u8],
     start: usize,
@@ -1710,6 +1762,10 @@ fn scan_mantissa_digits(
 ///
 /// * `input` - Input byte slice.
 /// * `pos` - 0-based index of the first trailing non-space byte.
+///
+/// # Errors
+///
+/// Returns `Err(usize), usize)` when validation, decoding, or execution fails.
 fn scan_trailing_sign(input: &[u8], pos: usize) -> core::result::Result<(bool, usize), usize> {
     let b0 = input.get(pos).copied().unwrap_or(0);
     if b0 == b'+' {
@@ -1747,6 +1803,10 @@ fn scan_trailing_sign(input: &[u8], pos: usize) -> core::result::Result<(bool, u
 /// * `scale` - Validated scale in `-76..=76`.
 /// * `negative` - Sign flag.
 /// * `err_pos` - Fallback 1-based error position on 256-bit overflow.
+///
+/// # Errors
+///
+/// Returns `Err(usize)` when validation, decoding, or execution fails.
 fn build_parsed_decimal_with_scale(
     digits: &[u8],
     scale: i16,
@@ -1922,6 +1982,10 @@ fn encode_base64(bytes: &[u8]) -> Vec<u8> {
 /// # Arguments
 ///
 /// * `b64` - `Base64`-encoded ASCII slice.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if an input constraint, I/O operation, or lowering invariant fails.
 fn decode_base64(b64: &[u8]) -> Result<Vec<u8>> {
     if !b64.len().is_multiple_of(4) {
         return Err(ec_argument_function(

@@ -1,4 +1,4 @@
-//! Unit, full 12-module NIST CCVS-85 import, and live `cobc` conformance verification tests.
+//! Unit, full 13-module NIST CCVS-85 import, and live `cobc` conformance verification tests.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,6 +20,14 @@ use coblang_test_runner::engine::{
 };
 
 /// Exercises `EXEC85` config parsing, col-7 optional switches, `XXXX` substitution, and error cases.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn exec85_preprocessor_and_error_branches() -> Result<()> {
     let conf = r#"
@@ -49,6 +57,17 @@ ignored non-seq
     assert_eq!(
         cfg.x_cards.get(&48).map(String::as_str),
         Some(r#""copyalt""#)
+    );
+    let non_queue_cfg = parse_exec85_config(
+        "X-03873 \"OTHER1\"\nX-03973 \"OTHER2\"\nX-04073 \"OTHER3\"\nX-04173 \"OTHER4\"\n",
+    );
+    assert_eq!(
+        non_queue_cfg.x_cards.get(&38).map(String::as_str),
+        Some(r#""OTHER1""#)
+    );
+    assert_eq!(
+        non_queue_cfg.x_cards.get(&41).map(String::as_str),
+        Some(r#""OTHER4""#)
     );
 
     let raw_lines = vec![
@@ -91,8 +110,16 @@ ignored non-seq
     );
     for &d in coblang_common::Dialect::ALL {
         let mapped = coblang_test_importer::taxonomy::map_dialect_tag(d);
-        if d.is_pre_cobol85() {
+        if matches!(
+            d,
+            coblang_common::Dialect::Default
+                | coblang_common::Dialect::Bs2000
+                | coblang_common::Dialect::Acu
+                | coblang_common::Dialect::XOpen
+        ) {
             assert_eq!(mapped, None);
+        } else {
+            assert!(mapped.is_some());
         }
     }
 
@@ -100,6 +127,14 @@ ignored non-seq
 }
 
 /// Exercises malformed `newcob.val` and `<MOD>.txt` error branches.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `extract_newcob_from_str`, `create_dir_all` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_nist_parse_errors() -> Result<()> {
     let empty_cfg = Exec85Config {
         kill_deletions: true,
@@ -179,7 +214,15 @@ fn exercise_nist_parse_errors() -> Result<()> {
     Ok(())
 }
 
-/// Imports all 12 NIST CCVS-85 modules (`NC`..`DB`), dry-runs all 426 programs, and verifies `NC101A`, `SM101A`, and `IC101A` live on `cobc`!
+/// Imports all 13 NIST CCVS-85 modules (`NC`..`CM`), dry-runs all 435 programs, and verifies `NC101A`, `SM101A`, and `IC101A` live on `cobc`!
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -187,7 +230,7 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
     let cobol85_dir = root.join(".upstream-cache/gnucobol/tests/cobol85");
 
     let by_module = import_nist85_suite(&newcob_val, &cobol85_dir)?;
-    assert_eq!(by_module.len(), 12);
+    assert_eq!(by_module.len(), 13);
 
     let expected_counts = [
         (NistModule::Nc, 95_usize),
@@ -202,6 +245,7 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
         (NistModule::If, 45),
         (NistModule::Rw, 6),
         (NistModule::Db, 16),
+        (NistModule::Cm, 9),
     ];
     let out_dir = std::env::temp_dir().join(format!("coblang-nist-bundles-{}", std::process::id()));
     std::fs::create_dir_all(&out_dir)?;
@@ -224,7 +268,7 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
         all_manifests.extend(list.iter().cloned());
     }
     std::fs::remove_dir_all(&out_dir)?;
-    assert_eq!(all_manifests.len(), 426);
+    assert_eq!(all_manifests.len(), 435);
 
     let scaf_cfg = RunnerConfig {
         backend: CompilerBackend::InProcessScaffold,
@@ -235,7 +279,7 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
         jobs: 8,
     };
     let records = execute_suite_parallel(&all_manifests, &scaf_cfg)?;
-    assert_eq!(records.len(), 426);
+    assert_eq!(records.len(), 435);
     for rec in &records {
         assert!(
             matches!(rec.outcome, TestOutcome::XFail | TestOutcome::Skip),
@@ -277,5 +321,38 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Verifies filesystem and malformed-baseline error propagation across `nist85.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if temporary fixture setup fails.
+///
+/// # Panics
+///
+/// Panics if any missing file or malformed baseline unexpectedly succeeds.
+#[test]
+fn nist85_io_and_baseline_error_propagation() -> Result<()> {
+    use coblang_test_importer::nist85::extract_newcob_archive;
+
+    let tmp = std::env::temp_dir().join(format!("coblang-nist-io-err-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+
+    let empty_cfg = parse_exec85_config("");
+    assert!(extract_newcob_archive(&tmp.join("missing.val"), &empty_cfg).is_err());
+    assert!(import_nist85_suite(&tmp.join("missing.val"), &tmp).is_err());
+
+    std::fs::write(tmp.join("EXEC85.conf.in"), "")?;
+    assert!(import_nist85_suite(&tmp.join("missing.val"), &tmp).is_err());
+
+    let empty_archive = extract_newcob_from_str("*HEADER,COBOL,DUMMY\n*END-OF-FILE\n", &empty_cfg)?;
+    assert!(build_nist_manifests_from_archive(&empty_archive, &tmp).is_err());
+
+    std::fs::write(tmp.join("NC.txt"), "NC101A.CBL bad 0 0 0 0 OK\n")?;
+    assert!(build_nist_manifests_from_archive(&empty_archive, &tmp).is_err());
+
+    let _ignored = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

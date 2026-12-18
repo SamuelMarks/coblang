@@ -1,0 +1,4 @@
+# Workspace-wide Clippy configuration enforcing full documentation and strong typing on private items.
+check-private-items = true
+max-fn-params-bools = 1
+max-struct-bools = 2

@@ -32,10 +32,18 @@ fn temp_engine_path(label: &str) -> PathBuf {
 }
 
 /// Tests [`SequentialFileEngine`] on [`coblang_fileio::OsFileSystem`] + fixed, varying, `REWRITE`, and `DELETE FILE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sequential_engine_fixed_varying_rewrite_and_os_roundtrip() -> Result<()> {
     let os_path = temp_engine_path("seq_os");
-    let _ = std::fs::remove_file(&os_path);
+    let _ignored = std::fs::remove_file(&os_path);
 
     let cfg = SequentialFileConfig::new(
         "SEQ-OS",
@@ -101,6 +109,14 @@ fn sequential_engine_fixed_varying_rewrite_and_os_roundtrip() -> Result<()> {
 }
 
 /// Tests [`SequentialFileEngine`] varying 2-byte/4-byte headers, optional `"05"`, `"39"`, advancing, and `LINAGE`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn sequential_engine_varying_optional_alignment_and_linage() -> Result<()> {
     let fs = InMemoryFileSystem::new();
@@ -184,6 +200,14 @@ fn sequential_engine_varying_optional_alignment_and_linage() -> Result<()> {
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces`, `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_sequential_corrupt_linage_and_faults(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -261,6 +285,14 @@ fn verify_sequential_corrupt_linage_and_faults(
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_sequential_advancing_linage_and_sharing(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -336,6 +368,14 @@ fn verify_sequential_advancing_linage_and_sharing(
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces`, `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_sequential_linage_engine(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -402,6 +442,14 @@ fn verify_sequential_linage_engine(
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn e_allow_read_faults(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -427,10 +475,18 @@ fn e_allow_read_faults(
 }
 
 /// Tests [`LineSequentialFileEngine`] `LF`/`CRLF`/`CR`, `COB_LS_FIXED`, `COB_LS_NULLS`, varying, and faults.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn line_sequential_engine_framing_nulls_fixed_varying_and_faults() -> Result<()> {
     let os_path = temp_engine_path("ls_os");
-    let _ = std::fs::remove_file(&os_path);
+    let _ignored = std::fs::remove_file(&os_path);
 
     let mut os_cfg = LineSequentialConfig::new(
         "LS-OS",
@@ -482,12 +538,20 @@ fn line_sequential_engine_framing_nulls_fixed_varying_and_faults() -> Result<()>
     assert_eq!(os_eng.read_next().status.as_str(), "10");
     assert_eq!(os_eng.read_next().status.as_str(), "46");
     assert_eq!(os_eng.close(CloseDisposition::Normal).as_str(), "00");
-    let _ = std::fs::remove_file(&os_path);
+    let _ignored = std::fs::remove_file(&os_path);
 
     verify_line_sequential_nulls_varying_and_faults()
 }
 
 /// Exercises `COB_LS_FIXED`, `COB_LS_NULLS`, `OPTIONAL`, `ADVANCING`, and write faults.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_line_sequential_nulls_varying_and_faults() -> Result<()> {
     let fs = InMemoryFileSystem::new();
     let locks = FileLockRegistry::new();
@@ -563,6 +627,14 @@ fn verify_line_sequential_nulls_varying_and_faults() -> Result<()> {
 /// * `eng` - Configured varying `LineSequentialFileEngine`.
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_line_sequential_cr_and_lock_faults(
     eng: &mut LineSequentialFileEngine,
     fs: &InMemoryFileSystem,
@@ -634,10 +706,18 @@ fn verify_line_sequential_cr_and_lock_faults(
 }
 
 /// Tests [`RelativeFileEngine`] sequential mode (`OUTPUT`, `EXTEND`, `I-O`, `"14"`, `"24"`, `"43"`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_engine_sequential_access_and_digit_bounds() -> Result<()> {
     let os_path = temp_engine_path("rel_os");
-    let _ = std::fs::remove_file(&os_path);
+    let _ignored = std::fs::remove_file(&os_path);
 
     let mut cfg = RelativeFileConfig::new(
         "REL-SEQ",
@@ -726,11 +806,19 @@ fn relative_engine_sequential_access_and_digit_bounds() -> Result<()> {
         "46"
     );
     assert_eq!(os_eng.close(CloseDisposition::Normal).as_str(), "00");
-    let _ = std::fs::remove_file(&os_path);
+    let _ignored = std::fs::remove_file(&os_path);
     Ok(())
 }
 
 /// Tests [`RelativeFileEngine`] `DYNAMIC` / `RANDOM` access, `START` (`=`, `>`, `>=`, `<`, `<=`), and locks (`"51"`, `"61"`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn relative_engine_dynamic_start_relations_and_multi_connector_locks() -> Result<()> {
     let fs = InMemoryFileSystem::new();
@@ -745,8 +833,7 @@ fn relative_engine_dynamic_start_relations_and_multi_connector_locks() -> Result
     );
     cfg1.optionality = FileOptionality::Optional;
 
-    let mut e1 =
-        RelativeFileEngine::with_backend(cfg1.clone(), Box::new(fs.clone()), locks.clone());
+    let mut e1 = RelativeFileEngine::with_backend(cfg1, Box::new(fs.clone()), locks.clone());
     assert_eq!(e1.open(p, OpenMode::Extend).as_str(), "37");
 
     assert_eq!(e1.open(p, OpenMode::Input).as_str(), "05");
@@ -852,6 +939,14 @@ fn relative_engine_dynamic_start_relations_and_multi_connector_locks() -> Result
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
 /// * `p` - Target virtual relative file path.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `varying`, `try_new` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_relative_contention_mutations_and_corruptions(
     e1: &mut RelativeFileEngine,
     fs: &InMemoryFileSystem,
@@ -868,7 +963,7 @@ fn verify_relative_contention_mutations_and_corruptions(
     let mut e2 = RelativeFileEngine::with_backend(cfg2, Box::new(fs.clone()), locks.clone());
     assert_eq!(e2.open(p, OpenMode::Io).as_str(), "00");
 
-    let _ = e1.read_random(2, ReadLockPolicy::WithKeptLock);
+    let _ignored = e1.read_random(2, ReadLockPolicy::WithKeptLock);
     assert_eq!(
         e2.read_random(2, ReadLockPolicy::DefaultLock)
             .status
@@ -926,6 +1021,14 @@ fn verify_relative_contention_mutations_and_corruptions(
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_relative_corrupt_and_io_faults(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -1006,6 +1109,14 @@ fn verify_relative_corrupt_and_io_faults(
 }
 
 /// Covers closed-connector verb rejections, `COB_LS_NULLS` round-trip readback, and edge transitions.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn closed_connectors_null_unescape_and_relative_edge_transitions() -> Result<()> {
     let fs = InMemoryFileSystem::new();
@@ -1078,6 +1189,14 @@ fn closed_connectors_null_unescape_and_relative_edge_transitions() -> Result<()>
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_ls_and_rel_closed_and_null_roundtrip(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -1124,6 +1243,14 @@ fn verify_ls_and_rel_closed_and_null_roundtrip(
 ///
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_relative_closed_and_edge_roundtrip(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -1184,8 +1311,8 @@ fn verify_relative_closed_and_edge_roundtrip(
     assert_eq!(rel.close(CloseDisposition::Normal).as_str(), "00");
 
     assert_eq!(rel.open(p_rel, OpenMode::Io).as_str(), "00");
-    let _ = rel.read_random(1, ReadLockPolicy::DefaultLock);
-    let _ = rel.read_random(1, ReadLockPolicy::DefaultLock);
+    let _ignored = rel.read_random(1, ReadLockPolicy::DefaultLock);
+    let _ignored = rel.read_random(1, ReadLockPolicy::DefaultLock);
     assert_eq!(
         rel.read_sequential(ReadDirection::Next, ReadLockPolicy::DefaultLock)
             .status
@@ -1215,6 +1342,14 @@ fn verify_relative_closed_and_edge_roundtrip(
 /// * `rel` - Configured dynamic varying `RelativeFileEngine`.
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn verify_relative_under_min_and_seq_boundary(
     rel: &mut RelativeFileEngine,
     fs: &InMemoryFileSystem,
@@ -1254,6 +1389,14 @@ fn verify_relative_under_min_and_seq_boundary(
 }
 
 /// Tests `64`-byte `LineReadBuffer` boundary refills, `read_next_into`, `SlabWriteBuffer`, and `WriteSlabPolicy`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn slab_buffered_line_and_sequential_io_boundaries_and_policies() -> Result<()> {
     let cap64 = IoSlabCapacity::try_new(64)?;
@@ -1296,6 +1439,14 @@ fn slab_buffered_line_and_sequential_io_boundaries_and_policies() -> Result<()> 
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
 /// * `cap64` - `64`-byte [`IoSlabCapacity`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `refill`, `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_line_read_buffer_boundary_splits(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -1362,6 +1513,14 @@ fn exercise_line_read_buffer_boundary_splits(
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
 /// * `cap64` - `64`-byte [`IoSlabCapacity`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_line_and_seq_slab_write_policies(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -1455,6 +1614,14 @@ fn exercise_line_and_seq_slab_write_policies(
 /// * `fs` - Shared in-memory filesystem.
 /// * `locks` - Shared file-lock registry.
 /// * `cap64` - `64`-byte [`IoSlabCapacity`].
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `fixed_spaces`, `varying` or a downstream fallible operation fails.
+///
+/// # Panics
+///
+/// Panics if an assertion checking expected invariants fails.
 fn exercise_seq_slab_write_and_linage_flush_faults(
     fs: &InMemoryFileSystem,
     locks: &FileLockRegistry,
@@ -1533,5 +1700,230 @@ fn exercise_seq_slab_write_and_linage_flush_faults(
     );
     fs.inject_fault_after(0, ErrorKind::BrokenPipe);
     assert_eq!(seq_lin.close(CloseDisposition::Normal).as_str(), "30");
+    Ok(())
+}
+
+/// Step-counting mock [`coblang_fileio::RelativeRollbackTarget`] for rollback fault injection.
+struct FaultyRollbackTarget {
+    /// Zero-based call index at which to return an `io::Error`.
+    fail_at: usize,
+    /// Number of target calls observed so far.
+    step: usize,
+}
+
+impl FaultyRollbackTarget {
+    /// Checks whether the current operation should inject an I/O fault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError::Io`] when `self.step == self.fail_at`.
+    fn tick(&mut self) -> Result<()> {
+        let cur = self.step;
+        self.step += 1;
+        if cur == self.fail_at {
+            return Err(coblang_common::CoblangError::Io(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "injected rollback target fault",
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl coblang_fileio::RelativeRollbackTarget for FaultyRollbackTarget {
+    /// Injects a fault or succeeds on `seek_start`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Target byte offset.
+    fn seek_start(&mut self, offset: u64) -> Result<u64> {
+        self.tick()?;
+        Ok(offset)
+    }
+
+    /// Injects a fault or succeeds on `write_slot`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_bytes` - Slot image bytes.
+    fn write_slot(&mut self, _bytes: &[u8]) -> Result<()> {
+        self.tick()
+    }
+
+    /// Injects a fault or succeeds on `truncate_len`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_len` - Original file length.
+    fn truncate_len(&mut self, _len: u64) -> Result<()> {
+        self.tick()
+    }
+}
+
+/// Verifies `File` read-only write failure, `SlabWriteBuffer` flush failure, and `RelativeSlotJournal` rollback faults.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary file creation or valid setup steps fail.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn storage_file_write_slab_flush_and_relative_rollback_faults() -> Result<()> {
+    use coblang_fileio::{RandomAccessStream, RelativeSlotJournal};
+
+    let ro_path = temp_engine_path("ro_write_err");
+    std::fs::write(&ro_path, b"seed")?;
+    let mut ro_file = std::fs::File::open(&ro_path)?;
+    assert!(RandomAccessStream::write_bytes(&mut ro_file, b"fail").is_err());
+    drop(ro_file);
+    let _ignored = std::fs::remove_file(&ro_path);
+
+    let mut fs = InMemoryFileSystem::new();
+    let mut stream = fs.open_stream(
+        Path::new("/slab/two.dat"),
+        StorageOpenRequest::CreateTruncateWrite,
+    )?;
+    let mut slab = SlabWriteBuffer::new(IoSlabCapacity::try_new(64)?);
+    slab.write_two_slices(stream.as_mut(), &[b'A'; 40], &[b'B'; 10])?;
+    fs.inject_fault_after(0, ErrorKind::BrokenPipe);
+    assert!(
+        slab.write_two_slices(stream.as_mut(), &[b'C'; 20], &[b'D'; 10])
+            .is_err()
+    );
+
+    let mut clean_journal = RelativeSlotJournal::default();
+    let mut noop_target = FaultyRollbackTarget {
+        fail_at: 99,
+        step: 0,
+    };
+    assert!(!clean_journal.rollback_with_target(&mut noop_target)?);
+    assert!(!clean_journal.rollback_on_path(Path::new("/no/such/rel.dat"))?);
+
+    for fail_step in 0..4 {
+        let j_arc = RelativeSlotJournal::shared();
+        let cfg = RelativeFileConfig::new(
+            "REL-J",
+            FileConnectorId::new(91),
+            AccessMode::Dynamic,
+            RecordLayout::fixed_spaces(4)?,
+        );
+        let mut eng =
+            RelativeFileEngine::with_backend(cfg, Box::new(fs.clone()), FileLockRegistry::new());
+        let p = Path::new("/rel/j.dat");
+        assert_eq!(eng.open(p, OpenMode::Output).as_str(), "00");
+        assert_eq!(eng.write_keyed(1, b"AAAA").status.as_str(), "00");
+        assert_eq!(eng.close(CloseDisposition::Normal).as_str(), "00");
+        eng.set_undo_journal(Some(j_arc.clone()));
+        assert_eq!(eng.open(p, OpenMode::Io).as_str(), "00");
+        assert_eq!(eng.rewrite_record(Some(1), b"BBBB").as_str(), "00");
+        assert_eq!(eng.close(CloseDisposition::Normal).as_str(), "00");
+
+        let mut guard = j_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fail_step < 3 {
+            let mut target = FaultyRollbackTarget {
+                fail_at: fail_step,
+                step: 0,
+            };
+            assert!(guard.rollback_with_target(&mut target).is_err());
+        } else {
+            assert!(
+                guard
+                    .rollback_on_path(Path::new("/nonexistent_dir_xyz/missing.rel"))
+                    .is_err()
+            );
+        }
+        drop(guard);
+    }
+    Ok(())
+}
+
+/// Sweeps `InMemoryFileSystem` I/O fault injection across `RelativeFileEngine` write, delete, start, and scan paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if `RecordLayout::fixed_spaces` fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn relative_engine_slot_io_fault_injection_sweep() -> Result<()> {
+    use coblang_fileio::RelativeSlotJournal;
+
+    let layout = RecordLayout::fixed_spaces(4)?;
+    let locks = FileLockRegistry::new();
+    for step in 0..8 {
+        let fs = InMemoryFileSystem::new();
+        let cfg = RelativeFileConfig::new(
+            "REL-GAP",
+            FileConnectorId::new(92),
+            AccessMode::Dynamic,
+            layout,
+        );
+        let mut eng = RelativeFileEngine::with_backend(cfg, Box::new(fs.clone()), locks.clone());
+        eng.set_undo_journal(Some(RelativeSlotJournal::shared()));
+        assert_eq!(
+            eng.open(Path::new("/rel/gap.dat"), OpenMode::Output)
+                .as_str(),
+            "00"
+        );
+        fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+        let _w = eng.write_keyed(3, b"REC3");
+    }
+
+    for step in 0..8 {
+        let fs = InMemoryFileSystem::new();
+        let cfg = RelativeFileConfig::new(
+            "REL-OPS",
+            FileConnectorId::new(93),
+            AccessMode::Dynamic,
+            layout,
+        );
+        let p = Path::new("/rel/ops.dat");
+        let mut eng = RelativeFileEngine::with_backend(cfg, Box::new(fs.clone()), locks.clone());
+        assert_eq!(eng.open(p, OpenMode::Output).as_str(), "00");
+        assert_eq!(eng.write_keyed(2, b"REC2").status.as_str(), "00");
+        assert_eq!(eng.write_keyed(3, b"REC3").status.as_str(), "00");
+        assert_eq!(eng.close(CloseDisposition::Normal).as_str(), "00");
+
+        eng.set_undo_journal(Some(RelativeSlotJournal::shared()));
+        assert_eq!(eng.open(p, OpenMode::Io).as_str(), "00");
+        fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+        let _w1 = eng.write_keyed(1, b"REC1");
+
+        eng.set_undo_journal(Some(RelativeSlotJournal::shared()));
+        fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+        let _del = eng.delete_record(Some(2));
+
+        for rel in [
+            StartRelation::Equal,
+            StartRelation::GreaterOrEqual,
+            StartRelation::LessOrEqual,
+        ] {
+            fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+            let _st = eng.start(rel, 2);
+        }
+
+        fs.inject_fault_after(999, ErrorKind::BrokenPipe);
+        let _ok_st = eng.start(StartRelation::Equal, 2);
+        fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+        let _r_at = eng.read_sequential(ReadDirection::Next, ReadLockPolicy::DefaultLock);
+
+        fs.inject_fault_after(999, ErrorKind::BrokenPipe);
+        let _ignored_close = eng.close(CloseDisposition::Normal);
+        assert_eq!(eng.open(p, OpenMode::Input).as_str(), "00");
+        fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+        let _r_next = eng.read_sequential(ReadDirection::Next, ReadLockPolicy::DefaultLock);
+
+        fs.inject_fault_after(999, ErrorKind::BrokenPipe);
+        assert_eq!(eng.start(StartRelation::Equal, 3).as_str(), "00");
+        let _r3 = eng.read_sequential(ReadDirection::Next, ReadLockPolicy::DefaultLock);
+        fs.inject_fault_after(step, ErrorKind::BrokenPipe);
+        let _r_prev = eng.read_sequential(ReadDirection::Previous, ReadLockPolicy::DefaultLock);
+    }
     Ok(())
 }

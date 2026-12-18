@@ -23,6 +23,14 @@ use coblang_xml_json::{
 };
 
 /// Verifies XSD compilation errors, primitive type parsing, and all `xs:restriction` facets.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xsd_compile_errors_and_simple_type_facets() -> Result<()> {
     assert!(CompiledXmlSchema::compile("   ", "empty.xsd").is_err());
@@ -167,6 +175,14 @@ fn compile_multi_compositor_test_xsd() -> Result<CompiledXmlSchema> {
 }
 
 /// Verifies `xs:all`, `EmptyLeaf`, named `complexType`, and attribute `use` / facet validation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xsd_all_compositor_and_attributes() -> Result<()> {
     let schema = compile_multi_compositor_test_xsd()?;
@@ -253,6 +269,14 @@ fn xsd_all_compositor_and_attributes() -> Result<()> {
 }
 
 /// Verifies `xs:choice` cardinality, exclusivity, and undeclared-child diagnostics.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xsd_choice_validation() -> Result<()> {
     let schema = compile_multi_compositor_test_xsd()?;
@@ -305,6 +329,14 @@ fn xsd_choice_validation() -> Result<()> {
 }
 
 /// Verifies `xs:sequence`, user termination, syntax-error passthrough, and callback errors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xsd_sequence_and_callbacks() -> Result<()> {
     let schema = compile_multi_compositor_test_xsd()?;
@@ -382,7 +414,7 @@ fn xsd_sequence_and_callbacks() -> Result<()> {
         |_| {
             Err(CoblangError::XmlSchemaValidation {
                 schema_label: String::from("cb"),
-                line: 1,
+                line: coblang_common::LineNumber::ONE,
                 reason: String::from("abort"),
             })
         },
@@ -392,6 +424,14 @@ fn xsd_sequence_and_callbacks() -> Result<()> {
 }
 
 /// Verifies XML 1.0 `DTD` compilation (`<!DOCTYPE>`, `<!ELEMENT>`, `<!ATTLIST>`) and root checks.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn dtd_compilation_and_validation() -> Result<()> {
     assert!(CompiledXmlSchema::compile("<!ELEMENT unclosed", "bad.dtd").is_err());
@@ -440,6 +480,14 @@ fn dtd_compilation_and_validation() -> Result<()> {
 
 /// Verifies `CobolXmlStreamParser` schema attachment, `WITH ENCODING 1140` EBCDIC transcoding,
 /// `MemoryVfs`, and external file/`DDname` `coblang_rt_xml_parse_validated` C-ABI paths.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn runtime_abi_validating_and_with_encoding_1140() -> Result<()> {
     reset_m20_state();
@@ -459,7 +507,7 @@ fn runtime_abi_validating_and_with_encoding_1140() -> Result<()> {
         if ev.event_name == "DOCUMENT-TYPE-DECLARATION" {
             saw_dt = true;
         }
-        let _ = dt_p.after_handler(0);
+        let _ignored = dt_p.after_handler(0);
     }
     assert!(saw_dt);
     assert!(!dt_p.had_exception());
@@ -523,13 +571,13 @@ fn runtime_abi_validating_and_with_encoding_1140() -> Result<()> {
     let sid_miss = xml_parse_begin_slice(b"vfs.cob", 22, 1);
     xml_parse_validated_slice(sid_miss, 0, 2, b"missing.xsd");
     xml_parse_feed_slice(sid_miss, b"<amt>99</amt>");
-    let _ = coblang_rt_m20_xml_parse_next(sid_miss);
+    let _ignored = coblang_rt_m20_xml_parse_next(sid_miss);
     assert_eq!(coblang_rt_m20_xml_parse_end(sid_miss), 1);
 
     let sid_empty = xml_parse_begin_slice(b"vfs.cob", 24, 1);
     xml_parse_validated_slice(sid_empty, 0, 2, b"   ");
     xml_parse_feed_slice(sid_empty, b"<amt>99</amt>");
-    let _ = coblang_rt_m20_xml_parse_next(sid_empty);
+    let _ignored = coblang_rt_m20_xml_parse_next(sid_empty);
     assert_eq!(coblang_rt_m20_xml_parse_end(sid_empty), 1);
 
     set_force_memory_vfs_mode(false);
@@ -538,6 +586,10 @@ fn runtime_abi_validating_and_with_encoding_1140() -> Result<()> {
 
 /// Covers remaining `XmlSimpleTypeRule` facet/lexical branches (`maxInclusive`-only, non-integer under
 /// range facet, double-dot `xs:decimal`, and short month/day `xs:date` segments).
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_validate_simple_type_lexical_and_range_edge_branches() {
     use coblang_xml_json::XmlSimpleTypeRule;
@@ -567,6 +619,14 @@ fn xml_validate_simple_type_lexical_and_range_edge_branches() {
 
 /// Covers streaming `XmlSchemaValidator` event sequences on empty stacks, undeclared/unlisted elements
 /// and attributes, `Sequence` unexpected children, and optional/empty `Choice` compositors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_schema_validator_streaming_edge_and_orphan_event_branches() -> Result<()> {
     use coblang_xml_json::XmlSchemaValidator;
@@ -630,6 +690,14 @@ fn xml_schema_validator_streaming_edge_and_orphan_event_branches() -> Result<()>
 }
 
 /// Covers DTD undeclared attributes, `Sequence` unexpected children, and optional/empty `Choice` compositors.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xml_schema_validator_dtd_attrs_sequence_and_choice_branches() -> Result<()> {
     use coblang_xml_json::XmlSchemaValidator;
@@ -694,6 +762,14 @@ fn xml_schema_validator_dtd_attrs_sequence_and_choice_branches() -> Result<()> {
 
 /// Covers remaining XSD compiler & DTD parser edge branches (`element ref=`, nameless elements,
 /// top-level compositors/attributes/simpleTypes, undefined type refs, `<!ATTLIST`-only DTDs, and malformed specs).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn xsd_and_dtd_compiler_structural_edge_branches() -> Result<()> {
     let att_only = CompiledXmlSchema::compile("<!ATTLIST item code CDATA #REQUIRED>", "att.dtd")?;
@@ -751,7 +827,7 @@ fn xsd_and_dtd_compiler_structural_edge_branches() -> Result<()> {
     assert!(compiled.elements.contains_key("unresolvedElem"));
 
     let handler = |reg: &mut coblang_xml_json::XmlRegisters| -> Result<()> {
-        let _ = reg;
+        _ = reg;
         Ok(())
     };
     let simple_dtd = CompiledXmlSchema::compile("<!DOCTYPE r [<!ELEMENT r EMPTY>]>", "r.dtd")?;
@@ -762,5 +838,43 @@ fn xsd_and_dtd_compiler_structural_edge_branches() -> Result<()> {
     assert_eq!(syn_out.completion, XmlParseCompletion::Exception);
     let val_out = xml_parse_validating("<bad/>", &opts, simple_dtd, handler)?;
     assert_eq!(val_out.completion, XmlParseCompletion::Exception);
+    Ok(())
+}
+
+/// Verifies missing-required-attribute detection on `CONTENT-CHARACTERS` and `END-OF-ELEMENT`,
+/// plus callback error propagation on validation `EXCEPTION` events.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if schema compilation or expected-ok validation fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn xsd_missing_required_attr_on_content_and_end_and_handler_err() -> Result<()> {
+    let schema = compile_multi_compositor_test_xsd()?;
+    let opts = XmlParseOptions::new();
+
+    let on_content = xml_parse_validating("<bag>text</bag>", &opts, schema.clone(), |_| Ok(()))?;
+    assert_eq!(on_content.completion, XmlParseCompletion::Exception);
+    assert_eq!(
+        on_content.registers.xml_code,
+        XMLSS_ERR_MISSING_REQUIRED_ATTR
+    );
+
+    let on_end = xml_parse_validating("<bag/>", &opts, schema.clone(), |_| Ok(()))?;
+    assert_eq!(on_end.completion, XmlParseCompletion::Exception);
+    assert_eq!(on_end.registers.xml_code, XMLSS_ERR_MISSING_REQUIRED_ATTR);
+
+    let handler_err = xml_parse_validating("<bag/>", &opts, schema, |reg| {
+        if reg.xml_event == XmlEventKind::Exception {
+            return Err(CoblangError::InvalidCli {
+                message: String::from("exception callback error"),
+            });
+        }
+        Ok(())
+    });
+    assert!(handler_err.is_err());
     Ok(())
 }
