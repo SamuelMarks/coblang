@@ -2,6 +2,8 @@
 //! Node.js, Deno, Bun, and Cloudflare Workers (`WebAssembly.instantiate`, `MemoryVfs`, virtual
 //! UTF-8 `stdin`/`stdout`/`stderr`, `24x80` `VirtualGridBackend` snapshots, and typed COBOL exports).
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;

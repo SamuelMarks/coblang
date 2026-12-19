@@ -72,4 +72,5 @@ PY
 echo "==> [3/3] Running 2,586-test conformance suite ratchet (0 XFAIL / 0 SKIP)..."
 cargo build --quiet --locked -p coblang-rt-abi --lib
 cargo build --quiet --locked -p coblang-scaffold-driver --bin coblang --bin cobc-shim --bin cobcrun-shim
-cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j 16
+TEST_JOBS="${COBLANG_TEST_JOBS:-$(python3 -c 'import os; n = os.cpu_count() or 4; print(max(1, min(8, n)))')}"
+cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet --require-all-pass -j "$TEST_JOBS"

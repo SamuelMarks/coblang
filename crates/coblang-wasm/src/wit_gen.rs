@@ -1,6 +1,8 @@
 //! Automatic COBOL `PROGRAM-ID`, `ENTRY`, `FUNCTION-ID`, and `LINKAGE SECTION` to WASI Preview 2
 //! WebAssembly Interface Types (`.wit`) generator.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 

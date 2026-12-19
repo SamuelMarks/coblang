@@ -1,7 +1,10 @@
-//! Self-hosted COBOL-2023 compiler frontend SDK (`check`, `preprocess`, `layout-json`, `emit-wit`,
-//! `emit-js-glue`, `inspect-wasm`) linking only pure-safe Rust frontend crates (`coblang-diag`,
-//! `coblang-pp`, `coblang-syntax`, `coblang-hir`, `coblang-sema`) so `crates/coblang-wasm` compiles
-//! cleanly to native hosts, `wasm32-wasip1` (`coblang-wasm.wasm` CLI), and `wasm32-unknown-unknown`.
+//! Self-hosted multi-dialect COBOL compiler frontend SDK (`check`, `preprocess`, `layout-json`,
+//! `emit-wit`, `emit-js-glue`, `inspect-wasm`) linking only pure-safe Rust workspace crates so
+//! `crates/coblang-wasm` compiles cleanly to native hosts, `wasm32-wasip1` (`coblang-wasm.wasm` CLI),
+//! and `wasm32-unknown-unknown`.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -9,8 +12,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use coblang_common::{CoblangError, Dialect, PointerByteWidth, Result, SourceFormat};
-use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
+use coblang_common::{
+    ByteOffset, CoblangError, ColumnNumber, DiagnosticSeverity, Dialect, LineNumber,
+    OptimizationLevel, PointerByteWidth, Result, SourceFormat, SourceSpan,
+};
+use coblang_diag::{
+    Diagnostic, DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy,
+};
 use coblang_hir::{HirProgram, HirStorageSection, ResolvedHirModule};
 use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, emit_preprocessed_source,
@@ -23,7 +31,101 @@ use crate::ts_bindgen::{generate_js_ts_glue_for_hir, write_js_ts_glue_files};
 use crate::wasm_binary::validate_and_profile_wasm_file;
 use crate::wit_gen::{WitDocumentOptions, generate_wit_for_hir};
 
-/// Structured semantic verification report produced by [`coblang_wasm_check_source`].
+/// Explicit compiler configuration for in-memory COBOL preprocessing, checking, and HIR lowering
+/// across all 17 supported [`Dialect`] profiles, [`OptimizationLevel`] tiers, and [`SourceFormat`] layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrontendCompileOptions {
+    /// Active COBOL standard or vendor dialect (`Cobol60`..=`Cobol2023`, `Ibm`, `MicroFocus`, `Gnu`, etc.).
+    pub dialect: Dialect,
+    /// Requested codegen/showcase optimization level (`O0`..=`O3`, `Os`, `Oz`).
+    pub opt_level: OptimizationLevel,
+    /// Source reference format (`Auto`, `Fixed`, or `Free`).
+    pub format: SourceFormat,
+    /// Target machine pointer byte width (`Bytes4` for `wasm32-*` `ILP32`, `Bytes8` for 64-bit).
+    pub pointer_width: PointerByteWidth,
+}
+
+impl Default for FrontendCompileOptions {
+    /// Returns default WebAssembly frontend settings (`Dialect::Default`, `OptimizationLevel::O0`,
+    /// `SourceFormat::Auto`, `PointerByteWidth::Bytes4`).
+    fn default() -> Self {
+        Self::new(
+            Dialect::Default,
+            OptimizationLevel::O0,
+            SourceFormat::Auto,
+            PointerByteWidth::Bytes4,
+        )
+    }
+}
+
+impl FrontendCompileOptions {
+    /// Constructs explicit [`FrontendCompileOptions`].
+    ///
+    /// # Arguments
+    ///
+    /// * `dialect` - Target COBOL standard or vendor [`Dialect`].
+    /// * `opt_level` - Requested [`OptimizationLevel`].
+    /// * `format` - Initial [`SourceFormat`] (`Auto`, `Fixed`, or `Free`).
+    /// * `pointer_width` - Target [`PointerByteWidth`] (`Bytes4` or `Bytes8`).
+    #[must_use]
+    pub const fn new(
+        dialect: Dialect,
+        opt_level: OptimizationLevel,
+        format: SourceFormat,
+        pointer_width: PointerByteWidth,
+    ) -> Self {
+        Self {
+            dialect,
+            opt_level,
+            format,
+            pointer_width,
+        }
+    }
+}
+
+/// Structured compiler diagnostic with exact 1-based start and end coordinates for editor squiggles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredDiagnostic {
+    /// Resolved display filename (`""` when spanless).
+    pub file: String,
+    /// Validated 1-based start line number.
+    pub line: LineNumber,
+    /// Validated 1-based start column number.
+    pub column: ColumnNumber,
+    /// Validated 1-based end line number (`>= line`).
+    pub end_line: LineNumber,
+    /// Validated 1-based end column number (`> column` when `end_line == line`).
+    pub end_column: ColumnNumber,
+    /// Effective diagnostic severity (`Error`, `Warning`, or `Note`).
+    pub severity: DiagnosticSeverity,
+    /// Canonical alphanumeric diagnostic code (e.g. `"E0003"`, `"W0006"`).
+    pub code: String,
+    /// Primary human-readable diagnostic message.
+    pub message: String,
+}
+
+/// Complete lowered in-memory HIR artifact bundle preserving [`SourceMap`], [`SymbolInterner`],
+/// and non-fatal warning [`StructuredDiagnostic`] records for IR showcase lowering and step-debugging.
+#[derive(Debug)]
+pub struct LoweredFrontendUnit {
+    /// Semantic-verified [`ResolvedHirModule`].
+    pub resolved: ResolvedHirModule,
+    /// Populated [`SymbolInterner`] resolving program, paragraph, and data-item symbols.
+    pub interner: SymbolInterner,
+    /// Populated [`SourceMap`] resolving byte spans into 1-based line/column coordinates.
+    pub source_map: SourceMap,
+    /// Structured warning/note diagnostics collected during compilation.
+    pub diagnostics: Vec<StructuredDiagnostic>,
+    /// GCC/`cobc`-formatted diagnostic text (`""` when zero warnings/notes were emitted).
+    pub rendered_diagnostics: String,
+    /// Dialect profile used to compile this unit.
+    pub dialect: Dialect,
+    /// Optimization level requested for downstream IR showcase lowering.
+    pub opt_level: OptimizationLevel,
+}
+
+/// Structured semantic verification report produced by [`coblang_wasm_check_source`] and
+/// [`coblang_wasm_check_source_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendCheckReport {
     /// `true` when zero lexical, syntactic, or semantic hard errors were emitted.
@@ -32,14 +134,99 @@ pub struct FrontendCheckReport {
     pub error_count: usize,
     /// Number of `Warning`-severity diagnostics recorded.
     pub warning_count: usize,
-    /// Ordered top-level `PROGRAM-ID`, `FUNCTION-ID`, and `CLASS-ID` canonical names discovered.
+    /// Ordered top-level `PROGRAM-ID`, `FUNCTION-ID`, `CLASS-ID`, and `INTERFACE-ID` canonical names discovered.
     pub unit_names: Vec<String>,
+    /// Structured per-diagnostic 1-based span coordinates (`line`, `column`, `end_line`, `end_column`).
+    pub diagnostics: Vec<StructuredDiagnostic>,
     /// GCC/`cobc`-formatted single-line diagnostic output (`""` when clean).
     pub rendered_diagnostics: String,
 }
 
-/// Runs the COBOL preprocessor (`CDF`, `REPLACE`, reference-format normalization) in memory and
-/// returns the expanded `-E` COBOL source text.
+/// Extracts structured 1-based start/end line and column coordinates for every diagnostic in `sink`.
+///
+/// # Arguments
+///
+/// * `sink` - Populated [`DiagnosticSink`].
+/// * `source_map` - [`SourceMap`] resolving file IDs and byte offsets.
+#[must_use]
+pub fn collect_structured_diagnostics(
+    sink: &DiagnosticSink,
+    source_map: &SourceMap,
+) -> Vec<StructuredDiagnostic> {
+    sink.diagnostics()
+        .iter()
+        .map(|diag| resolve_single_structured_diagnostic(diag, source_map))
+        .collect()
+}
+
+/// Resolves one [`Diagnostic`] against `source_map` into a [`StructuredDiagnostic`].
+///
+/// # Arguments
+///
+/// * `diag` - Compiler [`Diagnostic`] entry.
+/// * `source_map` - [`SourceMap`] containing registered source buffers.
+fn resolve_single_structured_diagnostic(
+    diag: &Diagnostic,
+    source_map: &SourceMap,
+) -> StructuredDiagnostic {
+    let (file, line, column, end_line, end_column) = diag
+        .primary_span
+        .and_then(|span| resolve_span_coordinates(span, source_map))
+        .unwrap_or_else(|| {
+            (
+                String::new(),
+                LineNumber::ONE,
+                ColumnNumber::ONE,
+                LineNumber::ONE,
+                ColumnNumber::from_one_based_u32_clamped(2),
+            )
+        });
+    StructuredDiagnostic {
+        file,
+        line,
+        column,
+        end_line,
+        end_column,
+        severity: diag.severity,
+        code: String::from(diag.code.as_str()),
+        message: diag.message.clone(),
+    }
+}
+
+/// Resolves a [`SourceSpan`] to `(file_path, start_line, start_col, end_line, end_col)` in `source_map`.
+///
+/// # Arguments
+///
+/// * `span` - Byte span to resolve.
+/// * `source_map` - [`SourceMap`] containing the owning [`coblang_diag::SourceFile`].
+fn resolve_span_coordinates(
+    span: SourceSpan,
+    source_map: &SourceMap,
+) -> Option<(String, LineNumber, ColumnNumber, LineNumber, ColumnNumber)> {
+    let file = source_map.get_file(span.file_id).ok()?;
+    let max_off = u32::try_from(file.content().len()).unwrap_or(u32::MAX);
+    let clamped_start = ByteOffset::new(span.start.as_u32().min(max_off));
+    let clamped_end = ByteOffset::new(span.end_saturating().as_u32().min(max_off));
+    let (line, column) = file
+        .resolve_line_col(clamped_start)
+        .unwrap_or((LineNumber::ONE, ColumnNumber::ONE));
+    let (end_line, raw_end_col) = file.resolve_line_col(clamped_end).unwrap_or((line, column));
+    let end_column = if end_line == line && raw_end_col <= column {
+        ColumnNumber::from_one_based_u32_clamped(column.get().saturating_add(1))
+    } else {
+        raw_end_col
+    };
+    Some((
+        String::from(file.path()),
+        line,
+        column,
+        end_line,
+        end_column,
+    ))
+}
+
+/// Runs the COBOL preprocessor (`CDF`, `REPLACE`, reference-format normalization) in memory using
+/// default `COBOL-2023` / `GnuCOBOL` dialect options and returns the expanded `-E` COBOL source text.
 ///
 /// # Arguments
 ///
@@ -57,13 +244,39 @@ pub fn coblang_wasm_preprocess(
     format: SourceFormat,
     pointer_width: PointerByteWidth,
 ) -> Result<String> {
-    let dialect = build_target_dialect(pointer_width);
+    let options = FrontendCompileOptions::new(
+        Dialect::Default,
+        OptimizationLevel::O0,
+        format,
+        pointer_width,
+    );
+    coblang_wasm_preprocess_with_options(virtual_filename, source_text, &options)
+}
+
+/// Runs the COBOL preprocessor (`CDF`, `REPLACE`, reference-format normalization) in memory using
+/// explicit [`FrontendCompileOptions`] and returns the expanded `-E` COBOL source text.
+///
+/// # Arguments
+///
+/// * `virtual_filename` - Virtual display filename used in `#line` headers and diagnostics.
+/// * `source_text` - Raw UTF-8 COBOL source text.
+/// * `options` - Explicit [`Dialect`], [`OptimizationLevel`], [`SourceFormat`], and [`PointerByteWidth`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::SemanticError`] if preprocessor errors occur, or propagates resource limit errors.
+pub fn coblang_wasm_preprocess_with_options(
+    virtual_filename: &str,
+    source_text: &str,
+    options: &FrontendCompileOptions,
+) -> Result<String> {
+    let dialect_cfg = build_dialect_config(options.dialect, options.pointer_width);
     let resolver = InMemoryCopybookResolver::default();
     let mut source_map = SourceMap::default();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
     let cfg = PreprocessConfig {
-        initial_format: format,
-        dialect_config: &dialect,
+        initial_format: options.format,
+        dialect_config: &dialect_cfg,
         debug_policy: DebugLinePolicy::StripDebugLines,
         initial_defines: &[],
         copybook_resolver: &resolver,
@@ -89,7 +302,7 @@ pub fn coblang_wasm_preprocess(
 }
 
 /// Runs lexing, parsing, symbol resolution, Data Division layout, and typechecking on `source_text`
-/// in memory, returning a [`FrontendCheckReport`].
+/// in memory under the default dialect profile, returning a [`FrontendCheckReport`].
 ///
 /// # Arguments
 ///
@@ -108,14 +321,43 @@ pub fn coblang_wasm_check_source(
     format: SourceFormat,
     pointer_width: PointerByteWidth,
 ) -> Result<FrontendCheckReport> {
-    let dialect = build_target_dialect(pointer_width);
+    let options = FrontendCompileOptions::new(
+        Dialect::Default,
+        OptimizationLevel::O0,
+        format,
+        pointer_width,
+    );
+    coblang_wasm_check_source_with_options(virtual_filename, source_text, &options)
+}
+
+/// Checks `source_text` in memory under explicit [`FrontendCompileOptions`].
+///
+/// Runs lexing, parsing, symbol resolution, Data Division layout, and typechecking, returning a
+/// [`FrontendCheckReport`] with structured 1-based diagnostic spans.
+///
+/// # Arguments
+///
+/// * `virtual_filename` - Virtual display filename for spans and diagnostic lines.
+/// * `source_text` - Raw UTF-8 COBOL source text.
+/// * `options` - Explicit [`Dialect`], [`OptimizationLevel`], [`SourceFormat`], and [`PointerByteWidth`].
+///
+/// # Errors
+///
+/// Propagates internal resource-limit or span-formatting errors while returning ordinary COBOL
+/// syntax/semantic errors cleanly inside [`FrontendCheckReport`].
+pub fn coblang_wasm_check_source_with_options(
+    virtual_filename: &str,
+    source_text: &str,
+    options: &FrontendCompileOptions,
+) -> Result<FrontendCheckReport> {
+    let dialect_cfg = build_dialect_config(options.dialect, options.pointer_width);
     let resolver = InMemoryCopybookResolver::default();
     let mut source_map = SourceMap::default();
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
     let mut interner = SymbolInterner::default();
     let cfg = PreprocessConfig {
-        initial_format: format,
-        dialect_config: &dialect,
+        initial_format: options.format,
+        dialect_config: &dialect_cfg,
         debug_policy: DebugLinePolicy::StripDebugLines,
         initial_defines: &[],
         copybook_resolver: &resolver,
@@ -128,29 +370,31 @@ pub fn coblang_wasm_check_source(
         &mut source_map,
         &mut sink,
     )?;
-    parse_preprocessed_unit(&pp_unit, &dialect, &mut interner, &mut sink).and_then(|group| {
+    parse_preprocessed_unit(&pp_unit, &dialect_cfg, &mut interner, &mut sink).and_then(|group| {
         let unit_names = collect_ast_unit_names(&group.units, &interner);
 
         if !sink.has_errors() {
-            let _ignored = lower_compilation_group(&group, &dialect, &mut interner, &mut sink);
+            let _ignored = lower_compilation_group(&group, &dialect_cfg, &mut interner, &mut sink);
         }
 
         let ok = !sink.has_errors();
         let error_count = sink.error_count();
         let warning_count = sink.warning_count();
+        let diagnostics = collect_structured_diagnostics(&sink, &source_map);
         sink.render_all(&source_map)
             .map(|rendered| FrontendCheckReport {
                 ok,
                 error_count,
                 warning_count,
                 unit_names,
+                diagnostics,
                 rendered_diagnostics: rendered,
             })
     })
 }
 
-/// Compiles `source_text` through `coblang-sema` and emits a deterministic JSON report of every
-/// resolved Data Division item's byte offset, single/total byte size, storage section, and category.
+/// Compiles `source_text` through `coblang-sema` under the default dialect and emits a deterministic
+/// JSON report of every resolved Data Division item's byte offset, byte size, section, and category.
 ///
 /// # Arguments
 ///
@@ -168,12 +412,38 @@ pub fn coblang_wasm_inspect_layout_json(
     format: SourceFormat,
     pointer_width: PointerByteWidth,
 ) -> Result<String> {
-    let (resolved, interner) =
-        lower_in_memory_to_hir(virtual_filename, source_text, format, pointer_width)?;
-    Ok(render_hir_layout_json(&resolved, &interner))
+    let options = FrontendCompileOptions::new(
+        Dialect::Default,
+        OptimizationLevel::O0,
+        format,
+        pointer_width,
+    );
+    coblang_wasm_inspect_layout_json_with_options(virtual_filename, source_text, &options)
 }
 
-/// Compiles `source_text` through `coblang-sema` and synthesizes a WASI Preview 2 `.wit` document.
+/// Compiles `source_text` through `coblang-sema` under explicit [`FrontendCompileOptions`] and emits
+/// a deterministic JSON report of every resolved Data Division item.
+///
+/// # Arguments
+///
+/// * `virtual_filename` - Virtual display filename for diagnostics.
+/// * `source_text` - Raw UTF-8 COBOL source text.
+/// * `options` - Explicit [`Dialect`], [`OptimizationLevel`], [`SourceFormat`], and [`PointerByteWidth`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::SemanticError`] if `source_text` has lexical, syntax, or semantic errors.
+pub fn coblang_wasm_inspect_layout_json_with_options(
+    virtual_filename: &str,
+    source_text: &str,
+    options: &FrontendCompileOptions,
+) -> Result<String> {
+    let unit = coblang_wasm_lower_hir_with_options(virtual_filename, source_text, options)?;
+    Ok(render_hir_layout_json(&unit.resolved, &unit.interner))
+}
+
+/// Compiles `source_text` through `coblang-sema` under the default dialect and synthesizes a WASI
+/// Preview 2 `.wit` document.
 ///
 /// # Arguments
 ///
@@ -194,9 +464,111 @@ pub fn coblang_wasm_emit_wit(
     pointer_width: PointerByteWidth,
     opts: &WitDocumentOptions,
 ) -> Result<String> {
-    let (resolved, interner) =
-        lower_in_memory_to_hir(virtual_filename, source_text, format, pointer_width)?;
-    generate_wit_for_hir(&resolved, &interner, opts)
+    let options = FrontendCompileOptions::new(
+        Dialect::Default,
+        OptimizationLevel::O0,
+        format,
+        pointer_width,
+    );
+    coblang_wasm_emit_wit_with_options(virtual_filename, source_text, &options, opts)
+}
+
+/// Compiles `source_text` through `coblang-sema` under explicit [`FrontendCompileOptions`] and
+/// synthesizes a WASI Preview 2 `.wit` document.
+///
+/// # Arguments
+///
+/// * `virtual_filename` - Virtual display filename for diagnostics.
+/// * `source_text` - Raw UTF-8 COBOL source text.
+/// * `options` - Explicit [`Dialect`], [`OptimizationLevel`], [`SourceFormat`], and [`PointerByteWidth`].
+/// * `wit_opts` - WIT package and world options.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::SemanticError`] on COBOL compilation errors or [`CoblangError::WitGeneration`]
+/// if WIT interface synthesis fails.
+pub fn coblang_wasm_emit_wit_with_options(
+    virtual_filename: &str,
+    source_text: &str,
+    options: &FrontendCompileOptions,
+    wit_opts: &WitDocumentOptions,
+) -> Result<String> {
+    let unit = coblang_wasm_lower_hir_with_options(virtual_filename, source_text, options)?;
+    generate_wit_for_hir(&unit.resolved, &unit.interner, wit_opts)
+}
+
+/// Lowers `source_text` in memory through preprocessing, parsing, and `coblang-sema` HIR resolution
+/// under explicit [`FrontendCompileOptions`], returning the full [`LoweredFrontendUnit`].
+///
+/// # Arguments
+///
+/// * `virtual_filename` - Display filename for spans and diagnostics.
+/// * `source_text` - Raw UTF-8 COBOL source text.
+/// * `options` - Explicit [`Dialect`], [`OptimizationLevel`], [`SourceFormat`], and [`PointerByteWidth`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::SemanticError`] if any frontend errors are recorded.
+pub fn coblang_wasm_lower_hir_with_options(
+    virtual_filename: &str,
+    source_text: &str,
+    options: &FrontendCompileOptions,
+) -> Result<LoweredFrontendUnit> {
+    let dialect_cfg = build_dialect_config(options.dialect, options.pointer_width);
+    let resolver = InMemoryCopybookResolver::default();
+    let mut source_map = SourceMap::default();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
+    let mut interner = SymbolInterner::default();
+    let cfg = PreprocessConfig {
+        initial_format: options.format,
+        dialect_config: &dialect_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let pp_unit = preprocess_source_file(
+        virtual_filename,
+        Path::new("."),
+        source_text,
+        &cfg,
+        &mut source_map,
+        &mut sink,
+    )?;
+    parse_preprocessed_unit(&pp_unit, &dialect_cfg, &mut interner, &mut sink).and_then(|group| {
+        if sink.has_errors() {
+            let diag_cnt = sink.error_count();
+            return sink.render_all(&source_map).and_then(|rendered| {
+                Err(CoblangError::SemanticError {
+                    diagnostic_count: diag_cnt,
+                    first_message: rendered,
+                })
+            });
+        }
+        match lower_compilation_group(&group, &dialect_cfg, &mut interner, &mut sink) {
+            Err(_) => {
+                let diag_cnt = sink.error_count().max(1);
+                sink.render_all(&source_map).and_then(|rendered| {
+                    Err(CoblangError::SemanticError {
+                        diagnostic_count: diag_cnt,
+                        first_message: rendered,
+                    })
+                })
+            }
+            Ok(hir_mod) => {
+                let diagnostics = collect_structured_diagnostics(&sink, &source_map);
+                sink.render_all(&source_map)
+                    .map(|rendered_diagnostics| LoweredFrontendUnit {
+                        resolved: hir_mod,
+                        interner,
+                        source_map,
+                        diagnostics,
+                        rendered_diagnostics,
+                        dialect: options.dialect,
+                        opt_level: options.opt_level,
+                    })
+            }
+        }
+    })
 }
 
 /// Executes the `coblang-wasm` CLI driver over `args`, writing output to `stdout` / `stderr` and
@@ -253,17 +625,16 @@ pub fn main_entry() -> ExitCode {
 
 /// Parsed flags for source-consuming `coblang-wasm` subcommands.
 struct CliFrontendFlags {
-    /// Source reference format (`Auto` by default).
-    format: SourceFormat,
-    /// Target pointer byte width (`Bytes4` `ILP32` by default for WASM tooling).
-    pointer_width: PointerByteWidth,
+    /// Explicit frontend dialect, optimization level, source format, and pointer width.
+    options: FrontendCompileOptions,
     /// Optional `-o <file>` or `--out-dir <dir>` destination path.
     output_path: Option<PathBuf>,
     /// Positional COBOL input file path.
     input_path: PathBuf,
 }
 
-/// Parses `--free`, `--fixed`, `--ilp32`, `--lp64`, `-o <path>`, `--out-dir <dir>`, and `<input.cob>`.
+/// Parses `--free`, `--fixed`, `--auto`, `--dialect <d>`, `-std=<d>`, `-O0..=-Oz`, `--ilp32`, `--lp64`,
+/// `-o <path>`, `--out-dir <dir>`, and `<input.cob>`.
 ///
 /// # Arguments
 ///
@@ -271,26 +642,41 @@ struct CliFrontendFlags {
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::InvalidCli`] on missing arguments or unknown flags.
+/// Returns [`CoblangError::InvalidCli`] on missing arguments, unknown flags, or invalid dialect names.
 fn parse_frontend_cli_flags(tail: &[String]) -> Result<CliFrontendFlags> {
-    let mut format = SourceFormat::Auto;
-    let mut pointer_width = PointerByteWidth::Bytes4;
+    let mut options = FrontendCompileOptions::default();
     let mut output_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
     let mut idx = 0;
 
     while let Some(arg) = tail.get(idx) {
         match arg.as_str() {
-            "--free" | "-free" => format = SourceFormat::Free,
-            "--fixed" | "-fixed" => format = SourceFormat::Fixed,
-            "--ilp32" => pointer_width = PointerByteWidth::Bytes4,
-            "--lp64" => pointer_width = PointerByteWidth::Bytes8,
+            "--free" | "-free" => options.format = SourceFormat::Free,
+            "--fixed" | "-fixed" => options.format = SourceFormat::Fixed,
+            "--auto" => options.format = SourceFormat::Auto,
+            "--ilp32" => options.pointer_width = PointerByteWidth::Bytes4,
+            "--lp64" => options.pointer_width = PointerByteWidth::Bytes8,
+            "-O0" | "-O" | "-O1" | "-O2" | "-O3" | "-Ofast" | "-Os" | "-Oz" => {
+                options.opt_level =
+                    OptimizationLevel::parse_flag(arg, 1).unwrap_or(OptimizationLevel::O0);
+            }
+            "--dialect" => {
+                idx += 1;
+                let val = tail.get(idx).ok_or_else(|| CoblangError::InvalidCli {
+                    message: String::from("flag `--dialect` requires a dialect name"),
+                })?;
+                options.dialect = Dialect::from_cli_name(val)?;
+            }
             "-o" | "--out-dir" => {
                 idx += 1;
                 let val = tail.get(idx).ok_or_else(|| CoblangError::InvalidCli {
                     message: format!("flag `{arg}` requires a path argument"),
                 })?;
                 output_path = Some(PathBuf::from(val));
+            }
+            flag if flag.starts_with("-std=") => {
+                let name = flag.trim_start_matches("-std=");
+                options.dialect = Dialect::from_cli_name(name)?;
             }
             flag if flag.starts_with('-') => {
                 return Err(CoblangError::InvalidCli {
@@ -306,8 +692,7 @@ fn parse_frontend_cli_flags(tail: &[String]) -> Result<CliFrontendFlags> {
         message: String::from("missing COBOL input file path"),
     })?;
     Ok(CliFrontendFlags {
-        format,
-        pointer_width,
+        options,
         output_path,
         input_path: resolved_input,
     })
@@ -368,53 +753,49 @@ fn execute_loaded_frontend_action(
     stderr: &mut dyn Write,
 ) -> i32 {
     match subcmd {
-        "check" => match coblang_wasm_check_source(
-            display_name,
-            source_text,
-            flags.format,
-            flags.pointer_width,
-        ) {
-            Ok(rep) if rep.ok => {
-                let _ignored = writeln!(
-                    stdout,
-                    "OK: {} unit(s) verified ({} warning(s))",
-                    rep.unit_names.len(),
-                    rep.warning_count
-                );
-                0
+        "check" => {
+            match coblang_wasm_check_source_with_options(display_name, source_text, &flags.options)
+            {
+                Ok(rep) if rep.ok => {
+                    let _ignored = writeln!(
+                        stdout,
+                        "OK: {} unit(s) verified ({} warning(s))",
+                        rep.unit_names.len(),
+                        rep.warning_count
+                    );
+                    0
+                }
+                Ok(rep) => {
+                    let _ignored = write!(stderr, "{}", rep.rendered_diagnostics);
+                    1
+                }
+                Err(err) => {
+                    let _ignored = writeln!(stderr, "coblang-wasm: {err}");
+                    1
+                }
             }
-            Ok(rep) => {
-                let _ignored = write!(stderr, "{}", rep.rendered_diagnostics);
-                1
-            }
-            Err(err) => {
-                let _ignored = writeln!(stderr, "coblang-wasm: {err}");
-                1
-            }
-        },
+        }
         "preprocess" => write_or_print_result(
-            coblang_wasm_preprocess(display_name, source_text, flags.format, flags.pointer_width),
+            coblang_wasm_preprocess_with_options(display_name, source_text, &flags.options),
             flags.output_path.as_deref(),
             stdout,
             stderr,
         ),
         "layout-json" => write_or_print_result(
-            coblang_wasm_inspect_layout_json(
+            coblang_wasm_inspect_layout_json_with_options(
                 display_name,
                 source_text,
-                flags.format,
-                flags.pointer_width,
+                &flags.options,
             ),
             flags.output_path.as_deref(),
             stdout,
             stderr,
         ),
         "emit-wit" => write_or_print_result(
-            coblang_wasm_emit_wit(
+            coblang_wasm_emit_wit_with_options(
                 display_name,
                 source_text,
-                flags.format,
-                flags.pointer_width,
+                &flags.options,
                 &WitDocumentOptions::default(),
             ),
             flags.output_path.as_deref(),
@@ -453,10 +834,9 @@ fn emit_js_glue_cli_action(
         },
         Clone::clone,
     );
-    let result =
-        lower_in_memory_to_hir(display_name, source_text, flags.format, flags.pointer_width)
-            .and_then(|(hir, interner)| generate_js_ts_glue_for_hir(&hir, &interner, stem, false))
-            .and_then(|glue| write_js_ts_glue_files(&glue, &out_dir));
+    let result = coblang_wasm_lower_hir_with_options(display_name, source_text, &flags.options)
+        .and_then(|unit| generate_js_ts_glue_for_hir(&unit.resolved, &unit.interner, stem, false))
+        .and_then(|glue| write_js_ts_glue_files(&glue, &out_dir));
     match result {
         Ok((mjs_path, dts_path)) => {
             let _ignored = writeln!(
@@ -548,81 +928,21 @@ fn dispatch_inspect_wasm_subcommand(
     }
 }
 
-/// Constructs a [`DialectConfig`] configured for `pointer_width` (`wasm32-wasip1` vs `x86_64-unknown-linux-gnu`).
+/// Constructs a [`DialectConfig`] configured for `dialect` and `pointer_width`
+/// (`wasm32-wasip1` vs `x86_64-unknown-linux-gnu`).
 ///
 /// # Arguments
 ///
+/// * `dialect` - Requested COBOL standard or vendor [`Dialect`].
 /// * `pointer_width` - Requested target pointer byte width.
-fn build_target_dialect(pointer_width: PointerByteWidth) -> DialectConfig {
-    let mut cfg = DialectConfig::for_dialect(Dialect::Default);
+#[must_use]
+pub fn build_dialect_config(dialect: Dialect, pointer_width: PointerByteWidth) -> DialectConfig {
+    let mut cfg = DialectConfig::for_dialect(dialect);
     match pointer_width {
         PointerByteWidth::Bytes4 => cfg.apply_target_triple("wasm32-wasip1"),
         PointerByteWidth::Bytes8 => cfg.apply_target_triple("x86_64-unknown-linux-gnu"),
     }
     cfg
-}
-
-/// Lowers `source_text` in memory through preprocessing, parsing, and `coblang-sema` HIR resolution.
-///
-/// # Arguments
-///
-/// * `virtual_filename` - Display filename for spans and diagnostics.
-/// * `source_text` - Raw UTF-8 COBOL source text.
-/// * `format` - Source reference format (`Fixed`, `Free`, or `Auto`).
-/// * `pointer_width` - Target pointer byte width.
-///
-/// # Errors
-///
-/// Returns [`CoblangError::SemanticError`] if any frontend errors are recorded.
-fn lower_in_memory_to_hir(
-    virtual_filename: &str,
-    source_text: &str,
-    format: SourceFormat,
-    pointer_width: PointerByteWidth,
-) -> Result<(ResolvedHirModule, SymbolInterner)> {
-    let dialect = build_target_dialect(pointer_width);
-    let resolver = InMemoryCopybookResolver::default();
-    let mut source_map = SourceMap::default();
-    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 128);
-    let mut interner = SymbolInterner::default();
-    let cfg = PreprocessConfig {
-        initial_format: format,
-        dialect_config: &dialect,
-        debug_policy: DebugLinePolicy::StripDebugLines,
-        initial_defines: &[],
-        copybook_resolver: &resolver,
-    };
-    let pp_unit = preprocess_source_file(
-        virtual_filename,
-        Path::new("."),
-        source_text,
-        &cfg,
-        &mut source_map,
-        &mut sink,
-    )?;
-    parse_preprocessed_unit(&pp_unit, &dialect, &mut interner, &mut sink).and_then(|group| {
-        if sink.has_errors() {
-            let diag_cnt = sink.error_count();
-            return sink.render_all(&source_map).and_then(|rendered| {
-                Err(CoblangError::SemanticError {
-                    diagnostic_count: diag_cnt,
-                    first_message: rendered,
-                })
-            });
-        }
-        lower_compilation_group(&group, &dialect, &mut interner, &mut sink).map_or_else(
-            |_| {
-                let diag_cnt = sink.error_count().max(1);
-                sink.render_all(&source_map).and_then(|rendered| {
-                    Err(CoblangError::SemanticError {
-                        diagnostic_count: diag_cnt,
-                        first_message: rendered,
-                    })
-                })
-            },
-            |hir_mod| Ok((hir_mod, interner)),
-        )
-    })
 }
 
 /// Collects canonical names of top-level `PROGRAM-ID`, `FUNCTION-ID`, `CLASS-ID`, and `INTERFACE-ID` AST units.
@@ -759,7 +1079,8 @@ const fn user_storage_section_label(section: HirStorageSection) -> Option<&'stat
 /// # Arguments
 ///
 /// * `raw` - Input string slice.
-fn escape_json_str(raw: &str) -> String {
+#[must_use]
+pub fn escape_json_str(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -778,10 +1099,10 @@ fn escape_json_str(raw: &str) -> String {
 const fn cli_usage_text() -> &'static str {
     "Usage: coblang-wasm <subcommand> [options] <file>\n\n\
 Subcommands:\n  \
-  check        [--free|--fixed] [--ilp32|--lp64] <file.cob>\n  \
-  preprocess   [--free|--fixed] [--ilp32|--lp64] [-o <out.i>] <file.cob>\n  \
-  layout-json  [--free|--fixed] [--ilp32|--lp64] [-o <out.json>] <file.cob>\n  \
-  emit-wit     [--free|--fixed] [--ilp32|--lp64] [-o <out.wit>] <file.cob>\n  \
-  emit-js-glue [--free|--fixed] [--ilp32|--lp64] [--out-dir <dir>] <file.cob>\n  \
+  check        [--free|--fixed|--auto] [-std=<dialect>] [-O0..-Oz] [--ilp32|--lp64] <file.cob>\n  \
+  preprocess   [--free|--fixed|--auto] [-std=<dialect>] [-O0..-Oz] [--ilp32|--lp64] [-o <out.i>] <file.cob>\n  \
+  layout-json  [--free|--fixed|--auto] [-std=<dialect>] [-O0..-Oz] [--ilp32|--lp64] [-o <out.json>] <file.cob>\n  \
+  emit-wit     [--free|--fixed|--auto] [-std=<dialect>] [-O0..-Oz] [--ilp32|--lp64] [-o <out.wit>] <file.cob>\n  \
+  emit-js-glue [--free|--fixed|--auto] [-std=<dialect>] [-O0..-Oz] [--ilp32|--lp64] [--out-dir <dir>] <file.cob>\n  \
   inspect-wasm <artifact.wasm>\n"
 }

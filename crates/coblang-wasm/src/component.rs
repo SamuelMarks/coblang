@@ -2,6 +2,8 @@
 //! `wasm-tools component new --adapt wasi_snapshot_preview1=<adapter.wasm>` behind a mockable
 //! [`WasmComponentToolPort`] boundary.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;

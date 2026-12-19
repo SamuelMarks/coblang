@@ -22,3 +22,9 @@ rustflags = [
     "-C", "link-arg=/STACK:8388608",
     "-C", "link-arg=/BREPRO",
 ]
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "opt-level=z",
+    "-C", "strip=symbols",
+]

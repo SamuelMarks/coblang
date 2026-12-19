@@ -834,13 +834,14 @@ fn close_wasm_host_rpc_guard_exec_and_malformed_requests() -> Result<()> {
 
     let rpc_dir = tmp.join(".coblang_host_rpc");
     std::fs::write(rpc_dir.join("ignore.txt"), b"not a req")?;
-    std::fs::create_dir_all(rpc_dir.join("collide.req"))?;
     std::fs::create_dir_all(rpc_dir.join("collide.work"))?;
     std::fs::write(rpc_dir.join("collide.work").join("keep"), b"1")?;
+    std::fs::create_dir_all(rpc_dir.join("collide.req"))?;
 
     write_rpc_req_atomic(&rpc_dir, "badutf8", &[0xFF_u8, 0xFE])?;
     assert!(wait_for_rpc_done(&rpc_dir.join("badutf8.done"))?.starts_with("-1\n"));
-    std::thread::sleep(Duration::from_millis(30));
+    write_rpc_req_atomic(&rpc_dir, "badutf8_sync", &[0xFF_u8, 0xFE])?;
+    assert!(wait_for_rpc_done(&rpc_dir.join("badutf8_sync.done"))?.starts_with("-1\n"));
     let _ignored1 = std::fs::remove_dir_all(rpc_dir.join("collide.req"));
     let _ignored2 = std::fs::remove_dir_all(rpc_dir.join("collide.work"));
 
@@ -1025,7 +1026,7 @@ fn close_wasm_host_rpc_guard_fork_waitpid_and_teardown() -> Result<()> {
         "f3",
         "FORK",
         "3:100",
-        &[("MOCK_WT_SLEEP_MS", "40"), ("MOCK_WT_OUT", "fast_wait")],
+        &[("MOCK_WT_SLEEP_MS", "200"), ("MOCK_WT_OUT", "fast_wait")],
     )?;
     let pid3 = f3.lines().next().unwrap_or("0").trim().to_owned();
     assert!(
@@ -1058,7 +1059,7 @@ fn exercise_fork_sidecar_blockers_and_teardown(rpc_dir: &Path) -> Result<()> {
         "f4",
         "FORK",
         "4:100",
-        &[("MOCK_WT_SLEEP_MS", "40"), ("MOCK_WT_ERR", "eonly")],
+        &[("MOCK_WT_SLEEP_MS", "200"), ("MOCK_WT_ERR", "eonly")],
     )?;
     let pid4 = f4.lines().next().unwrap_or("0").trim().to_owned();
     let fin4 = rpc_dir.join(format!("fork_stdio_{pid4}.done"));
@@ -1071,7 +1072,7 @@ fn exercise_fork_sidecar_blockers_and_teardown(rpc_dir: &Path) -> Result<()> {
         "f5",
         "FORK",
         "5:100",
-        &[("MOCK_WT_SLEEP_MS", "40"), ("MOCK_WT_OUT", "tmp_blk")],
+        &[("MOCK_WT_SLEEP_MS", "200"), ("MOCK_WT_OUT", "tmp_blk")],
     )?;
     let pid5 = f5.lines().next().unwrap_or("0").trim().to_owned();
     std::fs::create_dir_all(rpc_dir.join(format!("fork_stdio_{pid5}.tmp")))?;

@@ -60,3 +60,14 @@ for brew_lib in "/opt/homebrew/lib" "/usr/local/lib"; do
         export LIBRARY_PATH="$brew_lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
     fi
 done
+
+_coblang_tmp_probe="${TMPDIR:-/tmp}"
+if [[ -d "/Volumes/SharedCargoTarget" && -w "/Volumes/SharedCargoTarget" ]]; then
+    _coblang_tmp_avail_kb="$(df -Pk "$_coblang_tmp_probe" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [[ -n "$_coblang_tmp_avail_kb" && "$_coblang_tmp_avail_kb" -lt 15728640 ]]; then
+        export TMPDIR="/Volumes/SharedCargoTarget/coblang-precommit-tmp"
+        mkdir -p "$TMPDIR"
+    fi
+    unset _coblang_tmp_avail_kb
+fi
+unset _coblang_tmp_probe

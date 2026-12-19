@@ -465,6 +465,7 @@ def verify_workspace_lint_parity(repo_root: pathlib.Path) -> list[str]:
         "crates/coblang-codegen",
         "crates/coblang-dynload",
         "crates/coblang-rt-abi",
+        "crates/coblang-wasm",
     }
     member_tomls = [
         *sorted((repo_root / "crates").glob("*/Cargo.toml")),

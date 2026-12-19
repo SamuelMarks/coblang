@@ -683,6 +683,40 @@ pub enum CoblangError {
         /// Detailed diagnostic or external precompiler failure message.
         reason: String,
     },
+
+    /// Malformed JSON payload, unrecognized option, or invalid buffer handle on a `passglass_*` WASM showcase endpoint.
+    #[display("WASM showcase protocol error in `{endpoint}`: {message}")]
+    #[from(ignore)]
+    WasmShowcaseProtocol {
+        /// Canonical `passglass_*` or showcase operation name.
+        endpoint: &'static str,
+        /// Detailed protocol or schema violation message.
+        message: String,
+    },
+
+    /// Deterministic instruction fuel ceiling exceeded inside the COBOL HIR step-debugger.
+    #[display(
+        "HIR debugger step limit exceeded at line {last_line}: executed {observed_steps} steps (limit {max_steps})"
+    )]
+    #[from(ignore)]
+    HirDebuggerLimitExceeded {
+        /// Configured maximum instruction step budget.
+        max_steps: u64,
+        /// Observed step count when execution was halted.
+        observed_steps: u64,
+        /// Last active 1-based COBOL source line number.
+        last_line: LineNumber,
+    },
+
+    /// Unknown, expired, or invalid COBOL HIR step-debugger session or command state.
+    #[display("invalid HIR debugger session {session_id}: {reason}")]
+    #[from(ignore)]
+    HirDebuggerInvalidSession {
+        /// Numeric debugger session handle (`0` when uninitialized or missing).
+        session_id: u64,
+        /// Detailed explanation of why the session or command could not proceed.
+        reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -957,6 +991,19 @@ mod tests {
                 module_path: String::from("a.wasm"),
                 exit_code: Some(1),
                 stderr: String::from("trap"),
+            },
+            CoblangError::WasmShowcaseProtocol {
+                endpoint: "passglass_compile_json",
+                message: String::from("missing source field"),
+            },
+            CoblangError::HirDebuggerLimitExceeded {
+                max_steps: 1_000_000,
+                observed_steps: 1_000_001,
+                last_line: LineNumber::ONE,
+            },
+            CoblangError::HirDebuggerInvalidSession {
+                session_id: 42,
+                reason: String::from("unknown session handle"),
             },
         ]
     }

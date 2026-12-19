@@ -1,6 +1,8 @@
 //! Pure-Rust WebAssembly Core Module (`\0asm\x01\x00\x00\x00`) and WASI Preview 2 Component Model
 //! (`\0asm\x0d\x00\x01\x00`) binary parser, structural validator, signature resolver, and section profiler.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::fs;
 use std::path::Path;

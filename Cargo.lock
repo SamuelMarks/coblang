@@ -288,11 +288,16 @@ name = "coblang-wasm"
 version = "0.0.2"
 dependencies = [
  "coblang-common",
+ "coblang-decimal",
  "coblang-diag",
  "coblang-hir",
+ "coblang-intrinsics",
+ "coblang-pic",
  "coblang-pp",
+ "coblang-rt-core",
  "coblang-sema",
  "coblang-syntax",
+ "coblang-xml-json",
 ]
 
 [[package]]

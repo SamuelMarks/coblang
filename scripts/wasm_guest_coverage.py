@@ -876,6 +876,8 @@ def build_wasm_target_runner(
         "-C",
         "opt-level=0",
         "-C",
+        "strip=none",
+        "-C",
         "link-arg=--no-gc-sections",
         "-C",
         "link-arg=--max-memory=134217728",
