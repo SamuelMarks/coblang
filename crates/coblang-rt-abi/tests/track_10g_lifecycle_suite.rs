@@ -4775,6 +4775,33 @@ fn verify_phase_g7_threads_libcob_surface_and_posix_tz() {
     assert!(worker.join().is_ok());
 }
 
+/// Exercises all broken-pipe and `COB_SIGNAL_REGIME` branches of [`coblang_rt::cob_lifecycle_abi::inspect_stdout_io_error`].
+#[expect(
+    unsafe_code,
+    reason = "Temporarily toggles `COB_SIGNAL_REGIME` on the single-threaded lifecycle test runner."
+)]
+fn verify_inspect_stdout_io_error_branches() {
+    use coblang_rt::cob_lifecycle_abi::inspect_stdout_io_error;
+
+    with_c_abi_state(|st| {
+        st.stop_run_exit_enabled = false;
+        st.reset();
+    });
+    inspect_stdout_io_error(None);
+    inspect_stdout_io_error(Some(&std::io::Error::other("non-pipe")));
+    inspect_stdout_io_error(Some(&std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
+    inspect_stdout_io_error(Some(&std::io::Error::from_raw_os_error(109)));
+    // SAFETY: Serialized on the single-threaded `track_10g_lifecycle_all_scenarios` test runner.
+    unsafe {
+        std::env::set_var("COB_SIGNAL_REGIME", "2");
+    }
+    inspect_stdout_io_error(Some(&std::io::Error::from_raw_os_error(109)));
+    // SAFETY: Serialized on the single-threaded `track_10g_lifecycle_all_scenarios` test runner.
+    unsafe {
+        std::env::remove_var("COB_SIGNAL_REGIME");
+    }
+}
+
 /// Runs all Track 10G `cob_lifecycle_abi` scenario groups sequentially on a single thread.
 #[test]
 fn track_10g_lifecycle_all_scenarios() {
@@ -4785,6 +4812,7 @@ fn track_10g_lifecycle_all_scenarios() {
     lifecycle_remaining_edge_branches_coverage();
     verify_c_entry_init_cancel_policy_and_prof_tidy();
     verify_phase_g7_threads_libcob_surface_and_posix_tz();
+    verify_inspect_stdout_io_error_branches();
     #[cfg(windows)]
     verify_win32_fiber_exception_check_coverage();
 }

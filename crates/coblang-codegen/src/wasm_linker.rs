@@ -216,9 +216,7 @@ impl WasmLinkerSpec {
             args.push(format!("--export={sym}"));
         }
 
-        if self.opt_level != OptimizationLevel::O0 {
-            args.push(String::from("--gc-sections"));
-        }
+        args.push(String::from("--gc-sections"));
         if !self.preserve_debug_info {
             args.push(String::from("--strip-debug"));
         }
@@ -453,19 +451,6 @@ fn collect_wasm_ld_candidates(
     {
         candidates.push((bin_dir.join(wasm_ld_name), WasmLdDriverKind::DirectWasmLd));
     }
-    for var in [
-        "MLIR_SYS_200_PREFIX",
-        "LLVM_SYS_201_PREFIX",
-        "MLIR_SYS_230_PREFIX",
-        "LLVM_SYS_231_PREFIX",
-    ] {
-        if let Some(prefix) = env_lookup(var).filter(|v| !v.trim().is_empty()) {
-            candidates.push((
-                Path::new(prefix.trim()).join("bin").join(wasm_ld_name),
-                WasmLdDriverKind::DirectWasmLd,
-            ));
-        }
-    }
     if let Some(sysroot) = fs_probe.query_rustc_sysroot() {
         let rustlib = sysroot.join("lib").join("rustlib");
         for host_dir in fs_probe.list_dir_names(&rustlib) {
@@ -477,6 +462,20 @@ fn collect_wasm_ld_candidates(
             candidates.push((
                 bin_dir.join(rust_lld_name),
                 WasmLdDriverKind::RustLldFlavorWasm,
+            ));
+        }
+    }
+    for var in [
+        "WASI_SDK_PATH",
+        "MLIR_SYS_230_PREFIX",
+        "LLVM_SYS_231_PREFIX",
+        "MLIR_SYS_200_PREFIX",
+        "LLVM_SYS_201_PREFIX",
+    ] {
+        if let Some(prefix) = env_lookup(var).filter(|v| !v.trim().is_empty()) {
+            candidates.push((
+                Path::new(prefix.trim()).join("bin").join(wasm_ld_name),
+                WasmLdDriverKind::DirectWasmLd,
             ));
         }
     }

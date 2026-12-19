@@ -12,7 +12,7 @@ use coblang_common::{
 };
 use coblang_test_runner::capabilities::{
     HostCapabilities, IconvProbePolicy, TargetEndianness, classify_native_u16_bytes,
-    insert_endian_capability, probe_iconv_with_binary,
+    insert_endian_capability, probe_iconv_with_binary, probe_system_iconv_candidates,
 };
 use coblang_test_runner::cli::{RunnerCommand, parse_runner_cli, resolve_oracle_backend, run_cli};
 use coblang_test_runner::engine::{
@@ -454,6 +454,8 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
     assert!(!host.supports(&Capability::IconvCodepage(String::from(
         "NO_SUCH_CHARSET_999"
     ))));
+    assert!(probe_system_iconv_candidates("UTF-8"));
+    assert!(!probe_system_iconv_candidates("NO_SUCH_CHARSET_999"));
     assert!(!probe_iconv_with_binary(
         Path::new("/nonexistent/iconv-bin"),
         "UTF-8"

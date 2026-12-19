@@ -399,6 +399,8 @@ def compute_wrapped_rustc_cmd(argv: Sequence[str]) -> list[str]:
         filtered.extend(
             [
                 "-C",
+                "opt-level=0",
+                "-C",
                 "instrument-coverage",
                 "-Z",
                 "coverage-options=branch",
@@ -871,6 +873,8 @@ def build_wasm_target_runner(
     b_env["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper_path)
     env_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
     rustflags = [
+        "-C",
+        "opt-level=0",
         "-C",
         "link-arg=--no-gc-sections",
         "-C",
@@ -1505,10 +1509,12 @@ def _self_test_end_to_end_cli(repo: Path, host_rs: Path, wasi_rs: Path) -> None:
     adapter = repo / ".wasm-cache" / "adapters" / "wasi_snapshot_preview1.command.wasm"
     sysroot = repo / "fake_sysroot"
     llvm_bin = sysroot / "lib" / "rustlib" / "aarch64-apple-darwin" / "bin"
+    wt_exe = wt.with_suffix(".exe")
     for d in (wt.parent, p2_dir, adapter.parent, llvm_bin):
         d.mkdir(parents=True, exist_ok=True)
-    for f in (wt, adapter, llvm_bin / "llvm-profdata", llvm_bin / "llvm-cov"):
+    for f in (wt, wt_exe, adapter, llvm_bin / "llvm-profdata", llvm_bin / "llvm-cov"):
         f.write_bytes(b"bin")
+        f.chmod(0o755)
 
     clean_cov: dict[str, Any] = {
         "data": [

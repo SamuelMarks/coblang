@@ -596,14 +596,13 @@ fn close_wasm_command_inherited_and_captured_errors() -> Result<()> {
     assert!(execute_wasm_command_inherited(&base_plan).is_err());
 
     let wt_ok_env = evec(&[("COBLANG_WASMTIME", &mock_wt.display().to_string())]);
-    assert!(
-        execute_wasm_command_inherited(&WasmtimeInvocationPlan {
-            wasm_path: &bad_wasm,
-            env_vars: &wt_ok_env,
-            ..base_plan.clone()
-        })
-        .is_err()
-    );
+    let bad_wt_plan = WasmtimeInvocationPlan {
+        wasm_path: &bad_wasm,
+        env_vars: &wt_ok_env,
+        ..base_plan.clone()
+    };
+    assert!(execute_wasm_command_inherited(&bad_wt_plan).is_err());
+    assert!(execute_wasm_via_wasmtime(&bad_wt_plan, None, &mut out, &mut err).is_err());
 
     let rpc_blk = tmp.join("rpc_blocked");
     std::fs::create_dir_all(&rpc_blk)?;
@@ -644,6 +643,22 @@ fn close_wasm_command_inherited_and_captured_errors() -> Result<()> {
         cwd: &tmp,
         invoke_export: None,
     };
+    assert_eq!(
+        execute_wasm_via_wasmtime(&reac_plan, Some("MOD1"), &mut out, &mut err)?,
+        7
+    );
+    assert_eq!(
+        execute_wasm_via_wasmtime(
+            &WasmtimeInvocationPlan {
+                env_vars: &wt_ok_env,
+                ..reac_plan.clone()
+            },
+            Some("MOD1"),
+            &mut out,
+            &mut err,
+        )?,
+        0
+    );
     assert_eq!(execute_wasm_command_inherited(&reac_plan)?, 7);
     assert_eq!(
         execute_wasm_command_inherited(&WasmtimeInvocationPlan {

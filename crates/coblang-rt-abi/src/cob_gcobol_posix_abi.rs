@@ -141,7 +141,7 @@ unsafe extern "C" {
     unsafe_code,
     reason = "Audited stateless no-op UCRT `_invalid_parameter_handler` C-ABI callback."
 )]
-unsafe extern "C" fn noop_ucrt_invalid_param(
+const unsafe extern "C" fn noop_ucrt_invalid_param(
     _expr: *const u16,
     _func: *const u16,
     _file: *const u16,

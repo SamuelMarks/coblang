@@ -69,6 +69,41 @@ pub const extern "C" fn pthread_detach(_thread: usize) -> i32 {
     0
 }
 
+/// Compatibility `__wasilibc_random` bridge delegating to `wasi-sdk` 25 `getentropy` under `--no-gc-sections` on `wasm32-wasip2`.
+///
+/// # Arguments
+///
+/// * `buf` - Destination byte buffer pointer.
+/// * `buf_len` - Number of random bytes requested.
+///
+/// # Safety
+///
+/// `buf` must be valid for writes of `buf_len` bytes whenever `buf_len > 0`.
+#[cfg(all(target_os = "wasi", target_env = "p2"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wasilibc_random(buf: *mut u8, buf_len: usize) -> i32 {
+    unsafe extern "C" {
+        /// `wasi-libc` entropy fill entrypoint (`<= 256` bytes per call).
+        ///
+        /// # Arguments
+        ///
+        /// * `buffer` - Output byte pointer.
+        /// * `length` - Chunk byte length (`<= 256`).
+        fn getentropy(buffer: *mut u8, length: usize) -> i32;
+    }
+    let mut offset = 0_usize;
+    while offset < buf_len {
+        let chunk = (buf_len - offset).min(256);
+        // SAFETY: `offset + chunk <= buf_len`, and caller upholds write validity of `buf` for `buf_len` bytes.
+        let rc = unsafe { getentropy(buf.add(offset), chunk) };
+        if rc != 0 {
+            return rc;
+        }
+        offset += chunk;
+    }
+    0
+}
+
 /// Guest `.profraw` serializer and WebAssembly runtime unit-test suite.
 #[cfg(target_family = "wasm")]
 pub mod wasm_suite {
@@ -1461,19 +1496,18 @@ pub mod wasm_suite {
             }
         }
 
+        test_hosted_globals_and_fork_rpc();
+        test_wasi_c_compat_symbols();
+    }
+
+    /// Exercises hosted `errno`, stdio pointers, `TZ` globals, and `fork`/`waitpid` host RPC bridges.
+    fn test_hosted_globals_and_fork_rpc() {
         check(!hosted_errno_ptr().is_null(), "hosted_errno_ptr");
-        check(
-            !hosted_stdio_ptr(HostedStdioKind::Stdin).is_null(),
-            "stdio_in",
-        );
-        check(
-            !hosted_stdio_ptr(HostedStdioKind::Stdout).is_null(),
-            "stdio_out",
-        );
-        check(
-            !hosted_stdio_ptr(HostedStdioKind::Stderr).is_null(),
-            "stdio_err",
-        );
+        let stdio_fn =
+            core::hint::black_box(hosted_stdio_ptr as fn(HostedStdioKind) -> *mut c_void);
+        check(!stdio_fn(HostedStdioKind::Stdin).is_null(), "stdio_in");
+        check(!stdio_fn(HostedStdioKind::Stdout).is_null(), "stdio_out");
+        check(!stdio_fn(HostedStdioKind::Stderr).is_null(), "stdio_err");
         unset_guest_env("TZ");
         let _tz_unset = hosted_tz_globals();
         set_guest_env("TZ", "EST5EDT");
@@ -1495,8 +1529,6 @@ pub mod wasm_suite {
         check(posix_fork_flushed() == -1, "fork_enosys");
         check(posix_waitpid_status(123) == -1, "waitpid_enosys");
         set_guest_env("COBLANG_WASM_HOST_RPC_DIR", ".coblang_host_rpc");
-
-        test_wasi_c_compat_symbols();
     }
 
     /// Exercises every function and branch in `cob_gcobol_posix_abi::wasi_c_compat`.
@@ -1778,20 +1810,23 @@ pub mod wasm_suite {
         set_virtual_stdio_enabled(false);
     }
 
-    /// Exercises `resolve_isam_tuning_policies` and WAL owner lock acquisition/release across sharing & batch hints.
-    fn test_fileio_isam_policies() {
-        let isam_path = "wasm_cov_isam.dat";
-        let _ignored = rt_pal::rt_fs_remove_file(Path::new(isam_path));
-        let _ignored = rt_pal::rt_fs_remove_file(Path::new("wasm_cov_isam.dat.wal.own"));
-        let mut fstat = *b"00";
-        let combos = [
+    /// Returns the 7 `(file_id, lock_mode, sharing, batch_hint, open_mode, optionality)` ISAM policy test tuples.
+    const fn isam_policy_test_combos() -> [(
+        u32,
+        HirFileLockMode,
+        Option<HirFileSharingMode>,
+        FileLockBatchHint,
+        i32,
+        i32,
+    ); 7] {
+        [
             (
-                30_u32,
+                30,
                 HirFileLockMode::Default,
                 None,
                 FileLockBatchHint::None,
-                1_i32,
-                0_i32,
+                1,
+                0,
             ),
             (
                 31,
@@ -1841,7 +1876,16 @@ pub mod wasm_suite {
                 0,
                 6,
             ),
-        ];
+        ]
+    }
+
+    /// Exercises `resolve_isam_tuning_policies` and WAL owner lock acquisition/release across sharing & batch hints.
+    fn test_fileio_isam_policies() {
+        let isam_path = "wasm_cov_isam.dat";
+        let _ignored = rt_pal::rt_fs_remove_file(Path::new(isam_path));
+        let _ignored = rt_pal::rt_fs_remove_file(Path::new("wasm_cov_isam.dat.wal.own"));
+        let mut fstat = *b"00";
+        let combos = isam_policy_test_combos();
         // SAFETY: All wire specs and record buffers are valid stack allocations.
         unsafe {
             let wal_own = Path::new("wasm_cov_isam.dat.wal.own");
@@ -3190,8 +3234,13 @@ pub mod wasm_suite {
             let _ignored = WasiStdinReader.read(&mut z);
 
             let mut vfs = WasiPalVfs;
-            vfs.reset_all();
-            let _wb = vfs.default_write_buffering();
+            core::hint::black_box(
+                <WasiPalVfs as coblang_fileio::VirtualFsBackend>::reset_all as fn(&WasiPalVfs),
+            )(&vfs);
+            let _wb = core::hint::black_box(
+                <WasiPalVfs as coblang_fileio::StorageBackend>::default_write_buffering
+                    as fn(&WasiPalVfs) -> coblang_fileio::BackendWriteBuffering,
+            )(&vfs);
             vfs.mount_file(Path::new(""), b"");
             vfs.mount_file(Path::new("vfs_root_f.bin"), b"012345");
             vfs.mount_file(Path::new("vfs_sub_d/nested.bin"), b"ABCDEF");
@@ -3238,7 +3287,9 @@ pub mod wasm_suite {
                 "read_at_seek_err",
             );
 
-            let mut evt = default_wasi_syscall_vtable();
+            let mut evt = core::hint::black_box(
+                default_wasi_syscall_vtable as fn() -> wasi_pal::WasiSyscallVtable,
+            )();
             evt.fd_read = mock_read_eio;
             with_wasi_syscall_vtable(evt, &mut || {
                 check(
@@ -3248,6 +3299,16 @@ pub mod wasm_suite {
                 );
             });
 
+            test_vfs_mutation_and_listing(vfs);
+            test_storage_backend_open_streams(&mut vfs);
+        }
+
+        /// Exercises `WasiPalVfs` `write_at`, `append_bytes`, `truncate_file`, `rename_file`, and `list_dir`.
+        ///
+        /// # Arguments
+        ///
+        /// * `vfs` - `WasiPalVfs` backend instance.
+        fn test_vfs_mutation_and_listing(vfs: WasiPalVfs) {
             check(
                 vfs.write_at(Path::new("vfs_root_f.bin"), 1, b"XY").is_ok(),
                 "write_at_ok",
@@ -3282,7 +3343,6 @@ pub mod wasm_suite {
                 vfs.list_dir(Path::new("vfs_no_such_dir")).is_empty(),
                 "vfs_list_err",
             );
-            test_storage_backend_open_streams(&mut vfs);
         }
 
         /// Exercises `WasiPalVfs` `HostFsDelegate::open_host_stream`, `StorageBackend::open_stream`, and cleanup.

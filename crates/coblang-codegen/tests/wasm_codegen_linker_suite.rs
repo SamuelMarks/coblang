@@ -532,7 +532,9 @@ fn exercise_wasm_ld_rustup_and_path_fallbacks() -> Result<()> {
         .join("x86_64-pc-windows-msvc")
         .join("bin")
         .join("rust-lld.exe");
+    let win_llvm20_wasm_ld = PathBuf::from("C:/llvm-20").join("bin").join("wasm-ld.exe");
     fake.files.insert(win_rust_lld.clone());
+    fake.files.insert(win_llvm20_wasm_ld.clone());
     let found_win = discover_wasm_ld(
         None,
         Some(Path::new("C:/sdk/bin/coblang.exe")),
@@ -547,6 +549,16 @@ fn exercise_wasm_ld_rustup_and_path_fallbacks() -> Result<()> {
     )?;
     assert_eq!(found_win.path, win_rust_lld);
     assert_eq!(found_win.driver_kind, WasmLdDriverKind::RustLldFlavorWasm);
+
+    fake.rustc_sysroot = None;
+    let found_mlir_prefix = discover_wasm_ld(
+        None,
+        None,
+        TargetOsFamily::Windows,
+        &|k| (k == "MLIR_SYS_200_PREFIX").then(|| String::from("C:/llvm-20")),
+        &fake,
+    )?;
+    assert_eq!(found_mlir_prefix.path, win_llvm20_wasm_ld);
 
     fake.files.clear();
     fake.rustc_sysroot = None;

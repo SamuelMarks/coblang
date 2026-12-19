@@ -327,6 +327,10 @@ pub fn build_wasmtime_run_args_with_ambient(
         String::from("run"),
         String::from("-C"),
         String::from("cache=n"),
+        String::from("-O"),
+        String::from("opt-level=0"),
+        String::from("-O"),
+        String::from("regalloc-algorithm=single-pass"),
         String::from("-W"),
         String::from("tail-call=y"),
         String::from("-W"),
@@ -1079,10 +1083,23 @@ pub fn host_shell_command_args(is_windows: bool, command: &str) -> (&'static str
 ///
 /// * `req` - Parsed [`ParsedRpcRequest`].
 /// * `spec` - Shared [`WasmHostRpcSpec`].
+/// * `bg_children` - Guard-scoped background child process list reaped on [`WasmHostRpcGuard`] drop.
 /// * `done_path` - Response `<stem>.done` path.
-fn handle_wasm_rpc_exec(req: &ParsedRpcRequest, spec: &WasmHostRpcSpec, done_path: &Path) {
+fn handle_wasm_rpc_exec(
+    req: &ParsedRpcRequest,
+    spec: &WasmHostRpcSpec,
+    bg_children: &Arc<Mutex<Vec<std::process::Child>>>,
+    done_path: &Path,
+) {
+    let is_bg =
+        req.arg.trim_end().ends_with('&') && req.stdin_bytes.is_none() && !req.capture_stdout;
+    let cmd_src = if is_bg {
+        req.arg.trim_end().trim_end_matches('&').trim_end()
+    } else {
+        req.arg.as_str()
+    };
     let rewritten =
-        rewrite_wasm_shell_command(&req.arg, &spec.cwd, &spec.wasmtime_bin, &req.merged_env);
+        rewrite_wasm_shell_command(cmd_src, &spec.cwd, &spec.wasmtime_bin, &req.merged_env);
     let (shell_prog, shell_args) = host_shell_command_args(cfg!(windows), &rewritten);
     let mut cmd = Command::new(shell_prog);
     cmd.args(shell_args);
@@ -1096,15 +1113,16 @@ fn handle_wasm_rpc_exec(req: &ParsedRpcRequest, spec: &WasmHostRpcSpec, done_pat
             cmd.env(k, v);
         }
     }
-    if req.arg.trim_end().ends_with('&') && req.stdin_bytes.is_none() && !req.capture_stdout {
+    if is_bg {
         let rc = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .ok()
-            .and_then(|st| st.code())
-            .unwrap_or(127);
+            .spawn()
+            .map_or(127, |child| {
+                let _pushed = bg_children.lock().ok().map(|mut v| v.push(child));
+                0
+            });
         write_rpc_done_atomic(done_path, rc, &[], &[]);
         return;
     }
@@ -1291,6 +1309,8 @@ impl WasmHostRpcGuard {
                 Arc::new(Mutex::new(BTreeMap::new())),
                 Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             );
+            let bg_children: Arc<Mutex<Vec<std::process::Child>>> =
+                Arc::new(Mutex::new(Vec::new()));
             let mut active_workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
                 if let Ok(entries) = fs::read_dir(&rpc_dir) {
@@ -1312,6 +1332,7 @@ impl WasmHostRpcGuard {
                         };
                         let spec_ref = Arc::clone(&spec_arc);
                         let reg_ref = (Arc::clone(&registry.0), Arc::clone(&registry.1));
+                        let bg_ref = Arc::clone(&bg_children);
                         let rpc_dir_ref = rpc_dir.clone();
                         active_workers.push(std::thread::spawn(move || {
                             let Some(req) = parse_rpc_request_payload(&raw, &spec_ref.base_env)
@@ -1320,7 +1341,9 @@ impl WasmHostRpcGuard {
                                 return;
                             };
                             match req.op.as_str() {
-                                "EXEC" => handle_wasm_rpc_exec(&req, &spec_ref, &done_path),
+                                "EXEC" => {
+                                    handle_wasm_rpc_exec(&req, &spec_ref, &bg_ref, &done_path);
+                                }
                                 "FORK" => handle_wasm_rpc_fork(
                                     &req,
                                     &spec_ref,
@@ -1343,6 +1366,14 @@ impl WasmHostRpcGuard {
             }
             for h in active_workers {
                 let _ignored = h.join();
+            }
+            let bg_procs: Vec<std::process::Child> = bg_children
+                .lock()
+                .ok()
+                .map_or_default(|mut v| core::mem::take(&mut *v));
+            for mut child in bg_procs {
+                let _killed = child.kill();
+                let _waited = child.wait();
             }
             let pending: Vec<std::thread::JoinHandle<ForkedWasmChildResult>> = registry
                 .0

@@ -838,11 +838,11 @@ jobs:
             CROSS_ENV+=("${LINKER_VAR}=${TARGET_CC}")
           fi
           if rustup target add --toolchain stable "${TRIPLE}" 2>/dev/null; then
-            env "${CROSS_ENV[@]}" cargo +stable build --release --locked --target "${TRIPLE}" -p coblang-rt-abi
-            env "${CROSS_ENV[@]}" cargo +stable build --release --locked --target "${TRIPLE}" -p coblang-dynload --example target_cobcrun_session
+            env ${CROSS_ENV[@]+"${CROSS_ENV[@]}"} cargo +stable build --release --locked --target "${TRIPLE}" -p coblang-rt-abi
+            env ${CROSS_ENV[@]+"${CROSS_ENV[@]}"} cargo +stable build --release --locked --target "${TRIPLE}" -p coblang-dynload --example target_cobcrun_session
           else
-            env "${CROSS_ENV[@]}" cargo +nightly -Z build-std=std,panic_abort build --release --locked --target "${TRIPLE}" -p coblang-rt-abi
-            env "${CROSS_ENV[@]}" cargo +nightly -Z build-std=std,panic_abort build --release --locked --target "${TRIPLE}" -p coblang-dynload --example target_cobcrun_session
+            env ${CROSS_ENV[@]+"${CROSS_ENV[@]}"} cargo +nightly -Z build-std=std,panic_abort build --release --locked --target "${TRIPLE}" -p coblang-rt-abi
+            env ${CROSS_ENV[@]+"${CROSS_ENV[@]}"} cargo +nightly -Z build-std=std,panic_abort build --release --locked --target "${TRIPLE}" -p coblang-dynload --example target_cobcrun_session
           fi
           cargo +stable build --release --locked -p coblang-scaffold-driver -p coblang-test-runner
           export COBLANG_RT_LIB_DIR="$PWD/target/${TRIPLE}/release"
@@ -855,7 +855,7 @@ jobs:
           fi
           target/release/coblang-test run \
             --target "${TRIPLE}" \
-            "${WRAP_ARGS[@]}" \
+            ${WRAP_ARGS[@]+"${WRAP_ARGS[@]}"} \
             --bundle-dir tests \
             --baseline tests/expectations/baseline.toml \
             --ratchet \
@@ -921,24 +921,29 @@ jobs:
         shell: pwsh
         run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
 
-      - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
+      - name: Install LLVM ${{ matrix.llvm_version }} & MLIR ${{ matrix.llvm_version }} development libraries (Linux)
         if: runner.os == 'Linux'
         run: |
+          VER="${{ matrix.llvm_version }}"
           APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${APT_OPTS[@]}" update
-          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+          if ! apt-cache show "llvm-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" >/dev/null 2>&1; then
             sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get "${APT_OPTS[@]}" update
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-${VER} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
+            if ! sudo apt-get "${APT_OPTS[@]}" update || ! apt-cache show "llvm-${VER}-dev" >/dev/null 2>&1; then
+              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
+              sudo apt-get "${APT_OPTS[@]}" update
+            fi
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
-          echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
+            clang "lld-${VER}" "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+          echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-${VER}/lib" >> "$GITHUB_ENV"
 
       - name: Install LLVM 20 & lld 20 dependencies (macOS)
         if: runner.os == 'macOS'
@@ -953,15 +958,16 @@ jobs:
           echo "TABLEGEN_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
 
-      - name: Install Rust stable toolchain with WebAssembly targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
-
       - name: Install Rust nightly toolchain with rust-src & llvm-tools-preview for wasm64 & WASM coverage
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src, llvm-tools-preview
+          targets: wasm32-wasip1
+
+      - name: Install Rust stable toolchain with WebAssembly targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
 
       - name: Install cargo-llvm-cov (Linux wasm32-wasip1 coverage leg)
         if: runner.os == 'Linux' && matrix.wasm_target == 'wasm32-wasip1' && matrix.llvm_version == '20'
@@ -978,6 +984,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            if [[ -n "${VCToolsInstallDir:-}" ]] && command -v cygpath >/dev/null 2>&1; then
+              HOST_ARCH="${VSCMD_ARG_HOST_ARCH:-x64}"
+              TGT_ARCH="${VSCMD_ARG_TGT_ARCH:-${HOST_ARCH}}"
+              export PATH="$(cygpath -u "${VCToolsInstallDir}")/bin/Host${HOST_ARCH}/${TGT_ARCH}:${PATH}"
+            fi
             PY_BIN="python"
           else
             PY_BIN="$(command -v python3 || command -v python)"
@@ -1018,6 +1029,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" && -n "${VCToolsInstallDir:-}" ]] && command -v cygpath >/dev/null 2>&1; then
+            HOST_ARCH="${VSCMD_ARG_HOST_ARCH:-x64}"
+            TGT_ARCH="${VSCMD_ARG_TGT_ARCH:-${HOST_ARCH}}"
+            export PATH="$(cygpath -u "${VCToolsInstallDir}")/bin/Host${HOST_ARCH}/${TGT_ARCH}:${PATH}"
+          fi
           if [[ -n "${LIBSCRIPT_ROOT_DIR:-}" && -d "${LIBSCRIPT_ROOT_DIR}/installed/nodejs/bin" ]]; then
             export PATH="${LIBSCRIPT_ROOT_DIR}/installed/nodejs/bin:${PATH}"
           elif [[ -n "${LIBSCRIPT_DATA_DIR:-}" && -d "${LIBSCRIPT_DATA_DIR}/nodejs/bin" ]]; then
@@ -1034,7 +1050,11 @@ jobs:
           if ! command -v tsc >/dev/null 2>&1; then
             NPM_PREFIX="${RUNNER_TEMP:-/tmp}/coblang-ts-tools"
             npm install --prefix "${NPM_PREFIX}" --no-audit --no-fund --silent typescript
-            export PATH="${NPM_PREFIX}/node_modules/.bin:${PATH}"
+            if command -v cygpath >/dev/null 2>&1; then
+              export PATH="$(cygpath -u "${NPM_PREFIX}/node_modules/.bin"):${PATH}"
+            else
+              export PATH="${NPM_PREFIX}/node_modules/.bin:${PATH}"
+            fi
           fi
           cargo test --locked -p coblang-wasm
           cargo build --release --locked --target wasm32-wasip1 -p coblang-wasm
@@ -1068,7 +1088,14 @@ jobs:
       - name: Build coblang & coblang-test release binaries
         if: matrix.wasm_target != 'wasm32-wasip1'
         shell: bash
-        run: cargo build --release --locked --features "llvm-${{ matrix.llvm_version }}" -p coblang-scaffold-driver -p coblang-test-runner
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" && -n "${VCToolsInstallDir:-}" ]] && command -v cygpath >/dev/null 2>&1; then
+            HOST_ARCH="${VSCMD_ARG_HOST_ARCH:-x64}"
+            TGT_ARCH="${VSCMD_ARG_TGT_ARCH:-${HOST_ARCH}}"
+            export PATH="$(cygpath -u "${VCToolsInstallDir}")/bin/Host${HOST_ARCH}/${TGT_ARCH}:${PATH}"
+          fi
+          cargo build --release --locked --features "llvm-${{ matrix.llvm_version }}" -p coblang-scaffold-driver -p coblang-test-runner
 
       - name: Run full 2,527-test COBOL conformance suite on ${{ matrix.wasm_target }} under wasmtime
         shell: bash
@@ -1462,24 +1489,29 @@ jobs:
         shell: pwsh
         run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch "${{ matrix.msvc_arch }}"
 
-      - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
+      - name: Install LLVM ${{ matrix.llvm_version }} & MLIR ${{ matrix.llvm_version }} development libraries (Linux)
         if: runner.os == 'Linux'
         run: |
+          VER="${{ matrix.llvm_version }}"
           APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${APT_OPTS[@]}" update
-          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+          if ! apt-cache show "llvm-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" >/dev/null 2>&1; then
             sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get "${APT_OPTS[@]}" update
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-${VER} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
+            if ! sudo apt-get "${APT_OPTS[@]}" update || ! apt-cache show "llvm-${VER}-dev" >/dev/null 2>&1; then
+              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
+              sudo apt-get "${APT_OPTS[@]}" update
+            fi
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
-          echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
+            clang "lld-${VER}" "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+          echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-${VER}/lib" >> "$GITHUB_ENV"
 
       - name: Install LLVM 20 & MLIR 20 development libraries (macOS)
         if: runner.os == 'macOS'
@@ -1517,6 +1549,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            if [[ -n "${VCToolsInstallDir:-}" ]] && command -v cygpath >/dev/null 2>&1; then
+              HOST_ARCH="${VSCMD_ARG_HOST_ARCH:-x64}"
+              TGT_ARCH="${VSCMD_ARG_TGT_ARCH:-${HOST_ARCH}}"
+              export PATH="$(cygpath -u "${VCToolsInstallDir}")/bin/Host${HOST_ARCH}/${TGT_ARCH}:${PATH}"
+            fi
             PY_BIN="python"
           else
             PY_BIN="$(command -v python3 || command -v python)"

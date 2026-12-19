@@ -1971,6 +1971,28 @@ pub fn try_read_wasi_redirected_stdin_line() -> Option<Vec<u8>> {
     })
 }
 
+/// Dispatches synthetic `SIGPIPE` handling when `err` is `Some` broken-pipe [`io::Error`]
+/// and `COB_SIGNAL_REGIME != 2`.
+///
+/// # Arguments
+///
+/// * `err` - Optional standard output write or flush [`io::Error`].
+pub fn inspect_stdout_io_error(err: Option<&io::Error>) {
+    let Some(e) = err else {
+        return;
+    };
+    let is_pipe_err = e.kind() == io::ErrorKind::BrokenPipe
+        || matches!(e.raw_os_error(), Some(29 | 32 | 64 | 109 | 232));
+    if is_pipe_err
+        && crate::rt_pal::rt_env_var("COB_SIGNAL_REGIME")
+            .as_deref()
+            .map(str::trim)
+            != Some("2")
+    {
+        cob_sig_handler(POSIX_SIGPIPE);
+    }
+}
+
 /// Standard output writer routing through `rt_stdout()` and honoring
 /// `cob_set_runtime_option` / `COB_STDOUT_FILE` on WebAssembly targets.
 #[derive(Debug, Default, Clone, Copy)]
@@ -2039,17 +2061,7 @@ impl Write for HostStdoutWriter {
             }
         }
         let res = crate::rt_pal::rt_stdout().write(buf);
-        #[cfg(any(windows, target_family = "wasm"))]
-        if let Err(err) = &res
-            && (err.kind() == io::ErrorKind::BrokenPipe
-                || matches!(err.raw_os_error(), Some(29 | 32 | 64 | 109 | 232)))
-            && crate::rt_pal::rt_env_var("COB_SIGNAL_REGIME")
-                .as_deref()
-                .map(str::trim)
-                != Some("2")
-        {
-            cob_sig_handler(POSIX_SIGPIPE);
-        }
+        inspect_stdout_io_error(res.as_ref().err());
         res
     }
 
@@ -2094,17 +2106,7 @@ impl Write for HostStdoutWriter {
             }
         }
         let res = crate::rt_pal::rt_stdout().flush();
-        #[cfg(windows)]
-        if let Err(err) = &res
-            && (err.kind() == io::ErrorKind::BrokenPipe
-                || matches!(err.raw_os_error(), Some(29 | 32 | 64 | 109 | 232)))
-            && crate::rt_pal::rt_env_var("COB_SIGNAL_REGIME")
-                .as_deref()
-                .map(str::trim)
-                != Some("2")
-        {
-            cob_sig_handler(POSIX_SIGPIPE);
-        }
+        inspect_stdout_io_error(res.as_ref().err());
         res
     }
 }
@@ -2961,9 +2963,10 @@ mod win32_fiber_exception {
     }
 }
 
-/// Executes `cob_call_with_exception_check` on Windows using a same-thread Win32 fiber so
-/// `STOP RUN`, fatal COBOL runtime errors, and `SIGSEGV` signal handlers return to the C host
-/// without `RtlUnwindEx` unwinding across nounwind Rust `extern "C"` frames.
+/// Executes `cob_call_with_exception_check` on Windows using a same-thread Win32 fiber.
+///
+/// Ensures `STOP RUN`, fatal COBOL runtime errors, and `SIGSEGV` signal handlers return to the C
+/// host without `RtlUnwindEx` unwinding across nounwind Rust `extern "C"` frames.
 ///
 /// Propagates UCRT fiber-local (`__acrt_ptd` FLS) `SIGILL`, `SIGFPE`, and `SIGSEGV` signal
 /// dispositions onto the worker fiber so `raise(SIGSEGV)` invokes C-host and `COB_SIGNAL_REGIME`

@@ -2041,22 +2041,46 @@ fn append_dialect_and_encoding_args(
     }
 }
 
+/// Returns `true` when execution runs through `wasmtime` JIT or a cross-ISA `RunnerWrapper` (`qemu-user`).
+///
+/// # Arguments
+///
+/// * `wasm_override` - WebAssembly execution dispatch resolution.
+/// * `backend` - Active [`CompilerBackend`].
+#[must_use]
+const fn is_emulated_execution(
+    wasm_override: &WasmCommandResolution,
+    backend: &CompilerBackend,
+) -> bool {
+    matches!(
+        (wasm_override, backend),
+        (WasmCommandResolution::InvokeWasmtime { .. }, _)
+            | (
+                _,
+                CompilerBackend::InProcessCrossTarget {
+                    runner_wrapper: Some(_),
+                    ..
+                }
+            )
+    )
+}
+
 /// Computes the effective wall-clock timeout in milliseconds for a [`RunBinarySpec`] step,
 ///
-/// raising normal (`>= 10_000 ms`) timeouts to `90 s` on native and `240 s` under `wasmtime`
-/// (to absorb Cranelift JIT compilation of large omnibus/Memory64 `.wasm` modules under parallel load)
+/// raising normal (`>= 10_000 ms`) timeouts to `90 s` on native and `300 s` under `wasmtime`
+/// or `qemu-user` (`--runner-wrapper`) emulation under parallel worker load
 /// while preserving short intentional-timeout assertions (`< 10_000 ms`).
 ///
 /// # Arguments
 ///
 /// * `requested_ms` - Raw `spec.timeout_ms` from the test manifest.
-/// * `is_wasm_run` - `true` when executing via `wasmtime` JIT.
+/// * `is_emulated_run` - `true` when executing via `wasmtime` JIT or a cross-ISA `RunnerWrapper`.
 #[must_use]
-const fn effective_run_timeout_ms(requested_ms: u64, is_wasm_run: bool) -> u64 {
+const fn effective_run_timeout_ms(requested_ms: u64, is_emulated_run: bool) -> u64 {
     if requested_ms < 10_000 {
         return requested_ms;
     }
-    let floor_ms = if is_wasm_run { 240_000 } else { 90_000 };
+    let floor_ms = if is_emulated_run { 300_000 } else { 90_000 };
     if requested_ms >= floor_ms {
         requested_ms
     } else {
@@ -2114,8 +2138,10 @@ fn execute_run_binary(
     let wasm_cli_holder: Vec<String>;
     let (native_prog, native_args) =
         maybe_wrap_native_run_command(backend, spec.via_cobcrun, &program, &full_args);
-    let is_wasm_run = matches!(wasm_override, WasmCommandResolution::InvokeWasmtime { .. });
-    let eff_timeout_ms = effective_run_timeout_ms(spec.timeout_ms, is_wasm_run);
+    let eff_timeout_ms = effective_run_timeout_ms(
+        spec.timeout_ms,
+        is_emulated_execution(&wasm_override, backend),
+    );
     let (exec_prog, exec_args, strip_invoke_ret) = match wasm_override {
         WasmCommandResolution::MissingCobcrunModule => {
             return Ok(RawStepDisposition::AssertionFailed(format!(

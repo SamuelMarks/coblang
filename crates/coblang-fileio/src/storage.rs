@@ -198,7 +198,7 @@ impl RandomAccessStream for File {
             };
             let _ignored = Seek::seek(self, SeekFrom::Start(target.saturating_add(1)))
                 .map_err(CoblangError::Io)?;
-            return Seek::seek(self, SeekFrom::Start(target)).map_err(CoblangError::Io);
+            Seek::seek(self, SeekFrom::Start(target)).map_err(CoblangError::Io)
         }
         #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
         {

@@ -849,7 +849,7 @@ pub unsafe extern "C" fn coblang_rt_call_dynamic(
     reason = "Exported Windows MSVC PE/COFF `__udivti3` compiler-rt builtin for LLVM `i128` `udiv`."
 )]
 #[unsafe(no_mangle)]
-pub extern "C" fn __udivti3(numerator: u128, denominator: u128) -> u128 {
+pub const extern "C" fn __udivti3(numerator: u128, denominator: u128) -> u128 {
     coblang_rt_core::udiv_u128_soft(numerator, denominator)
 }
 
@@ -865,7 +865,7 @@ pub extern "C" fn __udivti3(numerator: u128, denominator: u128) -> u128 {
     reason = "Exported Windows MSVC PE/COFF `__umodti3` compiler-rt builtin for LLVM `i128` `urem`."
 )]
 #[unsafe(no_mangle)]
-pub extern "C" fn __umodti3(numerator: u128, denominator: u128) -> u128 {
+pub const extern "C" fn __umodti3(numerator: u128, denominator: u128) -> u128 {
     coblang_rt_core::urem_u128_soft(numerator, denominator)
 }
 
@@ -881,7 +881,7 @@ pub extern "C" fn __umodti3(numerator: u128, denominator: u128) -> u128 {
     reason = "Exported Windows MSVC PE/COFF `__divti3` compiler-rt builtin for LLVM `i128` `sdiv`."
 )]
 #[unsafe(no_mangle)]
-pub extern "C" fn __divti3(numerator: i128, denominator: i128) -> i128 {
+pub const extern "C" fn __divti3(numerator: i128, denominator: i128) -> i128 {
     coblang_rt_core::sdiv_i128_soft(numerator, denominator)
 }
 
@@ -897,6 +897,6 @@ pub extern "C" fn __divti3(numerator: i128, denominator: i128) -> i128 {
     reason = "Exported Windows MSVC PE/COFF `__modti3` compiler-rt builtin for LLVM `i128` `srem`."
 )]
 #[unsafe(no_mangle)]
-pub extern "C" fn __modti3(numerator: i128, denominator: i128) -> i128 {
+pub const extern "C" fn __modti3(numerator: i128, denominator: i128) -> i128 {
     coblang_rt_core::srem_i128_soft(numerator, denominator)
 }

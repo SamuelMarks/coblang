@@ -218,6 +218,7 @@ mod win32_console {
     }
 
     /// Production [`Win32ScreenIoBackend`] backed by `kernel32` and UCRT.
+    #[derive(Debug)]
     pub struct Kernel32ScreenIoBackend;
 
     impl Win32ScreenIoBackend for Kernel32ScreenIoBackend {

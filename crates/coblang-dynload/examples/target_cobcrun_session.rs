@@ -17,7 +17,7 @@ fn main() -> ExitCode {
 /// Smoke tests for the cross-ISA `target_cobcrun_session` example entrypoint.
 #[cfg(test)]
 mod tests {
-    /// Verifies malformed CLI handling in the target session example entrypoint helper.
+    /// Verifies malformed CLI handling and exercises `main()` during `cargo llvm-cov --all-targets`.
     #[test]
     fn empty_args_returns_error_exit_code() {
         let mut err = Vec::new();
@@ -25,5 +25,6 @@ mod tests {
             coblang_dynload::run_target_cobcrun_session_cli(&[], &mut err),
             1
         );
+        let _exit_code = super::main();
     }
 }

@@ -1867,6 +1867,42 @@ fn wasm_job_run_and_execute_via_wasmtime_coverage() -> Result<()> {
 fn wasm_cobcrun_driver_reactor_execution_coverage() -> Result<()> {
     use coblang_scaffold_driver::execute_cobcrun_driver;
 
+    let p_exp = parse_driver_args(
+        DriverFlavor::Coblang,
+        &svec(&["-m", "-K", "REACTMOD", "-fwasm-preinit", "react_mod.cob"]),
+    )?;
+    let exp_syms = coblang_scaffold_driver::pipeline::build_wasm_exported_symbols(
+        &p_exp,
+        coblang_common::WasmExecutionModel::WasiReactor,
+        &[String::from("REACTMOD"), String::from("ALT_ENTRY")],
+    );
+    assert_eq!(
+        exp_syms,
+        vec![
+            String::from("REACTMOD"),
+            String::from("ALT_ENTRY"),
+            String::from("wizer.initialize"),
+        ]
+    );
+
+    let tmp = make_temp_dir()?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let miss_env = vec![(
+        String::from("COBLANG_WASMTIME"),
+        String::from("/no/such/wasmtime"),
+    )];
+    let min_reactor_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x0C, 0x01, 0x08, b'R', b'E', b'A', b'C', b'T', b'M', b'O',
+        b'D', 0x00, 0x00, 0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x03, 0x0B,
+    ];
+    fs::write(tmp.join("REACTMOD.wasm"), min_reactor_wasm)?;
+    assert_eq!(
+        execute_cobcrun_driver(&svec(&["REACTMOD"]), &miss_env, &tmp, &mut out, &mut err),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err).contains("libcob: error:"));
+
     let sysroot_res = coblang_codegen::discover_wasm_sysroot(
         WasmTargetTripleKind::Wasm32Wasip1,
         coblang_common::LtoMode::Disabled,
@@ -1876,18 +1912,13 @@ fn wasm_cobcrun_driver_reactor_execution_coverage() -> Result<()> {
         &coblang_codegen::HostWasmFsProbe,
     );
     let (Ok(_), Some(wt_bin)) = (sysroot_res, find_host_wasmtime()) else {
+        fs::remove_dir_all(&tmp)?;
         return Ok(());
     };
-    let tmp = make_temp_dir()?;
     let wt_env = vec![(
         String::from("COBLANG_WASMTIME"),
         wt_bin.display().to_string(),
     )];
-    let miss_env = vec![(
-        String::from("COBLANG_WASMTIME"),
-        String::from("/no/such/wasmtime"),
-    )];
-    let (mut out, mut err) = (Vec::new(), Vec::new());
     fs::write(
         tmp.join("react_mod.cob"),
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. REACTMOD.\nPROCEDURE DIVISION.\nDISPLAY 'REACT-OK'.\nMOVE 3 TO RETURN-CODE.\nGOBACK.\n",
@@ -1928,28 +1959,6 @@ fn wasm_cobcrun_driver_reactor_execution_coverage() -> Result<()> {
         String::from_utf8_lossy(&err)
     );
     assert_eq!(String::from_utf8_lossy(&out).trim(), "REACT-OK");
-
-    let rc_cr_fail =
-        execute_cobcrun_driver(&svec(&["REACTMOD"]), &miss_env, &tmp, &mut out, &mut err);
-    assert_eq!(rc_cr_fail, 1);
-
-    let p_exp = parse_driver_args(
-        DriverFlavor::Coblang,
-        &svec(&["-m", "-K", "REACTMOD", "-fwasm-preinit", "react_mod.cob"]),
-    )?;
-    let exp_syms = coblang_scaffold_driver::pipeline::build_wasm_exported_symbols(
-        &p_exp,
-        coblang_common::WasmExecutionModel::WasiReactor,
-        &[String::from("REACTMOD"), String::from("ALT_ENTRY")],
-    );
-    assert_eq!(
-        exp_syms,
-        vec![
-            String::from("REACTMOD"),
-            String::from("ALT_ENTRY"),
-            String::from("wizer.initialize"),
-        ]
-    );
     fs::remove_dir_all(&tmp)?;
     Ok(())
 }

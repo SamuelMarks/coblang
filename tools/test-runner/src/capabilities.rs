@@ -165,7 +165,7 @@ pub fn insert_endian_capability(enabled: &mut BTreeSet<Capability>, endianness: 
 /// * `codepage` - Target character encoding name (e.g., `"CP1140"`).
 #[cfg(not(windows))]
 #[must_use]
-fn probe_system_iconv_candidates(codepage: &str) -> bool {
+pub fn probe_system_iconv_candidates(codepage: &str) -> bool {
     probe_iconv_with_binary(Path::new("iconv"), codepage)
 }
 
@@ -176,7 +176,7 @@ fn probe_system_iconv_candidates(codepage: &str) -> bool {
 /// * `codepage` - Target character encoding name (e.g., `"CP1140"`).
 #[cfg(windows)]
 #[must_use]
-fn probe_system_iconv_candidates(codepage: &str) -> bool {
+pub fn probe_system_iconv_candidates(codepage: &str) -> bool {
     for cand in [
         "iconv",
         r"C:\Program Files\Git\usr\bin\iconv.exe",

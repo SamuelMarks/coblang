@@ -564,6 +564,10 @@ def run_self_test() -> int:
         )
         assert e20["MLIR_SYS_200_PREFIX"] == str(fake_20)
 
+        e20_preset: dict[str, str] = {"MLIR_SYS_200_PREFIX": str(fake_20)}
+        configure_llvm_mlir_env(e20_preset, cand_20=(), cand_23=())
+        assert e20_preset["TABLEGEN_200_PREFIX"] == str(fake_20)
+
         efallback: dict[str, str] = {}
         configure_llvm_mlir_env(
             efallback,

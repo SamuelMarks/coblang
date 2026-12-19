@@ -995,6 +995,7 @@ fn fileio_os_byte_lock_adapter_branches_and_pipe_faults() -> Result<()> {
         RecordLockAttempt::Granted
     );
     adapter.release_record_lock(&missing, slot)?;
+    adapter.release_record_lock(&missing, slot)?;
 
     let bad_dir_adapter = OsByteRangeLockAdapter::new(dir.join("no-such-subdir").join("nested"));
     assert!(
@@ -1009,7 +1010,16 @@ fn fileio_os_byte_lock_adapter_branches_and_pipe_faults() -> Result<()> {
     );
 
     let pipe_target = dir.join("pipe_fault.isam");
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let opath_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o1000_0000)
+            .open(&existing)?;
+        fio::inject_pipe_sidecar_for_lock_error_test(&adapter, &pipe_target, opath_file);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::fd::OwnedFd;
         let (reader, _writer) = std::io::pipe()?;

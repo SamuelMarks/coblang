@@ -378,6 +378,51 @@ def stage_wasip2_adapters(
     return copied
 
 
+def prioritize_windows_msvc_path(
+    env: dict[str, str], sep: str = os.pathsep, is_windows: bool = os.name == "nt"
+) -> None:
+    """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
+
+    Git for Windows (`C:\\Program Files\\Git\\bin\\bash.exe`) prepends `/usr/bin`
+    (`C:\\Program Files\\Git\\usr\\bin`) to `PATH`, shadowing Microsoft's PE/COFF `link.exe`
+    with GNU coreutils `/usr/bin/link.exe`. Reordering `PATH` ensures `rustc` always invokes
+    MSVC `link.exe` when linking host `build.rs` and `proc-macro` crates.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+        sep: Path list separator (`';'` on Windows).
+        is_windows: Whether Windows `PATH` sanitization is active.
+    """
+    if not is_windows:
+        return
+    parts = [p for p in env.get("PATH", "").split(sep) if p]
+    vc_tools = env.get("VCToolsInstallDir", "").strip().rstrip("/\\")
+    if vc_tools:
+        host_arch = env.get("VSCMD_ARG_HOST_ARCH", "x64").strip() or "x64"
+        tgt_arch = env.get("VSCMD_ARG_TGT_ARCH", host_arch).strip() or host_arch
+        synthesized = f"{vc_tools}\\bin\\Host{host_arch}\\{tgt_arch}"
+        norm_existing = {p.replace("/", "\\").rstrip("\\").lower() for p in parts}
+        if synthesized.replace("/", "\\").lower() not in norm_existing and (
+            pathlib.Path(synthesized).is_dir() or sep == ";"
+        ):
+            parts.insert(0, synthesized)
+
+    msvc_bins: list[str] = []
+    normal_bins: list[str] = []
+    coreutils_bins: list[str] = []
+    for entry in parts:
+        norm = entry.replace("\\", "/").rstrip("/").lower()
+        if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
+            msvc_bins.append(entry)
+        elif norm == "/usr/bin" or norm.endswith(
+            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
+        ):
+            coreutils_bins.append(entry)
+        else:
+            normal_bins.append(entry)
+    env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+
+
 def build_and_stage_wasm_sysroot(
     config: WasmSysrootBuildConfig,
     base_env: dict[str, str],
@@ -397,6 +442,9 @@ def build_and_stage_wasm_sysroot(
         FileNotFoundError: If an expected `libcoblang_rt.a` archive is missing after build.
         RuntimeError: If `libcoblang_rt_lto.a` lacks embedded LLVM bitcode.
     """
+    sanitized_base = dict(base_env)
+    prioritize_windows_msvc_path(sanitized_base)
+    base_env = sanitized_base
     exec_cmd = runner or _default_command_runner
     std_target_dir = config.cargo_target_dir
     lto_target_dir = config.cargo_target_dir / "wasm-lto"
@@ -1010,6 +1058,25 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
             )
             self.assertTrue(parsed.dry_run)
             self.assertTrue(parsed.locked)
+
+            noop_env = {"PATH": "/usr/bin:/bin"}
+            prioritize_windows_msvc_path(noop_env, sep=":", is_windows=False)
+            self.assertEqual(noop_env["PATH"], "/usr/bin:/bin")
+
+            no_vc_env = {"PATH": r"C:\Git\usr\bin;C:\Windows\System32"}
+            prioritize_windows_msvc_path(no_vc_env, sep=";", is_windows=True)
+            self.assertTrue(no_vc_env["PATH"].endswith(r"C:\Git\usr\bin"))
+
+            win_env = {
+                "PATH": r"C:\Program Files\Git\usr\bin;C:\Tools",
+                "VCToolsInstallDir": r"C:\VS\VC\Tools\MSVC\14.44\\",
+            }
+            prioritize_windows_msvc_path(win_env, sep=";", is_windows=True)
+            self.assertTrue(
+                win_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC\14.44\bin\Hostx64\x64")
+            )
+            prioritize_windows_msvc_path(win_env, sep=";", is_windows=True)
+            self.assertTrue(win_env["PATH"].endswith(r"C:\Program Files\Git\usr\bin"))
 
 
 def run_self_tests() -> int:

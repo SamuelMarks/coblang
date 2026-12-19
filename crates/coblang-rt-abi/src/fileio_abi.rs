@@ -337,6 +337,10 @@ mod win32_flock {
     /// * `file` - Open sidecar lock [`File`].
     /// * `offset` - 64-bit [`coblang_common::RecordLockSlotOffset`] byte position.
     /// * `exclusive` - `true` for `LOCKFILE_EXCLUSIVE_LOCK`, `false` for shared lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if `LockFileEx` fails for a reason other than lock contention.
     pub(super) fn try_lock_byte_slot(
         file: &File,
         offset: u64,
@@ -364,9 +368,7 @@ mod win32_flock {
             return Ok(true);
         }
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(33 | 5))
-            || err.kind() == std::io::ErrorKind::WouldBlock
-        {
+        if matches!(err.raw_os_error(), Some(33 | 5)) {
             Ok(false)
         } else {
             Err(err)
@@ -379,6 +381,10 @@ mod win32_flock {
     ///
     /// * `file` - Open sidecar lock [`File`].
     /// * `offset` - 64-bit [`coblang_common::RecordLockSlotOffset`] byte position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if `UnlockFileEx` fails for a reason other than `ERROR_NOT_LOCKED`.
     pub(super) fn unlock_byte_slot(file: &File, offset: u64) -> std::io::Result<()> {
         let mut ov = Win32Overlapped {
             internal: 0,
@@ -590,6 +596,10 @@ mod posix_byte_lock {
     /// * `file` - Open sidecar lock [`File`].
     /// * `off` - Non-negative `off64_t` byte offset.
     /// * `exclusive` - `true` for `F_WRLCK`, `false` for `F_RDLCK`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if an underlying `fcntl(F_SETLK)` operation fails for a non-contention reason.
     pub(super) fn try_lock(file: &File, off: i64, exclusive: bool) -> std::io::Result<bool> {
         let fl = PosixFlock {
             kind: if exclusive { F_WRLCK } else { F_RDLCK },
@@ -625,6 +635,10 @@ mod posix_byte_lock {
     ///
     /// * `file` - Open sidecar lock [`File`].
     /// * `off` - Non-negative `off64_t` byte offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if the underlying `fcntl(F_SETLK)` unlock call fails.
     pub(super) fn unlock(file: &File, off: i64) -> std::io::Result<()> {
         let fl = PosixFlock {
             kind: F_UNLCK,
@@ -10655,7 +10669,7 @@ pub(crate) unsafe fn drain_sort_into_open_connector(
 /// Safe test-only wrappers for integration testing `fileio_abi` from crates with `unsafe_code = "forbid"`.
 #[doc(hidden)]
 pub mod test_support {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use core::ffi::c_int;
     #[cfg(unix)]
     use core::ffi::c_void;

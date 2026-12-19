@@ -353,16 +353,19 @@ unsafe extern "C" {
 }
 
 #[cfg(windows)]
+/// Win32 `LOAD_WITH_ALTERED_SEARCH_PATH` (`0x0000_0008`).
+const WIN32_LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+#[cfg(windows)]
+/// Win32 `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x0000_0004`).
+const WIN32_GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+#[cfg(windows)]
+/// Win32 `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` (`0x1000 | 0x0200`).
+const WIN32_FORMAT_MESSAGE_FLAGS: u32 = 0x0000_1200;
+
+#[cfg(windows)]
 /// Audited Win32 `kernel32` declarations for PE/COFF `.dll` loading and `ConPTY` headless consoles.
 mod win32_dl {
     use core::ffi::{c_char, c_void};
-
-    /// `LOAD_WITH_ALTERED_SEARCH_PATH` (`0x0000_0008`).
-    pub(super) const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
-    /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x0000_0004`).
-    pub(super) const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
-    /// `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` (`0x1000 | 0x0200`).
-    pub(super) const FORMAT_MESSAGE_FLAGS: u32 = 0x0000_1200;
 
     #[expect(
         unsafe_code,
@@ -1287,7 +1290,7 @@ fn last_dlerror_message() -> String {
         let code = win32_dl::GetLastError();
         let mut buf = [0_u16; 512];
         let len = win32_dl::FormatMessageW(
-            win32_dl::FORMAT_MESSAGE_FLAGS,
+            WIN32_FORMAT_MESSAGE_FLAGS,
             core::ptr::null(),
             code,
             0,
@@ -1626,7 +1629,7 @@ pub fn resolve_in_current_process(
                 // SAFETY: `raw` is a live `HMODULE` base address enumerated in the current process.
                 unsafe {
                     let _ignored = win32_dl::GetModuleHandleExW(
-                        win32_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                        WIN32_GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                         raw.as_ptr().cast::<u16>(),
                         &raw mut pinned,
                     );
@@ -2102,7 +2105,7 @@ fn open_shared_object_named(
         }
         wide.push(0);
         let flags = if lib_path.is_absolute() {
-            win32_dl::LOAD_WITH_ALTERED_SEARCH_PATH
+            WIN32_LOAD_WITH_ALTERED_SEARCH_PATH
         } else {
             0
         };
