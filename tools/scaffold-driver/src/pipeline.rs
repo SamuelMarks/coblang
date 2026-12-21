@@ -2592,7 +2592,6 @@ impl CompanionCcLanguage {
     }
 }
 
-#[cfg(not(windows))]
 /// Returns `true` when any user-supplied C compiler flag explicitly selects a `-std=...` dialect.
 ///
 /// # Arguments
@@ -6758,7 +6757,7 @@ fn collect_sandbox_wasm_objs(cwd: &Path, excluded_stems: &[String]) -> Vec<Strin
     paths.into_iter().map(|p| p.display().to_string()).collect()
 }
 
-/// Marks `exe_path` executable (`0o755`) on Unix platforms (`Ok(())` no-op on non-Unix).
+/// Marks `exe_path` executable (`0o755`) on Unix or writable on Windows.
 ///
 /// # Arguments
 ///
@@ -6768,20 +6767,18 @@ fn collect_sandbox_wasm_objs(cwd: &Path, excluded_stems: &[String]) -> Vec<Strin
 ///
 /// Returns [`std::io::Error`] if metadata reading or permission setting fails.
 fn set_wasm_launcher_permissions(exe_path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(exe_path).and_then(|meta| {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(exe_path, perms)
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _unused = exe_path;
-        Ok(())
-    }
+    std::fs::metadata(exe_path).and_then(|meta| {
+        #[cfg(unix)]
+        let perms = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut p = meta.permissions();
+            p.set_mode(0o755);
+            p
+        };
+        #[cfg(not(unix))]
+        let perms = meta.permissions();
+        std::fs::set_permissions(exe_path, perms)
+    })
 }
 
 /// Wraps a linked `\0asm` executable at `exe_path` into `<exe_path>.__coblang.wasm` + `<exe_path>.__coblang.relink`

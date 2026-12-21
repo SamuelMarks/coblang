@@ -332,7 +332,6 @@ def compute_test_coverage(
                 "--workspace",
                 "--branch",
                 "--include-build-script",
-                "--include-ffi",
                 "--ignore-filename-regex",
                 r"(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)",
                 "--json",

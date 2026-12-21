@@ -89,7 +89,7 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev shellcheck python3-pip
+            clang clang-20 lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev shellcheck python3-pip
           python3 -m pip install --break-system-packages --quiet mypy ruff coverage || python3 -m pip install --quiet mypy ruff coverage
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -257,6 +257,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: lint-macos-llvm-${{ matrix.llvm_version }}
 
       - name: Check formatting, Clippy, Cross-Target WASM Clippy, Rustdoc, & Doc Coverage
         shell: bash
@@ -320,7 +322,7 @@ jobs:
             fi
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang gnucobol hyperfine "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+            clang "clang-${VER}" gnucobol hyperfine "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
           echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
           echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
@@ -352,6 +354,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: test-unix-${{ matrix.os }}-llvm-${{ matrix.llvm_version }}
 
       - name: Cache verified upstream COBOL test archives
         uses: actions/cache@v6
@@ -443,6 +447,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: test-windows-${{ matrix.msvc_arch }}-llvm-${{ matrix.llvm_version }}
 
       - name: Cache verified upstream COBOL test archives
         uses: actions/cache@v6
@@ -518,7 +524,7 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev shellcheck python3-pip
+            clang clang-20 gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev shellcheck python3-pip
           python3 -m pip install --break-system-packages --quiet mypy ruff coverage || python3 -m pip install --quiet mypy ruff coverage
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -691,6 +697,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage-macos-llvm-${{ matrix.llvm_version }}
 
       - name: Cache verified upstream COBOL test archives
         uses: actions/cache@v6
@@ -707,7 +715,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ matrix.llvm_version }}" == "23" ]]; then
-            cargo +nightly llvm-cov --workspace --all-targets --features llvm-23 --branch --include-build-script --include-ffi --ignore-filename-regex '(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)' --json --summary-only --output-path target/llvm-cov-llvm23.json
+            cargo +nightly llvm-cov --workspace --all-targets --features llvm-23 --branch --include-build-script --ignore-filename-regex '(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)' --json --summary-only --output-path target/llvm-cov-llvm23.json
             python3 scripts/update-readme-shields.py --metric test --readme README.md --summary-json target/llvm-cov-llvm23.json --check
           else
             python3 scripts/check_quality.py
@@ -782,7 +790,7 @@ jobs:
           fi
           # shellcheck disable=SC2086
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev ${{ matrix.apt_pkgs }}
+            clang clang-20 lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev ${{ matrix.apt_pkgs }}
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -870,7 +878,7 @@ jobs:
     needs:
       - provision-msvc
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -938,7 +946,7 @@ jobs:
             fi
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang "lld-${VER}" "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+            clang "clang-${VER}" "lld-${VER}" "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
           echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
           echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
@@ -1003,7 +1011,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: test-wasm-${{ runner.os }}
+          key: test-wasm-${{ runner.os }}-${{ matrix.wasm_target }}-llvm-${{ matrix.llvm_version }}
 
       - name: Cache verified upstream COBOL test archives
         uses: actions/cache@v6
@@ -1108,7 +1116,7 @@ jobs:
             --baseline "tests/expectations/baseline-${{ matrix.wasm_target }}.toml" \
             --ratchet \
             --require-all-pass \
-            -j 8
+            -j 4
 
   # ---------------------------------------------------------------------------
   # 4a. 5-Platform Differential Benchmarks (`cobc`, `gcobol`, `coblang -O2/-O3`)
@@ -1224,7 +1232,7 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev \
+            clang clang-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev \
             gnucobol zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -1290,7 +1298,7 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends lld-20
           python3 scripts/ci/provision_wasm_toolchain.py --skip-rustup
-          python3 scripts/build_wasm_sysroot.py --locked
+          python3 scripts/build_wasm_sysroot.py --locked --targets wasm32-wasip1
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -1489,10 +1497,10 @@ jobs:
         shell: pwsh
         run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch "${{ matrix.msvc_arch }}"
 
-      - name: Install LLVM ${{ matrix.llvm_version }} & MLIR ${{ matrix.llvm_version }} development libraries (Linux)
+      - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
         if: runner.os == 'Linux'
         run: |
-          VER="${{ matrix.llvm_version }}"
+          VER="20"
           APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${APT_OPTS[@]}" update
           if ! apt-cache show "llvm-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" >/dev/null 2>&1; then
@@ -1506,7 +1514,7 @@ jobs:
             fi
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang "lld-${VER}" "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+            clang "clang-${VER}" "lld-${VER}" "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
           echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
           echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"

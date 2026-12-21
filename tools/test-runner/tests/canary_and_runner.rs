@@ -605,6 +605,14 @@ echo "MOD:$1:$2"
 /// # Arguments
 ///
 /// * `dir` - Scratch directory receiving `.c`, `.obj`, and `.exe` files.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if writing C sources or invoking `cl.exe` fails.
+///
+/// # Panics
+///
+/// Panics if `cl.exe` exits with a non-zero status code.
 #[cfg(windows)]
 fn build_windows_mock_compiler_exe(dir: &Path) -> Result<PathBuf> {
     let crash_c = dir.join("crash_helper.c");
@@ -2386,6 +2394,14 @@ fn inprocess_backend_missing_bin_and_bounded_pipe_coverage() -> Result<()> {
 }
 
 /// Verifies `resolve_run_command` resolves `./prog_ext_test` to `prog_ext_test.exe` on Windows.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if sandbox creation, test execution, or cleanup fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(windows)]
 #[test]
 fn windows_exe_extension_fallback_coverage() -> Result<()> {
@@ -2777,6 +2793,14 @@ fn engine_shell_redirection_branches_coverage() -> Result<()> {
 /// * `dir` - Temporary working directory.
 /// * `stem` - Executable filename stem without extension.
 /// * `c_source` - ANSI C source code.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if writing `c_source` or spawning `cl.exe` fails.
+///
+/// # Panics
+///
+/// Panics if `cl.exe` exits with a non-zero status code.
 #[cfg(windows)]
 fn compile_windows_mock_exe(dir: &Path, stem: &str, c_source: &str) -> Result<PathBuf> {
     let c_path = dir.join(format!("{stem}.c"));

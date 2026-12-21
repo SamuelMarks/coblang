@@ -3408,6 +3408,10 @@ mod pty_tests {
 
     #[cfg(windows)]
     /// Exercises Win32 `ConPTY`, `PeekNamedPipe`, `FormatMessageW`, `LoadLibraryExW`, and `resolve_in_current_process` branches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn win32_conpty_and_dl_all_branches() {
         assert!(open_conpty_session(25, 0, "zero_c").is_err());

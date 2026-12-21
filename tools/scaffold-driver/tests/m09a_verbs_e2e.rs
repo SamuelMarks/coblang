@@ -129,10 +129,10 @@ fn run_cobol_full(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
-        let path_val = match std::env::var("PATH") {
-            Ok(p) => format!("{};{p}", rt_dir.display()),
-            Err(_) => rt_dir.display().to_string(),
-        };
+        let path_val = std::env::var("PATH").map_or_else(
+            |_| rt_dir.display().to_string(),
+            |p| format!("{};{p}", rt_dir.display()),
+        );
         cmd.env("PATH", path_val);
     }
     for &(k, v) in envs {

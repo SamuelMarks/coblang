@@ -1683,6 +1683,7 @@ pub mod wasm_suite {
 
     /// Exercises `fileio_abi` WASM pipes (`<`, `>`, `|`), `KEYBOARD`, ISAM tuning policies, WAL locks, and record/file locks.
     fn test_fileio_wasm_pipes_and_locks() {
+        coblang_rt::fileio_abi::test_support::exercise_builtin_thunks();
         set_guest_env("COBLANG_WASM_HOST_RPC_DIR", ".coblang_host_rpc");
         test_fileio_unidirectional_pipes();
         test_fileio_bidi_and_keyboard();

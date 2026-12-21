@@ -32,7 +32,9 @@ use coblang_rt::fileio_abi::{
     close_all_open_connectors, coblang_rt_tx_enroll_file, coblang_rt_tx_enroll_ws,
     set_suppress_fatal_exit_for_tests, try_dispatch_vfile_from_call_invoke,
 };
-use coblang_rt::m11_abi::{coblang_rt_check_based, coblang_rt_dyntbl_control};
+#[cfg(unix)]
+use coblang_rt::m11_abi::coblang_rt_check_based;
+use coblang_rt::m11_abi::coblang_rt_dyntbl_control;
 use coblang_rt::m12_abi::{
     coblang_rt_m12_begin, coblang_rt_m12_eval_bytes, coblang_rt_m12_eval_to_dec,
     coblang_rt_m12_pop_dec_arg, coblang_rt_m12_push_bytes_arg, coblang_rt_m12_push_omitted_arg,
@@ -43,6 +45,8 @@ use coblang_rt::m13_abi::{
     coblang_rt_m13_propagate_raising, coblang_rt_m13_raise, format_sigterm_termination_report,
     handle_sigterm_request_in_continue_after, reset_m13_state,
 };
+#[cfg(unix)]
+use coblang_rt::with_c_abi_state;
 use coblang_rt::xml_json_oo_abi::test_support::reset_m20_state;
 use coblang_rt::xml_json_oo_abi::{
     coblang_rt_m20_oo_begin_invoke, coblang_rt_m20_oo_invoke, coblang_rt_m20_oo_reg_class,
@@ -54,7 +58,6 @@ use coblang_rt::{
     coblang_rt_get_call_param, coblang_rt_mcs_receive, coblang_rt_mcs_send,
     coblang_rt_vfs_mount_file, coblang_rt_vfs_reset, coblang_rt_vfs_unlink, posix_exit,
     reset_cobol2023_runtime_state, set_force_memory_vfs_mode, set_virtual_stdio_enabled,
-    with_c_abi_state,
 };
 use coblang_rt_core::comm::{
     CommCdDirKind, CommSendIndWireMode, CommSendPayloadPresence, CommSendWireMeta,
@@ -2783,17 +2786,9 @@ fn exercise_cobol74_vfs_wal_and_fifo_commit_fault(dir: &Path) -> Result<()> {
 ///
 /// Panics if any assertion in this test fails.
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "Uses POSIX `pipe`, `dup`, `dup2`, `write`, and `close` to exercise non-blocking fd reads."
-)]
 fn rt_abi_pal_screen_poll_and_wasm_shared_flock_closure() -> Result<()> {
-    use std::collections::VecDeque;
-    use std::io::Read;
-
     use coblang_rt::{
-        rt_pal::{has_host_filesystem, rt_stdin},
-        screen_abi::poll_stdin_byte,
+        rt_pal::has_host_filesystem,
         wasm_host_abi::{
             acquire_wasm_fs_flock_in, release_wasm_fs_flock_in, release_wasm_fs_record_lock_in,
             try_acquire_wasm_fs_record_lock_in,
@@ -2825,7 +2820,14 @@ fn rt_abi_pal_screen_poll_and_wasm_shared_flock_closure() -> Result<()> {
     let _ignored = fs::remove_dir_all(&dir);
 
     #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "Uses POSIX `pipe`, `dup`, `dup2`, `write`, and `close` to exercise non-blocking fd reads."
+    )]
     {
+        use coblang_rt::{rt_pal::rt_stdin, screen_abi::poll_stdin_byte};
+        use std::collections::VecDeque;
+        use std::io::Read;
         use std::os::fd::AsRawFd;
         let mut fds = [0 as c_int; 2];
         // SAFETY: `fds` spans 2 writable `c_int` slots; we write 1 byte, close write end, read 1 byte, and close read end.

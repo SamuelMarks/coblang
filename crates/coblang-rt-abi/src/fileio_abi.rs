@@ -1199,6 +1199,7 @@ struct ExtfhThreadState {
 impl ExtfhThreadState {
     /// Creates an empty [`ExtfhThreadState`] sharing [`shared_thread_file_locks`].
     fn new() -> Self {
+        #[cfg(not(target_family = "wasm"))]
         register_fileio_builtin_symbols();
         Self {
             locks: shared_thread_file_locks(),
@@ -1227,6 +1228,7 @@ struct ConnectorFhRegState {
 impl FileIoThreadState {
     /// Creates an empty [`FileIoThreadState`].
     fn new() -> Self {
+        #[cfg(not(target_family = "wasm"))]
         register_fileio_builtin_symbols();
         Self {
             locks: shared_thread_file_locks(),
@@ -1715,27 +1717,33 @@ fn maybe_recover_orphaned_isam_wal(data_path: &Path) {
 /// Flushes, closes, and clears all open file connectors on `STOP RUN` or `cob_tidy`.
 pub fn close_all_open_connectors() {
     bump_fileio_env_epoch();
-    with_fileio_state_mut(|st| {
-        for conn in st.connectors.values_mut() {
-            if conn.active_mode.is_some() {
-                let _ignored = close_managed_connector(conn, CloseDisposition::Normal, &st.locks);
+    FILEIO_STATE.with_borrow_mut(|opt| {
+        if let Some(st) = opt.as_mut() {
+            for conn in st.connectors.values_mut() {
+                if conn.active_mode.is_some() {
+                    let _ignored =
+                        close_managed_connector(conn, CloseDisposition::Normal, &st.locks);
+                }
             }
+            st.connectors.clear();
+            st.fh_regs.clear();
+            st.vfiles = VirtualFileRegistry::new();
+            cleanup_tx_checkpoints_on_exit(&mut st.tx_checkpoints);
+            st.active_declaratives.clear();
+            st.clear_staging();
         }
-        st.connectors.clear();
-        st.fh_regs.clear();
-        st.vfiles = VirtualFileRegistry::new();
-        cleanup_tx_checkpoints_on_exit(&mut st.tx_checkpoints);
-        st.active_declaratives.clear();
-        st.clear_staging();
     });
-    with_extfh_state_mut(|est| {
-        for conn in est.extfh_sessions.values_mut() {
-            let _ignored = close_managed_connector(conn, CloseDisposition::Normal, &est.locks);
+    EXTFH_STATE.with_borrow_mut(|opt| {
+        if let Some(est) = opt.as_mut() {
+            for conn in est.extfh_sessions.values_mut() {
+                let _ignored = close_managed_connector(conn, CloseDisposition::Normal, &est.locks);
+            }
+            est.extfh_sessions.clear();
+            cleanup_tx_checkpoints_on_exit(&mut est.tx_checkpoints);
         }
-        est.extfh_sessions.clear();
-        cleanup_tx_checkpoints_on_exit(&mut est.tx_checkpoints);
     });
     TX_APPLY_SCOPE.with_borrow_mut(TxApplyScopeState::clear);
+    #[cfg(not(target_family = "wasm"))]
     register_fileio_builtin_symbols();
 }
 
@@ -9267,21 +9275,20 @@ pub fn register_fileio_builtin_symbols() {
 }
 
 /// Process-startup initializer invoked automatically via `__DATA,__mod_init_func` / `.init_array`.
+#[cfg(not(target_family = "wasm"))]
 extern "C" fn init_fileio_builtin_symbols() {
     register_fileio_builtin_symbols();
 }
 
 /// Linker-retained constructor pointer ensuring [`init_fileio_builtin_symbols`] runs before `main()`.
+#[cfg(not(target_family = "wasm"))]
 #[used]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
-#[cfg_attr(
-    any(target_os = "linux", target_family = "wasm"),
-    unsafe(link_section = ".init_array")
-)]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
 #[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
 #[expect(
     unsafe_code,
-    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF & WASM `.init_array` / PE `.CRT$XCU` initializer pointer."
+    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF `.init_array` / PE `.CRT$XCU` initializer pointer."
 )]
 static FILEIO_BUILTIN_INIT: extern "C" fn() = init_fileio_builtin_symbols;
 
@@ -11453,7 +11460,10 @@ pub mod test_support {
         reason = "Exercises `CobolThunkFn` VFILE/EXTFH/COMMIT/ROLLBACK adapters on stack-backed slices."
     )]
     pub fn exercise_builtin_thunks() {
+        #[cfg(not(target_family = "wasm"))]
         super::init_fileio_builtin_symbols();
+        #[cfg(target_family = "wasm")]
+        super::register_fileio_builtin_symbols();
         let _ignored = super::zero_arg_noop();
         let mut hid: u16 = 0;
         let mut vst = [0_u8; 2];

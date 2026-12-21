@@ -256,7 +256,7 @@ fn extract_unix_signal(status: ExitStatus) -> Option<i32> {
     }
     #[cfg(not(unix))]
     {
-        let _ignored = core::hint::black_box(&(status));
+        _ = status.code();
         None
     }
 }

@@ -1721,7 +1721,7 @@ fn ffi_shim_compile_spec_flag_planning_coverage() {
             .contains(&String::from("-fcoverage-mapping"))
     );
 
-    let [msvc_plain_c, _msvc_plain_cpp] = plan_ffi_shim_compiles(
+    let [msvc_plain_c, msvc_plain_cpp] = plan_ffi_shim_compiles(
         "C:/inc",
         "msvc",
         MsvcCrtLinkage::DynamicMd,
@@ -1729,6 +1729,50 @@ fn ffi_shim_compile_spec_flag_planning_coverage() {
         None,
     );
     assert!(msvc_plain_c.optional_flags.contains(&String::from("/O2")));
+    assert!(
+        msvc_plain_cpp
+            .required_flags
+            .contains(&String::from("/wd4702"))
+    );
+
+    let sample_env = vec![
+        (
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from("/usr/bin"),
+        ),
+        (
+            std::ffi::OsString::from("CFLAGS_aarch64_apple_darwin"),
+            std::ffi::OsString::from(
+                "-O2 -fprofile-instr-generate -fcoverage-mapping -fprofile-update=atomic",
+            ),
+        ),
+        (
+            std::ffi::OsString::from("CXXFLAGS"),
+            std::ffi::OsString::from(
+                "-clang:-fprofile-instr-generate -clang:-fcoverage-mapping -DTEST=1",
+            ),
+        ),
+    ];
+    let kept_env = unix_cov_c.sanitized_env_vars(sample_env.clone());
+    assert_eq!(kept_env, sample_env);
+    let scrubbed_env = msvc_plain_c.sanitized_env_vars(sample_env);
+    assert_eq!(
+        scrubbed_env,
+        vec![
+            (
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/usr/bin"),
+            ),
+            (
+                std::ffi::OsString::from("CFLAGS_aarch64_apple_darwin"),
+                std::ffi::OsString::from("-O2"),
+            ),
+            (
+                std::ffi::OsString::from("CXXFLAGS"),
+                std::ffi::OsString::from("-DTEST=1"),
+            ),
+        ]
+    );
 
     let [msvc_cov_c, _msvc_cov_cpp] = plan_ffi_shim_compiles(
         "C:/inc",

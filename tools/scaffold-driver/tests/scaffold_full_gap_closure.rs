@@ -170,16 +170,18 @@ fn write_exec_script(path: &Path, body: &str) -> Result<()> {
 ///
 /// Returns `CoblangError::Io` if reading metadata or updating permissions fails.
 fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
+    let meta = std::fs::metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = std::fs::metadata(path)?.permissions();
+        let mut perms = meta.permissions();
         perms.set_mode(mode);
         std::fs::set_permissions(path, perms)?;
     }
     #[cfg(not(unix))]
     {
-        let _unused = (path, mode);
+        _ = mode;
+        std::fs::set_permissions(path, meta.permissions())?;
     }
     Ok(())
 }

@@ -4554,6 +4554,10 @@ extern "C" fn win32_fiber_nested_callee() -> i32 {
 #[cfg(windows)]
 /// Exercises `cob_call_with_exception_check_win32` across normal return, missing module, `STOP RUN`,
 /// direct `cob_sig_handler`, UCRT `raise(SIGSEGV)` FLS propagation (`0226` & `0227`), and nested fiber calls.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[expect(
     unsafe_code,
     reason = "Exercises `cob_call_with_exception_check_win32` and UCRT `signal` FFI on Windows."

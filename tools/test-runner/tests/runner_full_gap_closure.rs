@@ -8,13 +8,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
+use coblang_common::Capability;
 use coblang_common::{
-    Capability, CompilationMode, CompileCSpec, CompileCobolSpec, DiagnosticSeverity, Dialect,
-    DriverFlavor, ExpectedDiagnostic, OptimizationLevel, OutputMatcher, PointerByteWidth,
-    Provenance, Result, RunBinarySpec, SourceFormat, SuiteId, TargetEndianness, TestManifest,
-    TestStep, TextEncoding, WorkspaceFile, encode_manifest_bundle,
+    CompilationMode, CompileCSpec, CompileCobolSpec, DiagnosticSeverity, Dialect, DriverFlavor,
+    ExpectedDiagnostic, OptimizationLevel, OutputMatcher, PointerByteWidth, Provenance, Result,
+    RunBinarySpec, SourceFormat, SuiteId, TargetEndianness, TestManifest, TestStep, TextEncoding,
+    WorkspaceFile, encode_manifest_bundle,
 };
-use coblang_test_runner::capabilities::{HostCapabilities, IconvProbePolicy};
+use coblang_test_runner::capabilities::HostCapabilities;
+#[cfg(unix)]
+use coblang_test_runner::capabilities::IconvProbePolicy;
 use coblang_test_runner::cli::{parse_runner_cli, resolve_runner_backend_with_wrapper, run_cli};
 use coblang_test_runner::engine::{
     CompilerBackend, RunnerConfig, RunnerWrapper, SandboxRetention, WasmRunnerMode,
@@ -25,9 +29,9 @@ use coblang_test_runner::engine::{
 use coblang_test_runner::matcher::{
     DiagnosticMessagePolicy, ExcessErrorPolicy, verify_compile_diagnostics,
 };
-use coblang_test_runner::process::{
-    CommandSpec, Vt100Screen, compile_c_companion, run_command_with_timeout,
-};
+#[cfg(unix)]
+use coblang_test_runner::process::{CommandSpec, run_command_with_timeout};
+use coblang_test_runner::process::{Vt100Screen, compile_c_companion};
 use coblang_test_runner::ratchet::emit_lit_wrappers;
 use coblang_test_runner::shell_driver::try_execute_shell_driver_with_rt;
 

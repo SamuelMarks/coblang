@@ -21,7 +21,6 @@ use coblang_dynload::{
     is_entry_point_missing_error, lookup_registered_code_ptr, resolve_dynamic_module_external_only,
     resolve_dynamic_module_for_caller,
 };
-use coblang_intrinsics::IntrinsicId;
 use coblang_pic::{
     InspectMatchKind, decode_numeric_field, format_field_for_display, store_decimal_to_field,
 };
@@ -1381,6 +1380,7 @@ pub fn should_exit_on_unhandled_call_error() -> bool {
 
 /// Lazily applies `COB_PRE_LOAD` once per initialized run unit.
 pub fn ensure_env_preloads_loaded() {
+    crate::cob_builtins_abi::ensure_all_runtime_builtins_registered();
     let already = with_c_abi_state(CAbiRuntimeState::mark_preloads_applied);
     if !already {
         let preload = crate::rt_pal::rt_env_var("COB_PRE_LOAD");
@@ -4546,47 +4546,20 @@ pub extern "C" fn coblang_rt_current_narg() -> i32 {
     })
 }
 
-/// Evaluates zero-argument byte-returning intrinsic `id` via `m12_abi`.
-///
-/// # Arguments
-///
-/// * `id` - Zero-argument [`IntrinsicId`] (`ModuleId`, `ModuleCallerId`, or `ModuleSource`).
-#[must_use]
-fn eval_m12_zero_arg_trimmed(id: IntrinsicId) -> Option<String> {
-    let _ignored = crate::m12_abi::coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-    let mut out_ptr: *const u8 = core::ptr::NonNull::<u8>::dangling().as_ptr();
-    let mut out_len: i64 = 0;
-    #[expect(
-        unsafe_code,
-        reason = "Evaluates zero-argument byte intrinsic into `m12_abi` arena slice."
-    )]
-    // SAFETY: `out_ptr` starts as a valid dangling pointer for `n == 0` and receives an arena slice when `out_len > 0`.
-    unsafe {
-        let _ignored =
-            crate::m12_abi::coblang_rt_m12_eval_bytes(&raw mut out_ptr, &raw mut out_len);
-        let n = usize::try_from(out_len).unwrap_or(0);
-        let s = String::from_utf8_lossy(core::slice::from_raw_parts(out_ptr, n))
-            .trim()
-            .to_owned();
-        (!s.is_empty()).then_some(s)
-    }
-}
-
 /// Queries the active `MODULE-ID` name from `m12_abi` (trimmed) if available.
 #[must_use]
 pub fn current_m12_module_id() -> Option<String> {
     let (_, mod_id) = crate::m12_abi::current_module_source_and_id();
     let trimmed = mod_id.trim();
-    if !trimmed.is_empty() {
-        return Some(trimmed.to_owned());
-    }
-    eval_m12_zero_arg_trimmed(IntrinsicId::ModuleId)
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Queries the active `MODULE-CALLER-ID` name from `m12_abi` (trimmed) if available.
 #[must_use]
 pub fn current_m12_caller_id() -> Option<String> {
-    eval_m12_zero_arg_trimmed(IntrinsicId::ModuleCallerId)
+    let caller_id = crate::m12_abi::current_module_caller_id();
+    let trimmed = caller_id.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Formats active `"<file>:<line>"` location from `module_stack` or `rt.exceptions()` when available.

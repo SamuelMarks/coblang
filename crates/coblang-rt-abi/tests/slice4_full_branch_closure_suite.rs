@@ -808,14 +808,13 @@ fn xml_parse_validated_schemas_vfs_ddname_and_encodings() -> Result<()> {
 )]
 fn screen_sgr1006_mouse_combined_colors_and_wide_crt_status() -> Result<()> {
     let _g = lock_clean_suite();
+    let (eof_reader, eof_writer) = std::io::pipe()?;
+    drop(eof_writer);
     #[cfg(unix)]
-    let eof_reader = {
+    {
         use std::os::fd::AsRawFd as _;
-        let (r, w) = std::io::pipe()?;
-        drop(w);
-        set_test_stdio_fds(r.as_raw_fd(), -1);
-        r
-    };
+        set_test_stdio_fds(eof_reader.as_raw_fd(), -1);
+    }
     #[cfg(not(unix))]
     set_test_stdio_fds(-1, -1);
 
@@ -901,7 +900,6 @@ fn screen_sgr1006_mouse_combined_colors_and_wide_crt_status() -> Result<()> {
         }
     }
     unset_suite_env("COB_MOUSE_FLAGS");
-    #[cfg(unix)]
     drop(eof_reader);
     reset_screen_runtime_state();
     Ok(())
@@ -1013,7 +1011,7 @@ fn fileio_os_byte_lock_adapter_branches_and_pipe_faults() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        let opath_file = fs::OpenOptions::new()
+        let opath_file = OpenOptions::new()
             .read(true)
             .custom_flags(0o1000_0000)
             .open(&existing)?;

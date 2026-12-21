@@ -710,10 +710,10 @@ fn verify_hello_and_multi_unit_links(
     hello_cmd.current_dir(tmp);
     #[cfg(windows)]
     {
-        let path_val = match std::env::var("PATH") {
-            Ok(p) => format!("{};{p}", rt_dir.display()),
-            Err(_) => rt_dir.display().to_string(),
-        };
+        let path_val = std::env::var("PATH").map_or_else(
+            |_| rt_dir.display().to_string(),
+            |p| format!("{};{p}", rt_dir.display()),
+        );
         hello_cmd.env("PATH", path_val);
     }
     let out = hello_cmd.output()?;

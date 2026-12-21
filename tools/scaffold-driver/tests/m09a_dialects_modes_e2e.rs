@@ -90,10 +90,10 @@ fn run_native_bin(bin_path: &Path) -> Result<String> {
         .env("LD_LIBRARY_PATH", &rt_dir);
     #[cfg(windows)]
     {
-        let path_val = match std::env::var("PATH") {
-            Ok(p) => format!("{};{p}", rt_dir.display()),
-            Err(_) => rt_dir.display().to_string(),
-        };
+        let path_val = std::env::var("PATH").map_or_else(
+            |_| rt_dir.display().to_string(),
+            |p| format!("{};{p}", rt_dir.display()),
+        );
         cmd.env("PATH", path_val);
     }
     let run = cmd.output()?;
@@ -364,10 +364,10 @@ PROCEDURE DIVISION.
             .env("LD_LIBRARY_PATH", &rt_dir);
         #[cfg(windows)]
         {
-            let path_val = match std::env::var("PATH") {
-                Ok(p) => format!("{};{p}", rt_dir.display()),
-                Err(_) => rt_dir.display().to_string(),
-            };
+            let path_val = std::env::var("PATH").map_or_else(
+                |_| rt_dir.display().to_string(),
+                |p| format!("{};{p}", rt_dir.display()),
+            );
             cr_cmd.env("PATH", path_val);
         }
         let cr_run = cr_cmd.output()?;

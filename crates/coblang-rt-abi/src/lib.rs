@@ -435,6 +435,7 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
             let _ignored = signal(13, 0);
         }
     }
+    #[cfg(not(target_family = "wasm"))]
     ensure_all_runtime_builtins_registered();
     wasm_host_abi::init_wasm_fork_replay_from_env();
     with_c_abi_state(CAbiRuntimeState::reset);

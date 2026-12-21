@@ -1658,18 +1658,12 @@ struct MockScreenBackend {
 impl coblang_rt::screen_abi::win32_test_support::Win32ScreenIoBackend for MockScreenBackend {
     /// Returns `(1, ok, mode)` from `self.out_con`.
     fn query_stdout_console(&self) -> (usize, c_int, u32) {
-        match self.out_con {
-            Some(m) => (1, 1, m),
-            None => (1, 0, 0),
-        }
+        self.out_con.map_or((1, 0, 0), |m| (1, 1, m))
     }
 
     /// Returns `(2, ok, mode)` from `self.in_con`.
     fn query_stdin_console(&self) -> (usize, c_int, u32) {
-        match self.in_con {
-            Some(m) => (2, 1, m),
-            None => (2, 0, 0),
-        }
+        self.in_con.map_or((2, 0, 0), |m| (2, 1, m))
     }
 
     /// No-op console mode setter.
@@ -1735,6 +1729,10 @@ impl coblang_rt::screen_abi::win32_test_support::Win32ScreenIoBackend for MockSc
 
 #[cfg(windows)]
 /// Exercises [`MockScreenBackend`] console VT output, invalid-fd EOF, and non-pipe wait branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 fn exercise_mock_console_and_nonpipe_branches() {
     use coblang_rt::screen_abi::win32_test_support::{ensure_vt_output_with, poll_stdin_byte_with};
     use std::cell::Cell;
@@ -1809,6 +1807,10 @@ fn exercise_mock_console_and_nonpipe_branches() {
 
 #[cfg(windows)]
 /// Exercises [`MockScreenBackend`] pipe polling, timeout, and broken-pipe branches.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 fn exercise_mock_pipe_branches() {
     use coblang_rt::screen_abi::win32_test_support::poll_stdin_byte_with;
     use std::cell::Cell;
@@ -1887,6 +1889,10 @@ fn exercise_mock_pipe_branches() {
 
 #[cfg(windows)]
 /// Exercises every `Kernel32ScreenIoBackend`, console, pipe, wait-handle, timeout, and EOF branch on Windows.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[test]
 fn win32_screen_console_and_pipe_branches() {
     use coblang_rt::screen_abi::win32_test_support::{

@@ -39,7 +39,6 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             "--workspace",
             "--branch",
             "--include-build-script",
-            "--include-ffi",
             "--ignore-filename-regex",
             r"(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)",
             "--quiet",

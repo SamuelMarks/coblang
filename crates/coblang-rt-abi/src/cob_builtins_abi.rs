@@ -4848,20 +4848,19 @@ pub fn ensure_all_runtime_builtins_registered() {
 }
 
 /// Process-startup initializer invoked automatically via `__DATA,__mod_init_func` / `.init_array` / `.CRT$XCU`.
+#[cfg(not(target_family = "wasm"))]
 extern "C" fn init_builtin_cbl_subroutines() {
     ensure_all_runtime_builtins_registered();
 }
 
 /// Linker-retained constructor pointer ensuring [`init_builtin_cbl_subroutines`] runs before `main()`.
+#[cfg(not(target_family = "wasm"))]
 #[used]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
-#[cfg_attr(
-    any(target_os = "linux", target_family = "wasm"),
-    unsafe(link_section = ".init_array")
-)]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
 #[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
 #[expect(
     unsafe_code,
-    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF & WASM `.init_array` / PE `.CRT$XCU` initializer pointer."
+    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF `.init_array` / PE `.CRT$XCU` initializer pointer."
 )]
 static BUILTIN_CBL_INIT: extern "C" fn() = init_builtin_cbl_subroutines;

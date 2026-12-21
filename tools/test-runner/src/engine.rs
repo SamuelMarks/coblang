@@ -2408,8 +2408,8 @@ enum WasmCommandResolution {
     InvokeWasmtime {
         /// Resolved `wasmtime` executable path.
         wasmtime_bin: PathBuf,
-        /// Host RPC & `wasmtime` invocation specification.
-        rpc_spec: WasmHostRpcSpec,
+        /// Boxed host RPC & `wasmtime` invocation specification.
+        rpc_spec: Box<WasmHostRpcSpec>,
         /// Whether to strip `wasmtime --invoke` trailing integer return line.
         strip_ret: bool,
     },
@@ -2505,7 +2505,7 @@ fn resolve_wasm_command_override(
     let strip_ret = auto_invoke.is_some_and(|(_, has_ret)| has_ret);
     Ok(WasmCommandResolution::InvokeWasmtime {
         wasmtime_bin,
-        rpc_spec,
+        rpc_spec: Box::new(rpc_spec),
         strip_ret,
     })
 }

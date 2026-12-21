@@ -1400,7 +1400,6 @@ def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
                 "--workspace",
                 "--branch",
                 "--include-build-script",
-                "--include-ffi",
                 "--ignore-filename-regex",
                 r"(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)",
                 "--json",

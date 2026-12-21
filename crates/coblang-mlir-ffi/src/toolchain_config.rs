@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -689,6 +690,51 @@ impl ShimCompileSpec {
             .as_deref()
             .unwrap_or(default_compiler)
     }
+
+    /// Filters `CFLAGS*` and `CXXFLAGS*` environment pairs so `cargo-llvm-cov --include-ffi`
+    /// never injects `-fprofile-instr-generate`, `-fcoverage-mapping`, or `-fprofile-update`
+    /// into a fallback compiler whose LLVM major version was not verified against `rustc`.
+    ///
+    /// # Arguments
+    ///
+    /// * `vars` - Ambient `(key, value)` environment pairs (typically [`std::env::vars_os`]).
+    #[must_use]
+    pub fn sanitized_env_vars<I>(&self, vars: I) -> Vec<(OsString, OsString)>
+    where
+        I: IntoIterator<Item = (OsString, OsString)>,
+    {
+        if self.compiler_override.is_some() {
+            return vars.into_iter().collect();
+        }
+        vars.into_iter()
+            .map(|(key, val)| {
+                let key_str = key.to_string_lossy();
+                if key_str.contains("CFLAGS") || key_str.contains("CXXFLAGS") {
+                    let val_str = val.to_string_lossy();
+                    let filtered: Vec<&str> = val_str
+                        .split_whitespace()
+                        .filter(|tok| !is_clang_coverage_env_token(tok))
+                        .collect();
+                    (key, OsString::from(filtered.join(" ")))
+                } else {
+                    (key, val)
+                }
+            })
+            .collect()
+    }
+}
+
+/// Returns `true` when `token` is a Clang source-based coverage flag injected by `cargo-llvm-cov --include-ffi`.
+///
+/// # Arguments
+///
+/// * `token` - Whitespace-delimited flag token from `CFLAGS*` or `CXXFLAGS*`.
+#[must_use]
+fn is_clang_coverage_env_token(token: &str) -> bool {
+    let stripped = token.strip_prefix("-clang:").unwrap_or(token);
+    stripped.starts_with("-fprofile-instr-generate")
+        || stripped.starts_with("-fcoverage-mapping")
+        || stripped.starts_with("-fprofile-update")
 }
 
 /// Extracts the LLVM major version reported by `rustc -vV` (`"LLVM version: <major>.<minor>..."`).
@@ -825,6 +871,7 @@ fn plan_msvc_shim_flags(
         String::from("/external:W0"),
         ext_inc,
         String::from("/W4"),
+        String::from("/wd4702"),
         String::from("/WX"),
     ];
     let mut c_o = vec![

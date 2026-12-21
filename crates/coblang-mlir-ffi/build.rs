@@ -18,6 +18,7 @@ use toolchain_config::{ShimCompileSpec, execute_mlir_ffi_build_script};
 fn compile_ffi_shim(spec: &ShimCompileSpec) {
     let mut build = cc::Build::new();
     build
+        .set_envs_snapshot(spec.sanitized_env_vars(std::env::vars_os()))
         .cpp(spec.is_cpp())
         .file(spec.source_file)
         .static_crt(spec.use_static_crt());

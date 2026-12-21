@@ -454,6 +454,18 @@ pub fn current_module_source_and_id() -> (String, String) {
     })
 }
 
+/// Returns the activating caller's `MODULE-ID` (`module_stack[len - 2]`), or an empty string at top level.
+#[must_use]
+pub fn current_module_caller_id() -> String {
+    with_m12_tls(|tls| {
+        tls.module_stack
+            .len()
+            .checked_sub(2)
+            .and_then(|i| tls.module_stack.get(i))
+            .map_or_else(String::new, |m| m.module_id.clone())
+    })
+}
+
 /// Registers a compiled `FUNCTION-ID` User-Defined Function in the process-wide UDF registry.
 ///
 /// # Arguments
@@ -532,6 +544,7 @@ pub unsafe extern "C" fn coblang_rt_m12_invoke_udf(
 
     let mut found = { lock_m12().udf_registry.get(&key).copied() };
     if found.is_none() {
+        crate::cob_builtins_abi::ensure_all_runtime_builtins_registered();
         let env_val = crate::rt_pal::rt_env_var("COB_LIBRARY_PATH");
         let _ignored = resolve_dynamic_module(&raw_name, env_val.as_deref());
         found = lock_m12().udf_registry.get(&key).copied();

@@ -121,6 +121,8 @@ def rustflags_for_wasm_target(
             "-C",
             "opt-level=3",
             "-C",
+            "debuginfo=0",
+            "-C",
             f"target-feature={','.join(features)}",
         ]
     )
@@ -614,6 +616,7 @@ class BuildWasmSysrootSelfTests(unittest.TestCase):
     def test_rustflags_and_bitcode_detection(self) -> None:
         """Verifies target feature composition, `+atomics` on threads, and bitcode archive detection."""
         std_flags = rustflags_for_wasm_target("wasm32-wasip1", lto_bitcode=False)
+        self.assertIn("debuginfo=0", std_flags)
         self.assertIn("+simd128", std_flags)
         self.assertIn("+tail-call", std_flags)
         self.assertNotIn("+atomics", std_flags)

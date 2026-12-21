@@ -494,6 +494,14 @@ STOP RUN.
 ///
 /// * `dir` - Temporary working directory.
 /// * `rt_dir` - Directory containing compiled `coblang_rt.dll` and `coblang_rt.dll.lib`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if compilation, MSVC linker discovery, linking, or execution fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(windows)]
 fn link_and_run_native_artifacts(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
     use coblang_codegen::{
@@ -531,7 +539,7 @@ EXIT PROGRAM.
         object_inputs: vec![mod_o_path],
         output_path: mod_dll_path.clone(),
         runtime_lib_dir: rt_dir.to_path_buf(),
-        extra_lib_dirs: lib_dirs.clone(),
+        extra_lib_dirs: lib_dirs,
         extra_libs: Vec::new(),
         runtime_strategy: RuntimeLinkStrategy::DynamicRuntime,
         debug_pdb_path: None,
@@ -564,10 +572,10 @@ STOP RUN.
     };
     invoke_msvc_linker(&exe_spec)?;
 
-    let path_env = match std::env::var("PATH") {
-        Ok(p) => format!("{};{p}", rt_dir.display()),
-        Err(_) => rt_dir.display().to_string(),
-    };
+    let path_env = std::env::var("PATH").map_or_else(
+        |_| rt_dir.display().to_string(),
+        |p| format!("{};{p}", rt_dir.display()),
+    );
     let run_out = Command::new(&exe_bin_path)
         .current_dir(dir)
         .env("PATH", path_env)
@@ -583,6 +591,14 @@ STOP RUN.
 ///
 /// * `dir` - Temporary working directory.
 /// * `rt_dir` - Runtime library directory.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if script file creation or expected success linker invocations fail.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(windows)]
 fn verify_system_linker_on_windows(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
     let sys_ok = dir.join("sys_ok.cmd");

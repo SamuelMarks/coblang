@@ -263,6 +263,10 @@ const WINPROG_COBOL_SRC: &str = concat!(
 /// # Errors
 ///
 /// Propagates driver compilation or I/O errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(windows)]
 fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
     let mut out = Vec::new();
@@ -322,6 +326,10 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
 /// # Errors
 ///
 /// Propagates driver compilation or I/O errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
 #[cfg(windows)]
 fn verify_native_windows_msvc_c_call_and_errors(
     dir: &Path,

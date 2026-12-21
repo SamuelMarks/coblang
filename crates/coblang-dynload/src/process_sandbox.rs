@@ -574,6 +574,10 @@ mod win32_job_tests {
     }
 
     /// Exercises all mock branches and live `ProcessTreeGuard` (`job_handle == 0` and `!= 0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion in this test fails.
     #[test]
     fn win32_job_backend_and_guard_branches() {
         for failing in [
