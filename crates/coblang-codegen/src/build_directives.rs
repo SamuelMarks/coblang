@@ -125,12 +125,20 @@ mod tests {
         assert!(arm_lines.contains(&String::from(
             "cargo:rustc-link-search=native=/opt/zstd/lib"
         )));
-        assert!(arm_lines.contains(&String::from(
-            "cargo:rustc-link-search=native=/opt/llvm20/lib"
-        )));
-        assert!(arm_lines.contains(&String::from(
-            "cargo:rustc-link-search=native=/vcpkg/installed/arm64-windows/lib"
-        )));
+        let expected_llvm20 = format!(
+            "cargo:rustc-link-search=native={}",
+            Path::new("/opt/llvm20").join("lib").display()
+        );
+        let expected_arm_vcpkg = format!(
+            "cargo:rustc-link-search=native={}",
+            Path::new("/vcpkg")
+                .join("installed")
+                .join("arm64-windows")
+                .join("lib")
+                .display()
+        );
+        assert!(arm_lines.contains(&expected_llvm20));
+        assert!(arm_lines.contains(&expected_arm_vcpkg));
 
         env_map.insert("CARGO_CFG_TARGET_ARCH", "x86_64");
         let x64_missing = collect_codegen_build_directives(
@@ -144,8 +152,14 @@ mod tests {
             &|k| env_map.get(k).map(|v| String::from(*v)),
             &|p: &Path| valid_dirs.contains(p),
         );
-        assert!(x64_found.contains(&String::from(
-            "cargo:rustc-link-search=native=/vcpkg/installed/x64-windows/lib"
-        )));
+        let expected_x64_vcpkg = format!(
+            "cargo:rustc-link-search=native={}",
+            Path::new("/vcpkg")
+                .join("installed")
+                .join("x64-windows")
+                .join("lib")
+                .display()
+        );
+        assert!(x64_found.contains(&expected_x64_vcpkg));
     }
 }

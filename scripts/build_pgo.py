@@ -547,6 +547,11 @@ def run_self_test() -> int:
                 == pref_pd
             )
 
+        fake_pd_win = tmp_p / "override_win" / "llvm-profdata.exe"
+        fake_pd_win.parent.mkdir(parents=True)
+        fake_pd_win.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_pd_win.chmod(0o755)
+
         with unittest.mock.patch(
             "subprocess.run",
             return_value=subprocess.CompletedProcess(["rustc"], 1, "", ""),
@@ -557,9 +562,11 @@ def run_self_test() -> int:
             )
             assert (
                 discover_llvm_profdata(
-                    {"PATH": str(fake_pd.parent)}, is_windows=False, std_prefixes=()
-                )
-                == fake_pd
+                    {"PATH": str(fake_pd_win.parent)},
+                    is_windows=True,
+                    std_prefixes=(),
+                ).resolve()
+                == fake_pd_win.resolve()
             )
             with tc.assertRaises(FileNotFoundError):
                 discover_llvm_profdata(

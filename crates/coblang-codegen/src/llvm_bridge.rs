@@ -1558,11 +1558,7 @@ fn create_configured_target_machine_with_options(
     } else {
         LLVMRelocMode::LLVMRelocPIC
     };
-    let cg_opt = if is_wasm && opt == OptimizationLevel::O0 {
-        LLVMCodeGenOptLevel::LLVMCodeGenLevelLess
-    } else {
-        map_codegen_opt_level(opt)
-    };
+    let cg_opt = map_codegen_opt_level(opt);
 
     #[expect(
         unsafe_code,
@@ -1753,11 +1749,16 @@ fn emit_machine_buffer_with_options(
         wasm_override,
     )?;
     let ok_unit: Result<()> = Ok(());
-    let pass_res = LlvmPassPipelinePreset::from_opt_level(opt)
+    let effective_passes = LlvmPassPipelinePreset::from_opt_level(opt)
         .pipeline_str()
-        .map_or(ok_unit, |passes| {
-            run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)
+        .or_else(|| {
+            TargetObjectFormat::from_target_triple(triple)
+                .is_wasm()
+                .then_some("function(sroa,instcombine,simplifycfg)")
         });
+    let pass_res = effective_passes.map_or(ok_unit, |passes| {
+        run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)
+    });
 
     pass_res.and_then(|()| {
         #[expect(

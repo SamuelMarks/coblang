@@ -4970,68 +4970,74 @@ fn lower_and_stage_unit(
             )?;
         }
 
-        let mlir_ctx = CobolMlirContext::new();
-        let decimal_policy = FastDecimalLoweringPolicy::for_opt_level(parsed.optimization);
-        lower_hir_to_cobol_mlir_with_policy(
-            &mlir_ctx,
-            &bundle.resolved_hir,
-            &bundle.source_map,
-            &bundle.interner,
-            decimal_policy,
-        )
-        .and_then(|verified_cobol| {
-            if emit_cobol_mlir {
-                return run_cobol_opt_passes(&mlir_ctx, verified_cobol, parsed.optimization)
-                    .and_then(|optimized_cobol| {
-                        write_textual_ir_output(
+        let llvm_mod_res: Result<Option<coblang_codegen::OwnedLlvmModule>> = {
+            let mlir_ctx = CobolMlirContext::new();
+            let decimal_policy = FastDecimalLoweringPolicy::for_opt_level(parsed.optimization);
+            lower_hir_to_cobol_mlir_with_policy(
+                &mlir_ctx,
+                &bundle.resolved_hir,
+                &bundle.source_map,
+                &bundle.interner,
+                decimal_policy,
+            )
+            .and_then(|verified_cobol| {
+                if emit_cobol_mlir {
+                    return run_cobol_opt_passes(&mlir_ctx, verified_cobol, parsed.optimization)
+                        .and_then(|optimized_cobol| {
+                            write_textual_ir_output(
+                                cwd,
+                                input,
+                                parsed.output_path.as_deref(),
+                                "mlir",
+                                &optimized_cobol.to_mlir_text(),
+                                stdout,
+                            )
+                            .map(|()| None)
+                        });
+                }
+                let main_mode = select_unit_main_entry_mode(
+                    parsed,
+                    cwd,
+                    staging.has_freestanding_crt1_cmd,
+                    *cobol_idx,
+                );
+                *cobol_idx = cobol_idx.saturating_add(1);
+                lower_cobol_to_llvm_mlir_for_target(
+                    &mlir_ctx,
+                    &verified_cobol,
+                    parsed.optimization,
+                    main_mode,
+                    parsed.target_triple_override(),
+                )
+                .and_then(|lowered_llvm| {
+                    if emit_llvm_mlir {
+                        return write_textual_ir_output(
                             cwd,
                             input,
                             parsed.output_path.as_deref(),
                             "mlir",
-                            &optimized_cobol.to_mlir_text(),
+                            &lowered_llvm.to_mlir_text(),
                             stdout,
                         )
-                        .map(|()| true)
-                    });
-            }
-            let main_mode = select_unit_main_entry_mode(
-                parsed,
-                cwd,
-                staging.has_freestanding_crt1_cmd,
-                *cobol_idx,
-            );
-            *cobol_idx = cobol_idx.saturating_add(1);
-            lower_cobol_to_llvm_mlir_for_target(
-                &mlir_ctx,
-                &verified_cobol,
-                parsed.optimization,
-                main_mode,
-                parsed.target_triple_override(),
-            )
-            .and_then(|lowered_llvm| {
-                if emit_llvm_mlir {
-                    return write_textual_ir_output(
-                        cwd,
-                        input,
-                        parsed.output_path.as_deref(),
-                        "mlir",
-                        &lowered_llvm.to_mlir_text(),
-                        stdout,
-                    )
-                    .map(|()| true);
-                }
-                translate_and_stage_llvm_unit(
-                    &lowered_llvm,
-                    (&bundle.resolved_hir.0, &bundle.source_map, &bundle.interner),
-                    parsed,
-                    cwd,
-                    input,
-                    *cobol_idx,
-                    (stdout, staging),
-                )
-                .map(|()| false)
+                        .map(|()| None);
+                    }
+                    translate_to_llvm_module(&lowered_llvm).map(Some)
+                })
             })
-        })
+        };
+        let Some(llvm_mod) = llvm_mod_res? else {
+            return Ok(true);
+        };
+        stage_translated_llvm_unit(
+            &llvm_mod,
+            (&bundle.resolved_hir.0, &bundle.source_map, &bundle.interner),
+            parsed,
+            cwd,
+            input,
+            *cobol_idx,
+            (stdout, staging),
+        )
+        .map(|()| false)
     })
 }
 
@@ -5141,11 +5147,11 @@ fn run_compiled_job(
     ))
 }
 
-/// Translates `lowered_llvm` to an LLVM module, attaches optional DWARF info, and emits/stages the artifact.
+/// Attaches optional DWARF/CodeView debug info to `llvm_mod` and emits or stages the target artifact.
 ///
 /// # Arguments
 ///
-/// * `lowered_llvm` - Verified `llvm` dialect MLIR module.
+/// * `llvm_mod` - Translated [`coblang_codegen::OwnedLlvmModule`].
 /// * `hir_meta` - `(hir_module, source_map, interner)` tuple for DWARF emission.
 /// * `parsed` - Parsed driver CLI options.
 /// * `cwd` - Working directory.
@@ -5155,9 +5161,9 @@ fn run_compiled_job(
 ///
 /// # Errors
 ///
-/// Propagates LLVM module translation, DWARF attachment, or artifact emission errors.
-fn translate_and_stage_llvm_unit(
-    lowered_llvm: &coblang_mlir::LoweredLlvmMlirModule<'_>,
+/// Propagates DWARF attachment or artifact emission errors.
+fn stage_translated_llvm_unit(
+    llvm_mod: &coblang_codegen::OwnedLlvmModule,
     hir_meta: (&coblang_hir::HirModule, &SourceMap, &SymbolInterner),
     parsed: &ParsedDriverInvocation,
     cwd: &Path,
@@ -5172,44 +5178,42 @@ fn translate_and_stage_llvm_unit(
         .map_or_else(host_default_target_triple, String::from);
     let obj_fmt = TargetObjectFormat::from_target_triple(&triple);
     let dbg_fmt = parsed.resolve_debug_info_format(obj_fmt);
-    translate_to_llvm_module(lowered_llvm).and_then(|llvm_mod| {
-        staging
-            .wasm_c_exports
-            .extend(collect_llvm_module_wasm_exports(&llvm_mod));
-        let dbg_res = if dbg_fmt == DebugInfoFormat::None {
-            Ok(())
-        } else {
-            let src_path = cwd.join(input);
-            let cu_spec = build_dwarf_compile_unit_spec(
-                hir_mod,
-                source_map,
-                interner,
-                &src_path,
-                parsed.optimization,
-            );
-            emit_debug_info_for_format(
-                &llvm_mod,
-                &cu_spec,
-                &DebugInfoEmissionConfig {
-                    format: dbg_fmt,
-                    target_triple: triple.clone(),
-                },
-            )
-        };
-        dbg_res.and_then(|()| {
-            emit_or_stage_llvm_artifact(
-                parsed,
-                &LlvmArtifactUnitCtx {
-                    cwd,
-                    input,
-                    cobol_idx,
-                    triple: &triple,
-                },
-                &llvm_mod,
-                stdout,
-                staging,
-            )
-        })
+    staging
+        .wasm_c_exports
+        .extend(collect_llvm_module_wasm_exports(llvm_mod));
+    let dbg_res = if dbg_fmt == DebugInfoFormat::None {
+        Ok(())
+    } else {
+        let src_path = cwd.join(input);
+        let cu_spec = build_dwarf_compile_unit_spec(
+            hir_mod,
+            source_map,
+            interner,
+            &src_path,
+            parsed.optimization,
+        );
+        emit_debug_info_for_format(
+            llvm_mod,
+            &cu_spec,
+            &DebugInfoEmissionConfig {
+                format: dbg_fmt,
+                target_triple: triple.clone(),
+            },
+        )
+    };
+    dbg_res.and_then(|()| {
+        emit_or_stage_llvm_artifact(
+            parsed,
+            &LlvmArtifactUnitCtx {
+                cwd,
+                input,
+                cobol_idx,
+                triple: &triple,
+            },
+            llvm_mod,
+            stdout,
+            staging,
+        )
     })
 }
 
@@ -6612,9 +6616,6 @@ fn collect_filtered_wasm_cobcrun_objs(
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "o"))
         .collect();
-    if objs.is_empty() {
-        return Ok(None);
-    }
     let preloaded_paths = warn_missing_wasm_cobcrun_preloads(plan, cwd, stderr);
     if find_wasm_module_for_cobcrun(target_name, &plan.search_dirs, cwd).is_none()
         && preloaded_paths.is_empty()
@@ -6624,6 +6625,9 @@ fn collect_filtered_wasm_cobcrun_objs(
             "libcob: error: module '{target_name}' not found{LF}"
         );
         return Err(());
+    }
+    if objs.is_empty() {
+        return Ok(None);
     }
     objs.sort();
     Ok(Some(objs))

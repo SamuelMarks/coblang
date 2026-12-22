@@ -660,6 +660,115 @@ fn build_cross_target_driver_args_and_subprogram_objects_coverage() -> Result<()
     Ok(())
 }
 
+/// Covers every fast-path and fallback branch of pure pre-link WebAssembly subprogram `.o` staging.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary directory creation or cleanup fails.
+///
+/// # Panics
+///
+/// Panics if any staged `-c -o .wasm_objs/<stem>.o` or `-m -save-temps=.wasm_objs` assertion fails.
+#[test]
+fn build_cross_target_pure_subprogram_staging_branches() -> Result<()> {
+    let tmp = make_temp_dir()?;
+    let pure_sub = make_compile_spec(CompilationMode::CompileModule, &["sub_a.cob"], ".");
+    let build_exe = make_compile_spec(CompilationMode::BuildExecutable, &["main_a.cob"], "");
+    let pure_manifest = make_manifest(
+        "canary/pure_sub",
+        SuiteId::Canary,
+        "tests/canary/pure_sub.cob",
+        Vec::new(),
+        vec![
+            TestStep::CompileCobol(pure_sub.clone()),
+            TestStep::CompileCobol(build_exe.clone()),
+            make_noop_run_spec("main_a", false),
+        ],
+    );
+    let empty_out_sub = make_compile_spec(CompilationMode::CompileModule, &["sub_b.cob"], "");
+    for (spec_ref, expected_obj) in [
+        (&pure_sub, ".wasm_objs/sub_a.o"),
+        (&empty_out_sub, ".wasm_objs/sub_b.o"),
+    ] {
+        let staged = build_cross_target_driver_cli_args(
+            DriverFlavor::Coblang,
+            spec_ref,
+            OptimizationLevel::O0,
+            &pure_manifest,
+            "wasm32-wasip1",
+            None,
+            &tmp,
+        );
+        assert!(staged.contains(&String::from("-c")));
+        assert!(staged.contains(&String::from(expected_obj)));
+    }
+    assert!(tmp.join(".wasm_objs").is_dir());
+
+    let mut fail_sub = pure_sub.clone();
+    fail_sub.expected_success = false;
+    let mut job_j_sub = pure_sub.clone();
+    job_j_sub.raw_flags = vec![String::from("-O0"), String::from("-j")];
+    let mut job_long_sub = pure_sub.clone();
+    job_long_sub.raw_flags = vec![String::from("--job=x")];
+    let multi_src_sub = make_compile_spec(CompilationMode::CompileModule, &["a.cob", "b.cob"], "");
+    let stdin_sub = make_compile_spec(CompilationMode::CompileModule, &["-"], "");
+    let root_sub = make_compile_spec(CompilationMode::CompileModule, &["/"], "");
+
+    for fallback_spec in [
+        &fail_sub,
+        &job_j_sub,
+        &job_long_sub,
+        &multi_src_sub,
+        &stdin_sub,
+        &root_sub,
+    ] {
+        let fb_args = build_cross_target_driver_cli_args(
+            DriverFlavor::Coblang,
+            fallback_spec,
+            OptimizationLevel::O0,
+            &pure_manifest,
+            "wasm32-wasip1",
+            None,
+            &tmp,
+        );
+        assert!(fb_args.contains(&String::from("-m")));
+    }
+
+    let chk_step = TestStep::CompileCobol(make_compile_spec(
+        CompilationMode::SyntaxOnly,
+        &["c.cob"],
+        "",
+    ));
+    for fb_steps in [
+        vec![TestStep::CompileCobol(pure_sub.clone())],
+        vec![
+            TestStep::CompileCobol(build_exe.clone()),
+            chk_step,
+            TestStep::CompileCobol(pure_sub.clone()),
+        ],
+        vec![
+            TestStep::CompileCobol(pure_sub.clone()),
+            TestStep::CompileCobol(build_exe),
+            make_noop_run_spec("other_mod", true),
+        ],
+    ] {
+        let fb_manifest =
+            make_manifest("canary/fb", SuiteId::Canary, "fb.cob", Vec::new(), fb_steps);
+        let fb_args = build_cross_target_driver_cli_args(
+            DriverFlavor::Coblang,
+            &pure_sub,
+            OptimizationLevel::O0,
+            &fb_manifest,
+            "wasm32-wasip1",
+            None,
+            &tmp,
+        );
+        assert!(fb_args.contains(&String::from("-m")));
+    }
+    fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
 /// Executes end-to-end multi-step `InProcessCrossTarget` (`CompileModule` -> `BuildExecutable`)
 /// plus `run_cli` `summary --write-baseline`, `run-one`, and conflict error handling.
 ///

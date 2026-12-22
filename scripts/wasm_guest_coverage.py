@@ -672,7 +672,7 @@ def discover_toolchain_paths(
         RuntimeError: If any required executable or WASI P2 artifact cannot be located.
     """
     wasmtime_candidates: list[Path] = []
-    env_wt = env.get("WASMTIME_BIN")
+    env_wt = env.get("WASMTIME_BIN") or env.get("COBLANG_WASMTIME")
     if env_wt:
         wasmtime_candidates.append(Path(env_wt))
     wasmtime_candidates.append(

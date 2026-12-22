@@ -36,7 +36,7 @@ import zipfile
 from collections.abc import Callable, Sequence
 
 WASI_SDK_VERSION: str = "25.0"
-WASMTIME_VERSION: str = "29.0.1"
+WASMTIME_VERSION: str = "43.0.0"
 BINARYEN_VERSION: str = "121"
 WASM_TOOLS_VERSION: str = "1.225.0"
 

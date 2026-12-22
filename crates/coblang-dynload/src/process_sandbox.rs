@@ -497,6 +497,14 @@ fn attach_pid_to_win32_job(pid: u32) -> usize {
     attach_pid_to_win32_job_with_backend(pid, &Kernel32JobBackend)
 }
 
+#[cfg(not(windows))]
+impl Drop for ProcessTreeGuard {
+    /// Reaps any surviving background descendants in the isolated Unix process group `-child_pid`.
+    fn drop(&mut self) {
+        send_group_sigkill_for_pid(self.child_pid);
+    }
+}
+
 #[cfg(windows)]
 impl Drop for ProcessTreeGuard {
     /// Closes the owned Win32 Job Object handle (`KILL_ON_JOB_CLOSE` reaps any surviving child processes).

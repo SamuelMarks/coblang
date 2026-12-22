@@ -1114,6 +1114,7 @@ fn handle_wasm_rpc_exec(
         }
     }
     if is_bg {
+        coblang_dynload::configure_isolated_command(&mut cmd);
         let rc = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1372,6 +1373,7 @@ impl WasmHostRpcGuard {
                 .ok()
                 .map_or_default(|mut v| core::mem::take(&mut *v));
             for mut child in bg_procs {
+                coblang_dynload::send_group_sigkill_for_pid(child.id());
                 let _killed = child.kill();
                 let _waited = child.wait();
             }

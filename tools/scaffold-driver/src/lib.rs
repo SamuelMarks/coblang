@@ -227,7 +227,7 @@ impl ParsedDriverInvocation {
     ///
     /// # Arguments
     ///
-    /// * `obj_format` - Active [`TargetObjectFormat`] used when generic `-g` / `-debug` is passed.
+    /// * `obj_format` - Active [`TargetObjectFormat`] used when generic `-g` is passed.
     #[must_use]
     pub fn resolve_debug_info_format(&self, obj_format: TargetObjectFormat) -> DebugInfoFormat {
         let mut fmt = DebugInfoFormat::None;
@@ -237,7 +237,7 @@ impl ParsedDriverInvocation {
                 "-gdwarf" | "-gdwarf-4" => fmt = DebugInfoFormat::DwarfV4,
                 "-gdwarf-5" => fmt = DebugInfoFormat::DwarfV5,
                 "-gcodeview" => fmt = DebugInfoFormat::CodeViewPdb,
-                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "--debug" | "-d" => {
+                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" => {
                     fmt = DebugInfoFormat::default_for_object_format(obj_format);
                 }
                 _ => {}
@@ -786,6 +786,7 @@ fn apply_driver_token(
         }
         "-m" | "-shared" | "-b" => {
             inv.mode = CompilationMode::CompileModule;
+            inv.executable_requested = false;
             inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
         }
         "-x" => {
@@ -1112,6 +1113,7 @@ fn apply_short_job_or_bundled(inv: &mut ParsedDriverInvocation, tail: &str) {
                 }
                 'm' | 'b' => {
                     inv.mode = CompilationMode::CompileModule;
+                    inv.executable_requested = false;
                     inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
                 }
                 'c' => {

@@ -1822,6 +1822,52 @@ pub fn build_driver_cli_args(
     args
 }
 
+/// Returns `Some(".wasm_objs/<stem>.o")` when `spec` is a pure pre-link WebAssembly subprogram.
+///
+/// Requires all `CompileModule` steps to precede `BuildExecutable`, no `via_cobcrun` steps,
+/// and no explicit output filename or `-j`/`--job` immediate-run flag.
+///
+/// # Arguments
+///
+/// * `spec` - Compilation step specification.
+/// * `manifest` - Owning [`TestManifest`].
+#[must_use]
+fn wasm_staged_subprogram_object_output(
+    spec: &CompileCobolSpec,
+    manifest: &TestManifest,
+) -> Option<String> {
+    if !spec.expected_success
+        || (!spec.output.is_empty() && spec.output != ".")
+        || spec
+            .raw_flags
+            .iter()
+            .any(|f| f.starts_with("-j") || f.starts_with("--job"))
+    {
+        return None;
+    }
+    let [single_src] = spec.sources.as_slice() else {
+        return None;
+    };
+    let stem = Path::new(single_src)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|_| single_src != "-")?;
+    let mut saw_exe = false;
+    for step in &manifest.steps {
+        match step {
+            TestStep::CompileCobol(cb) if cb.mode == CompilationMode::BuildExecutable => {
+                saw_exe = true;
+            }
+            TestStep::CompileCobol(cb) if saw_exe && cb.mode == CompilationMode::CompileModule => {
+                return None;
+            }
+            TestStep::RunBinary(rb) if rb.via_cobcrun => return None,
+            _ => {}
+        }
+    }
+    saw_exe.then(|| format!(".wasm_objs/{stem}.o"))
+}
+
 /// Builds cross-target driver CLI flags, injecting `--target=<triple>`, optional `--wasm-sysroot`,
 ///
 /// and multi-step WebAssembly `.o` subprogram linking across `CompileModule` -> `BuildExecutable` / `via_cobcrun` steps.
@@ -1854,9 +1900,22 @@ pub fn build_cross_target_driver_cli_args(
         prefix.push(String::from("-fno-wasm-opt"));
     }
 
-    let mut base = build_driver_cli_args(flavor, spec, opt);
+    let staged_sub_spec = if is_wasm && spec.mode == CompilationMode::CompileModule {
+        wasm_staged_subprogram_object_output(spec, manifest).map(|obj_out| {
+            let _ignored = std::fs::create_dir_all(sandbox.join(".wasm_objs"));
+            prefix.push(String::from("-m"));
+            let mut s = spec.clone();
+            s.mode = CompilationMode::CompileObject;
+            s.output = obj_out;
+            s
+        })
+    } else {
+        None
+    };
+    let eff_spec = staged_sub_spec.as_ref().unwrap_or(spec);
+    let mut base = build_driver_cli_args(flavor, eff_spec, opt);
     if is_wasm {
-        let mut current_stems: Vec<String> = spec
+        let mut current_stems: Vec<String> = eff_spec
             .sources
             .iter()
             .filter_map(|s| {
@@ -1868,16 +1927,16 @@ pub fn build_cross_target_driver_cli_args(
             })
             .map(str::to_ascii_lowercase)
             .collect();
-        if !spec.output.is_empty() {
+        if !eff_spec.output.is_empty() {
             current_stems.extend(
-                Path::new(&spec.output)
+                Path::new(&eff_spec.output)
                     .file_stem()
                     .and_then(|st| st.to_str())
                     .map(str::to_ascii_lowercase),
             );
         }
         let prior_objs = collect_prior_wasm_subprogram_objects(sandbox, &current_stems);
-        if spec.mode == CompilationMode::CompileModule {
+        if eff_spec.mode == CompilationMode::CompileModule {
             let cobcrun_targets: Vec<String> = manifest
                 .steps
                 .iter()

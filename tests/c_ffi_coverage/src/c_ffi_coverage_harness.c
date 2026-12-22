@@ -697,7 +697,26 @@ static int exercise_sigterm_init_branches(void) {
     __coblang_sigterm_init();
     failures += (__cob_sig_argc != 16);
 
-    g_posix_mock_read_len = 4;
+    g_posix_mock_read_len = 2;
+    __coblang_sigterm_init();
+    failures += (__cob_sig_argc != 1);
+
+    static const char k_slash_cmd[] = "/usr/bin/prog\0arg1\0";
+    memcpy(g_posix_mock_cmdline, k_slash_cmd, sizeof(k_slash_cmd) - 1);
+    g_posix_mock_read_len = (ssize_t)(sizeof(k_slash_cmd) - 1);
+    __coblang_sigterm_init();
+    failures += (__cob_sig_argc != 2);
+
+    static const char k_qemu_cmd[] =
+        "qemu-s390x\0-L\0/sys\0-cpu\0z13\0-E\0K=V\0-U\0OLD\0-d\0./app\0--arg\0";
+    memcpy(g_posix_mock_cmdline, k_qemu_cmd, sizeof(k_qemu_cmd) - 1);
+    g_posix_mock_read_len = (ssize_t)(sizeof(k_qemu_cmd) - 1);
+    __coblang_sigterm_init();
+    failures += (__cob_sig_argc != 2 || strcmp(__cob_sig_argv[0], "./app") != 0);
+
+    static const char k_binfmt_cmd[] = "/usr/libexec/arm-binfmt-P\0-x\0";
+    memcpy(g_posix_mock_cmdline, k_binfmt_cmd, sizeof(k_binfmt_cmd) - 1);
+    g_posix_mock_read_len = (ssize_t)(sizeof(k_binfmt_cmd) - 1);
     __coblang_sigterm_init();
     failures += (__cob_sig_argc != 2);
 #endif

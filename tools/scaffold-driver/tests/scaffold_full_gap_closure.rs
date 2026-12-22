@@ -2315,6 +2315,64 @@ fn exercise_wasm_run_cmd_mtime_parity(tmp: &Path, env: &[(String, String)]) -> R
     Ok(())
 }
 
+/// Exercises `_coblang_cfg/wasm_target.txt` `cobcrun` handling when `.wasm_objs` is empty.
+///
+/// # Arguments
+///
+/// * `tmp` - Parent sandbox directory.
+/// * `env` - Mock `(KEY, VALUE)` toolchain overrides.
+///
+/// # Errors
+///
+/// Returns `CoblangError::Io` if creating the empty sandbox or files fails.
+///
+/// # Panics
+///
+/// Panics if missing-module diagnostics or direct `.wasm` fallback assertions fail.
+fn exercise_wasm_empty_sandbox_cobcrun(tmp: &Path, env: &[(String, String)]) -> Result<()> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let empty_objs_dir = tmp.join("empty_sandbox");
+    std::fs::create_dir_all(empty_objs_dir.join("_coblang_cfg"))?;
+    let mut env_no_host_rt = env.to_vec();
+    env_no_host_rt.push((
+        String::from("COBLANG_RT_LIB_DIR"),
+        empty_objs_dir.join("no_host_rt").display().to_string(),
+    ));
+    for cfg_body in ["", "   \n", "wasm32-wasip1\n"] {
+        std::fs::write(
+            empty_objs_dir.join("_coblang_cfg").join("wasm_target.txt"),
+            cfg_body.as_bytes(),
+        )?;
+        err.clear();
+        let rc = execute_cobcrun_driver(
+            &svec(&["-M", "MISSING_PRELOAD_E", "MISSING_E"]),
+            &env_no_host_rt,
+            &empty_objs_dir,
+            &mut out,
+            &mut err,
+        );
+        if cfg_body.trim() == "wasm32-wasip1" {
+            let err_s = String::from_utf8_lossy(&err);
+            assert_eq!(rc, 1);
+            assert!(err_s.contains("preloading of 'MISSING_PRELOAD_E' failed"));
+            assert!(err_s.contains("module 'MISSING_E' not found"));
+        }
+    }
+    std::fs::write(empty_objs_dir.join("DIRECT_E.so"), MIN_REACTOR_WASM)?;
+    assert_eq!(
+        execute_cobcrun_driver(
+            &svec(&["DIRECT_E"]),
+            env,
+            &empty_objs_dir,
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+    Ok(())
+}
+
 /// Exercises `_coblang_cfg/wasm_target.txt` staged `.wasm_objs` `cobcrun` linking and execution branches.
 ///
 /// # Arguments
@@ -2331,23 +2389,9 @@ fn exercise_wasm_run_cmd_mtime_parity(tmp: &Path, env: &[(String, String)]) -> R
 ///
 /// Panics if any staged `cobcrun` exit code assertion fails.
 fn exercise_wasm_staged_cobcrun(tmp: &Path, sys_s: &str, env: &[(String, String)]) -> Result<()> {
+    exercise_wasm_empty_sandbox_cobcrun(tmp, env)?;
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let empty_objs_dir = tmp.join("empty_sandbox");
-    std::fs::create_dir_all(empty_objs_dir.join("_coblang_cfg"))?;
-    for cfg_body in ["", "   \n", "wasm32-wasip1\n"] {
-        std::fs::write(
-            empty_objs_dir.join("_coblang_cfg").join("wasm_target.txt"),
-            cfg_body.as_bytes(),
-        )?;
-        let _rc = execute_cobcrun_driver(
-            &svec(&["MISSING_E"]),
-            env,
-            &empty_objs_dir,
-            &mut out,
-            &mut err,
-        );
-    }
 
     std::fs::create_dir_all(tmp.join("_coblang_cfg"))?;
     std::fs::write(
