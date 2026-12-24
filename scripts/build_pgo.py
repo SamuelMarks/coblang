@@ -592,6 +592,13 @@ def run_self_test() -> int:
             rc = run_pgo_pipeline(cfg, {"LD_LIBRARY_PATH": "/lib"})
             assert rc == 0
             execute_training_workloads(
+                cfg,
+                tmp_p / "rel",
+                tmp_p / "prof",
+                {"LD_LIBRARY_PATH": "/lib"},
+                is_windows=False,
+            )
+            execute_training_workloads(
                 cfg, tmp_p / "rel", tmp_p / "prof", {}, is_windows=True
             )
             with unittest.mock.patch(

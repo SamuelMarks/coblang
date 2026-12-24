@@ -799,7 +799,10 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
                     tmp / "bad-cache", linux_host, bad_env, skip_rustup=True
                 )
 
-            with contextlib.redirect_stdout(io.StringIO()):
+            with (
+                unittest.mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 self.assertEqual(
                     main(
                         [

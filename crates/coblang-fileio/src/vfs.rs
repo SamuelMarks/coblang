@@ -729,7 +729,7 @@ impl VirtualFsBackend for MemoryVfs {
             map.keys()
                 .filter(|k| {
                     if match_all_relative {
-                        !k.is_absolute()
+                        !k.has_root()
                     } else {
                         k.starts_with(&norm_dir)
                     }

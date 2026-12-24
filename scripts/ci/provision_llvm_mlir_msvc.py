@@ -803,13 +803,26 @@ def run_self_test() -> int:
                 build_and_stage_from_source(src_spec, is_windows=True)
 
         # `main()` across cache hit, dry-run, sdk_url ok, sdk_url bad layout, and source build:
+        assert default_prefix_for("20", "x64", is_windows=True) == pathlib.Path(
+            "C:/llvm-mlir-20-x64"
+        )
+        assert (
+            default_prefix_for("20", "x64", is_windows=False)
+            == pathlib.Path(tempfile.gettempdir()) / "llvm-mlir-20-x64"
+        )
         with (
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
             unittest.mock.patch.dict(os.environ, {}, clear=True),
         ):
             assert main(["--prefix", str(staged_out)]) == 0
-            assert main(["--dry-run"]) == 0
+            assert main(["--dry-run", "--prefix", str(tmp / "cli-dry")]) == 0
+            with unittest.mock.patch.object(
+                sys.modules[__name__],
+                "default_prefix_for",
+                return_value=tmp / "cli-default-dry",
+            ):
+                assert main(["--dry-run"]) == 0
             fake_tf = unittest.mock.Mock()
             _extract_tar_sdk(fake_tf, tmp, use_data_filter=True)
             _extract_tar_sdk(fake_tf, tmp, use_data_filter=False)

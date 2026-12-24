@@ -1754,7 +1754,7 @@ fn emit_machine_buffer_with_options(
         .or_else(|| {
             TargetObjectFormat::from_target_triple(triple)
                 .is_wasm()
-                .then_some("function(sroa,instcombine,simplifycfg)")
+                .then_some("function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)")
         });
     let pass_res = effective_passes.map_or(ok_unit, |passes| {
         run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)

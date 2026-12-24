@@ -1075,13 +1075,18 @@ def run_wasm_target_modes(
 
 
 def default_work_root() -> Path:
-    """Selects ``/Volumes/SharedCargoTarget/wasm_cov_work`` when present, else ``tempfile.gettempdir()``.
+    """Selects ``tempfile.gettempdir()``, falling back to ``/Volumes/SharedCargoTarget`` if `/tmp` has `< 4 GiB` free.
 
     Returns:
         Base directory path for temporary WebAssembly coverage workspaces.
     """
+    tmp_base = Path(tempfile.gettempdir())
     shared = Path("/Volumes/SharedCargoTarget")
-    base = shared if shared.is_dir() else Path(tempfile.gettempdir())
+    base = (
+        shared
+        if shared.is_dir() and shutil.disk_usage(tmp_base).free < 4 * 1024 * 1024 * 1024
+        else tmp_base
+    )
     return base / "wasm_cov_work"
 
 

@@ -420,6 +420,84 @@ fn llvm_wasm_targets_object_assembly_oz_and_lto_emission() -> Result<()> {
     Ok(())
 }
 
+/// Regression test verifying `-O0` WebAssembly emission across all 5 WASM triples on promoted
+/// paragraph helpers (`__cobol_proc___coblang_prog_PROG_3`) requiring multiple `InstCombine` iterations.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[test]
+fn llvm_wasm_o0_multi_iteration_instcombine_regression() -> Result<()> {
+    let cob_src = concat!(
+        "IDENTIFICATION DIVISION.\n",
+        "PROGRAM-ID. prog.\n",
+        "DATA DIVISION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 ZERO-FLD PIC 9 VALUE 0.\n",
+        "01 A PIC 9(3) VALUE 11.\n",
+        "01 B PIC 9(3) VALUE 22.\n",
+        "01 C PIC 9(3) VALUE 33.\n",
+        "01 B2 PIC 9 VALUE 9.\n",
+        "01 FLD PIC S9 VALUE 0.\n",
+        "PROCEDURE DIVISION.\n",
+        "MAIN SECTION.\n",
+        "DIV-SIZE.\n",
+        "    DIVIDE ZERO-FLD INTO A B C\n",
+        "      ON SIZE ERROR\n",
+        "        DISPLAY 'SIZE ERROR ' A ' ' B ' ' C\n",
+        "        DISPLAY 'IN:  ' FUNCTION EXCEPTION-LOCATION\n",
+        "    END-DIVIDE\n",
+        "    DISPLAY 'OUT: ' FUNCTION EXCEPTION-LOCATION.\n",
+        "DIV-NOT-SIZE.\n",
+        "    DIVIDE ZERO-FLD INTO A B C\n",
+        "      NOT ON SIZE ERROR\n",
+        "        DISPLAY 'BAD NOT SIZE ERROR'\n",
+        "    END-DIVIDE\n",
+        "    DISPLAY 'UNCHANGED ' A ' ' B ' ' C\n",
+        "    DISPLAY 'OUT: ' FUNCTION EXCEPTION-LOCATION.\n",
+        "ADD-OVERFLOW.\n",
+        "    ADD 1 TO A B2 C\n",
+        "      ON SIZE ERROR\n",
+        "        DISPLAY 'SIZE ERROR ' A ' ' B2 ' ' C\n",
+        "        DISPLAY 'IN:  ' FUNCTION EXCEPTION-LOCATION\n",
+        "    END-ADD\n",
+        "    DISPLAY 'OUT: ' FUNCTION EXCEPTION-LOCATION.\n",
+        "POW-NOT-SIZE.\n",
+        "    MOVE 0 TO FLD\n",
+        "    COMPUTE FLD = FLD ** FLD\n",
+        "      NOT ON SIZE ERROR DISPLAY 'BAD NOT SIZE ERROR'\n",
+        "    END-COMPUTE\n",
+        "    DISPLAY 'FLD ' FLD\n",
+        "    DISPLAY 'OUT: ' FUNCTION EXCEPTION-LOCATION.\n",
+        "    STOP RUN.\n",
+    );
+
+    for &kind in WasmTargetTripleKind::ALL {
+        let triple = kind.canonical_triple_str();
+        let m_o0 = compile_cobol_for_wasm_mod(
+            cob_src,
+            triple,
+            OptimizationLevel::O0,
+            MainEntryMode::OmitMain,
+        )?;
+        let obj = emit_target_object_with_options(
+            &m_o0,
+            triple,
+            OptimizationLevel::O0,
+            &CodegenEmissionOptions::default(),
+        )?;
+        assert_eq!(
+            obj.as_bytes().get(..8),
+            Some(b"\0asm\x01\x00\x00\x00".as_slice())
+        );
+    }
+    Ok(())
+}
+
 /// Covers [`HostWasmFsProbe`] and [`discover_wasm_ld`] across explicit, environment, SDK, `rustup`, and `PATH` tiers.
 ///
 /// # Errors

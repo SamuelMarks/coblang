@@ -750,9 +750,17 @@ def run_self_test() -> int:
             download_url_to_file("https://example.invalid/g.tar.xz", dl_file)
         assert dl_file.read_bytes() == b"TARBYTES"
 
-        with contextlib.redirect_stdout(io.StringIO()):
+        with (
+            unittest.mock.patch.dict(
+                os.environ, {"PATH": f"{tmp}{os.pathsep}"}, clear=True
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             assert main(["--arch", "x86_64", "--prefix", str(p1)]) == 0
-        with contextlib.redirect_stderr(io.StringIO()):
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             assert main(["--arch", "sparc"]) == 1
 
         parsed_spec, is_st = build_spec_from_args(

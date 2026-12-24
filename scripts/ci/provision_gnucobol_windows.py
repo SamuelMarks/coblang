@@ -673,9 +673,15 @@ def run_self_test() -> int:
         with tc.assertRaises(RuntimeError):
             sync_bundle_cache(tmp / "no_msys", tmp / "bad_sync")
 
-        with contextlib.redirect_stdout(io.StringIO()):
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             assert main(["--arch", "x64", "--cache-dir", str(cdir)]) == 0
-        with contextlib.redirect_stderr(io.StringIO()):
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             assert main(["--arch", "mips"]) == 1
 
         parsed_spec, is_st = build_spec_from_args(

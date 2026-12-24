@@ -85,14 +85,21 @@ def prioritize_windows_msvc_path(
     env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
 
 
+DEFAULT_BREW_LIBS: tuple[str, ...] = ("/opt/homebrew/lib", "/usr/local/lib")
+
+
 def configure_quality_env(
-    repo_root: pathlib.Path, *, is_windows: bool = os.name == "nt"
+    repo_root: pathlib.Path,
+    *,
+    is_windows: bool = os.name == "nt",
+    brew_libs: Sequence[str] = DEFAULT_BREW_LIBS,
 ) -> dict[str, str]:
     """Builds a cross-platform Cargo/LLVM/MLIR subprocess environment.
 
     Args:
         repo_root: Repository root directory.
         is_windows: Whether Windows environment rules are active.
+        brew_libs: Candidate Unix library directories prepended to `LIBRARY_PATH`.
 
     Returns:
         Configured environment dictionary for all Cargo, Clippy, Rustdoc, and `llvm-cov` steps.
@@ -162,7 +169,7 @@ def configure_quality_env(
 
     if not is_windows:
         lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(os.pathsep) if p]
-        for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
+        for brew_lib in brew_libs:
             if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
                 lib_parts.insert(0, brew_lib)
         if lib_parts:
@@ -1789,6 +1796,17 @@ class CheckQualitySelfTest(unittest.TestCase):
                     self.assertEqual(win_lf.read_bytes(), b"L")
                 with cross_platform_file_lock(win_lf):
                     self.assertEqual(win_lf.read_bytes(), b"L")
+            posix_lf = tmp / "posix.lock"
+            fake_fcntl = types.ModuleType("fcntl")
+            fake_fcntl.LOCK_EX = 2  # type: ignore[attr-defined]
+            fake_fcntl.LOCK_UN = 8  # type: ignore[attr-defined]
+            fake_fcntl.flock = mock.MagicMock()  # type: ignore[attr-defined]
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}),
+                cross_platform_file_lock(posix_lf),
+            ):
+                self.assertTrue(posix_lf.is_file())
 
             # `_prefix_matches_llvm_major` branches
             self.assertFalse(_prefix_matches_llvm_major(tmp / "missing", "20"))
@@ -1887,11 +1905,14 @@ class CheckQualitySelfTest(unittest.TestCase):
             fake_home = tmp / "home"
             (fake_home / ".cargo" / "bin").mkdir(parents=True)
             (fake_home / ".rustup").mkdir(parents=True)
+            fake_brew = tmp / "brew_lib"
+            fake_brew.mkdir(parents=True)
+            missing_brew = tmp / "missing_brew"
             with (
                 mock.patch.object(pathlib.Path, "home", return_value=fake_home),
                 mock.patch(f"{__name__}._configure_target_disk_fallbacks"),
             ):
-                # 1. `want_ver = "23"` matching cand_23
+                # 1. `want_ver = "23"` matching cand_23 + POSIX `brew_libs` prepend
                 with (
                     mock.patch.dict(
                         os.environ,
@@ -1902,8 +1923,13 @@ class CheckQualitySelfTest(unittest.TestCase):
                         f"{__name__}._prefix_matches_llvm_major", return_value=True
                     ),
                 ):
-                    env23 = configure_quality_env(tmp)
+                    env23 = configure_quality_env(
+                        tmp,
+                        is_windows=False,
+                        brew_libs=(str(fake_brew), str(missing_brew)),
+                    )
                     self.assertIn("LLVM_SYS_231_PREFIX", env23)
+                    self.assertEqual(env23["LIBRARY_PATH"], str(fake_brew))
                 # 2. `want_ver = "23"` matching nothing + `is_windows=True` + cargo_bin already on PATH + RUSTUP_HOME set
                 with (
                     mock.patch.dict(
@@ -1926,7 +1952,10 @@ class CheckQualitySelfTest(unittest.TestCase):
                     os.environ, {"MLIR_SYS_230_PREFIX": "/llvm23"}, clear=True
                 ):
                     self.assertEqual(
-                        configure_quality_env(tmp)["LLVM_SYS_231_PREFIX"], "/llvm23"
+                        configure_quality_env(
+                            tmp, is_windows=False, brew_libs=(str(fake_brew),)
+                        )["LLVM_SYS_231_PREFIX"],
+                        "/llvm23",
                     )
                 # 4. Default LLVM 20 match
                 with (
@@ -1936,27 +1965,25 @@ class CheckQualitySelfTest(unittest.TestCase):
                         side_effect=lambda _p, maj: maj == "20",
                     ),
                 ):
-                    self.assertIn("LLVM_SYS_201_PREFIX", configure_quality_env(tmp))
-                # 5. Default fallback to LLVM 23 when LLVM 20 absent + no brew_lib dirs
-                orig_isdir = pathlib.Path.is_dir
+                    self.assertIn(
+                        "LLVM_SYS_201_PREFIX",
+                        configure_quality_env(
+                            tmp, is_windows=False, brew_libs=(str(fake_brew),)
+                        ),
+                    )
+                # 5. Default fallback to LLVM 23 when LLVM 20 absent + empty `brew_libs` (`if lib_parts:` False)
                 with (
                     mock.patch.dict(os.environ, {}, clear=True),
                     mock.patch(
                         f"{__name__}._prefix_matches_llvm_major",
                         side_effect=lambda _p, maj: maj == "23",
                     ),
-                    mock.patch.object(
-                        pathlib.Path,
-                        "is_dir",
-                        autospec=True,
-                        side_effect=lambda p: (
-                            False
-                            if str(p) in ("/opt/homebrew/lib", "/usr/local/lib")
-                            else orig_isdir(p)
-                        ),
-                    ),
                 ):
-                    self.assertIn("LLVM_SYS_231_PREFIX", configure_quality_env(tmp))
+                    env23_fb = configure_quality_env(
+                        tmp, is_windows=False, brew_libs=()
+                    )
+                    self.assertIn("LLVM_SYS_231_PREFIX", env23_fb)
+                    self.assertNotIn("LIBRARY_PATH", env23_fb)
                 # 6. `want_ver = ""` and `"20"` when neither LLVM 20 nor 23 exists
                 with (
                     mock.patch.dict(os.environ, {}, clear=True),
@@ -1964,7 +1991,10 @@ class CheckQualitySelfTest(unittest.TestCase):
                         f"{__name__}._prefix_matches_llvm_major", return_value=False
                     ),
                 ):
-                    self.assertNotIn("MLIR_SYS_230_PREFIX", configure_quality_env(tmp))
+                    self.assertNotIn(
+                        "MLIR_SYS_230_PREFIX",
+                        configure_quality_env(tmp, is_windows=False, brew_libs=()),
+                    )
                 with (
                     mock.patch.dict(
                         os.environ, {"COBLANG_LLVM_VERSION": "20"}, clear=True
@@ -1973,17 +2003,23 @@ class CheckQualitySelfTest(unittest.TestCase):
                         f"{__name__}._prefix_matches_llvm_major", return_value=False
                     ),
                 ):
-                    self.assertNotIn("MLIR_SYS_230_PREFIX", configure_quality_env(tmp))
+                    self.assertNotIn(
+                        "MLIR_SYS_230_PREFIX",
+                        configure_quality_env(tmp, is_windows=False, brew_libs=()),
+                    )
                 with mock.patch.dict(
                     os.environ,
                     {
                         "MLIR_SYS_200_PREFIX": "/l20",
-                        "LIBRARY_PATH": "/opt/homebrew/lib:/usr/local/lib",
+                        "LIBRARY_PATH": str(fake_brew),
                     },
                     clear=True,
                 ):
                     self.assertEqual(
-                        configure_quality_env(tmp)["LLVM_SYS_201_PREFIX"], "/l20"
+                        configure_quality_env(
+                            tmp, is_windows=False, brew_libs=(str(fake_brew),)
+                        )["LLVM_SYS_201_PREFIX"],
+                        "/l20",
                     )
 
     def test_rust_scanner_lint_parity_and_scoreboards(self) -> None:

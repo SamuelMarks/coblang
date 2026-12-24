@@ -279,9 +279,9 @@ static void __coblang_sigterm_init(void) {
                 off += (ssize_t)sl + 1;
             }
             if (idx > 1) {
-                const char *b0 = strrchr(__cob_sig_argv[0], '/');
+                const char *b0 = (strrchr)(__cob_sig_argv[0], '/');
                 b0 = b0 ? b0 + 1 : __cob_sig_argv[0];
-                if (strncmp(b0, "qemu-", 5) == 0 || strstr(b0, "-binfmt-") != 0) {
+                if (strncmp(b0, "qemu-", 5) == 0 || (strstr)(b0, "-binfmt-") != 0) {
                     int st = 1;
                     while (st < idx && __cob_sig_argv[st][0] == '-') {
                         if (strcmp(__cob_sig_argv[st], "-L") == 0 ||
@@ -349,7 +349,7 @@ int32_t coblang_rt_m13_debug_prepare(
         char c2_s[32] = {0};
         if (nm && nml > 0) {
             const char *p = (const char *)nm;
-            const char *tab = (const char *)memchr(p, '\t', (size_t)nml);
+            const char *tab = (const char *)(memchr)(p, '\t', (size_t)nml);
             if (tab) {
                 __cob_copy_slice(mod_s, sizeof(mod_s), p, (size_t)(tab - p));
                 __cob_copy_slice(file_s, sizeof(file_s), tab + 1, (size_t)nml - (size_t)(tab - p) - 1);
@@ -360,7 +360,7 @@ int32_t coblang_rt_m13_debug_prepare(
         }
         if (ct && ctl > 0) {
             const char *p = (const char *)ct;
-            const char *tab = (const char *)memchr(p, '\t', (size_t)ctl);
+            const char *tab = (const char *)(memchr)(p, '\t', (size_t)ctl);
             if (tab) {
                 __cob_copy_slice(c1_s, sizeof(c1_s), p, (size_t)(tab - p));
                 __cob_copy_slice(c2_s, sizeof(c2_s), tab + 1, (size_t)ctl - (size_t)(tab - p) - 1);

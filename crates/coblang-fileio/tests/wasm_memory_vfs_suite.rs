@@ -100,6 +100,10 @@ fn memory_vfs_dir_listing_rename_unlink_and_reset() -> Result<()> {
         vec![PathBuf::from("in/a.dat"), PathBuf::from("in/b.dat")]
     );
     assert_eq!(
+        vfs.list_dir(Path::new("")),
+        vec![PathBuf::from("in/a.dat"), PathBuf::from("in/b.dat")]
+    );
+    assert_eq!(
         vfs.list_dir(Path::new("/abs")),
         vec![PathBuf::from("/abs/c.dat")]
     );

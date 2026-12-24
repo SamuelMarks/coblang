@@ -414,7 +414,10 @@ def run_self_test() -> int:
                     downloader=ok_downloader,
                 )
 
-            # Archive lacking `hyperfine.exe` raises RuntimeError, and `chmod_executable=False` succeeds.
+            # Archive lacking `hyperfine.exe` raises RuntimeError, and both `chmod_executable` arms succeed.
+            extract_hyperfine_exe(
+                fake_zip, tmp / "with_chmod" / "hyperfine.exe", chmod_executable=True
+            )
             extract_hyperfine_exe(
                 fake_zip, tmp / "no_chmod" / "hyperfine.exe", chmod_executable=False
             )
