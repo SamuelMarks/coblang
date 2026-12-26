@@ -49,9 +49,7 @@ class PgoBuildConfig:
 from collections.abc import Sequence
 
 
-def exe_suffix_for_target(
-    target_triple: str | None, is_windows: bool = os.name == "nt"
-) -> str:
+def exe_suffix_for_target(target_triple: str | None, is_windows: bool = os.name == "nt") -> str:
     """Returns `'.exe'` when targeting Windows, or `''` on Unix targets.
 
     Args:
@@ -227,9 +225,7 @@ def resolve_release_dir(cfg: PgoBuildConfig, env: dict[str, str]) -> pathlib.Pat
     return base / "release"
 
 
-def run_step(
-    cmd: list[str], cwd: pathlib.Path, env: dict[str, str], dry_run: bool
-) -> None:
+def run_step(cmd: list[str], cwd: pathlib.Path, env: dict[str, str], dry_run: bool) -> None:
     """Executes (or prints under `dry_run`) a single pipeline command.
 
     Args:
@@ -281,15 +277,11 @@ def execute_training_workloads(
     train_env["LLVM_PROFILE_FILE"] = str(profraw_dir / "coblang-%p-%m.profraw")
     train_env["COBLANG_RT_LIB_DIR"] = str(release_dir)
     prev_path = train_env.get("PATH", "")
-    train_env["PATH"] = (
-        f"{release_dir}{os.pathsep}{prev_path}" if prev_path else str(release_dir)
-    )
+    train_env["PATH"] = f"{release_dir}{os.pathsep}{prev_path}" if prev_path else str(release_dir)
     if not is_windows:
         for dyn_var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
             prev_dyn = train_env.get(dyn_var, "")
-            train_env[dyn_var] = (
-                f"{release_dir}{os.pathsep}{prev_dyn}" if prev_dyn else str(release_dir)
-            )
+            train_env[dyn_var] = f"{release_dir}{os.pathsep}{prev_dyn}" if prev_dyn else str(release_dir)
 
     suite_files = sorted((cfg.repo_root / "benchmarks" / "suite").glob("*.cob"))
     for cob_file in suite_files:
@@ -342,9 +334,7 @@ def prioritize_windows_msvc_path(
         norm = entry.replace("\\", "/").rstrip("/").lower()
         if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
             msvc_bins.append(entry)
-        elif norm == "/usr/bin" or norm.endswith(
-            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
-        ):
+        elif norm == "/usr/bin" or norm.endswith(("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")):
             coreutils_bins.append(entry)
         else:
             normal_bins.append(entry)
@@ -377,21 +367,11 @@ def run_pgo_pipeline(cfg: PgoBuildConfig, base_env: dict[str, str]) -> int:
     run_step(cargo_cmd, cfg.repo_root, gen_env, cfg.dry_run)
 
     print("==> [PGO 2/3] Running COBOL training workloads across -O2 and -O3...")
-    release_dir = (
-        cfg.repo_root / "target" / "release"
-        if cfg.dry_run
-        else resolve_release_dir(cfg, base_env)
-    )
+    release_dir = cfg.repo_root / "target" / "release" if cfg.dry_run else resolve_release_dir(cfg, base_env)
     execute_training_workloads(cfg, release_dir, profraw_dir, base_env)
 
-    print(
-        "==> [PGO 3/3] Merging profiles and building PGO-optimized release binaries..."
-    )
-    profdata_bin = (
-        pathlib.Path("llvm-profdata")
-        if cfg.dry_run
-        else discover_llvm_profdata(base_env)
-    )
+    print("==> [PGO 3/3] Merging profiles and building PGO-optimized release binaries...")
+    profdata_bin = pathlib.Path("llvm-profdata") if cfg.dry_run else discover_llvm_profdata(base_env)
     profraw_files = (
         [str(profraw_dir / "sample.profraw")]
         if cfg.dry_run
@@ -479,23 +459,14 @@ def run_self_test() -> int:
             dry_run=True,
         )
         min_cmd = build_cargo_release_cmd(minimal_cfg)
-        assert (
-            "--locked" not in min_cmd
-            and "--target" not in min_cmd
-            and "--features" not in min_cmd
-        )
+        assert "--locked" not in min_cmd and "--target" not in min_cmd and "--features" not in min_cmd
 
         # `discover_llvm_profdata` across override, rustlib, env prefix, std_prefixes, PATH, and FileNotFoundError:
         fake_pd = tmp_p / "override" / "llvm-profdata"
         fake_pd.parent.mkdir(parents=True)
         fake_pd.write_text("#!/bin/sh\n", encoding="utf-8")
         fake_pd.chmod(0o755)
-        assert (
-            discover_llvm_profdata(
-                {"LLVM_PROFDATA": str(fake_pd)}, is_windows=False, std_prefixes=()
-            )
-            == fake_pd
-        )
+        assert discover_llvm_profdata({"LLVM_PROFDATA": str(fake_pd)}, is_windows=False, std_prefixes=()) == fake_pd
 
         fake_sys = tmp_p / "rust_sys"
         rustlib_bin = fake_sys / "lib" / "rustlib" / "host" / "bin"
@@ -507,9 +478,7 @@ def run_self_test() -> int:
             "subprocess.run",
             return_value=subprocess.CompletedProcess(["rustc"], 0, f"{fake_sys}\n", ""),
         ):
-            assert (
-                discover_llvm_profdata({}, is_windows=False, std_prefixes=()) == rl_pd
-            )
+            assert discover_llvm_profdata({}, is_windows=False, std_prefixes=()) == rl_pd
 
         empty_sys = tmp_p / "empty_sys"
         (empty_sys / "lib" / "rustlib" / "host" / "bin").mkdir(parents=True)
@@ -520,9 +489,7 @@ def run_self_test() -> int:
         pref_pd.write_text("#!/bin/sh\n", encoding="utf-8")
         with unittest.mock.patch(
             "subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["rustc"], 0, f"{empty_sys}\n", ""
-            ),
+            return_value=subprocess.CompletedProcess(["rustc"], 0, f"{empty_sys}\n", ""),
         ):
             assert (
                 discover_llvm_profdata(
@@ -538,14 +505,9 @@ def run_self_test() -> int:
 
         with unittest.mock.patch(
             "subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["rustc"], 0, f"{tmp_p / 'no_rl'}\n", ""
-            ),
+            return_value=subprocess.CompletedProcess(["rustc"], 0, f"{tmp_p / 'no_rl'}\n", ""),
         ):
-            assert (
-                discover_llvm_profdata({}, is_windows=False, std_prefixes=(pref_dir,))
-                == pref_pd
-            )
+            assert discover_llvm_profdata({}, is_windows=False, std_prefixes=(pref_dir,)) == pref_pd
 
         fake_pd_win = tmp_p / "override_win" / "llvm-profdata.exe"
         fake_pd_win.parent.mkdir(parents=True)
@@ -556,10 +518,7 @@ def run_self_test() -> int:
             "subprocess.run",
             return_value=subprocess.CompletedProcess(["rustc"], 1, "", ""),
         ):
-            assert (
-                discover_llvm_profdata({}, is_windows=False, std_prefixes=(pref_dir,))
-                == pref_pd
-            )
+            assert discover_llvm_profdata({}, is_windows=False, std_prefixes=(pref_dir,)) == pref_pd
             assert (
                 discover_llvm_profdata(
                     {"PATH": str(fake_pd_win.parent)},
@@ -569,9 +528,7 @@ def run_self_test() -> int:
                 == fake_pd_win.resolve()
             )
             with tc.assertRaises(FileNotFoundError):
-                discover_llvm_profdata(
-                    {"PATH": ""}, is_windows=False, std_prefixes=(tmp_p / "none",)
-                )
+                discover_llvm_profdata({"PATH": ""}, is_windows=False, std_prefixes=(tmp_p / "none",))
 
         # `resolve_release_dir` across CARGO_TARGET_DIR and `cargo metadata`, with/without target_triple:
         assert resolve_release_dir(cfg, {"CARGO_TARGET_DIR": str(tmp_p / "ct")}) == (
@@ -598,9 +555,7 @@ def run_self_test() -> int:
                 {"LD_LIBRARY_PATH": "/lib"},
                 is_windows=False,
             )
-            execute_training_workloads(
-                cfg, tmp_p / "rel", tmp_p / "prof", {}, is_windows=True
-            )
+            execute_training_workloads(cfg, tmp_p / "rel", tmp_p / "prof", {}, is_windows=True)
             with unittest.mock.patch(
                 "subprocess.run",
                 return_value=subprocess.CompletedProcess(["cmd"], 0, "", ""),
@@ -620,9 +575,7 @@ def run_self_test() -> int:
                 )
             assert main(["--dry-run", "--work-dir", str(tmp_p / "cli_w")]) == 0
             assert main(["--dry-run"]) == 0
-    ns_locked = parse_args(
-        ["--target", "x86_64-unknown-linux-gnu", "--locked", "--dry-run"]
-    )
+    ns_locked = parse_args(["--target", "x86_64-unknown-linux-gnu", "--locked", "--dry-run"])
     assert ns_locked.locked is True and ns_locked.unlocked is False
     ns_unlocked = parse_args(["--unlocked", "--dry-run"])
     assert ns_unlocked.unlocked is True

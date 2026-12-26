@@ -170,7 +170,7 @@ fn read_quoted_tcl_word(
         i += 1;
     }
     Err(CoblangError::ImportParse {
-        source_file: String::from(source_file),
+        source_file: std::path::PathBuf::from(source_file),
         line: coblang_common::LineNumber::from_one_based_clamped(line),
         message: String::from("unterminated double-quoted Tcl argument in dg-* directive"),
     })
@@ -210,7 +210,7 @@ fn read_braced_tcl_word(
         i += 1;
     }
     Err(CoblangError::ImportParse {
-        source_file: String::from(source_file),
+        source_file: std::path::PathBuf::from(source_file),
         line: coblang_common::LineNumber::from_one_based_clamped(line),
         message: String::from("unterminated `{...}` group in dg-* directive"),
     })
@@ -387,7 +387,7 @@ fn apply_dg_do(
 ) -> Result<()> {
     let Some(kind) = words.get(1).map(String::as_str) else {
         return Err(CoblangError::ImportParse {
-            source_file: String::from(source_file),
+            source_file: std::path::PathBuf::from(source_file),
             line: coblang_common::LineNumber::from_one_based_clamped(line_no),
             message: String::from("missing action in dg-do"),
         });
@@ -400,7 +400,7 @@ fn apply_dg_do(
         "run" => DgAction::Run,
         other => {
             return Err(CoblangError::ImportParse {
-                source_file: String::from(source_file),
+                source_file: std::path::PathBuf::from(source_file),
                 line: coblang_common::LineNumber::from_one_based_clamped(line_no),
                 message: format!("unknown dg-do action `{other}`"),
             });

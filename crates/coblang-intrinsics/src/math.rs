@@ -445,15 +445,12 @@ pub fn math_sqrt(arg: &FixedDecimal) -> Result<FixedDecimal> {
     let xf = arg.to_f64();
     let (work_s, out_s) = if xf < 1.0e20 {
         let root_est = xf.sqrt();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "log10 of finite f64 < 1e10 lies in -324..=10."
-        )]
-        let int_digs = if root_est < 1.0 {
-            0_i16
-        } else {
-            i16::try_from(root_est.log10().floor() as i32 + 1).unwrap_or(1)
-        };
+        let int_digs: i16 = [
+            1.0_f64, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10,
+        ]
+        .into_iter()
+        .map(|t| i16::from(root_est >= t))
+        .sum();
         let ws = (38_i16 - int_digs).clamp(26, 37);
         let os = (ws - 1).min(36);
         (ws, os)

@@ -13,8 +13,8 @@ use coblang_common::{
 
 use crate::capabilities::HostCapabilities;
 use crate::engine::{
-    CompilerBackend, RunnerConfig, RunnerWrapper, SandboxRetention, WasmRunnerMode,
-    execute_suite_parallel,
+    CompilerBackend, RunnerConfig, RunnerWrapper, SandboxRetention, SuiteResultCache,
+    WasmRunnerMode, execute_suite_parallel, execute_suite_parallel_cached,
 };
 use crate::matcher::DiagnosticMessagePolicy;
 use crate::ratchet::{
@@ -680,6 +680,98 @@ pub fn resolve_oracle_backend(oracle: Option<&str>) -> Result<CompilerBackend> {
     }
 }
 
+/// Policy controlling content-addressed [`SuiteResultCache`] reuse during CLI suite execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CacheCliPolicy {
+    /// Inspect `COBLANG_TEST_CACHE_DIR` when set; otherwise run uncached (default).
+    #[default]
+    AmbientEnv,
+    /// Explicitly disable caching (`--no-cache`).
+    Disabled,
+    /// Enable content-addressed caching under the given directory (`--cache-dir <dir>`).
+    Directory(PathBuf),
+}
+
+impl CacheCliPolicy {
+    /// Resolves an active [`SuiteResultCache`] from `self`, `config`, `env_vars`, and `runner_exe`.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - Active [`RunnerConfig`].
+    /// * `env_vars` - Ambient `(KEY, VALUE)` environment pairs.
+    /// * `runner_exe` - Optional running `coblang-test` binary path.
+    #[must_use]
+    pub fn resolve_cache(
+        &self,
+        config: &RunnerConfig,
+        env_vars: &[(String, String)],
+        runner_exe: Option<&Path>,
+    ) -> Option<SuiteResultCache> {
+        let dir = match self {
+            Self::Disabled => return None,
+            Self::Directory(explicit) => explicit.clone(),
+            Self::AmbientEnv => {
+                let raw = env_vars
+                    .iter()
+                    .find(|(k, _)| k == "COBLANG_TEST_CACHE_DIR")
+                    .map(|(_, v)| v.trim())
+                    .filter(|v| !v.is_empty())?;
+                PathBuf::from(raw)
+            }
+        };
+        Some(SuiteResultCache::from_environment(
+            dir, config, env_vars, runner_exe,
+        ))
+    }
+}
+
+/// Extracts `--no-cache` and `--cache-dir` / `--cache-dir=` flags from `args` prior to subcommand parsing.
+///
+/// Preserves non-cache flags verbatim (and stops stripping if the subcommand is `"benchmark"`).
+///
+/// # Arguments
+///
+/// * `args` - Raw CLI arguments excluding `argv[0]`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if `--cache-dir` lacks a non-empty directory value.
+pub fn extract_cache_cli_policy(args: &[String]) -> Result<(Vec<String>, CacheCliPolicy)> {
+    if args.first().is_some_and(|s| s == "benchmark") {
+        return Ok((args.to_vec(), CacheCliPolicy::AmbientEnv));
+    }
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut policy = CacheCliPolicy::AmbientEnv;
+    let mut idx = 0_usize;
+    while let Some(tok) = args.get(idx) {
+        if tok == "--no-cache" {
+            policy = CacheCliPolicy::Disabled;
+        } else if tok == "--cache-dir" {
+            idx += 1;
+            let val = req_arg(args, idx, "--cache-dir")?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoblangError::InvalidCli {
+                    message: String::from("empty value after `--cache-dir`"),
+                });
+            }
+            policy = CacheCliPolicy::Directory(PathBuf::from(trimmed));
+        } else if let Some(val) = tok.strip_prefix("--cache-dir=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoblangError::InvalidCli {
+                    message: String::from("empty value in `--cache-dir=`"),
+                });
+            }
+            policy = CacheCliPolicy::Directory(PathBuf::from(trimmed));
+        } else {
+            cleaned.push(tok.clone());
+        }
+        idx += 1;
+    }
+    Ok((cleaned, policy))
+}
+
 /// Streams and executes `.bundle` files one at a time so decoded workspace file payloads are
 /// dropped between bundles rather than retained across the entire multi-thousand-test suite.
 ///
@@ -688,6 +780,7 @@ pub fn resolve_oracle_backend(oracle: Option<&str>) -> Result<CompilerBackend> {
 /// * `paths` - Bundle file paths to read, filter, and execute sequentially per bundle.
 /// * `filter` - Active [`ManifestFilter`].
 /// * `cfg` - Active [`RunnerConfig`].
+/// * `cache` - Optional content-addressed [`SuiteResultCache`].
 ///
 /// # Errors
 ///
@@ -696,6 +789,7 @@ fn execute_bundles_streaming(
     paths: &[PathBuf],
     filter: &ManifestFilter,
     cfg: &RunnerConfig,
+    cache: Option<&SuiteResultCache>,
 ) -> Result<Vec<crate::engine::TestExecutionRecord>> {
     let mut records = Vec::new();
     for path in paths {
@@ -703,7 +797,7 @@ fn execute_bundles_streaming(
         let decoded = decode_manifest_bundle(&content)?;
         drop(content);
         let matching = filter.retain_matching(decoded);
-        records.extend(execute_suite_parallel(&matching, cfg)?);
+        records.extend(execute_suite_parallel_cached(&matching, cfg, cache)?);
     }
     Ok(records)
 }
@@ -808,14 +902,21 @@ fn run_cli_dyn(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let cmd = match parse_runner_cli(args) {
+    let (cleaned_args, cache_policy) = match extract_cache_cli_policy(args) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ignored = write!(stderr, "coblang-test: error: {err}{LF}");
+            return 2;
+        }
+    };
+    let cmd = match parse_runner_cli(&cleaned_args) {
         Ok(c) => c,
         Err(err) => {
             let _ignored = write!(stderr, "coblang-test: error: {err}{LF}");
             return 2;
         }
     };
-    match dispatch_command(cmd, sandbox_root, stdout) {
+    match dispatch_command(cmd, sandbox_root, &cache_policy, stdout) {
         Ok(()) => 0,
         Err(err) => {
             let _ignored = write!(stderr, "coblang-test: {err}{LF}");
@@ -830,12 +931,20 @@ fn run_cli_dyn(
 ///
 /// * `cmd` - Parsed runner command.
 /// * `sandbox_root` - Sandbox base directory.
+/// * `cache_policy` - Active [`CacheCliPolicy`].
 /// * `stdout` - Standard output stream.
 ///
 /// # Errors
 ///
 /// Propagates execution, I/O, manifest, or ratchet errors.
-fn dispatch_command(cmd: RunnerCommand, sandbox_root: &Path, stdout: &mut dyn Write) -> Result<()> {
+fn dispatch_command(
+    cmd: RunnerCommand,
+    sandbox_root: &Path,
+    cache_policy: &CacheCliPolicy,
+    stdout: &mut dyn Write,
+) -> Result<()> {
+    let env_vars: Vec<(String, String)> = std::env::vars().collect();
+    let cur_exe = std::env::current_exe().ok();
     match cmd {
         RunnerCommand::Help => {
             let _ignored = write!(
@@ -865,7 +974,8 @@ fn dispatch_command(cmd: RunnerCommand, sandbox_root: &Path, stdout: &mut dyn Wr
                 runner_wrapper,
             };
             let cfg = build_cli_runner_config(sandbox_root, oracle.as_deref(), cross, jobs)?;
-            let records = execute_bundles_streaming(&bundles, &filter, &cfg)?;
+            let cache = cache_policy.resolve_cache(&cfg, &env_vars, cur_exe.as_deref());
+            let records = execute_bundles_streaming(&bundles, &filter, &cfg, cache.as_ref())?;
             if let Some(base_path) = &write_baseline {
                 let snap = snapshot_expectations(&records);
                 std::fs::write(base_path, encode_expectations(&snap))?;
@@ -912,7 +1022,8 @@ fn dispatch_command(cmd: RunnerCommand, sandbox_root: &Path, stdout: &mut dyn Wr
                 runner_wrapper,
             };
             let cfg = build_cli_runner_config(sandbox_root, None, cross, jobs)?;
-            let records = execute_bundles_streaming(&bundles, &filter, &cfg)?;
+            let cache = cache_policy.resolve_cache(&cfg, &env_vars, cur_exe.as_deref());
+            let records = execute_bundles_streaming(&bundles, &filter, &cfg, cache.as_ref())?;
             persist_summary_outputs(
                 &records,
                 output.as_deref(),

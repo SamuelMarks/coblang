@@ -624,7 +624,7 @@ impl<S: WalStoragePort> WalJournal<S> {
 
     /// Returns the number of distinct dirty pages journaled in the current transaction.
     #[must_use]
-    pub fn logged_page_count(&self) -> usize {
+    pub const fn logged_page_count(&self) -> usize {
         self.logged_pages.len()
     }
 
@@ -966,7 +966,7 @@ fn replay_journal_if_active(
 #[must_use]
 fn wal_err(path: &str, frame_index: u64, reason: &str) -> CoblangError {
     CoblangError::IsamWalJournal {
-        path: String::from(path),
+        path: PathBuf::from(path),
         frame_index,
         reason: String::from(reason),
     }

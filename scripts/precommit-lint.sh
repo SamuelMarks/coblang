@@ -1,21 +1,33 @@
 #!/usr/bin/env bash
-# Runs strict Clippy, Rustdoc, 5-way documentation, error-policy, and GPLv3 clean-room lints.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# @file scripts/precommit-lint.sh
+# @module Fast pre-commit static lint gate (single Clippy, Rustdoc, cached 5-way docs, and policy checks).
+# @exit Returns 0 when all lint, doc, and policy checks succeed; non-zero on any diagnostic violation.
+
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+# @fn resolve_lint_repo_root
+# @brief Resolves the repository root directory from scripts/precommit-lint.sh.
+# @arg $1 script_path - Path to scripts/precommit-lint.sh.
+# @return Prints the repository root path to stdout and returns 0.
+resolve_lint_repo_root() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${1}")" && pwd)"
+    (cd "${script_dir}/.." && pwd)
+}
 
-# shellcheck source=scripts/precommit-env.sh
-source "$ROOT_DIR/scripts/precommit-env.sh"
+# @fn run_precommit_lint_main
+# @brief Sources precommit-env.sh and runs the single-pass pre-commit lint pipeline via check_quality.py.
+# @arg $@ cli_args - Optional CLI flags forwarded to check_quality.py --precommit-lint.
+# @return Exit code from scripts/check_quality.py --precommit-lint.
+run_precommit_lint_main() {
+    local root_dir
+    root_dir="$(set -e; resolve_lint_repo_root "${COBLANG_LINT_SCRIPT_PATH:-${BASH_SOURCE[0]}}")"
+    # shellcheck source=scripts/precommit-env.sh
+    source "${root_dir}/scripts/precommit-env.sh"
+    python3 "${root_dir}/scripts/check_quality.py" --precommit-lint "$@"
+}
 
-echo "==> [1/4] Checking strict Clippy lints (workspace, all targets)..."
-cargo clippy --workspace --all-targets --locked -- -D warnings
-
-echo "==> [2/4] Checking Rustdoc (including private items)..."
-RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" cargo doc --workspace --no-deps --document-private-items --quiet
-
-echo "==> [3/4] Checking 5-way file, module, item & function-argument doc coverage..."
-python3 scripts/update-readme-shields.py --metric doc --verify-strict-100
-
-echo "==> [4/4] Checking workspace members, unified error policy, no-push policy & GPLv3 clean-room boundary..."
-python3 "$ROOT_DIR/scripts/check_quality.py" --policy-only
+if [[ "${COBLANG_SH_SOURCE_ONLY:-0}" != "1" ]]; then
+    run_precommit_lint_main "$@"
+fi

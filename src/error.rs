@@ -2,6 +2,8 @@
 
 #![deny(clippy::indexing_slicing)]
 
+use std::path::PathBuf;
+
 use derive_more::{Display, Error, From};
 
 use crate::bounds::{FileStatusCode, ResourceLimitKind};
@@ -9,8 +11,9 @@ use crate::domain::{
     BenchmarkRegressionMetric, BenchmarkToolRole, DebugInfoFormat, DecimalOpKind,
     ExecStatementKind, FeatureTag, HirConstructKind, LtoMode, LtoPipelineStage, MarkupFormatKind,
     MlirBuildConstruct, MlirVerifyStage, MsvcCrtLinkage, MsvcDiscoveryComponent, TextEncoding,
-    WasmComponentStage, WitConstructKind,
+    WasmComponentStage, WasmTargetTripleKind, WitConstructKind,
 };
+use crate::error_context::{ProcessExitStatus, SourceLocus, TargetTriple};
 use crate::span::{ColumnNumber, LineNumber};
 
 /// Unified result alias returning [`CoblangError`] on failure.
@@ -23,7 +26,6 @@ pub enum CoblangError {
     #[display("I/O error: {_0}")]
     #[from]
     Io(std::io::Error),
-
     /// Invalid command-line argument or unsupported flag combination.
     #[display("invalid CLI usage: {message}")]
     #[from(ignore)]
@@ -31,7 +33,6 @@ pub enum CoblangError {
         /// Human-readable description of the CLI error.
         message: String,
     },
-
     /// Malformed serialized test manifest or expectation entry.
     #[display("manifest format error at line {line}: {message}")]
     #[from(ignore)]
@@ -41,7 +42,6 @@ pub enum CoblangError {
         /// Human-readable description of the format violation.
         message: String,
     },
-
     /// Invalid regular expression encountered in a test directive or diagnostic matcher.
     #[display("invalid regex `{pattern}`: {reason}")]
     #[from(ignore)]
@@ -51,19 +51,17 @@ pub enum CoblangError {
         /// Underlying regex parser failure message.
         reason: String,
     },
-
     /// Parse failure while importing an upstream test file (`cobol.dg`, `.at`, or `newcob.val`).
-    #[display("importer parse error in `{source_file}`:{line}: {message}")]
+    #[display("importer parse error in `{}`:{line}: {message}", source_file.display())]
     #[from(ignore)]
     ImportParse {
         /// Path of the upstream file being imported.
-        source_file: String,
+        source_file: PathBuf,
         /// Validated one-based line number in the upstream file.
         line: LineNumber,
         /// Human-readable description of the parse error.
         message: String,
     },
-
     /// Process execution or sandbox error inside the test runner.
     #[display("runner execution error for `{test_id}`: {message}")]
     #[from(ignore)]
@@ -73,7 +71,6 @@ pub enum CoblangError {
         /// Human-readable description of the execution failure.
         message: String,
     },
-
     /// Expectation ratchet failure (`PASS` regression, crash, or unexpected `XPASS`).
     #[display("ratchet violation: {summary}")]
     #[from(ignore)]
@@ -81,19 +78,17 @@ pub enum CoblangError {
         /// Summary of all expectation regressions or unexpected passes.
         summary: String,
     },
-
     /// Malformed `.conf` dialect configuration file or `-cb_conf=` override.
-    #[display("dialect configuration error in `{path}`:{line}: {message}")]
+    #[display("dialect configuration error in `{}`:{line}: {message}", path.display())]
     #[from(ignore)]
     ConfigLoad {
         /// Configuration file path or `"<cli>"`.
-        path: String,
+        path: PathBuf,
         /// Validated one-based line number inside `path`.
         line: LineNumber,
         /// Detailed failure description.
         message: String,
     },
-
     /// Invalid source or runtime character-encoding byte sequence.
     #[display(
         "character encoding error ({}) at byte {byte_offset}: {message}",
@@ -108,13 +103,12 @@ pub enum CoblangError {
         /// Detailed conversion failure message.
         message: String,
     },
-
     /// Preprocessor failure (unclosed continuation, missing/recursive `COPY`, or invalid CDF directive).
-    #[display("{file}:{line}:{column}: error: {message}")]
+    #[display("{}:{line}:{column}: error: {message}", file.display())]
     #[from(ignore)]
     PreprocessError {
         /// Source or copybook file path.
-        file: String,
+        file: PathBuf,
         /// Validated one-based line number.
         line: LineNumber,
         /// Validated one-based column number.
@@ -122,7 +116,6 @@ pub enum CoblangError {
         /// Preprocessor error description.
         message: String,
     },
-
     /// One or more hard semantic, type, or storage-layout errors halted compilation.
     #[display("semantic validation failed with {diagnostic_count} error(s): {first_message}")]
     #[from(ignore)]
@@ -132,7 +125,6 @@ pub enum CoblangError {
         /// Message text of the first emitted hard error.
         first_message: String,
     },
-
     /// Domain newtype smart-constructor validation failure.
     #[display("invalid {domain_type} value `{value}`: {reason}")]
     #[from(ignore)]
@@ -144,19 +136,17 @@ pub enum CoblangError {
         /// Violated domain invariant explanation.
         reason: String,
     },
-
     /// AST-to-HIR desugaring or canonicalization failure.
     #[display("HIR lowering error for `{construct}` at {location}: {message}")]
     #[from(ignore)]
     HirLowering {
         /// Strongly-typed HIR construct being lowered.
         construct: HirConstructKind,
-        /// Formatted `file:line:col` location.
-        location: String,
+        /// Strongly-typed `file:line:column` source locus.
+        location: SourceLocus,
         /// Detailed lowering failure explanation.
         message: String,
     },
-
     /// Custom `cobol` or `llvm` MLIR module verification failure.
     #[display("MLIR verification failed in stage `{stage}`: {message} ({ir_snippet})")]
     #[from(ignore)]
@@ -168,7 +158,6 @@ pub enum CoblangError {
         /// Verifier diagnostic message.
         message: String,
     },
-
     /// MLIR `PassManager` optimization or conversion pipeline failure.
     #[display("MLIR pass pipeline `{pass_pipeline}` failed: {message}")]
     #[from(ignore)]
@@ -178,7 +167,6 @@ pub enum CoblangError {
         /// Detailed failure message.
         message: String,
     },
-
     /// MLIR operation, block, attribute, or module construction/parsing failure.
     #[display("MLIR IR build error in `{construct}`: {message}")]
     #[from(ignore)]
@@ -188,7 +176,6 @@ pub enum CoblangError {
         /// Detailed failure explanation.
         message: String,
     },
-
     /// Unsupported or misconfigured host LLVM/MLIR toolchain version or installation prefix.
     #[display("unsupported LLVM/MLIR toolchain `{requested}`: {reason}")]
     #[from(ignore)]
@@ -198,29 +185,29 @@ pub enum CoblangError {
         /// Explanation of why the toolchain could not be selected.
         reason: String,
     },
-
     /// LLVM 20/23 target lookup, data-layout configuration, or machine-code emission failure.
     #[display("LLVM target codegen error for `{triple}`: {message}")]
     #[from(ignore)]
     CodegenTarget {
-        /// Target triple string.
-        triple: String,
+        /// Strongly-typed LLVM target triple descriptor.
+        triple: TargetTriple,
         /// LLVM error message.
         message: String,
     },
-
     /// System linker invocation failure while producing an executable or shared module.
-    #[display("linker `{linker_bin}` failed (exit {exit_code:?}): {stderr}")]
+    #[display(
+        "linker `{}` failed (exit {exit_code}): {stderr}",
+        linker_bin.display()
+    )]
     #[from(ignore)]
     LinkerInvocation {
-        /// Invoked linker binary path/name.
-        linker_bin: String,
-        /// Optional linker exit status code.
-        exit_code: Option<i32>,
+        /// Invoked linker binary path.
+        linker_bin: PathBuf,
+        /// Strongly-typed linker subprocess termination status.
+        exit_code: ProcessExitStatus,
         /// Captured combined linker diagnostic output (`stdout` + `stderr`).
         stderr: String,
     },
-
     /// Exact decimal or BCD domain error (division by zero, invalid nibble, invalid exponent).
     #[display("decimal domain error in `{operation}`: {message}")]
     #[from(ignore)]
@@ -230,7 +217,6 @@ pub enum CoblangError {
         /// Detailed domain failure explanation.
         message: String,
     },
-
     /// `PICTURE` editing bytecode compilation or de-editing runtime failure.
     #[display("PICTURE codec error for `{picture}`: {message}")]
     #[from(ignore)]
@@ -240,7 +226,6 @@ pub enum CoblangError {
         /// Detailed failure explanation.
         message: String,
     },
-
     /// Unhandled COBOL runtime file I/O failure.
     #[display(
         "runtime file I/O error on `{file_name}` (status `{}`): {message}",
@@ -255,19 +240,20 @@ pub enum CoblangError {
         /// Detailed I/O error description.
         message: String,
     },
-
     /// Pure-Rust ISAM B+Tree page corruption, checksum mismatch, or key index violation.
-    #[display("ISAM storage error in `{path}` (page {page_id}): {message}")]
+    #[display(
+        "ISAM storage error in `{}` (page {page_id}): {message}",
+        path.display()
+    )]
     #[from(ignore)]
     IsamStorage {
         /// ISAM file path.
-        path: String,
+        path: PathBuf,
         /// Zero-based B+Tree page identifier.
         page_id: u64,
         /// Detailed storage error description.
         message: String,
     },
-
     /// `SORT` or `MERGE` session state or external run-spill failure.
     #[display("SORT/MERGE error: {message}")]
     #[from(ignore)]
@@ -275,7 +261,6 @@ pub enum CoblangError {
         /// Detailed sort/merge failure message.
         message: String,
     },
-
     /// `REPORT SECTION` (`INITIATE` / `GENERATE` / `TERMINATE`) state machine violation.
     #[display("report writer error in `{report_name}`: {message}")]
     #[from(ignore)]
@@ -339,8 +324,8 @@ pub enum CoblangError {
         feature: FeatureTag,
         /// Specific AST/HIR/CLI construct name.
         construct: String,
-        /// Formatted `file:line:col` location.
-        location: String,
+        /// Strongly-typed `file:line:column` source locus.
+        location: SourceLocus,
     },
 
     /// Deterministic memory/CPU safeguard budget exceeded during compilation or test execution.
@@ -389,11 +374,14 @@ pub enum CoblangError {
     },
 
     /// Target Markdown report is missing ordered `BENCHMARK_TABLE_START` / `BENCHMARK_TABLE_END` markers or is out of sync.
-    #[display("benchmark Markdown marker error in `{path}`: {message}")]
+    #[display(
+        "benchmark Markdown marker error in `{}`: {message}",
+        path.display()
+    )]
     #[from(ignore)]
     BenchmarkMarkdownMarkers {
         /// Target Markdown file path.
-        path: String,
+        path: PathBuf,
         /// Detailed marker validation or synchronization failure message.
         message: String,
     },
@@ -404,8 +392,8 @@ pub enum CoblangError {
     LlvmPassBuilderFailure {
         /// Textual LLVM pass pipeline string (e.g. `"default<O2>"`).
         pipeline: String,
-        /// Target triple active on the module.
-        triple: String,
+        /// Strongly-typed target triple active on the module.
+        triple: TargetTriple,
         /// Underlying `LLVMErrorRef` diagnostic message.
         message: String,
     },
@@ -438,7 +426,8 @@ pub enum CoblangError {
 
     /// Host C/C++ runtime library linkage mismatch (`/MD` vs `/MT`) between Cargo and LLVM/MLIR archives.
     #[display(
-        "CRT linkage mismatch in `{library_path}`: expected `{expected_crt}`, detected `{detected_crt}`"
+        "CRT linkage mismatch in `{}`: expected `{expected_crt}`, detected `{detected_crt}`",
+        library_path.display()
     )]
     #[from(ignore)]
     CrtLinkageMismatch {
@@ -447,7 +436,7 @@ pub enum CoblangError {
         /// Detected LLVM/MLIR runtime setting.
         detected_crt: String,
         /// Probed library directory or archive path.
-        library_path: String,
+        library_path: PathBuf,
     },
 
     /// DWARF v4/v5 or `CodeView`/PDB debug metadata synthesis or verification failure.
@@ -456,8 +445,8 @@ pub enum CoblangError {
     DebugInfoEmission {
         /// Strongly-typed debug metadata format.
         format: DebugInfoFormat,
-        /// Active target triple string.
-        target_triple: String,
+        /// Strongly-typed active target triple.
+        target_triple: TargetTriple,
         /// Underlying LLVM verifier or builder diagnostic.
         message: String,
     },
@@ -475,11 +464,14 @@ pub enum CoblangError {
     },
 
     /// Malformed or schema-invalid serialized benchmark JSON report encountered during aggregation.
-    #[display("invalid benchmark report JSON `{path}` at field `{field}`: {message}")]
+    #[display(
+        "invalid benchmark report JSON `{}` at field `{field}`: {message}",
+        path.display()
+    )]
     #[from(ignore)]
     BenchmarkReportSchema {
-        /// Path or identifier of the benchmark JSON input.
-        path: String,
+        /// Path of the benchmark JSON input.
+        path: PathBuf,
         /// JSON property name or structural locus that failed validation.
         field: &'static str,
         /// Detailed validation failure reason.
@@ -513,11 +505,14 @@ pub enum CoblangError {
     },
 
     /// Required WebAssembly runtime sysroot or `libcoblang_rt.a` archive could not be located.
-    #[display("WebAssembly sysroot missing for `{triple}` (searched {searched_paths}): {reason}")]
+    #[display(
+        "WebAssembly sysroot missing for `{}` (searched {searched_paths}): {reason}",
+        triple.canonical_triple_str()
+    )]
     #[from(ignore)]
     WasmSysrootMissing {
-        /// Target WebAssembly triple string (e.g. `"wasm32-wasip1"`).
-        triple: String,
+        /// Strongly-typed target WebAssembly triple kind.
+        triple: WasmTargetTripleKind,
         /// Formatted list of candidate directories probed during sysroot discovery.
         searched_paths: String,
         /// Human-readable explanation and remediation guidance.
@@ -525,11 +520,14 @@ pub enum CoblangError {
     },
 
     /// Malformed or structurally invalid WebAssembly binary module or component header/section.
-    #[display("invalid WebAssembly binary `{path}` at byte {offset:#x}: {message}")]
+    #[display(
+        "invalid WebAssembly binary `{}` at byte {offset:#x}: {message}",
+        path.display()
+    )]
     #[from(ignore)]
     WasmBinaryValidation {
-        /// Display path or label of the `.wasm` artifact.
-        path: String,
+        /// Path or label of the `.wasm` artifact.
+        path: PathBuf,
         /// Zero-based byte offset where validation failed.
         offset: usize,
         /// Detailed validation diagnostic message.
@@ -551,13 +549,16 @@ pub enum CoblangError {
     },
 
     /// Post-link WebAssembly optimizer (`wasm-opt`) or binary transformer invocation failure.
-    #[display("WebAssembly optimizer `{tool_bin}` failed (exit {exit_code:?}): {stderr}")]
+    #[display(
+        "WebAssembly optimizer `{}` failed (exit {exit_code}): {stderr}",
+        tool_bin.display()
+    )]
     #[from(ignore)]
     WasmOptimizerInvocation {
-        /// Invoked optimizer executable path or name.
-        tool_bin: String,
-        /// Optional subprocess exit code (`None` on signal/spawn failure).
-        exit_code: Option<i32>,
+        /// Invoked optimizer executable path.
+        tool_bin: PathBuf,
+        /// Strongly-typed subprocess termination status.
+        exit_code: ProcessExitStatus,
         /// Captured combined diagnostic output (`stdout` + `stderr`).
         stderr: String,
     },
@@ -588,26 +589,31 @@ pub enum CoblangError {
 
     /// Guest execution failure when running a `.wasm` binary inside an external WebAssembly runtime (`wasmtime`).
     #[display(
-        "WebAssembly runtime `{runtime_bin}` failed on `{module_path}` (exit {exit_code:?}): {stderr}"
+        "WebAssembly runtime `{}` failed on `{}` (exit {exit_code}): {stderr}",
+        runtime_bin.display(),
+        module_path.display()
     )]
     #[from(ignore)]
     WasmRuntimeExecution {
-        /// Invoked WebAssembly runtime executable path or name.
-        runtime_bin: String,
+        /// Invoked WebAssembly runtime executable path.
+        runtime_bin: PathBuf,
         /// Path of the `.wasm` or `.cwasm` artifact executed.
-        module_path: String,
-        /// Optional guest/runtime exit code.
-        exit_code: Option<i32>,
+        module_path: PathBuf,
+        /// Strongly-typed subprocess termination status.
+        exit_code: ProcessExitStatus,
         /// Captured runtime diagnostic output.
         stderr: String,
     },
 
     /// Corrupt or incompatible transactional WAL journal encountered during `ISAM` recovery or rollback.
-    #[display("ISAM WAL journal error on `{path}` at frame {frame_index}: {reason}")]
+    #[display(
+        "ISAM WAL journal error on `{}` at frame {frame_index}: {reason}",
+        path.display()
+    )]
     #[from(ignore)]
     IsamWalJournal {
         /// Journal file path or virtual storage label.
-        path: String,
+        path: PathBuf,
         /// Zero-based WAL undo frame index (`0` for the journal header).
         frame_index: u64,
         /// Human-readable failure description.
@@ -615,11 +621,14 @@ pub enum CoblangError {
     },
 
     /// Operating-system byte-range record lock acquisition or release failure (`fcntl` / `LockFileEx`).
-    #[display("OS byte-range record lock failure on `{path}` at slot {offset:#x}: {reason}")]
+    #[display(
+        "OS byte-range record lock failure on `{}` at slot {offset:#x}: {reason}",
+        path.display()
+    )]
     #[from(ignore)]
     OsRecordLock {
         /// Physical file path targeted by the record lock operation.
-        path: String,
+        path: PathBuf,
         /// Deterministic 64-bit byte-range slot offset.
         offset: u64,
         /// Underlying OS error explanation.
@@ -661,13 +670,16 @@ pub enum CoblangError {
     },
 
     /// Compiled System V (`0x011A`) or ncurses extended (`0x021E`) binary `terminfo` parse error.
-    #[display("terminfo entry `{term_name}` invalid at `{path}`: {reason}")]
+    #[display(
+        "terminfo entry `{term_name}` invalid at `{}`: {reason}",
+        path.display()
+    )]
     #[from(ignore)]
     TerminfoDatabase {
         /// `$TERM` terminal type identifier (e.g. `"xterm-256color"`).
         term_name: String,
         /// Probed binary terminfo file path.
-        path: String,
+        path: PathBuf,
         /// Detailed binary header or section validation failure reason.
         reason: String,
     },
@@ -678,8 +690,8 @@ pub enum CoblangError {
     ExecPreprocess {
         /// Strongly-typed embedded statement family (`Sql` or `Cics`).
         kind: ExecStatementKind,
-        /// Formatted `file:line:column` source locus.
-        location: String,
+        /// Strongly-typed `file:line:column` source locus.
+        location: SourceLocus,
         /// Detailed diagnostic or external precompiler failure message.
         reason: String,
     },
@@ -719,502 +731,8 @@ pub enum CoblangError {
     },
 }
 
+/// Unit tests for [`CoblangError`].
+///
 #[cfg(test)]
-mod tests {
-    //! Exhaustive formatting and `std::error::Error::source()` unit tests covering every variant of [`CoblangError`].
-
-    use std::error::Error as _;
-
-    use super::CoblangError;
-    use crate::bounds::{FileStatusKind, ResourceLimitKind};
-    use crate::domain::{
-        BenchmarkRegressionMetric, BenchmarkToolRole, DebugInfoFormat, DecimalOpKind,
-        ExecStatementKind, FeatureTag, HirConstructKind, LtoMode, LtoPipelineStage,
-        MarkupFormatKind, MlirBuildConstruct, MlirVerifyStage, MsvcCrtLinkage,
-        MsvcDiscoveryComponent, TextEncoding, WasmComponentStage, WitConstructKind,
-    };
-    use crate::span::{ColumnNumber, LineNumber};
-
-    /// Verifies that `rendered` is non-empty without triggering `clippy::non_empty_string_check` / `assert!(!is_empty)`.
-    ///
-    /// # Arguments
-    ///
-    /// * `rendered` - Formatted diagnostic text to check.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `rendered` is empty.
-    fn check_non_empty(rendered: &str) {
-        assert_ne!(rendered, "");
-    }
-
-    /// Returns the first batch of [`CoblangError`] variants (CLI, preprocessing, HIR, MLIR, and codegen).
-    fn sample_frontend_and_codegen_errors() -> Vec<CoblangError> {
-        let ln1 = LineNumber::ONE;
-        let col1 = ColumnNumber::ONE;
-        vec![
-            CoblangError::InvalidCli {
-                message: String::from("bad flag"),
-            },
-            CoblangError::ManifestFormat {
-                line: ln1,
-                message: String::from("bad manifest"),
-            },
-            CoblangError::InvalidRegex {
-                pattern: String::from("["),
-                reason: String::from("unclosed"),
-            },
-            CoblangError::ImportParse {
-                source_file: String::from("run.at"),
-                line: ln1,
-                message: String::from("bad macro"),
-            },
-            CoblangError::RunnerExecution {
-                test_id: String::from("canary/01"),
-                message: String::from("spawn failed"),
-            },
-            CoblangError::RatchetViolation {
-                summary: String::from("1 XFAIL"),
-            },
-            CoblangError::ConfigLoad {
-                path: String::from("default.conf"),
-                line: ln1,
-                message: String::from("bad key"),
-            },
-            CoblangError::EncodingConversion {
-                encoding: TextEncoding::Ascii,
-                byte_offset: 0,
-                message: String::from("non-ascii"),
-            },
-            CoblangError::PreprocessError {
-                file: String::from("p.cob"),
-                line: ln1,
-                column: col1,
-                message: String::from("missing copybook"),
-            },
-            CoblangError::SemanticError {
-                diagnostic_count: 1,
-                first_message: String::from("type mismatch"),
-            },
-            CoblangError::InvalidDomainValue {
-                domain_type: "DigitCount",
-                value: String::from("0"),
-                reason: String::from("must be >= 1"),
-            },
-            CoblangError::HirLowering {
-                construct: HirConstructKind::HirModule,
-                location: String::from("p.cob:1:1"),
-                message: String::from("empty module"),
-            },
-            CoblangError::MlirVerification {
-                stage: MlirVerifyStage::BuiltinModule,
-                ir_snippet: String::from("module {}"),
-                message: String::from("invalid op"),
-            },
-            CoblangError::MlirPassExecution {
-                pass_pipeline: String::from("cobol-to-llvm"),
-                message: String::from("pass failed"),
-            },
-            CoblangError::MlirIrBuild {
-                construct: MlirBuildConstruct::OperationBuilderBuild,
-                message: String::from("null op"),
-            },
-            CoblangError::UnsupportedToolchain {
-                requested: String::from("19"),
-                reason: String::from("need 20 or 23"),
-            },
-            CoblangError::CodegenTarget {
-                triple: String::from("bad-triple"),
-                message: String::from("unknown target"),
-            },
-            CoblangError::LinkerInvocation {
-                linker_bin: String::from("cc"),
-                exit_code: Some(1),
-                stderr: String::from("undef"),
-            },
-        ]
-    }
-
-    /// Returns the second batch of [`CoblangError`] variants (runtime, decimal, benchmarks, and toolchain).
-    fn sample_runtime_and_benchmark_errors() -> Vec<CoblangError> {
-        vec![
-            CoblangError::DecimalDomain {
-                operation: DecimalOpKind::Divide,
-                message: String::from("div by zero"),
-            },
-            CoblangError::PictureCodec {
-                picture: String::from("9(99)"),
-                message: String::from("overflow"),
-            },
-            CoblangError::RuntimeFileIo {
-                file_name: String::from("F"),
-                status: FileStatusKind::FileNotFound35.code(),
-                message: String::from("not found"),
-            },
-            CoblangError::IsamStorage {
-                path: String::from("f.isam"),
-                page_id: 0,
-                message: String::from("crc"),
-            },
-            CoblangError::SortMerge {
-                message: String::from("spill failed"),
-            },
-            CoblangError::ReportEngine {
-                report_name: String::from("R"),
-                message: String::from("not active"),
-            },
-            CoblangError::ScreenBackend {
-                message: String::from("tty err"),
-            },
-            CoblangError::XmlJsonProcess {
-                kind: MarkupFormatKind::Xml,
-                offset: 2,
-                message: String::from("bad tag"),
-            },
-            CoblangError::DynamicModuleLoad {
-                module_name: String::from("M"),
-                searched_paths: String::from("."),
-                message: String::from("missing"),
-            },
-            CoblangError::AbiNullOrInvalidPointer {
-                symbol: "cob_init",
-                param_name: "argv",
-            },
-            CoblangError::UnimplementedFeature {
-                feature: FeatureTag::FeatureOo,
-                construct: String::from("INTERFACE-ID"),
-                location: String::from("i.cob:1:1"),
-            },
-            CoblangError::ResourceLimitExceeded {
-                resource: ResourceLimitKind::CopyDepth,
-                limit: 64,
-                observed: 65,
-            },
-            CoblangError::BenchmarkToolMissing {
-                tool: BenchmarkToolRole::Hyperfine,
-                reason: String::from("not on PATH"),
-            },
-            CoblangError::BenchmarkParityMismatch {
-                workload: String::from("w1"),
-                details: String::from("diff"),
-            },
-            CoblangError::BenchmarkJsonParse {
-                context: String::from("out.json"),
-                message: String::from("invalid json"),
-            },
-            CoblangError::BenchmarkMarkdownMarkers {
-                path: String::from("BENCHMARKS.md"),
-                message: String::from("no markers"),
-            },
-            CoblangError::LlvmPassBuilderFailure {
-                pipeline: String::from("default<O2>"),
-                triple: String::from("x86_64-unknown-linux-gnu"),
-                message: String::from("pass err"),
-            },
-            CoblangError::BenchmarkRegressionExceeded {
-                metric: BenchmarkRegressionMetric::WorkloadRatio,
-                workload: String::from("w1"),
-                observed_ratio: String::from("1.10x"),
-                ceiling_ratio: String::from("1.00x"),
-            },
-        ]
-    }
-
-    /// Returns the third batch of [`CoblangError`] variants (MSVC, LTO, and WebAssembly).
-    fn sample_platform_and_wasm_errors() -> Vec<CoblangError> {
-        vec![
-            CoblangError::MsvcToolchainDiscovery {
-                component: MsvcDiscoveryComponent::Linker,
-                reason: String::from("missing link.exe"),
-            },
-            CoblangError::CrtLinkageMismatch {
-                expected_crt: MsvcCrtLinkage::DynamicMd,
-                detected_crt: String::from("/MT"),
-                library_path: String::from("mlir.lib"),
-            },
-            CoblangError::DebugInfoEmission {
-                format: DebugInfoFormat::DwarfV4,
-                target_triple: String::from("x86_64-unknown-linux-gnu"),
-                message: String::from("bad scope"),
-            },
-            CoblangError::LtoPipeline {
-                mode: LtoMode::Thin,
-                stage: LtoPipelineStage::PreLinkPasses,
-                message: String::from("lto err"),
-            },
-            CoblangError::BenchmarkReportSchema {
-                path: String::from("r.json"),
-                field: "workloads",
-                message: String::from("missing"),
-            },
-            CoblangError::BenchmarkMatrixIncomplete {
-                missing_platforms: String::from("linux-arm64"),
-                provided_platforms: String::from("linux-x86_64"),
-            },
-            CoblangError::BenchmarkWorkloadSetMismatch {
-                platform: String::from("macos-aarch64"),
-                expected_stems: String::from("b1"),
-                actual_stems: String::from("b2"),
-            },
-            CoblangError::WasmSysrootMissing {
-                triple: String::from("wasm32-wasip1"),
-                searched_paths: String::from("target/wasm-sysroot"),
-                reason: String::from("missing archive"),
-            },
-            CoblangError::WasmBinaryValidation {
-                path: String::from("a.wasm"),
-                offset: 0,
-                message: String::from("bad magic"),
-            },
-            CoblangError::WasmAbiSignatureMismatch {
-                symbol: String::from("cob_move"),
-                expected_sig: String::from("(i32, i32)"),
-                found_sig: String::from("(i64, i32)"),
-            },
-            CoblangError::WasmOptimizerInvocation {
-                tool_bin: String::from("wasm-opt"),
-                exit_code: Some(1),
-                stderr: String::from("opt err"),
-            },
-            CoblangError::WasmComponentPackaging {
-                target: String::from("wasm32-wasip2"),
-                stage: WasmComponentStage::ComponentNew,
-                message: String::from("adapter err"),
-            },
-            CoblangError::WitGeneration {
-                program_id: String::from("PROG"),
-                construct: WitConstructKind::LinkageSection,
-                reason: String::from("unsupported ptr"),
-            },
-            CoblangError::WasmRuntimeExecution {
-                runtime_bin: String::from("wasmtime"),
-                module_path: String::from("a.wasm"),
-                exit_code: Some(1),
-                stderr: String::from("trap"),
-            },
-            CoblangError::WasmShowcaseProtocol {
-                endpoint: "passglass_compile_json",
-                message: String::from("missing source field"),
-            },
-            CoblangError::HirDebuggerLimitExceeded {
-                max_steps: 1_000_000,
-                observed_steps: 1_000_001,
-                last_line: LineNumber::ONE,
-            },
-            CoblangError::HirDebuggerInvalidSession {
-                session_id: 42,
-                reason: String::from("unknown session handle"),
-            },
-        ]
-    }
-
-    /// Returns the fourth batch of [`CoblangError`] variants (ISAM WAL, record lock, codepage, XML schema, terminfo, and `EXEC`).
-    fn sample_storage_and_markup_errors() -> Vec<CoblangError> {
-        let ln1 = LineNumber::ONE;
-        vec![
-            CoblangError::IsamWalJournal {
-                path: String::from("f.wal"),
-                frame_index: 1,
-                reason: String::from("bad crc"),
-            },
-            CoblangError::OsRecordLock {
-                path: String::from("f.dat"),
-                offset: 0,
-                reason: String::from("EACCES"),
-            },
-            CoblangError::CodepageConversion {
-                codepage: String::from("IBM037"),
-                byte_offset: 1,
-                reason: String::from("unmapped"),
-            },
-            CoblangError::UnsupportedCodepage {
-                requested: String::from("UNKNOWN"),
-                supported_hint: "UTF-8, EBCDIC",
-            },
-            CoblangError::XmlSchemaValidation {
-                schema_label: String::from("s.xsd"),
-                line: ln1,
-                reason: String::from("no root"),
-            },
-            CoblangError::TerminfoDatabase {
-                term_name: String::from("vt100"),
-                path: String::from("/etc/terminfo"),
-                reason: String::from("short"),
-            },
-            CoblangError::ExecPreprocess {
-                kind: ExecStatementKind::Cics,
-                location: String::from("c.cob:1:1"),
-                reason: String::from("empty"),
-            },
-        ]
-    }
-
-    /// Exercises `Display` on every variant of the error-classification enums (`LtoPipelineStage`..`MsvcDiscoveryComponent`).
-    fn exercise_classification_enums_part_a() {
-        for st in [
-            LtoPipelineStage::PreLinkPasses,
-            LtoPipelineStage::BitcodeWrite,
-            LtoPipelineStage::LldLink,
-        ] {
-            check_non_empty(&st.to_string());
-        }
-        for mf in [MarkupFormatKind::Xml, MarkupFormatKind::Json] {
-            check_non_empty(&mf.to_string());
-        }
-        for ek in [ExecStatementKind::Sql, ExecStatementKind::Cics] {
-            check_non_empty(&ek.to_string());
-        }
-        for tr in [
-            BenchmarkToolRole::Coblang,
-            BenchmarkToolRole::Cobc,
-            BenchmarkToolRole::Gcobol,
-            BenchmarkToolRole::CobcOrGcobol,
-            BenchmarkToolRole::Hyperfine,
-            BenchmarkToolRole::Wasmtime,
-            BenchmarkToolRole::WasmOpt,
-        ] {
-            check_non_empty(&tr.to_string());
-        }
-        for bm in [
-            BenchmarkRegressionMetric::WorkloadRatio,
-            BenchmarkRegressionMetric::GeomeanRatio,
-            BenchmarkRegressionMetric::TotalRatio,
-            BenchmarkRegressionMetric::O3VsO2,
-            BenchmarkRegressionMetric::WasmO3JitVsO2,
-            BenchmarkRegressionMetric::WasmO3AotVsO2,
-            BenchmarkRegressionMetric::WasmOzBytes,
-        ] {
-            check_non_empty(&bm.to_string());
-        }
-        for mc in [
-            MsvcDiscoveryComponent::Arch,
-            MsvcDiscoveryComponent::VsWhere,
-            MsvcDiscoveryComponent::VcTools,
-            MsvcDiscoveryComponent::WindowsSdkUcrt,
-            MsvcDiscoveryComponent::Linker,
-            MsvcDiscoveryComponent::Cl,
-        ] {
-            check_non_empty(&mc.to_string());
-        }
-    }
-
-    /// Exercises `Display` on every variant of the remaining error-classification enums (`WasmComponentStage`..`WitConstructKind`).
-    fn exercise_classification_enums_part_b() {
-        for ws in [
-            WasmComponentStage::ToolLocate,
-            WasmComponentStage::ToolSpawn,
-            WasmComponentStage::AdapterLocate,
-            WasmComponentStage::WitEmbed,
-            WasmComponentStage::ComponentNew,
-        ] {
-            check_non_empty(&ws.to_string());
-        }
-        for mv in [
-            MlirVerifyStage::BuiltinModule,
-            MlirVerifyStage::DialectLookup,
-            MlirVerifyStage::DialectOperation,
-            MlirVerifyStage::StorageHexInit,
-            MlirVerifyStage::OperationBuild,
-            MlirVerifyStage::PassInvariant,
-        ] {
-            check_non_empty(&mv.to_string());
-        }
-        for hc in [
-            HirConstructKind::HirModule,
-            HirConstructKind::CompilationGroup,
-            HirConstructKind::MoveCorresponding,
-            HirConstructKind::ProgramUnit,
-        ] {
-            check_non_empty(&hc.to_string());
-        }
-        for mb in [
-            MlirBuildConstruct::CfSwitch,
-            MlirBuildConstruct::DenseElementsAttributeNew,
-            MlirBuildConstruct::DenseI32ArrayAttributeElement,
-            MlirBuildConstruct::DenseI32ArrayAttributeTryFrom,
-            MlirBuildConstruct::IntegerAttributeTryFrom,
-            MlirBuildConstruct::StringAttributeTryFrom,
-            MlirBuildConstruct::BlockArgument,
-            MlirBuildConstruct::OperationBuilderBuild,
-            MlirBuildConstruct::OperationAttribute,
-            MlirBuildConstruct::OperationOperand,
-            MlirBuildConstruct::OperationRegion,
-            MlirBuildConstruct::OperationResult,
-            MlirBuildConstruct::AttributeParse,
-            MlirBuildConstruct::ModuleParse,
-            MlirBuildConstruct::TypeParse,
-        ] {
-            check_non_empty(&mb.to_string());
-        }
-        for dk in [
-            DecimalOpKind::BinaryCodec,
-            DecimalOpKind::PackedCodec,
-            DecimalOpKind::ZonedCodec,
-            DecimalOpKind::FloatBinaryCodec,
-            DecimalOpKind::FloatDecimalCodec,
-            DecimalOpKind::FixedDecimalConstruct,
-            DecimalOpKind::FixedDecimalParse,
-            DecimalOpKind::FixedDecimalRescale,
-            DecimalOpKind::Divide,
-            DecimalOpKind::Power,
-            DecimalOpKind::WideIntParse,
-            DecimalOpKind::MoveNumeric,
-            DecimalOpKind::FormatDisplay,
-            DecimalOpKind::EvalStack,
-            DecimalOpKind::InitializeReplacing,
-            DecimalOpKind::ConstantFold,
-        ] {
-            check_non_empty(&dk.to_string());
-        }
-        for wk in [
-            WitConstructKind::Identifier,
-            WitConstructKind::Module,
-            WitConstructKind::Package,
-            WitConstructKind::LinkageSection,
-            WitConstructKind::ProcedureUsing,
-            WitConstructKind::ProcedureReturning,
-            WitConstructKind::FunctionReturning,
-            WitConstructKind::GroupRecord,
-        ] {
-            check_non_empty(&wk.to_string());
-        }
-    }
-
-    /// Instantiates every single variant of [`CoblangError`] and verifies non-empty `Display`, `Debug`, and `Error::source()`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any variant produces an empty `Display` or unexpected `Error::source()`.
-    #[test]
-    fn exhaustive_coblang_error_variants_display_and_source() {
-        let io_variant = CoblangError::from(std::io::Error::other("io failure"));
-        assert!(io_variant.to_string().contains("io failure"));
-        assert!(io_variant.source().is_some());
-
-        assert_eq!(LineNumber::from_one_based_clamped(0), LineNumber::ONE);
-        assert_eq!(
-            LineNumber::from_one_based_clamped(usize::MAX).get(),
-            u32::MAX
-        );
-        assert_eq!(ColumnNumber::from_one_based_clamped(0), ColumnNumber::ONE);
-        assert_eq!(
-            ColumnNumber::from_one_based_clamped(usize::MAX).get(),
-            u32::MAX
-        );
-
-        for batch in [
-            sample_frontend_and_codegen_errors(),
-            sample_runtime_and_benchmark_errors(),
-            sample_platform_and_wasm_errors(),
-            sample_storage_and_markup_errors(),
-        ] {
-            for variant in &batch {
-                check_non_empty(&variant.to_string());
-                check_non_empty(&format!("{variant:?}"));
-                assert!(variant.source().is_none());
-            }
-        }
-        exercise_classification_enums_part_a();
-        exercise_classification_enums_part_b();
-    }
-}
+#[path = "error_tests.rs"]
+mod tests;

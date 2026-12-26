@@ -97,11 +97,7 @@ def configure_llvm_mlir_env(
         p = pathlib.Path(candidate)
         return p.is_dir() and (p / "include" / "mlir-c" / "IR.h").is_file()
 
-    if (
-        want_ver in ("23", "llvm-23", "mlir-23")
-        or env.get("MLIR_SYS_230_PREFIX")
-        or env.get("LLVM_SYS_231_PREFIX")
-    ):
+    if want_ver in ("23", "llvm-23", "mlir-23") or env.get("MLIR_SYS_230_PREFIX") or env.get("LLVM_SYS_231_PREFIX"):
         if not env.get("MLIR_SYS_230_PREFIX"):
             for cand in cand_23:
                 if _has_mlir_headers(cand):
@@ -150,9 +146,7 @@ def prioritize_windows_msvc_path(
         norm = entry.replace("\\", "/").rstrip("/").lower()
         if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
             msvc_bins.append(entry)
-        elif norm == "/usr/bin" or norm.endswith(
-            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
-        ):
+        elif norm == "/usr/bin" or norm.endswith(("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")):
             coreutils_bins.append(entry)
         else:
             normal_bins.append(entry)
@@ -204,38 +198,22 @@ def build_cargo_env(
     return env
 
 
-def count_compiler_missing_doc_warnings(root: pathlib.Path) -> int:
-    """Counts compiler/Clippy missing-documentation diagnostics across the workspace.
+def _parse_clippy_missing_doc_json_lines(raw_output: str) -> int:
+    """Counts primary missing-documentation spans from `cargo clippy --message-format=json` lines.
 
     Args:
-        root: Repository root directory.
+        raw_output: Newline-delimited JSON output from `cargo clippy --message-format=json`.
 
     Returns:
-        Number of distinct `missing_docs` / `missing_docs_in_private_items` diagnostics.
+        Number of distinct `(file_name, line_start, column_start)` missing-doc primary spans.
     """
-    proc = subprocess.run(
-        [
-            "cargo",
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--locked",
-            "--message-format=json",
-            "--quiet",
-        ],
-        cwd=root,
-        env=build_cargo_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     missing_spans: set[tuple[str, int, int]] = set()
     doc_codes = {
         "missing_docs",
         "clippy::missing_docs_in_private_items",
         "rustdoc::missing_crate_level_docs",
     }
-    for raw_line in proc.stdout.splitlines():
+    for raw_line in raw_output.splitlines():
         stripped = raw_line.strip()
         if not stripped.startswith("{"):
             continue
@@ -260,37 +238,104 @@ def count_compiler_missing_doc_warnings(root: pathlib.Path) -> int:
     return len(missing_spans)
 
 
-def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
-    """Computes workspace Rust and C/C++ Doxygen documentation coverage.
+def count_compiler_missing_doc_warnings(
+    root: pathlib.Path,
+    *,
+    clippy_json_path: pathlib.Path | None = None,
+    trust_prior_clippy: bool = False,
+) -> int:
+    """Counts compiler/Clippy missing-documentation diagnostics across the workspace.
 
     Args:
         root: Repository root directory.
+        clippy_json_path: Optional pre-captured `cargo clippy --message-format=json` file.
+        trust_prior_clippy: When `True`, skips spawning `cargo clippy` because a prior `-D warnings` gate succeeded.
+
+    Returns:
+        Number of distinct `missing_docs` / `missing_docs_in_private_items` diagnostics.
+    """
+    if trust_prior_clippy:
+        return 0
+    if clippy_json_path is not None and clippy_json_path.is_file():
+        return _parse_clippy_missing_doc_json_lines(clippy_json_path.read_text(encoding="utf-8"))
+    proc = subprocess.run(
+        [
+            "cargo",
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--locked",
+            "--message-format=json",
+            "--quiet",
+        ],
+        cwd=root,
+        env=build_cargo_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return _parse_clippy_missing_doc_json_lines(proc.stdout)
+
+
+def compute_doc_coverage(
+    root: pathlib.Path,
+    *,
+    clippy_json_path: pathlib.Path | None = None,
+    trust_prior_clippy: bool = False,
+    doc_summary_json: pathlib.Path | None = None,
+    write_doc_summary_json: pathlib.Path | None = None,
+) -> tuple[int, int, list[str]]:
+    """Computes workspace Rust and C/C++ Doxygen documentation coverage (with optional JSON caching).
+
+    Args:
+        root: Repository root directory.
+        clippy_json_path: Optional pre-captured `cargo clippy --message-format=json` file.
+        trust_prior_clippy: Whether a prior strict Clippy pass already verified zero compiler doc warnings.
+        doc_summary_json: Optional cached doc-coverage summary JSON file to read instead of re-auditing.
+        write_doc_summary_json: Optional destination path to persist computed `(covered, total, errors)` JSON.
 
     Returns:
         Tuple of `(documented_units, total_units, strict_error_messages)`.
     """
-    documented_units, total_units, errors = doc_coverage_audit.audit_rust_doc_coverage(
-        root
-    )
-    c_doc_units, c_tot_units, c_errors = doc_coverage_audit.audit_c_cpp_doc_coverage(
-        root
-    )
+    if doc_summary_json is not None and doc_summary_json.is_file():
+        cached = json.loads(doc_summary_json.read_text(encoding="utf-8"))
+        return (
+            int(cached["covered"]),
+            int(cached["total"]),
+            [str(item) for item in cached.get("errors", [])],
+        )
+
+    documented_units, total_units, errors = doc_coverage_audit.audit_rust_doc_coverage(root)
+    c_doc_units, c_tot_units, c_errors = doc_coverage_audit.audit_c_cpp_doc_coverage(root)
     documented_units += c_doc_units
     total_units += c_tot_units
     errors.extend(c_errors)
-    extra_compiler_missing = count_compiler_missing_doc_warnings(root)
+    extra_compiler_missing = count_compiler_missing_doc_warnings(
+        root,
+        clippy_json_path=clippy_json_path,
+        trust_prior_clippy=trust_prior_clippy,
+    )
     if extra_compiler_missing > 0:
         total_units += extra_compiler_missing
-        errors.append(
-            f"compiler reported {extra_compiler_missing} missing documentation diagnostic(s)"
+        errors.append(f"compiler reported {extra_compiler_missing} missing documentation diagnostic(s)")
+
+    if write_doc_summary_json is not None:
+        write_doc_summary_json.parent.mkdir(parents=True, exist_ok=True)
+        write_doc_summary_json.write_text(
+            json.dumps(
+                {
+                    "covered": documented_units,
+                    "total": total_units,
+                    "errors": errors,
+                }
+            ),
+            encoding="utf-8",
         )
 
     return documented_units, total_units, errors
 
 
-def compute_test_coverage(
-    root: pathlib.Path, summary_json: pathlib.Path | None = None
-) -> tuple[int, int]:
+def compute_test_coverage(root: pathlib.Path, summary_json: pathlib.Path | None = None) -> tuple[int, int]:
     """Reads cached `--summary-json` or runs `cargo +nightly llvm-cov --branch` to aggregate coverage totals.
 
     Args:
@@ -317,10 +362,7 @@ def compute_test_coverage(
                 text=True,
                 check=True,
             )
-            base_tgt = (
-                env.get("CARGO_TARGET_DIR")
-                or json.loads(meta.stdout)["target_directory"]
-            )
+            base_tgt = env.get("CARGO_TARGET_DIR") or json.loads(meta.stdout)["target_directory"]
             cov_dir = pathlib.Path(base_tgt) / "llvm-cov-coblang"
             cov_dir.mkdir(parents=True, exist_ok=True)
             env["CARGO_LLVM_COV_TARGET_DIR"] = str(cov_dir)
@@ -345,9 +387,7 @@ def compute_test_coverage(
         )
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
-            raise RuntimeError(
-                f"cargo llvm-cov failed with exit code {proc.returncode}"
-            )
+            raise RuntimeError(f"cargo llvm-cov failed with exit code {proc.returncode}")
         report = json.loads(proc.stdout)
 
     totals = report["data"][0]["totals"]
@@ -427,15 +467,8 @@ def upsert_shield_in_text(text: str, kind: str, shield_md: str) -> str:
     sibling_match = sibling_re.search(text)
     if sibling_match:
         if kind == "doc":
-            return (
-                text[: sibling_match.start()]
-                + shield_md
-                + " "
-                + text[sibling_match.start() :]
-            )
-        return (
-            text[: sibling_match.end()] + " " + shield_md + text[sibling_match.end() :]
-        )
+            return text[: sibling_match.start()] + shield_md + " " + text[sibling_match.start() :]
+        return text[: sibling_match.end()] + " " + shield_md + text[sibling_match.end() :]
 
     lf = chr(10)
     lines = text.splitlines(keepends=True)
@@ -449,9 +482,7 @@ def upsert_shield_in_text(text: str, kind: str, shield_md: str) -> str:
     return f"# coblang{lf}{lf}{shield_md}{lf}"
 
 
-def update_or_check_readme(
-    readme_path: pathlib.Path, kind: str, shield_md: str, check_only: bool
-) -> bool:
+def update_or_check_readme(readme_path: pathlib.Path, kind: str, shield_md: str, check_only: bool) -> bool:
     """Applies or checks a coverage shield in `readme_path`.
 
     Args:
@@ -525,28 +556,20 @@ def run_self_test() -> int:
     only_test = f"# Title\n\n{test_badge}\n"
     prepended_doc = upsert_shield_in_text(only_test, "doc", doc_badge)
     assert prepended_doc.index(doc_badge) < prepended_doc.index(test_badge)
-    replaced_doc = upsert_shield_in_text(
-        prepended_doc, "doc", build_shield_markdown("doc", 80, 100)
-    )
+    replaced_doc = upsert_shield_in_text(prepended_doc, "doc", build_shield_markdown("doc", 80, 100))
     assert "yellow" in replaced_doc
 
     with tempfile.TemporaryDirectory(prefix="shields_selftest_") as tmp_str:
         tmp = pathlib.Path(tmp_str)
         fake_20 = tmp / "llvm20"
         (fake_20 / "include" / "mlir-c").mkdir(parents=True)
-        (fake_20 / "include" / "mlir-c" / "IR.h").write_text(
-            "/* ir */", encoding="utf-8"
-        )
+        (fake_20 / "include" / "mlir-c" / "IR.h").write_text("/* ir */", encoding="utf-8")
         fake_23 = tmp / "llvm23"
         (fake_23 / "include" / "mlir-c").mkdir(parents=True)
-        (fake_23 / "include" / "mlir-c" / "IR.h").write_text(
-            "/* ir */", encoding="utf-8"
-        )
+        (fake_23 / "include" / "mlir-c" / "IR.h").write_text("/* ir */", encoding="utf-8")
 
         e23: dict[str, str] = {"COBLANG_LLVM_VERSION": "23"}
-        configure_llvm_mlir_env(
-            e23, cand_20=(), cand_23=(str(tmp / "no23"), str(fake_23))
-        )
+        configure_llvm_mlir_env(e23, cand_20=(), cand_23=(str(tmp / "no23"), str(fake_23)))
         assert e23["MLIR_SYS_230_PREFIX"] == str(fake_23)
 
         e23_miss: dict[str, str] = {"COBLANG_LLVM_VERSION": "23"}
@@ -558,9 +581,7 @@ def run_self_test() -> int:
         assert e23_preset["TABLEGEN_230_PREFIX"] == str(fake_23)
 
         e20: dict[str, str] = {}
-        configure_llvm_mlir_env(
-            e20, cand_20=(str(tmp / "no20"), str(fake_20)), cand_23=()
-        )
+        configure_llvm_mlir_env(e20, cand_20=(str(tmp / "no20"), str(fake_20)), cand_23=())
         assert e20["MLIR_SYS_200_PREFIX"] == str(fake_20)
 
         e20_preset: dict[str, str] = {"MLIR_SYS_200_PREFIX": str(fake_20)}
@@ -654,16 +675,10 @@ def run_self_test() -> int:
         with (
             unittest.mock.patch(
                 "subprocess.run",
-                return_value=subprocess.CompletedProcess(
-                    ["cargo"], 0, clippy_lines, ""
-                ),
+                return_value=subprocess.CompletedProcess(["cargo"], 0, clippy_lines, ""),
             ),
-            unittest.mock.patch.object(
-                doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])
-            ),
-            unittest.mock.patch.object(
-                doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])
-            ),
+            unittest.mock.patch.object(doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])),
+            unittest.mock.patch.object(doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])),
         ):
             doc_c, doc_t, doc_errs = compute_doc_coverage(tmp)
             assert doc_c == 15 and doc_t == 16 and len(doc_errs) == 1
@@ -673,14 +688,31 @@ def run_self_test() -> int:
                 "subprocess.run",
                 return_value=subprocess.CompletedProcess(["cargo"], 0, "", ""),
             ),
-            unittest.mock.patch.object(
-                doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])
-            ),
-            unittest.mock.patch.object(
-                doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])
-            ),
+            unittest.mock.patch.object(doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])),
+            unittest.mock.patch.object(doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])),
         ):
             assert compute_doc_coverage(tmp) == (15, 15, [])
+
+        clippy_file = tmp / "clippy_msgs.jsonl"
+        clippy_file.write_text(clippy_lines, encoding="utf-8")
+        doc_cache_file = tmp / "cache" / "doc-summary.json"
+        with (
+            unittest.mock.patch.object(doc_coverage_audit, "audit_rust_doc_coverage", return_value=(10, 10, [])),
+            unittest.mock.patch.object(doc_coverage_audit, "audit_c_cpp_doc_coverage", return_value=(5, 5, [])),
+        ):
+            assert count_compiler_missing_doc_warnings(tmp, trust_prior_clippy=True) == 0
+            assert count_compiler_missing_doc_warnings(tmp, clippy_json_path=clippy_file) == 1
+            assert compute_doc_coverage(
+                tmp,
+                trust_prior_clippy=True,
+                write_doc_summary_json=doc_cache_file,
+            ) == (15, 15, [])
+        assert doc_cache_file.is_file()
+        assert compute_doc_coverage(tmp, doc_summary_json=doc_cache_file) == (
+            15,
+            15,
+            [],
+        )
 
         # `compute_test_coverage` from summary_json, live subprocess ok, and live subprocess failure:
         sample_cov = {
@@ -701,16 +733,12 @@ def run_self_test() -> int:
 
         meta_json = json.dumps({"target_directory": str(tmp / "tdir")})
         with (
-            unittest.mock.patch.object(
-                sys.modules[__name__], "build_cargo_env", return_value={}
-            ),
+            unittest.mock.patch.object(sys.modules[__name__], "build_cargo_env", return_value={}),
             unittest.mock.patch(
                 "subprocess.run",
                 side_effect=[
                     subprocess.CompletedProcess(["cargo"], 0, meta_json, ""),
-                    subprocess.CompletedProcess(
-                        ["cargo"], 0, json.dumps(sample_cov), ""
-                    ),
+                    subprocess.CompletedProcess(["cargo"], 0, json.dumps(sample_cov), ""),
                 ],
             ),
         ):
@@ -724,9 +752,7 @@ def run_self_test() -> int:
             ),
             unittest.mock.patch(
                 "subprocess.run",
-                return_value=subprocess.CompletedProcess(
-                    ["cargo"], 1, "", "cov boom\n"
-                ),
+                return_value=subprocess.CompletedProcess(["cargo"], 1, "", "cov boom\n"),
             ),
             contextlib.redirect_stderr(io.StringIO()),
             tc.assertRaises(RuntimeError),
@@ -773,6 +799,22 @@ def run_self_test() -> int:
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 assert main(["--metric", "doc", "--verify-strict-100"]) == 0
+                assert (
+                    main(
+                        [
+                            "--metric",
+                            "doc",
+                            "--verify-strict-100",
+                            "--clippy-json",
+                            str(clippy_file),
+                            "--doc-summary-json",
+                            str(doc_cache_file),
+                            "--write-doc-summary-json",
+                            str(doc_cache_file),
+                        ]
+                    )
+                    == 0
+                )
                 assert main(["--metric", "doc", "--readme", str(rm)]) == 0
                 assert (
                     main(
@@ -854,6 +896,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional path to precomputed cargo llvm-cov --json --summary-only output.",
     )
     parser.add_argument(
+        "--clippy-json",
+        default=None,
+        help="Optional path to pre-captured cargo clippy --message-format=json output.",
+    )
+    parser.add_argument(
+        "--trust-prior-clippy",
+        action="store_true",
+        help="Skip spawning duplicate cargo clippy when a prior strict Clippy gate already passed.",
+    )
+    parser.add_argument(
+        "--doc-summary-json",
+        default=None,
+        help="Optional path to cached doc-coverage summary JSON to reuse without re-scanning.",
+    )
+    parser.add_argument(
+        "--write-doc-summary-json",
+        default=None,
+        help="Optional path where computed doc-coverage summary JSON will be written.",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run deterministic branch-complete unit self-tests and exit.",
@@ -871,9 +933,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.environ.update(env_copy)
     readme_arg = pathlib.Path(args.readme)
     readme_path = readme_arg if readme_arg.is_absolute() else root / readme_arg
+    clippy_json_path = pathlib.Path(args.clippy_json) if args.clippy_json else None
+    doc_sum_in = pathlib.Path(args.doc_summary_json) if args.doc_summary_json else None
+    doc_sum_out = pathlib.Path(args.write_doc_summary_json) if args.write_doc_summary_json else None
 
     if args.verify_strict_100:
-        doc_cov, doc_tot, errors = compute_doc_coverage(root)
+        doc_cov, doc_tot, errors = compute_doc_coverage(
+            root,
+            clippy_json_path=clippy_json_path,
+            trust_prior_clippy=bool(args.trust_prior_clippy),
+            doc_summary_json=doc_sum_in,
+            write_doc_summary_json=doc_sum_out,
+        )
         if errors or doc_cov != doc_tot:
             for err in errors:
                 print(err, file=sys.stderr)
@@ -882,7 +953,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     ok = True
     if args.metric in ("doc", "all"):
-        doc_cov, doc_tot, _ = compute_doc_coverage(root)
+        doc_cov, doc_tot, _ = compute_doc_coverage(
+            root,
+            clippy_json_path=clippy_json_path,
+            trust_prior_clippy=bool(args.trust_prior_clippy),
+            doc_summary_json=doc_sum_in,
+            write_doc_summary_json=doc_sum_out,
+        )
         doc_shield = build_shield_markdown("doc", doc_cov, doc_tot)
         print(f"doc coverage: {doc_cov}/{doc_tot} -> {doc_shield}")
         ok = update_or_check_readme(readme_path, "doc", doc_shield, args.check) and ok

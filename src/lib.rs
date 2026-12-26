@@ -9,6 +9,8 @@ pub mod bounds;
 pub mod domain;
 /// Single unified `derive_more` error enumeration (`CoblangError`) and `Result<T>` alias.
 pub mod error;
+/// Strongly-typed error context payloads (`SourceLocus`, `TargetTriple`, `ProcessExitStatus`).
+pub mod error_context;
 /// Configurable host wall-clock hook and panic-free freestanding WebAssembly epoch fallback.
 pub mod host_clock;
 /// Strongly-typed arena, file, scope, and symbol handles.
@@ -37,6 +39,7 @@ pub use domain::{
     WasmFeatureSet, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind, WitConstructKind,
 };
 pub use error::{CoblangError, Result};
+pub use error_context::{ProcessExitStatus, SourceLocus, TargetTriple};
 pub use host_clock::{
     DEFAULT_FREESTANDING_UNIX_SECS, HostEnvLookupFn, HostUnixClockFn,
     current_process_id_or_sandbox, current_unix_timestamp_utc, host_env_var,

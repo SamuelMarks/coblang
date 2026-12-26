@@ -727,11 +727,7 @@ pub fn decode_file_connector_spec_with_ext(
 const FILE_WIRE_KEY_COL_MAGIC: &[u8; 4] = b"KCOL";
 
 /// Per-key `COLLATING SEQUENCE OF <key>` override serialized after [`FileConnectorWireExt`].
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Inline Copy 256-byte ordinal table avoids heap allocation per ISAM key descriptor."
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum WireKeyCollationOverride {
     /// Inherit the connector's file-level collating sequence.
     #[default]
@@ -739,7 +735,7 @@ pub enum WireKeyCollationOverride {
     /// Explicit `ASCII` / `NATIVE` identity byte order (`0..=255`).
     NativeAscii,
     /// Explicit 256-byte ordinal rank table (`EBCDIC` or `SPECIAL-NAMES. ALPHABET`).
-    CustomRanks([u8; 256]),
+    CustomRanks(Box<[u8; 256]>),
     /// Elementary unsigned little-endian binary integer key.
     BinaryUnsignedLe,
     /// Elementary signed little-endian binary integer key.
@@ -760,7 +756,7 @@ fn push_key_col_override(out: &mut Vec<u8>, ovr: &WireKeyCollationOverride) {
         WireKeyCollationOverride::NativeAscii => out.push(1),
         WireKeyCollationOverride::CustomRanks(ranks) => {
             out.push(2);
-            out.extend_from_slice(ranks);
+            out.extend_from_slice(ranks.as_slice());
         }
         WireKeyCollationOverride::BinaryUnsignedLe => out.push(3),
         WireKeyCollationOverride::BinarySignedLe => out.push(4),
@@ -789,7 +785,7 @@ fn decode_key_col_override(cur: &mut WireCursor<'_>) -> Result<WireKeyCollationO
             cur.pos += 256;
             let mut ranks = [0_u8; 256];
             ranks.copy_from_slice(slice);
-            Ok(WireKeyCollationOverride::CustomRanks(ranks))
+            Ok(WireKeyCollationOverride::CustomRanks(Box::new(ranks)))
         }
         3 => Ok(WireKeyCollationOverride::BinaryUnsignedLe),
         4 => Ok(WireKeyCollationOverride::BinarySignedLe),

@@ -458,9 +458,9 @@ pub fn execute_wasm_via_wasmtime(
 ) -> Result<u8> {
     let wasmtime_bin =
         resolve_wasmtime_binary(plan.env_vars).ok_or_else(|| CoblangError::WasmRuntimeExecution {
-            runtime_bin: String::from("wasmtime"),
-            module_path: plan.wasm_path.display().to_string(),
-            exit_code: None,
+            runtime_bin: PathBuf::from("wasmtime"),
+            module_path: plan.wasm_path.to_path_buf(),
+            exit_code: coblang_common::ProcessExitStatus::Unavailable,
             stderr: String::from(
                 "`wasmtime` executable not found in COBLANG_WASMTIME, .wasm-cache/bin, target/wasm-cache/bin, ~/.wasmtime/bin, or PATH",
             ),
@@ -521,9 +521,9 @@ pub fn execute_wasm_via_wasmtime(
 pub fn execute_wasm_command_inherited(plan: &WasmtimeInvocationPlan<'_>) -> Result<u8> {
     let wasmtime_bin =
         resolve_wasmtime_binary(plan.env_vars).ok_or_else(|| CoblangError::WasmRuntimeExecution {
-            runtime_bin: String::from("wasmtime"),
-            module_path: plan.wasm_path.display().to_string(),
-            exit_code: None,
+            runtime_bin: PathBuf::from("wasmtime"),
+            module_path: plan.wasm_path.to_path_buf(),
+            exit_code: coblang_common::ProcessExitStatus::Unavailable,
             stderr: String::from(
                 "`wasmtime` executable not found in COBLANG_WASMTIME, .wasm-cache/bin, target/wasm-cache/bin, ~/.wasmtime/bin, or PATH",
             ),

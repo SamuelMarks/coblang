@@ -115,12 +115,7 @@ impl Uint256 {
     /// * `val` - Unsigned 128-bit integer.
     #[must_use]
     pub const fn from_u128(val: u128) -> Self {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Low 64-bit half of u128 fits in u64 by bitmask."
-        )]
-        let lo = val as u64;
-        let hi = (val >> 64) as u64;
+        let (lo, hi) = split_u128(val);
         Self([lo, hi, 0, 0])
     }
 
@@ -285,14 +280,13 @@ impl Uint256 {
         let q0 = n0 / d;
         let rem0 = n0 % d;
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Each limb quotient and remainder mod u64 divisor fits in u64."
-        )]
-        Some((
-            Self([q0 as u64, q1 as u64, q2 as u64, q3 as u64]),
-            rem0 as u64,
-        ))
+        let (q0_u64, _) = split_u128(q0);
+        let (q1_u64, _) = split_u128(q1);
+        let (q2_u64, _) = split_u128(q2);
+        let (q3_u64, _) = split_u128(q3);
+        let (rem0_u64, _) = split_u128(rem0);
+
+        Some((Self([q0_u64, q1_u64, q2_u64, q3_u64]), rem0_u64))
     }
 
     /// Computes exact 256-bit `(quotient, remainder)` for `self / divisor`.
@@ -472,14 +466,12 @@ impl Uint256 {
     #[must_use]
     const fn highest_bit_index(self) -> u8 {
         let [_, _, l2, l3] = self.0;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "ilog2() on non-zero u64 is in 0..=63, so + 192 <= 255 fits in u8."
-        )]
         if l3 != 0 {
-            192 + l3.ilog2() as u8
+            let [low, ..] = l3.ilog2().to_le_bytes();
+            192 + low
         } else {
-            128 + (l2 | 1).ilog2() as u8
+            let [low, ..] = (l2 | 1).ilog2().to_le_bytes();
+            128 + low
         }
     }
 
@@ -688,11 +680,7 @@ impl SignedInt256 {
             DecimalSign::UnsignedZero => Some(0),
             DecimalSign::Positive => {
                 if mag128 <= (i128::MAX as u128) {
-                    #[expect(
-                        clippy::cast_possible_wrap,
-                        reason = "Guarded by mag128 <= i128::MAX as u128."
-                    )]
-                    Some(mag128 as i128)
+                    Some(mag128.cast_signed())
                 } else {
                     None
                 }
@@ -700,11 +688,7 @@ impl SignedInt256 {
             DecimalSign::Negative => {
                 let min_abs = (i128::MAX as u128) + 1;
                 if mag128 < min_abs {
-                    #[expect(
-                        clippy::cast_possible_wrap,
-                        reason = "Guarded by mag128 <= i128::MAX as u128."
-                    )]
-                    Some(-(mag128 as i128))
+                    Some(-mag128.cast_signed())
                 } else if mag128 == min_abs {
                     Some(i128::MIN)
                 } else {
@@ -934,11 +918,28 @@ impl fmt::Display for SignedInt256 {
 /// * `val` - Unsigned 128-bit value.
 #[must_use]
 const fn split_u128(val: u128) -> (u64, u64) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Low 64 bits and >> 64 high 64 bits fit in u64."
-    )]
-    (val as u64, (val >> 64) as u64)
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = val.to_le_bytes();
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
 }
 
 /// Converts a `bool` to `0_u64` or `1_u64` inside `const fn`.

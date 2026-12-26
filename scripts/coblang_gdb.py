@@ -28,13 +28,9 @@ DECIMAL_TAG_RE: re.Pattern[str] = re.compile(
     r"(?:_(?P<charset>ascii|ebcdic))?$"
 )
 
-NATIONAL_TAG_RE: re.Pattern[str] = re.compile(
-    r"^__cobol_national_(?P<units>\d+)(?:_(?P<endian>le|be))?$"
-)
+NATIONAL_TAG_RE: re.Pattern[str] = re.compile(r"^__cobol_national_(?P<units>\d+)(?:_(?P<endian>le|be))?$")
 
-ALPHA_TAG_RE: re.Pattern[str] = re.compile(
-    r"^__cobol_(?P<kind>alpha|utf8|pic_edited)_(?P<bytes>\d+)$"
-)
+ALPHA_TAG_RE: re.Pattern[str] = re.compile(r"^__cobol_(?P<kind>alpha|utf8|pic_edited)_(?P<bytes>\d+)$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -296,9 +292,7 @@ def decode_cobol_typed_bytes(type_name: str, raw: bytes) -> str | None:
     return None
 
 
-def evaluate_level88_conditions(
-    current_value: str, conditions: Sequence[Level88ConditionSpec]
-) -> dict[str, bool]:
+def evaluate_level88_conditions(current_value: str, conditions: Sequence[Level88ConditionSpec]) -> dict[str, bool]:
     """Evaluates attached COBOL Level-88 condition-names against `current_value`.
 
     Args:
@@ -327,9 +321,7 @@ def evaluate_level88_conditions(
     return out
 
 
-def format_group_tree(
-    group_name: str, fields: Mapping[str, object], indent: int = 0
-) -> str:
+def format_group_tree(group_name: str, fields: Mapping[str, object], indent: int = 0) -> str:
     """Formats a hierarchical `01`..`49` COBOL group dictionary as an indented tree string.
 
     Args:
@@ -394,9 +386,7 @@ def register_gdb_hooks(gdb_module: object) -> bool:
             `_GdbCobolValuePrinter` instance for `__cobol_*` values, or `None` otherwise.
         """
         val_type = getattr(val, "type", None)
-        type_tag = str(
-            getattr(val_type, "name", "") or getattr(val_type, "tag", "") or ""
-        )
+        type_tag = str(getattr(val_type, "name", "") or getattr(val_type, "tag", "") or "")
         if not type_tag.startswith("__cobol_"):
             return None
 
@@ -468,26 +458,12 @@ def run_self_test() -> int:
     assert decode_cobol_typed_bytes("__cobol_zoned_trail_s4v2", b"000}") == "0.00"
     assert decode_cobol_typed_bytes("__cobol_zoned_trail_s4v2", b"000{") == "0.00"
     assert decode_cobol_typed_bytes("__cobol_zoned_lead_s3v0", b"q23") == "-123"
-    assert (
-        decode_cobol_typed_bytes("__cobol_zoned_trail_s3v1_ebcdic", b"\xf1\xf2\xd3")
-        == "-12.3"
-    )
-    assert (
-        decode_cobol_typed_bytes("__cobol_zoned_trail_s3v1_ebcdic", b"\xf1\xf2\xc3")
-        == "12.3"
-    )
-    assert (
-        decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0_ebcdic", b"\xf0\xd0") == "0"
-    )
-    assert (
-        decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0_ebcdic", b"\xf0\xc0") == "0"
-    )
-    assert (
-        decode_cobol_typed_bytes("__cobol_zoned_trail_u2v0_ebcdic", b"\xf4\xf5") == "45"
-    )
-    assert (
-        decode_cobol_typed_bytes("__cobol_zoned_sep_trail_s4v2", b"1234-") == "-12.34"
-    )
+    assert decode_cobol_typed_bytes("__cobol_zoned_trail_s3v1_ebcdic", b"\xf1\xf2\xd3") == "-12.3"
+    assert decode_cobol_typed_bytes("__cobol_zoned_trail_s3v1_ebcdic", b"\xf1\xf2\xc3") == "12.3"
+    assert decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0_ebcdic", b"\xf0\xd0") == "0"
+    assert decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0_ebcdic", b"\xf0\xc0") == "0"
+    assert decode_cobol_typed_bytes("__cobol_zoned_trail_u2v0_ebcdic", b"\xf4\xf5") == "45"
+    assert decode_cobol_typed_bytes("__cobol_zoned_sep_trail_s4v2", b"1234-") == "-12.34"
     assert decode_cobol_typed_bytes("__cobol_zoned_sep_lead_s4v2", b"+0050") == "0.50"
     z_spec = parse_decimal_dwarf_tag("__cobol_zoned_trail_s2v0")
     assert z_spec is not None
@@ -497,10 +473,7 @@ def run_self_test() -> int:
 
     neg_i256 = (-98765).to_bytes(32, byteorder="little", signed=True)
     assert decode_cobol_typed_bytes("__cobol_i256_s10v2", neg_i256) == "-987.65"
-    assert (
-        decode_cobol_typed_bytes("__cobol_i256_s10v2", b"\x00\x01")
-        == "<invalid-i256-len:2>"
-    )
+    assert decode_cobol_typed_bytes("__cobol_i256_s10v2", b"\x00\x01") == "<invalid-i256-len:2>"
 
     utf16_hi = "COBOL   ".encode("utf-16-le")
     assert decode_cobol_typed_bytes("__cobol_national_8_le", utf16_hi) == 'N"COBOL"'
@@ -593,28 +566,15 @@ def run_self_test() -> int:
             """
             return _FakeInferior()
 
-    assert (
-        decode_comp3_bytes(b"\x12\x3f", DecimalDwarfSpec("comp3", False, 0, 0, False))
-        == "123"
-    )
-    assert (
-        decode_comp3_bytes(b"\x12", DecimalDwarfSpec("comp6", False, 0, 0, False))
-        == "12"
-    )
+    assert decode_comp3_bytes(b"\x12\x3f", DecimalDwarfSpec("comp3", False, 0, 0, False)) == "123"
+    assert decode_comp3_bytes(b"\x12", DecimalDwarfSpec("comp6", False, 0, 0, False)) == "12"
     assert decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0", b"12") == "12"
-    assert decode_cobol_typed_bytes(
-        "__cobol_zoned_trail_s2v0_ebcdic", b"\xf1\x00"
-    ).startswith(  # type: ignore[union-attr]
-        "<invalid-zoned:"
-    )
-    assert decode_cobol_typed_bytes(
-        "__cobol_zoned_sep_trail_s4v2", b"1234!"
-    ).startswith(  # type: ignore[union-attr]
-        "<invalid-zoned:"
-    )
-    assert decode_cobol_typed_bytes("__cobol_zoned_sep_lead_s4v2", b"!1234").startswith(  # type: ignore[union-attr]
-        "<invalid-zoned:"
-    )
+    ebcdic_bad = decode_cobol_typed_bytes("__cobol_zoned_trail_s2v0_ebcdic", b"\xf1\x00")
+    assert ebcdic_bad is not None and ebcdic_bad.startswith("<invalid-zoned:")
+    sep_trail_bad = decode_cobol_typed_bytes("__cobol_zoned_sep_trail_s4v2", b"1234!")
+    assert sep_trail_bad is not None and sep_trail_bad.startswith("<invalid-zoned:")
+    sep_lead_bad = decode_cobol_typed_bytes("__cobol_zoned_sep_lead_s4v2", b"!1234")
+    assert sep_lead_bad is not None and sep_lead_bad.startswith("<invalid-zoned:")
     assert evaluate_level88_conditions("10", conds) == {
         "STATUS-OK": False,
         "STATUS-EOF": True,
@@ -640,8 +600,23 @@ def run_self_test() -> int:
     with unittest.mock.patch.dict(sys.modules, clean_mods, clear=True):
         assert main([]) == 0
 
-    fake_gdb_mod = types.ModuleType("gdb")
-    fake_gdb_mod.pretty_printers = []  # type: ignore[attr-defined]
+    class _FakeGdbModule(types.ModuleType):
+        """Typed `gdb` module stub exposing `pretty_printers` for self-tests.
+
+        Attributes:
+            pretty_printers: Registered pretty-printer lookup callables.
+        """
+
+        def __init__(self, name: str) -> None:
+            """Initializes `_FakeGdbModule`.
+
+            Args:
+                name: Synthetic module name.
+            """
+            super().__init__(name)
+            self.pretty_printers: list[object] = []
+
+    fake_gdb_mod = _FakeGdbModule("gdb")
     with unittest.mock.patch.dict(sys.modules, {"gdb": fake_gdb_mod}):
         assert main([]) == 0
         assert len(fake_gdb_mod.pretty_printers) == 1

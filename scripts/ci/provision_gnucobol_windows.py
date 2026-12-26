@@ -26,8 +26,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 
 MSYS2_SFX_URL: str = (
-    "https://github.com/msys2/msys2-installer/releases/latest/download/"
-    "msys2-base-x86_64-latest.sfx.exe"
+    "https://github.com/msys2/msys2-installer/releases/latest/download/msys2-base-x86_64-latest.sfx.exe"
 )
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -126,9 +125,7 @@ def normalize_windows_arch(raw_arch: str) -> str:
         return "x64"
     if tok in ("arm64", "aarch64"):
         return "arm64"
-    raise ValueError(
-        f"unsupported Windows architecture `{raw_arch}` (expected x64 or arm64)"
-    )
+    raise ValueError(f"unsupported Windows architecture `{raw_arch}` (expected x64 or arm64)")
 
 
 def default_subprocess_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -150,9 +147,7 @@ def default_file_downloader(url: str, dest: pathlib.Path) -> None:
         url: HTTPS archive URL to fetch.
         dest: Destination file path on disk.
     """
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "coblang-win-gnucobol-provisioner/0.1"}
-    )
+    req = urllib.request.Request(url, headers={"User-Agent": "coblang-win-gnucobol-provisioner/0.1"})
     with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
         shutil.copyfileobj(resp, out)
 
@@ -187,11 +182,7 @@ def bootstrap_msys2_root(
         if extract.returncode != 0:
             return False
         default_extracted = msys2_root.parent / "msys64"
-        if (
-            msys2_root.name.lower() != "msys64"
-            and default_extracted.is_dir()
-            and not msys2_root.exists()
-        ):
+        if msys2_root.name.lower() != "msys64" and default_extracted.is_dir() and not msys2_root.exists():
             shutil.move(str(default_extracted), str(msys2_root))
         bash_exe = msys2_root / "usr" / "bin" / "bash.exe"
         if bash_exe.is_file():
@@ -220,13 +211,9 @@ def inspect_cobc_tree(tree_root: pathlib.Path) -> ResolvedWindowsCobc | None:
     copy_dir = tree_root / "share" / "gnucobol" / "copy"
     inc_dir = tree_root / "include"
     lib_dir = tree_root / "lib"
-    if not (
-        cobc_exe.is_file() and (cfg_dir / "default.conf").is_file() and lib_dir.is_dir()
-    ):
+    if not (cobc_exe.is_file() and (cfg_dir / "default.conf").is_file() and lib_dir.is_dir()):
         return None
-    if (bin_dir / "gcc.exe").is_file() and not (
-        (tree_root / "libexec").is_dir() or (lib_dir / "gcc").is_dir()
-    ):
+    if (bin_dir / "gcc.exe").is_file() and not ((tree_root / "libexec").is_dir() or (lib_dir / "gcc").is_dir()):
         return None
     cc_bin: pathlib.Path | None = None
     for cc_name in ("gcc.exe", "clang.exe"):
@@ -246,9 +233,7 @@ def inspect_cobc_tree(tree_root: pathlib.Path) -> ResolvedWindowsCobc | None:
     )
 
 
-def install_msys2_profile(
-    msys2_root: pathlib.Path, profile: Msys2SubsystemProfile, runner: CommandRunner
-) -> bool:
+def install_msys2_profile(msys2_root: pathlib.Path, profile: Msys2SubsystemProfile, runner: CommandRunner) -> bool:
     """Installs `profile.gnucobol_pkg` and `profile.toolchain_pkg` via MSYS2 `pacman.exe -Sy`.
 
     Refreshes `msys2-keyring` first on pre-installed Windows runner images so rotated package
@@ -287,9 +272,7 @@ def install_msys2_profile(
     return inspect_cobc_tree(msys2_root / profile.subsystem_subdir) is not None
 
 
-def sync_bundle_cache(
-    src_tree: pathlib.Path, bundle_dir: pathlib.Path
-) -> ResolvedWindowsCobc:
+def sync_bundle_cache(src_tree: pathlib.Path, bundle_dir: pathlib.Path) -> ResolvedWindowsCobc:
     """Copies the full MSYS2 subsystem (`bin`, `lib`, `libexec`, `<triple>`, `include`, `share`, `etc`) into `bundle_dir`.
 
     Preserving `lib/gcc/` or `libexec/` (`cc1.exe`, `collect2.exe`) and `<triple>/` (`ld.exe`, `lib/ldscripts`)
@@ -327,15 +310,11 @@ def sync_bundle_cache(
             shutil.copy2(s_sub, d_sub)
     verified = inspect_cobc_tree(bundle_dir)
     if verified is None:
-        raise RuntimeError(
-            f"synced bundle `{bundle_dir}` is missing cobc.exe, lib/gcc (or libexec/), or default.conf"
-        )
+        raise RuntimeError(f"synced bundle `{bundle_dir}` is missing cobc.exe, lib/gcc (or libexec/), or default.conf")
     return verified
 
 
-def export_isolated_cobc_env(
-    resolved: ResolvedWindowsCobc, env_file: pathlib.Path | None
-) -> list[str]:
+def export_isolated_cobc_env(resolved: ResolvedWindowsCobc, env_file: pathlib.Path | None) -> list[str]:
     """Formats isolated `COBC_*` and `COB_*` variables (without touching global `GITHUB_PATH`).
 
     Args:
@@ -405,21 +384,15 @@ def provision_windows_gnucobol(
                 existing = inspect_cobc_tree(sub_root)
         if existing is not None:
             final_res = (
-                sync_bundle_cache(sub_root, spec.cache_bundle_dir)
-                if spec.cache_bundle_dir is not None
-                else existing
+                sync_bundle_cache(sub_root, spec.cache_bundle_dir) if spec.cache_bundle_dir is not None else existing
             )
             export_isolated_cobc_env(final_res, spec.github_env_file)
             return final_res
 
-    raise RuntimeError(
-        f"failed to provision GnuCOBOL (`cobc.exe`) for `{spec.arch}` under `{spec.msys2_root}`"
-    )
+    raise RuntimeError(f"failed to provision GnuCOBOL (`cobc.exe`) for `{spec.arch}` under `{spec.msys2_root}`")
 
 
-def build_spec_from_args(
-    argv: Sequence[str], env: Mapping[str, str]
-) -> tuple[WindowsGnucobolSpec, bool]:
+def build_spec_from_args(argv: Sequence[str], env: Mapping[str, str]) -> tuple[WindowsGnucobolSpec, bool]:
     """Parses CLI flags and environment variables into `(WindowsGnucobolSpec, self_test)`.
 
     Args:
@@ -430,29 +403,19 @@ def build_spec_from_args(
         Tuple of `(spec, run_self_test_flag)`.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--arch", default="x64", help="Target Windows arch (`x64` or `arm64`)."
-    )
-    parser.add_argument(
-        "--msys2-root", default="C:/msys64", help="MSYS2 installation root."
-    )
-    parser.add_argument(
-        "--cache-dir", default=None, help="Optional standalone cache bundle dir."
-    )
+    parser.add_argument("--arch", default="x64", help="Target Windows arch (`x64` or `arm64`).")
+    parser.add_argument("--msys2-root", default="C:/msys64", help="MSYS2 installation root.")
+    parser.add_argument("--cache-dir", default=None, help="Optional standalone cache bundle dir.")
     parser.add_argument(
         "--no-arm64-x64-fallback",
         action="store_true",
         help="Disallow x64 UCRT64 fallback on Windows 11 ARM64.",
     )
-    parser.add_argument(
-        "--self-test", action="store_true", help="Run unit self-tests and exit."
-    )
+    parser.add_argument("--self-test", action="store_true", help="Run unit self-tests and exit.")
     parsed = parser.parse_args(list(argv))
 
     arch = normalize_windows_arch(str(parsed.arch))
-    cache_dir = (
-        pathlib.Path(str(parsed.cache_dir)).resolve() if parsed.cache_dir else None
-    )
+    cache_dir = pathlib.Path(str(parsed.cache_dir)).resolve() if parsed.cache_dir else None
     gh_env_raw = env.get("GITHUB_ENV", "").strip()
     gh_env = pathlib.Path(gh_env_raw) if gh_env_raw else None
 
@@ -484,9 +447,7 @@ def _seed_fake_cobc_tree(tree: pathlib.Path, with_copy: bool = True) -> None:
         (tree / "libexec" / "cc1.exe").write_bytes(b"MZ")
         (tree / "share" / "gnucobol" / "copy").mkdir(parents=True, exist_ok=True)
     (tree / "bin" / "cobc.exe").write_bytes(b"MZ")
-    (tree / "share" / "gnucobol" / "config" / "default.conf").write_text(
-        'name: "default"\n', encoding="utf-8"
-    )
+    (tree / "share" / "gnucobol" / "config" / "default.conf").write_text('name: "default"\n', encoding="utf-8")
 
 
 def run_self_test() -> int:
@@ -531,19 +492,13 @@ def run_self_test() -> int:
         _seed_fake_cobc_tree(incomplete_gcc, with_copy=False)
         (incomplete_gcc / "bin" / "gcc.exe").write_bytes(b"MZ")
         assert inspect_cobc_tree(incomplete_gcc) is None
-        (incomplete_gcc / "lib" / "gcc" / "x86_64-w64-mingw32" / "15.2.0").mkdir(
-            parents=True
-        )
-        (
-            incomplete_gcc / "lib" / "gcc" / "x86_64-w64-mingw32" / "15.2.0" / "cc1.exe"
-        ).write_bytes(b"MZ")
+        (incomplete_gcc / "lib" / "gcc" / "x86_64-w64-mingw32" / "15.2.0").mkdir(parents=True)
+        (incomplete_gcc / "lib" / "gcc" / "x86_64-w64-mingw32" / "15.2.0" / "cc1.exe").write_bytes(b"MZ")
         assert inspect_cobc_tree(incomplete_gcc) is not None
 
         # 2. Pacman install on ARM64 falling back to UCRT64 x64 + syncing full bundle cache.
         msys = tmp / "msys64"
-        assert not install_msys2_profile(
-            tmp / "missing_msys", MSYS2_PROFILES["x64"], default_subprocess_runner
-        )
+        assert not install_msys2_profile(tmp / "missing_msys", MSYS2_PROFILES["x64"], default_subprocess_runner)
         (msys / "usr" / "bin").mkdir(parents=True)
         (msys / "usr" / "bin" / "pacman.exe").write_bytes(b"MZ")
         assert not install_msys2_profile(
@@ -593,9 +548,7 @@ def run_self_test() -> int:
 
         # 3. Direct pre-installed subsystem without cache_bundle_dir.
         spec_direct = WindowsGnucobolSpec("x64", msys, None, False, None)
-        assert provision_windows_gnucobol(
-            spec_direct, default_subprocess_runner
-        ).cobc_bin.is_file()
+        assert provision_windows_gnucobol(spec_direct, default_subprocess_runner).cobc_bin.is_file()
 
         # 4. Bootstrap MSYS2 SFX when C:/msys64 is absent, plus failed bootstrap / broken sync errors.
         boot_parent = tmp / "fresh_host"
@@ -695,11 +648,7 @@ def run_self_test() -> int:
             ],
             {"GITHUB_ENV": str(gh_env)},
         )
-        assert (
-            is_st
-            and parsed_spec.arch == "arm64"
-            and not parsed_spec.allow_x64_emulation_on_arm64
-        )
+        assert is_st and parsed_spec.arch == "arm64" and not parsed_spec.allow_x64_emulation_on_arm64
 
     print("provision_gnucobol_windows.py: self-test passed.")
     return 0

@@ -129,9 +129,7 @@ def read_workspace_version(cargo_toml_path: pathlib.Path) -> str:
         ValueError: If `[workspace.package] version` cannot be parsed.
     """
     text = cargo_toml_path.read_text(encoding="utf-8")
-    match = re.search(
-        r'(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"', text
-    )
+    match = re.search(r'(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"', text)
     if match is None:
         raise ValueError(f"missing [workspace.package] version in {cargo_toml_path}")
     return match.group(1).strip()
@@ -165,9 +163,7 @@ def validate_all_distro_manifests(repo_root: pathlib.Path) -> list[str]:
         if spec.version_pattern is not None:
             pat = spec.version_pattern.format(version=escaped_ver)
             if re.search(pat, content) is None:
-                errors.append(
-                    f"version mismatch in {spec.rel_path}: expected `{version}` ({pat})"
-                )
+                errors.append(f"version mismatch in {spec.rel_path}: expected `{version}` ({pat})")
         for tok in spec.required_tokens:
             if tok not in content:
                 errors.append(f"missing required token `{tok}` in {spec.rel_path}")
@@ -185,19 +181,12 @@ def run_self_test(repo_root: pathlib.Path) -> int:
     """
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
-        assert validate_all_distro_manifests(tmp_path) == [
-            f"missing Cargo.toml at {tmp_path / 'Cargo.toml'}"
-        ]
+        assert validate_all_distro_manifests(tmp_path) == [f"missing Cargo.toml at {tmp_path / 'Cargo.toml'}"]
         (tmp_path / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         bad_ver_errs = validate_all_distro_manifests(tmp_path)
-        assert (
-            len(bad_ver_errs) == 1
-            and "missing [workspace.package] version" in bad_ver_errs[0]
-        )
+        assert len(bad_ver_errs) == 1 and "missing [workspace.package] version" in bad_ver_errs[0]
 
-        (tmp_path / "Cargo.toml").write_text(
-            '[workspace.package]\nversion = "9.9.9"\n', encoding="utf-8"
-        )
+        (tmp_path / "Cargo.toml").write_text('[workspace.package]\nversion = "9.9.9"\n', encoding="utf-8")
         missing_file_errs = validate_all_distro_manifests(tmp_path)
         assert len(missing_file_errs) == len(MANIFEST_SPECS)
 
@@ -205,10 +194,7 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         brew_file.parent.mkdir(parents=True, exist_ok=True)
         brew_file.write_text('version "0.0.1"\n', encoding="utf-8")
         mismatch_errs = validate_all_distro_manifests(tmp_path)
-        assert any(
-            "version mismatch in packaging/homebrew/coblang.rb" in e
-            for e in mismatch_errs
-        )
+        assert any("version mismatch in packaging/homebrew/coblang.rb" in e for e in mismatch_errs)
         assert any("missing required token" in e for e in mismatch_errs)
 
         err_buf = io.StringIO()

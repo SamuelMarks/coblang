@@ -76,10 +76,6 @@ name = "coblang-dynload"
 version = "0.0.2"
 dependencies = [
  "coblang-common",
- "coblang-decimal",
- "coblang-hir",
- "coblang-rt-abi",
- "coblang-rt-core",
 ]
 
 [[package]]
@@ -87,10 +83,6 @@ name = "coblang-fileio"
 version = "0.0.2"
 dependencies = [
  "coblang-common",
- "coblang-hir",
- "coblang-isam",
- "coblang-rt-abi",
- "coblang-rt-core",
 ]
 
 [[package]]

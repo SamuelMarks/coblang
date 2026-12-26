@@ -122,7 +122,7 @@ pub trait SqlPreprocessorPort: std::fmt::Debug + Send + Sync {
     /// * `program` - External precompiler executable name (`db2`, `procob`, `ecpg`, etc.).
     /// * `kind` - [`coblang_common::ExecStatementKind`] (`Sql` or `Cics`).
     /// * `body` - Raw inner tokens joined from inside `EXEC ... END-EXEC`.
-    /// * `location` - Formatted `file:line:col` diagnostic location.
+    /// * `location` - Strongly-typed `file:line:col` diagnostic locus.
     ///
     /// # Errors
     ///
@@ -132,7 +132,7 @@ pub trait SqlPreprocessorPort: std::fmt::Debug + Send + Sync {
         program: &str,
         kind: coblang_common::ExecStatementKind,
         body: &str,
-        location: &str,
+        location: &coblang_common::SourceLocus,
     ) -> Result<String>;
 }
 
@@ -148,7 +148,7 @@ impl SqlPreprocessorPort for NoExternalSqlPreprocessor {
     /// * `program` - Requested external precompiler binary.
     /// * `kind` - [`coblang_common::ExecStatementKind`] (`Sql` or `Cics`).
     /// * `body` - Raw block text (unused).
-    /// * `location` - Formatted source location.
+    /// * `location` - Strongly-typed source locus.
     ///
     /// # Errors
     ///
@@ -158,12 +158,12 @@ impl SqlPreprocessorPort for NoExternalSqlPreprocessor {
         program: &str,
         kind: coblang_common::ExecStatementKind,
         body: &str,
-        location: &str,
+        location: &coblang_common::SourceLocus,
     ) -> Result<String> {
         _ = body;
         Err(CoblangError::ExecPreprocess {
             kind,
-            location: String::from(location),
+            location: location.clone(),
             reason: format!(
                 "external precompiler `{program}` is not configured in freestanding mode"
             ),
@@ -816,21 +816,22 @@ const fn merge_block_span(start: SourceSpan, end: SourceSpan) -> SourceSpan {
     start.merge(end)
 }
 
-/// Formats `span` as `path:line:col` via `source_map` (falling back to `<exec>:1:1`).
+/// Resolves `span` into a strongly-typed [`coblang_common::SourceLocus`] via `source_map` (falling back to `<exec>:1:1`).
 ///
 /// # Arguments
 ///
 /// * `span` - Target [`SourceSpan`].
 /// * `source_map` - [`SourceMap`] resolving `span.file_id`.
 #[must_use]
-fn format_span_location(span: SourceSpan, source_map: &SourceMap) -> String {
+fn format_span_location(span: SourceSpan, source_map: &SourceMap) -> coblang_common::SourceLocus {
     source_map.get_file(span.file_id).map_or_else(
-        |_| String::from("<exec>:1:1"),
+        |_| coblang_common::SourceLocus::synthetic("<exec>"),
         |file| {
-            let (line, col) = file
-                .resolve_line_col(span.start)
-                .map_or((1, 1), |(l, c)| (l.get(), c.get()));
-            format!("{}:{line}:{col}", file.path())
+            let (line, col) = file.resolve_line_col(span.start).unwrap_or((
+                coblang_common::LineNumber::ONE,
+                coblang_common::ColumnNumber::ONE,
+            ));
+            coblang_common::SourceLocus::new(file.path(), line, col)
         },
     )
 }

@@ -157,15 +157,15 @@ pub use comm_abi::{
     coblang_rt_comm_toggle,
 };
 pub use field_abi::{
-    coblang_rt_check_numeric, coblang_rt_check_odo, coblang_rt_check_refmod, coblang_rt_check_sub,
-    coblang_rt_class_check, coblang_rt_class_custom, coblang_rt_cmp_alpha, coblang_rt_cmp_alpha_ex,
-    coblang_rt_dec_begin, coblang_rt_dec_binop, coblang_rt_dec_cmp, coblang_rt_dec_div_rem,
-    coblang_rt_dec_neg, coblang_rt_dec_push_ascii, coblang_rt_dec_push_field, coblang_rt_dec_store,
-    coblang_rt_disp_begin, coblang_rt_disp_flush, coblang_rt_disp_push_field,
-    coblang_rt_disp_push_hex, coblang_rt_disp_push_raw, coblang_rt_edit_i128_fast,
-    coblang_rt_get_switch, coblang_rt_init_begin, coblang_rt_init_exec, coblang_rt_init_push_rep,
-    coblang_rt_move_desc, coblang_rt_set_switch, coblang_rt_sort_table, flush_staged_display_to,
-    read_raw_slice, write_raw_slice,
+    AbiReadSlice, AbiWriteSlice, coblang_rt_check_numeric, coblang_rt_check_odo,
+    coblang_rt_check_refmod, coblang_rt_check_sub, coblang_rt_class_check, coblang_rt_class_custom,
+    coblang_rt_cmp_alpha, coblang_rt_cmp_alpha_ex, coblang_rt_dec_begin, coblang_rt_dec_binop,
+    coblang_rt_dec_cmp, coblang_rt_dec_div_rem, coblang_rt_dec_neg, coblang_rt_dec_push_ascii,
+    coblang_rt_dec_push_field, coblang_rt_dec_store, coblang_rt_disp_begin, coblang_rt_disp_flush,
+    coblang_rt_disp_push_field, coblang_rt_disp_push_hex, coblang_rt_disp_push_raw,
+    coblang_rt_edit_i128_fast, coblang_rt_get_switch, coblang_rt_init_begin, coblang_rt_init_exec,
+    coblang_rt_init_push_rep, coblang_rt_move_desc, coblang_rt_set_switch, coblang_rt_sort_table,
+    flush_staged_display_to, read_raw_slice, write_raw_slice,
 };
 pub use fileio_abi::{
     CBL_OC_COMMIT, CBL_OC_ROLLBACK, coblang_rt_register_callfh, coblang_rt_tx_begin_apply_scope,
@@ -630,17 +630,11 @@ pub unsafe fn validate_and_write_display<W1: Write, W2: Write>(
             .zip(kind_slice.iter())
             .zip(scale_slice.iter())
         {
-            let bytes: &[u8] = if byte_len == 0 {
-                &[]
-            } else if data_ptr.is_null() {
-                return Err(CoblangError::AbiNullOrInvalidPointer {
-                    symbol: "coblang_rt_display",
-                    param_name: "ptrs[i]",
-                });
-            } else {
-                // SAFETY: Caller guarantees non-null `data_ptr` has `byte_len` readable bytes.
-                unsafe { core::slice::from_raw_parts(data_ptr, byte_len) }
-            };
+            // SAFETY: Caller guarantees each non-null `data_ptr` has `byte_len` readable bytes.
+            let bytes = unsafe {
+                AbiReadSlice::from_raw(data_ptr, byte_len, "coblang_rt_display", "ptrs[i]")
+            }?
+            .as_slice();
             items.push(RuntimeDisplayItem {
                 kind: FieldDisplayKind::from_abi_tag(raw_kind),
                 scale,
@@ -749,15 +743,11 @@ pub unsafe extern "C" fn coblang_rt_trim(
     if out_ptr.is_null() || out_len.is_null() {
         return -1;
     }
-    let slice: &[u8] = if len == 0 {
-        &[]
-    } else if ptr.is_null() {
+    // SAFETY: Caller guarantees `ptr` references `len` readable bytes when `len > 0`.
+    let Ok(guard) = (unsafe { AbiReadSlice::from_raw(ptr, len, "coblang_rt_trim", "ptr") }) else {
         return -1;
-    } else {
-        // SAFETY: Caller guarantees `ptr` has `len` readable bytes.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
     };
-    let trimmed = trim_ascii_spaces(slice, TrimDirection::from_abi_code(mode));
+    let trimmed = trim_ascii_spaces(guard.as_slice(), TrimDirection::from_abi_code(mode));
     // SAFETY: Validated non-null `out_ptr` and `out_len`.
     unsafe {
         *out_ptr = trimmed.as_ptr();
@@ -811,15 +801,13 @@ pub unsafe extern "C" fn coblang_rt_call_dynamic(
         return -1;
     }
     ensure_all_runtime_builtins_registered();
-    let raw_bytes: &[u8] = if name_len == 0 {
-        &[]
-    } else if name_ptr.is_null() {
+    // SAFETY: Caller guarantees `name_ptr` references `name_len` readable bytes when `name_len > 0`.
+    let Ok(name_guard) = (unsafe {
+        AbiReadSlice::from_raw(name_ptr, name_len, "coblang_rt_call_dynamic", "name_ptr")
+    }) else {
         return -1;
-    } else {
-        // SAFETY: Caller guarantees `name_ptr` has `name_len` readable bytes.
-        unsafe { core::slice::from_raw_parts(name_ptr, name_len) }
     };
-    let name = String::from_utf8_lossy(raw_bytes);
+    let name = String::from_utf8_lossy(name_guard.as_slice());
     let env_val = std::env::var("COB_LIBRARY_PATH").ok();
     let Ok(entry) = resolve_dynamic_module(&name, env_val.as_deref()) else {
         with_global_runtime(|rt| {

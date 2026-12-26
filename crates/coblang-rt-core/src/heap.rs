@@ -87,7 +87,7 @@ impl HeapTracker {
 
     /// Returns the number of currently live `ALLOCATE` heap blocks.
     #[must_use]
-    pub fn active_count(&self) -> usize {
+    pub const fn active_count(&self) -> usize {
         self.blocks.len()
     }
 }

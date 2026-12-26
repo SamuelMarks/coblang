@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Modular cross-platform 7-gate quality, pre-commit acceleration, and coverage package."""
+
+from __future__ import annotations
+
+from coblang_quality.errors import (
+    CoblangToolError,
+    CoblangToolErrorCode,
+    CoblangToolErrorContext,
+)
+from coblang_quality.llvm_cov_gate import (
+    _resolve_clang_llvm_cov_tools,
+    resolve_llvm_cov_dir,
+    run_coverage_gate,
+    run_scoped_incremental_coverage_gate,
+    verify_c_ffi_llvm_cov_harness,
+    verify_wasm_guest_coverage_if_available,
+)
+from coblang_quality.orchestrator import (
+    default_conformance_jobs,
+    run_full_7_gate_pipeline,
+    run_precommit_lint_pipeline,
+    run_precommit_test_pipeline,
+    verify_workspace_and_cleanroom_policies,
+)
+from coblang_quality.py_sh_ts_gates import (
+    _extract_dts_template_parts,
+    audit_python_doc_coverage,
+    discover_repository_python_files,
+    execute_python_self_test_harness,
+    verify_python_and_shell_lints,
+    verify_python_branch_coverage,
+    verify_ts_esm_glue_quality,
+)
+from coblang_quality.rust_policy import (
+    MAX_SOURCE_FILE_LINES,
+    RUST_OVERSIZED_FILE_CEILING,
+    WARN_SOURCE_FILE_LINES,
+    _parse_toml_lint_tables,
+    _strip_rust_comments_and_strings,
+    scan_rust_error_policy_violations,
+    verify_core_rust_and_repo_policies,
+    verify_file_size_and_suppression_ratchets,
+    verify_max_file_lines,
+    verify_native_scoreboard_parity,
+    verify_workspace_lint_parity,
+)
+from coblang_quality.shell_coverage import (
+    ShellStaticTargets,
+    instrument_shell_script,
+    verify_shell_branch_coverage,
+)
+from coblang_quality.toolchain_env import (
+    DEFAULT_BREW_LIBS,
+    StagedChangeDomains,
+    _configure_target_disk_fallbacks,
+    _prefix_matches_llvm_major,
+    compute_tree_fingerprint,
+    configure_quality_env,
+    cross_platform_file_lock,
+    detect_staged_change_domains,
+    prioritize_windows_msvc_path,
+    resolve_libscript_js_tool,
+    resolve_staged_cargo_packages,
+    run_checked_step,
+)
+
+__all__ = [
+    "DEFAULT_BREW_LIBS",
+    "MAX_SOURCE_FILE_LINES",
+    "RUST_OVERSIZED_FILE_CEILING",
+    "WARN_SOURCE_FILE_LINES",
+    "CoblangToolError",
+    "CoblangToolErrorCode",
+    "CoblangToolErrorContext",
+    "ShellStaticTargets",
+    "StagedChangeDomains",
+    "_configure_target_disk_fallbacks",
+    "_extract_dts_template_parts",
+    "_parse_toml_lint_tables",
+    "_prefix_matches_llvm_major",
+    "_resolve_clang_llvm_cov_tools",
+    "_strip_rust_comments_and_strings",
+    "audit_python_doc_coverage",
+    "compute_tree_fingerprint",
+    "configure_quality_env",
+    "cross_platform_file_lock",
+    "default_conformance_jobs",
+    "detect_staged_change_domains",
+    "discover_repository_python_files",
+    "execute_python_self_test_harness",
+    "instrument_shell_script",
+    "prioritize_windows_msvc_path",
+    "resolve_libscript_js_tool",
+    "resolve_llvm_cov_dir",
+    "resolve_staged_cargo_packages",
+    "run_checked_step",
+    "run_coverage_gate",
+    "run_full_7_gate_pipeline",
+    "run_precommit_lint_pipeline",
+    "run_precommit_test_pipeline",
+    "run_scoped_incremental_coverage_gate",
+    "scan_rust_error_policy_violations",
+    "verify_c_ffi_llvm_cov_harness",
+    "verify_core_rust_and_repo_policies",
+    "verify_file_size_and_suppression_ratchets",
+    "verify_max_file_lines",
+    "verify_native_scoreboard_parity",
+    "verify_python_and_shell_lints",
+    "verify_python_branch_coverage",
+    "verify_shell_branch_coverage",
+    "verify_ts_esm_glue_quality",
+    "verify_wasm_guest_coverage_if_available",
+    "verify_workspace_and_cleanroom_policies",
+    "verify_workspace_lint_parity",
+]

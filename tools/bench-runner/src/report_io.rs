@@ -55,7 +55,7 @@ fn get_field<'a>(obj: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
 fn require_str<'a>(obj: &'a JsonValue, field: &'static str, path_label: &str) -> Result<&'a str> {
     let Some(JsonValue::Str(s)) = get_field(obj, field) else {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field,
             message: format!("expected JSON string for `{field}`"),
         });
@@ -77,14 +77,14 @@ fn require_str<'a>(obj: &'a JsonValue, field: &'static str, path_label: &str) ->
 fn require_u64(obj: &JsonValue, field: &'static str, path_label: &str) -> Result<u64> {
     let Some(JsonValue::Number(raw)) = get_field(obj, field) else {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field,
             message: format!("expected non-negative integer for `{field}`"),
         });
     };
     raw.parse::<u64>()
         .map_err(|_err| CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field,
             message: format!("invalid unsigned integer `{raw}` for `{field}`"),
         })
@@ -112,7 +112,7 @@ fn parse_optional_hardware(
             let cores_u64 = require_u64(hw_obj, "logical_cores", path_label)?;
             let Ok(cores_u32) = u32::try_from(cores_u64) else {
                 return Err(CoblangError::BenchmarkReportSchema {
-                    path: path_label.to_owned(),
+                    path: std::path::PathBuf::from(path_label),
                     field: "logical_cores",
                     message: format!("logical_cores `{cores_u64}` exceeds u32::MAX"),
                 });
@@ -128,7 +128,7 @@ fn parse_optional_hardware(
             )
             .map(Some)
             .map_err(|err| CoblangError::BenchmarkReportSchema {
-                path: path_label.to_owned(),
+                path: std::path::PathBuf::from(path_label),
                 field: "hardware",
                 message: err.to_string(),
             })
@@ -136,7 +136,7 @@ fn parse_optional_hardware(
         Some(
             JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Str(_) | JsonValue::Array(_),
         ) => Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "hardware",
             message: String::from("expected object or null for `hardware`"),
         }),
@@ -161,7 +161,7 @@ fn parse_mode_metrics(
 ) -> Result<CompilerModeMetrics> {
     if !matches!(val, JsonValue::Object(_)) {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field,
             message: format!("expected metrics object for `{field}`"),
         });
@@ -206,7 +206,7 @@ fn parse_oracle_slot(
 ) -> Result<OracleSlotState> {
     let Some(slot_val) = get_field(parent, field) else {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field,
             message: format!("missing oracle field `{field}`"),
         });
@@ -219,7 +219,7 @@ fn parse_oracle_slot(
             if let Some(reason_val) = get_field(slot_val, "unavailable_reason") {
                 let JsonValue::Str(reason) = reason_val else {
                     return Err(CoblangError::BenchmarkReportSchema {
-                        path: path_label.to_owned(),
+                        path: std::path::PathBuf::from(path_label),
                         field: "unavailable_reason",
                         message: String::from("expected string for `unavailable_reason`"),
                     });
@@ -233,7 +233,7 @@ fn parse_oracle_slot(
         }
         JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Str(_) | JsonValue::Array(_) => {
             Err(CoblangError::BenchmarkReportSchema {
-                path: path_label.to_owned(),
+                path: std::path::PathBuf::from(path_label),
                 field,
                 message: format!("expected object or null for `{field}`"),
             })
@@ -254,7 +254,7 @@ fn parse_oracle_slot(
 fn parse_workload_row(item: &JsonValue, path_label: &str) -> Result<BenchmarkWorkloadRow> {
     let raw_stem = require_str(item, "workload", path_label)?;
     let stem = WorkloadStem::new(raw_stem).map_err(|err| CoblangError::BenchmarkReportSchema {
-        path: path_label.to_owned(),
+        path: std::path::PathBuf::from(path_label),
         field: "workload",
         message: err.to_string(),
     })?;
@@ -262,14 +262,14 @@ fn parse_workload_row(item: &JsonValue, path_label: &str) -> Result<BenchmarkWor
     let gcobol = parse_oracle_slot(item, "gcobol", path_label)?;
     let Some(o2_val) = get_field(item, "coblang_o2") else {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "coblang_o2",
             message: String::from("missing `coblang_o2` metrics object"),
         });
     };
     let Some(o3_val) = get_field(item, "coblang_o3") else {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "coblang_o3",
             message: String::from("missing `coblang_o3` metrics object"),
         });
@@ -306,14 +306,14 @@ fn parse_optional_wasm_metrics(
         Some(w_obj @ JsonValue::Object(_)) => {
             let Some(o2_val) = get_field(w_obj, "o2_jit") else {
                 return Err(CoblangError::BenchmarkReportSchema {
-                    path: path_label.to_owned(),
+                    path: std::path::PathBuf::from(path_label),
                     field: "wasm",
                     message: String::from("missing `o2_jit` inside `wasm`"),
                 });
             };
             let Some(o3_val) = get_field(w_obj, "o3_jit") else {
                 return Err(CoblangError::BenchmarkReportSchema {
-                    path: path_label.to_owned(),
+                    path: std::path::PathBuf::from(path_label),
                     field: "wasm",
                     message: String::from("missing `o3_jit` inside `wasm`"),
                 });
@@ -342,7 +342,7 @@ fn parse_optional_wasm_metrics(
         Some(
             JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Str(_) | JsonValue::Array(_),
         ) => Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "wasm",
             message: String::from("expected object or null for `wasm`"),
         }),
@@ -365,13 +365,13 @@ pub fn parse_benchmark_report_json(
 ) -> Result<BenchmarkSuiteReport> {
     let root =
         parse_json_document(raw_json).map_err(|err| CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "root",
             message: err.to_string(),
         })?;
     if !matches!(root, JsonValue::Object(_)) {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "root",
             message: String::from("root JSON value must be an object"),
         });
@@ -379,7 +379,7 @@ pub fn parse_benchmark_report_json(
     let slug = require_str(&root, "platform_slug", path_label)?;
     let platform = BenchmarkHostPlatform::parse_token(slug).map_err(|_err| {
         CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "platform_slug",
             message: format!("unrecognized platform_slug `{slug}`"),
         }
@@ -391,7 +391,7 @@ pub fn parse_benchmark_report_json(
 
     let Some(JsonValue::Array(items)) = get_field(&root, "workloads") else {
         return Err(CoblangError::BenchmarkReportSchema {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             field: "workloads",
             message: String::from("expected JSON array for `workloads`"),
         });

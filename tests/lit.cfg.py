@@ -15,7 +15,16 @@ from typing import Protocol, cast
 
 
 class _LitTestingConfig(Protocol):
-    """Typed protocol stub describing the ambient `config` object injected by `llvm-lit`."""
+    """Typed protocol stub describing the ambient `config` object injected by `llvm-lit`.
+
+    Attributes:
+        name: Suite display identifier.
+        test_format: Configured `lit` test format runner.
+        suffixes: Discovered test file suffixes.
+        test_source_root: Source directory containing test definitions.
+        test_exec_root: Scratch execution root directory.
+        substitutions: Ordered `(placeholder, replacement)` pairs.
+    """
 
     name: str
     test_format: object
@@ -51,9 +60,7 @@ def configure_lit_suite(cfg: _LitTestingConfig, source_file: str) -> None:
     cfg.test_format = _resolve_sh_test_format()
     cfg.suffixes = [".test", ".lit.test"]
     cfg.test_source_root = os.path.dirname(source_file)
-    cfg.test_exec_root = os.environ.get(
-        "COBLANG_LIT_EXEC_ROOT", os.path.join(cfg.test_source_root, ".tmp", "lit")
-    )
+    cfg.test_exec_root = os.environ.get("COBLANG_LIT_EXEC_ROOT", os.path.join(cfg.test_source_root, ".tmp", "lit"))
     coblang_test_bin = os.environ.get("COBLANG_TEST_BIN", "coblang-test")
     cfg.substitutions.append(("%coblang_test", coblang_test_bin))
 
@@ -66,7 +73,16 @@ def run_self_test() -> int:
     """
 
     class _FakeConfig:
-        """Minimal `TestingConfig` test double."""
+        """Minimal `TestingConfig` test double.
+
+        Attributes:
+            name: Suite display identifier.
+            test_format: Configured `lit` test format runner.
+            suffixes: Discovered test file suffixes.
+            test_source_root: Source directory containing test definitions.
+            test_exec_root: Scratch execution root directory.
+            substitutions: Ordered `(placeholder, replacement)` pairs.
+        """
 
         def __init__(self) -> None:
             """Initializes empty config fields."""
@@ -77,21 +93,31 @@ def run_self_test() -> int:
             self.test_exec_root = ""
             self.substitutions: list[tuple[str, str]] = []
 
-    fake_lit_pkg = types.ModuleType("lit")
-    fake_formats_mod = types.ModuleType("lit.formats")
-
     class _FakeShTest:
         """Stub `lit.formats.ShTest` class."""
 
-    fake_formats_mod.ShTest = _FakeShTest  # type: ignore[attr-defined]
-    clean_mods = {
-        k: v for k, v in sys.modules.items() if k not in ("lit", "lit.formats")
-    }
+    class _FakeLitFormatsModule(types.ModuleType):
+        """Typed `lit.formats` module double exposing `ShTest`.
+
+        Attributes:
+            ShTest: Stub `ShTest` constructor class.
+        """
+
+        def __init__(self, name: str) -> None:
+            """Initializes `_FakeLitFormatsModule`.
+
+            Args:
+                name: Synthetic module name.
+            """
+            super().__init__(name)
+            self.ShTest: type[object] = _FakeShTest
+
+    fake_lit_pkg = types.ModuleType("lit")
+    fake_formats_mod = _FakeLitFormatsModule("lit.formats")
+    clean_mods = {k: v for k, v in sys.modules.items() if k not in ("lit", "lit.formats")}
     with (
         unittest.mock.patch.dict(sys.modules, clean_mods, clear=True),
-        unittest.mock.patch.object(
-            importlib, "import_module", side_effect=ImportError("lit.formats")
-        ),
+        unittest.mock.patch.object(importlib, "import_module", side_effect=ImportError("lit.formats")),
     ):
         cfg_no_lit = _FakeConfig()
         configure_lit_suite(cfg_no_lit, __file__)
@@ -102,13 +128,9 @@ def run_self_test() -> int:
             os.environ.get("COBLANG_TEST_BIN", "coblang-test"),
         ) in (cfg_no_lit.substitutions)
 
-    with unittest.mock.patch.dict(
-        sys.modules, {"lit": fake_lit_pkg, "lit.formats": fake_formats_mod}
-    ):
+    with unittest.mock.patch.dict(sys.modules, {"lit": fake_lit_pkg, "lit.formats": fake_formats_mod}):
         ambient_cfg = _FakeConfig()
-        runpy.run_path(
-            __file__, init_globals={"config": ambient_cfg}, run_name="lit_cfg_loaded"
-        )
+        runpy.run_path(__file__, init_globals={"config": ambient_cfg}, run_name="lit_cfg_loaded")
         assert ambient_cfg.name == "coblang"
         assert isinstance(ambient_cfg.test_format, _FakeShTest)
 

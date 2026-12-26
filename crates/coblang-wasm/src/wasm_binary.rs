@@ -353,7 +353,7 @@ impl<'a> WasmCursor<'a> {
     /// * `msg` - Validation failure message.
     fn err(&self, base: usize, msg: impl Into<String>) -> CoblangError {
         CoblangError::WasmBinaryValidation {
-            path: String::from(self.label),
+            path: std::path::PathBuf::from(self.label),
             offset: base.saturating_add(self.pos),
             message: msg.into(),
         }
@@ -422,7 +422,7 @@ impl<'a> WasmCursor<'a> {
             let byte = self.read_u8(base)?;
             if shift == 28 && (byte & 0xF0) != 0 {
                 return Err(CoblangError::WasmBinaryValidation {
-                    path: String::from(self.label),
+                    path: std::path::PathBuf::from(self.label),
                     offset: base.saturating_add(start_pos),
                     message: String::from("u32 LEB128 integer overflow"),
                 });
@@ -452,7 +452,7 @@ impl<'a> WasmCursor<'a> {
             let byte = self.read_u8(base)?;
             if shift == 63 && (byte & 0xFE) != 0 {
                 return Err(CoblangError::WasmBinaryValidation {
-                    path: String::from(self.label),
+                    path: std::path::PathBuf::from(self.label),
                     offset: base.saturating_add(start_pos),
                     message: String::from("u64 LEB128 integer overflow"),
                 });
@@ -480,7 +480,7 @@ impl<'a> WasmCursor<'a> {
         let raw = self.read_bytes(len, base)?;
         std::str::from_utf8(raw).map(String::from).map_err(|_err| {
             CoblangError::WasmBinaryValidation {
-                path: String::from(self.label),
+                path: std::path::PathBuf::from(self.label),
                 offset: base.saturating_add(str_off),
                 message: String::from("invalid UTF-8 in WebAssembly name"),
             }
@@ -520,14 +520,14 @@ pub fn validate_and_profile_wasm_bytes(
 ) -> Result<ValidatedWasmArtifactSummary> {
     let Some((header, body)) = bytes.split_at_checked(8) else {
         return Err(CoblangError::WasmBinaryValidation {
-            path: String::from(path_label),
+            path: std::path::PathBuf::from(path_label),
             offset: 0,
             message: format!("truncated WebAssembly header ({} bytes < 8)", bytes.len()),
         });
     };
     if !header.starts_with(b"\0asm") {
         return Err(CoblangError::WasmBinaryValidation {
-            path: String::from(path_label),
+            path: std::path::PathBuf::from(path_label),
             offset: 0,
             message: String::from("missing `\\0asm` WebAssembly magic header"),
         });
@@ -538,7 +538,7 @@ pub fn validate_and_profile_wasm_bytes(
         WasmArtifactFormat::ComponentModel
     } else {
         return Err(CoblangError::WasmBinaryValidation {
-            path: String::from(path_label),
+            path: std::path::PathBuf::from(path_label),
             offset: 4,
             message: String::from(
                 "unsupported WebAssembly version bytes (expected core v1 or component v13)",
@@ -620,7 +620,7 @@ fn parse_single_wasm_section(
     if summary.format == WasmArtifactFormat::ComponentModel {
         if sec_id > 12 {
             return Err(CoblangError::WasmBinaryValidation {
-                path: String::from(label),
+                path: std::path::PathBuf::from(label),
                 offset: sec_off,
                 message: format!("invalid WASI Component section id {sec_id}"),
             });
@@ -635,7 +635,7 @@ fn parse_single_wasm_section(
 
     let kind = WasmSectionKind::from_core_id(sec_id).ok_or_else(|| {
         CoblangError::WasmBinaryValidation {
-            path: String::from(label),
+            path: std::path::PathBuf::from(label),
             offset: sec_off,
             message: format!("unknown Core WebAssembly section id {sec_id}"),
         }
@@ -920,7 +920,7 @@ fn finalize_export_signatures(
         let signature = if kind == WasmExternalKind::Func {
             let type_idx = *func_type_space.get(index as usize).ok_or_else(|| {
                 CoblangError::WasmBinaryValidation {
-                    path: String::from(label),
+                    path: std::path::PathBuf::from(label),
                     offset,
                     message: format!(
                         "exported function `{name}` references out-of-bounds func index {index}"
@@ -932,7 +932,7 @@ fn finalize_export_signatures(
                 .get(type_idx as usize)
                 .cloned()
                 .ok_or_else(|| CoblangError::WasmBinaryValidation {
-                    path: String::from(label),
+                    path: std::path::PathBuf::from(label),
                     offset,
                     message: format!(
                         "exported function `{name}` references out-of-bounds type index {type_idx}"

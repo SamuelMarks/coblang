@@ -168,11 +168,15 @@ fn compile_c_shared(dir: &Path, stem: &str, c_src: &str, out_lib: &Path) -> Resu
 
 /// Verifies [`mangle_program_symbol`] and [`candidate_library_filenames`] across mixed-case and hyphenated names.
 ///
+/// # Errors
+///
+/// Returns `CoblangError` if any invariant check under test fails.
+///
 /// # Panics
 ///
 /// Panics if any assertion in this test fails.
 #[test]
-fn symbol_mangling_and_candidate_filenames() {
+fn symbol_mangling_and_candidate_filenames() -> Result<()> {
     assert_eq!(
         mangle_program_symbol("mod-1", SymbolMangleStyle::CobolCanonical),
         "__coblang_prog_MOD_2D_1"
@@ -190,6 +194,7 @@ fn symbol_mangling_and_candidate_filenames() {
     assert_eq!(upper_files.len(), 8);
     let lower_files = candidate_library_filenames("mod1");
     assert_eq!(lower_files.len(), 4);
+    core::hint::black_box(Ok(()))
 }
 
 /// Verifies canonical, raw-C fallback, missing-symbol, invalid-binary, interior-NUL, empty-name, and in-process resolution paths.
@@ -1540,8 +1545,12 @@ fn sample_wasm_host_loader(name: &str) -> Option<coblang_dynload::ResolvedEntryS
 /// # Panics
 ///
 /// Panics if any assertion in this test fails.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any invariant check under test fails.
 #[test]
-fn wasm_table_pointer_and_host_loader_hooks() {
+fn wasm_table_pointer_and_host_loader_hooks() -> Result<()> {
     use coblang_common::TargetOsFamily;
     use coblang_dynload::{
         candidate_library_filenames_for_os, is_plausible_code_address,
@@ -1577,6 +1586,7 @@ fn wasm_table_pointer_and_host_loader_hooks() {
     }
     register_wasm_host_module_loader(None);
     assert!(query_wasm_host_module_loader("WASM_HOST_MOD").is_none());
+    core::hint::black_box(Ok(()))
 }
 
 /// Uniform `CobolThunkFn` summing 64-bit argument words without 32-bit truncation (`Phase G7`).

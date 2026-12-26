@@ -137,14 +137,14 @@ pub fn invoke_wasm_opt(spec: &WasmOptSpec) -> Result<bool> {
         .args(&args)
         .output()
         .map_err(|err| CoblangError::WasmOptimizerInvocation {
-            tool_bin: tool_disp.clone(),
-            exit_code: None,
+            tool_bin: PathBuf::from(tool_disp.clone()),
+            exit_code: coblang_common::ProcessExitStatus::Unavailable,
             stderr: err.to_string(),
         })?;
     if !output.status.success() {
         return Err(CoblangError::WasmOptimizerInvocation {
-            tool_bin: tool_disp,
-            exit_code: output.status.code(),
+            tool_bin: PathBuf::from(tool_disp),
+            exit_code: coblang_common::ProcessExitStatus::from_option(output.status.code()),
             stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
     }
@@ -202,8 +202,8 @@ pub fn maybe_run_wasm_opt(
     let Some(wasm_opt_bin) = discover_wasm_opt(coblang_exe, host_os, env_lookup, fs_probe) else {
         if mode == WasmOptMode::Required {
             return Err(CoblangError::WasmOptimizerInvocation {
-                tool_bin: String::from("wasm-opt"),
-                exit_code: None,
+                tool_bin: PathBuf::from("wasm-opt"),
+                exit_code: coblang_common::ProcessExitStatus::Unavailable,
                 stderr: String::from(
                     "`-fwasm-opt` requested, but Binaryen `wasm-opt` was not found on `PATH` or `COBLANG_WASM_OPT`",
                 ),

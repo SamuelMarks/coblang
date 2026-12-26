@@ -642,11 +642,11 @@ pub fn upsert_benchmark_table_in_markdown(
 
     match state {
         MarkerScanState::BeforeStart => Err(CoblangError::BenchmarkMarkdownMarkers {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             message: format!("missing standalone `{BENCHMARK_TABLE_START}` line"),
         }),
         MarkerScanState::InsideTable => Err(CoblangError::BenchmarkMarkdownMarkers {
-            path: path_label.to_owned(),
+            path: std::path::PathBuf::from(path_label),
             message: format!(
                 "missing standalone `{BENCHMARK_TABLE_END}` line after `{BENCHMARK_TABLE_START}`"
             ),

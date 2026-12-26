@@ -89,13 +89,13 @@ impl PromotablePerformPlan {
 
     /// Returns the number of static single-exit paragraphs discovered in the module.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.promotable.len()
     }
 
     /// Returns `true` if no paragraphs in the module are promotable.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.promotable.is_empty()
     }
 }

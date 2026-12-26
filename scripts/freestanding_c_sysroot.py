@@ -1275,14 +1275,10 @@ def _default_runner(cmd: Sequence[str], env: dict[str, str], cwd: pathlib.Path) 
     Raises:
         RuntimeError: If `cmd` exits with a non-zero return code.
     """
-    proc = subprocess.run(
-        list(cmd), cwd=cwd, env=env, capture_output=True, text=True, check=False
-    )
+    proc = subprocess.run(list(cmd), cwd=cwd, env=env, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stdout + proc.stderr).strip()
-        raise RuntimeError(
-            f"freestanding sysroot command failed (exit {proc.returncode}): {' '.join(cmd)}\n{detail}"
-        )
+        raise RuntimeError(f"freestanding sysroot command failed (exit {proc.returncode}): {' '.join(cmd)}\n{detail}")
 
 
 def stage_freestanding_c_sysroot(
@@ -1317,9 +1313,7 @@ def stage_freestanding_c_sysroot(
     inc_dir = sysroot_dir / "include" / target_triple
     lib_dir = sysroot_dir / "lib" / target_triple
     if dry_run:
-        print(
-            f"[dry-run] stage freestanding C sysroot for {target_triple} -> {sysroot_dir}"
-        )
+        print(f"[dry-run] stage freestanding C sysroot for {target_triple} -> {sysroot_dir}")
         return sysroot_dir
 
     clang_bin = discover_llvm_tool("clang", env, wasi_sdk_dir)
@@ -1403,9 +1397,7 @@ class FreestandingCSysrootSelfTests(unittest.TestCase):
         env = dict(os.environ)
         with tempfile.TemporaryDirectory() as tmp_raw:
             tmp = pathlib.Path(tmp_raw)
-            dry = stage_freestanding_c_sysroot(
-                tmp / "dry", "wasm32-unknown-unknown", env, dry_run=True
-            )
+            dry = stage_freestanding_c_sysroot(tmp / "dry", "wasm32-unknown-unknown", env, dry_run=True)
             self.assertEqual(dry, tmp / "dry" / "sysroot")
             with self.assertRaises(ValueError):
                 stage_freestanding_c_sysroot(tmp, "wasm32-wasip1", env)
@@ -1471,22 +1463,16 @@ class FreestandingCSysrootSelfTests(unittest.TestCase):
             exe = "clang.exe" if os.name == "nt" else "clang"
             fake_clang = fake_bin / exe
             fake_clang.write_bytes(b"stub")
-            resolved = discover_llvm_tool(
-                "clang", {"LLVM_SYS_201_PREFIX": str(tmp / "llvm"), "PATH": ""}
-            )
+            resolved = discover_llvm_tool("clang", {"LLVM_SYS_201_PREFIX": str(tmp / "llvm"), "PATH": ""})
             self.assertEqual(resolved, fake_clang)
 
             sdk_dir = tmp / "wasi-sdk"
             (sdk_dir / "bin").mkdir(parents=True)
-            custom_exe = (
-                "custom-llvm-tool.exe" if os.name == "nt" else "custom-llvm-tool"
-            )
+            custom_exe = "custom-llvm-tool.exe" if os.name == "nt" else "custom-llvm-tool"
             sdk_tool = sdk_dir / "bin" / custom_exe
             sdk_tool.write_bytes(b"stub")
             self.assertEqual(
-                discover_llvm_tool(
-                    "custom-llvm-tool", {"PATH": ""}, wasi_sdk_dir=sdk_dir
-                ),
+                discover_llvm_tool("custom-llvm-tool", {"PATH": ""}, wasi_sdk_dir=sdk_dir),
                 sdk_tool,
             )
             path_bin_dir = tmp / "custom_path_bin"
@@ -1496,9 +1482,7 @@ class FreestandingCSysrootSelfTests(unittest.TestCase):
             path_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             path_tool.chmod(0o755)
             self.assertEqual(
-                discover_llvm_tool(
-                    "coblang-mock-path-tool", {"PATH": str(path_bin_dir)}
-                ),
+                discover_llvm_tool("coblang-mock-path-tool", {"PATH": str(path_bin_dir)}),
                 path_tool,
             )
             with self.assertRaises(RuntimeError):
@@ -1531,9 +1515,7 @@ def run_self_tests() -> int:
     Returns:
         Process exit status code.
     """
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(
-        FreestandingCSysrootSelfTests
-    )
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(FreestandingCSysrootSelfTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
@@ -1574,9 +1556,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for triple in FREESTANDING_WASM_TARGETS:
         tdir = out_root / "lib" / "coblang" / triple
         tdir.mkdir(parents=True, exist_ok=True)
-        staged = stage_freestanding_c_sysroot(
-            tdir, triple, env, dry_run=bool(args.dry_run)
-        )
+        staged = stage_freestanding_c_sysroot(tdir, triple, env, dry_run=bool(args.dry_run))
         print(f"staged freestanding C sysroot: {staged}")
     return 0
 

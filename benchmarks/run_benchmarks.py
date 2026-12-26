@@ -40,9 +40,7 @@ def prioritize_windows_msvc_path(
         norm = entry.replace("\\", "/").rstrip("/").lower()
         if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
             msvc_bins.append(entry)
-        elif norm == "/usr/bin" or norm.endswith(
-            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
-        ):
+        elif norm == "/usr/bin" or norm.endswith(("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")):
             coreutils_bins.append(entry)
         else:
             normal_bins.append(entry)
@@ -152,14 +150,10 @@ def is_non_suite_subcommand(argv: Sequence[str]) -> bool:
     """
     if not argv:
         return False
-    return argv[0] == "merge-reports" or any(
-        tok in ("-h", "--help", "help") for tok in argv
-    )
+    return argv[0] == "merge-reports" or any(tok in ("-h", "--help", "help") for tok in argv)
 
 
-def oracles_explicitly_optional_or_disabled(
-    argv: Sequence[str], env: Mapping[str, str]
-) -> bool:
+def oracles_explicitly_optional_or_disabled(argv: Sequence[str], env: Mapping[str, str]) -> bool:
     """Checks whether CLI flags or `COBC_BIN`/`GCOBOL_BIN` env vars satisfy GNU oracle resolution.
 
     Args:
@@ -173,10 +167,7 @@ def oracles_explicitly_optional_or_disabled(
         return True
     if env.get("COBC_BIN", "").strip() or env.get("GCOBOL_BIN", "").strip():
         return True
-    return any(
-        tok in ("--cobc-mode", "--gcobol-mode", "--cobc-bin", "--gcobol-bin")
-        for tok in argv
-    )
+    return any(tok in ("--cobc-mode", "--gcobol-mode", "--cobc-bin", "--gcobol-bin") for tok in argv)
 
 
 def populate_hardware_telemetry_env(env: dict[str, str], hf_bin: str | None) -> None:
@@ -187,9 +178,7 @@ def populate_hardware_telemetry_env(env: dict[str, str], hf_bin: str | None) -> 
         hf_bin: Optional resolved `hyperfine` binary path queried for `--version`.
     """
     os_ver = f"{platform.system()} {platform.release()}".strip() or "unknown"
-    cpu_desc = (
-        platform.processor() or platform.machine() or "unknown"
-    ).strip() or "unknown"
+    cpu_desc = (platform.processor() or platform.machine() or "unknown").strip() or "unknown"
     env.setdefault("COBLANG_BENCH_OS_VERSION", os_ver)
     env.setdefault("COBLANG_BENCH_CPU_MODEL", cpu_desc)
     env.setdefault("COBLANG_BENCH_LOGICAL_CORES", str(max(1, os.cpu_count() or 1)))
@@ -207,9 +196,7 @@ def populate_hardware_telemetry_env(env: dict[str, str], hf_bin: str | None) -> 
         env["COBLANG_BENCH_HYPERFINE_VERSION"] = first_line
 
 
-def resolve_cargo_target_dir(
-    repo_root: pathlib.Path, env: dict[str, str]
-) -> pathlib.Path:
+def resolve_cargo_target_dir(repo_root: pathlib.Path, env: dict[str, str]) -> pathlib.Path:
     """Queries `cargo metadata` for the active Cargo `target_directory`.
 
     Args:
@@ -275,9 +262,7 @@ def resolve_effective_wasm_mode(argv: Sequence[str]) -> str:
 
     if explicit_mode is not None:
         if explicit_mode not in ("auto", "required", "disabled"):
-            raise ValueError(
-                f"invalid --wasm-mode `{explicit_mode}` (expected auto|required|disabled)"
-            )
+            raise ValueError(f"invalid --wasm-mode `{explicit_mode}` (expected auto|required|disabled)")
         return explicit_mode
     if platform_slug == "wasm32-wasip1":
         return "required"
@@ -378,18 +363,11 @@ def run_self_test() -> int:
     assert not is_non_suite_subcommand([])
     assert not oracles_explicitly_optional_or_disabled(["--warmup", "1"], {})
     assert oracles_explicitly_optional_or_disabled(["--cobc-mode", "auto"], {})
-    assert oracles_explicitly_optional_or_disabled(
-        ["--warmup", "1"], {"COBC_BIN": "/opt/cobc"}
-    )
-    assert oracles_explicitly_optional_or_disabled(
-        ["merge-reports", "--report", "a.json"], {}
-    )
+    assert oracles_explicitly_optional_or_disabled(["--warmup", "1"], {"COBC_BIN": "/opt/cobc"})
+    assert oracles_explicitly_optional_or_disabled(["merge-reports", "--report", "a.json"], {})
     t_env: dict[str, str] = {}
     populate_hardware_telemetry_env(t_env, None)
-    assert (
-        t_env["COBLANG_BENCH_OS_VERSION"]
-        and int(t_env["COBLANG_BENCH_LOGICAL_CORES"]) >= 1
-    )
+    assert t_env["COBLANG_BENCH_OS_VERSION"] and int(t_env["COBLANG_BENCH_LOGICAL_CORES"]) >= 1
     skip, rest = strip_launcher_flags(["--skip-build", "--warmup", "1"])
     assert skip and rest == ["--warmup", "1"]
     merged = build_default_bench_flags(
@@ -484,18 +462,13 @@ def run_self_test() -> int:
 
         with unittest.mock.patch(
             "subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["hyperfine"], 0, "\nhyperfine 2.0.0\n", ""
-            ),
+            return_value=subprocess.CompletedProcess(["hyperfine"], 0, "\nhyperfine 2.0.0\n", ""),
         ):
             hf_env: dict[str, str] = {}
             populate_hardware_telemetry_env(hf_env, "/usr/bin/hyperfine")
             assert hf_env["COBLANG_BENCH_HYPERFINE_VERSION"] == "hyperfine 2.0.0"
 
-        assert (
-            resolve_cargo_target_dir(tmp, {"CARGO_TARGET_DIR": str(tmp / "ct")})
-            == (tmp / "ct").resolve()
-        )
+        assert resolve_cargo_target_dir(tmp, {"CARGO_TARGET_DIR": str(tmp / "ct")}) == (tmp / "ct").resolve()
         with unittest.mock.patch(
             "subprocess.run",
             return_value=subprocess.CompletedProcess(
@@ -557,9 +530,7 @@ def run_self_test() -> int:
                 unittest.mock.patch("shutil.which", return_value="/bin/tool"),
                 unittest.mock.patch(
                     "subprocess.run",
-                    return_value=subprocess.CompletedProcess(
-                        ["cmd"], 0, "hyperfine 2.0\n", ""
-                    ),
+                    return_value=subprocess.CompletedProcess(["cmd"], 0, "hyperfine 2.0\n", ""),
                 ),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
@@ -632,9 +603,7 @@ def main(argv: Sequence[str] | None = None, is_windows: bool = os.name == "nt") 
     populate_hardware_telemetry_env(env, hf_bin)
 
     if not skip_build:
-        print(
-            "==> Building release-optimized coblang, coblang_rt, and coblang-bench..."
-        )
+        print("==> Building release-optimized coblang, coblang_rt, and coblang-bench...")
         build_proc = subprocess.run(
             [
                 "cargo",
@@ -670,9 +639,7 @@ def main(argv: Sequence[str] | None = None, is_windows: bool = os.name == "nt") 
 
     bench_bin = release_dir / f"coblang-bench{exe_ext}"
     coblang_bin = release_dir / f"coblang{exe_ext}"
-    bench_flags = build_default_bench_flags(
-        repo_root, work_dir, coblang_bin, release_dir, forwarded_args
-    )
+    bench_flags = build_default_bench_flags(repo_root, work_dir, coblang_bin, release_dir, forwarded_args)
     print("==> Running benchmark suite and updating table in BENCHMARKS.md...")
     run_proc = subprocess.run(
         [str(bench_bin), *bench_flags],

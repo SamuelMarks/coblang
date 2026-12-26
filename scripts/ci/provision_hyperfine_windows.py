@@ -61,10 +61,7 @@ class HyperfineReleaseAsset:
         Returns:
             HTTPS URL pointing to the pinned `sharkdp/hyperfine` release archive.
         """
-        return (
-            f"https://github.com/sharkdp/hyperfine/releases/download/"
-            f"v{HYPERFINE_VERSION}/{self.archive_filename()}"
-        )
+        return f"https://github.com/sharkdp/hyperfine/releases/download/v{HYPERFINE_VERSION}/{self.archive_filename()}"
 
 
 HYPERFINE_WINDOWS_ASSETS: dict[str, HyperfineReleaseAsset] = {
@@ -113,9 +110,7 @@ def normalize_windows_arch(raw_arch: str) -> str:
         return "x64"
     if tok in ("arm64", "aarch64"):
         return "arm64"
-    raise ValueError(
-        f"unsupported Windows architecture `{raw_arch}` (expected x64 or arm64)"
-    )
+    raise ValueError(f"unsupported Windows architecture `{raw_arch}` (expected x64 or arm64)")
 
 
 def default_subprocess_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -198,15 +193,12 @@ def extract_hyperfine_exe(
         for info in zf.infolist():
             if (
                 not info.is_dir()
-                and pathlib.PurePosixPath(info.filename.replace("\\", "/")).name.lower()
-                == "hyperfine.exe"
+                and pathlib.PurePosixPath(info.filename.replace("\\", "/")).name.lower() == "hyperfine.exe"
             ):
                 member_name = info.filename
                 break
         if member_name is None:
-            raise RuntimeError(
-                f"archive `{zip_path}` contains no `hyperfine.exe` entry"
-            )
+            raise RuntimeError(f"archive `{zip_path}` contains no `hyperfine.exe` entry")
         with zf.open(member_name, "r") as src, tmp_exe.open("wb") as dst:
             shutil.copyfileobj(src, dst)
     if chmod_executable:
@@ -214,9 +206,7 @@ def extract_hyperfine_exe(
     tmp_exe.replace(dest_exe)
 
 
-def append_github_path(
-    install_dir: pathlib.Path, github_path_file: pathlib.Path | None
-) -> None:
+def append_github_path(install_dir: pathlib.Path, github_path_file: pathlib.Path | None) -> None:
     """Appends `install_dir` to `$GITHUB_PATH` when provided and not already listed.
 
     Args:
@@ -228,11 +218,7 @@ def append_github_path(
     resolved = str(install_dir.resolve())
     existing_lines: list[str] = []
     if github_path_file.is_file():
-        existing_lines = [
-            ln.strip()
-            for ln in github_path_file.read_text(encoding="utf-8").splitlines()
-            if ln.strip()
-        ]
+        existing_lines = [ln.strip() for ln in github_path_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if resolved not in existing_lines:
         github_path_file.parent.mkdir(parents=True, exist_ok=True)
         with github_path_file.open("a", encoding="utf-8") as handle:
@@ -291,15 +277,12 @@ def provision_windows_hyperfine(
         actual_sha = compute_file_sha256(zip_path)
         if actual_sha != asset.sha256_hex:
             raise RuntimeError(
-                f"SHA-256 mismatch for `{asset.archive_filename()}`: "
-                f"expected `{asset.sha256_hex}`, got `{actual_sha}`"
+                f"SHA-256 mismatch for `{asset.archive_filename()}`: expected `{asset.sha256_hex}`, got `{actual_sha}`"
             )
         extract_hyperfine_exe(zip_path, dest_exe)
 
     if not is_usable_hyperfine_v2(dest_exe, runner):
-        raise RuntimeError(
-            f"installed `{dest_exe}` failed `hyperfine --version` v2+ verification"
-        )
+        raise RuntimeError(f"installed `{dest_exe}` failed `hyperfine --version` v2+ verification")
     append_github_path(spec.install_dir, spec.github_path_file)
     return dest_exe
 
@@ -374,27 +357,21 @@ def run_self_test() -> int:
                 Returns:
                     Synthetic `CompletedProcess` with `hyperfine 2.0.0`.
                 """
-                return subprocess.CompletedProcess(
-                    list(cmd), 0, f"hyperfine {HYPERFINE_VERSION}\n", ""
-                )
+                return subprocess.CompletedProcess(list(cmd), 0, f"hyperfine {HYPERFINE_VERSION}\n", "")
 
             spec = WindowsHyperfineSpec(
                 arch="arm64",
                 install_dir=install_dir,
                 github_path_file=gh_path,
             )
-            exe = provision_windows_hyperfine(
-                spec, runner=ok_runner, downloader=ok_downloader
-            )
+            exe = provision_windows_hyperfine(spec, runner=ok_runner, downloader=ok_downloader)
             assert exe.is_file()
             assert exe.read_bytes() == b"MZ-FAKE-HYPERFINE"
             assert len(downloads) == 1
             assert str(install_dir.resolve()) in gh_path.read_text(encoding="utf-8")
 
             # Fast-path reuse when `hyperfine 2.x` is already installed does not re-download.
-            exe_cached = provision_windows_hyperfine(
-                spec, runner=ok_runner, downloader=ok_downloader
-            )
+            exe_cached = provision_windows_hyperfine(spec, runner=ok_runner, downloader=ok_downloader)
             assert exe_cached == exe
             assert len(downloads) == 1
 
@@ -407,27 +384,17 @@ def run_self_test() -> int:
             )
             with tc.assertRaises(RuntimeError):
                 provision_windows_hyperfine(
-                    WindowsHyperfineSpec(
-                        arch="arm64", install_dir=bad_dir, github_path_file=None
-                    ),
+                    WindowsHyperfineSpec(arch="arm64", install_dir=bad_dir, github_path_file=None),
                     runner=ok_runner,
                     downloader=ok_downloader,
                 )
 
             # Archive lacking `hyperfine.exe` raises RuntimeError, and both `chmod_executable` arms succeed.
-            extract_hyperfine_exe(
-                fake_zip, tmp / "with_chmod" / "hyperfine.exe", chmod_executable=True
-            )
-            extract_hyperfine_exe(
-                fake_zip, tmp / "no_chmod" / "hyperfine.exe", chmod_executable=False
-            )
+            extract_hyperfine_exe(fake_zip, tmp / "with_chmod" / "hyperfine.exe", chmod_executable=True)
+            extract_hyperfine_exe(fake_zip, tmp / "no_chmod" / "hyperfine.exe", chmod_executable=False)
             append_github_path(install_dir, None)
-            assert not is_usable_hyperfine_v2(
-                exe, lambda c: subprocess.CompletedProcess(list(c), 1, "", "")
-            )
-            assert not is_usable_hyperfine_v2(
-                exe, lambda c: subprocess.CompletedProcess(list(c), 0, "other", "")
-            )
+            assert not is_usable_hyperfine_v2(exe, lambda c: subprocess.CompletedProcess(list(c), 1, "", ""))
+            assert not is_usable_hyperfine_v2(exe, lambda c: subprocess.CompletedProcess(list(c), 0, "other", ""))
             empty_zip = tmp / "empty.zip"
             with zipfile.ZipFile(empty_zip, "w") as zf:
                 zf.writestr("README.txt", b"no binary")
@@ -450,9 +417,7 @@ def run_self_test() -> int:
                 Returns:
                     Synthetic `CompletedProcess` reporting v1.
                 """
-                return subprocess.CompletedProcess(
-                    list(cmd), 0, "hyperfine 1.19.0\n", ""
-                )
+                return subprocess.CompletedProcess(list(cmd), 0, "hyperfine 1.19.0\n", "")
 
             with tc.assertRaises(RuntimeError):
                 provision_windows_hyperfine(
@@ -473,9 +438,7 @@ def run_self_test() -> int:
                 default_file_downloader("https://example.invalid/hf.zip", dl_ok)
             assert dl_ok.read_bytes() == b"ZIP"
             with (
-                unittest.mock.patch(
-                    "urllib.request.urlopen", side_effect=OSError("net down")
-                ),
+                unittest.mock.patch("urllib.request.urlopen", side_effect=OSError("net down")),
                 unittest.mock.patch("time.sleep"),
                 tc.assertRaises(RuntimeError),
             ):

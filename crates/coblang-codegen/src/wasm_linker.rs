@@ -382,8 +382,8 @@ pub fn discover_wasm_ld(
             });
         }
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: explicit.display().to_string(),
-            exit_code: None,
+            linker_bin: explicit.to_path_buf(),
+            exit_code: coblang_common::ProcessExitStatus::Unavailable,
             stderr: format!(
                 "explicit `--wasm-ld` binary `{}` does not exist",
                 explicit.display()
@@ -418,8 +418,8 @@ pub fn discover_wasm_ld(
     }
 
     Err(CoblangError::LinkerInvocation {
-        linker_bin: String::from(wasm_ld_name),
-        exit_code: None,
+        linker_bin: PathBuf::from(wasm_ld_name),
+        exit_code: coblang_common::ProcessExitStatus::Unavailable,
         stderr: String::from(
             "could not locate `wasm-ld` or `rust-lld`; install `lld` / `rustup` or set `COBLANG_WASM_LD`",
         ),
@@ -559,7 +559,7 @@ pub fn discover_wasm_sysroot(
 
     let Some((rt_dir, runtime_archive)) = found_rt else {
         return Err(CoblangError::WasmSysrootMissing {
-            triple: String::from(triple),
+            triple: target_kind,
             searched_paths: searched_summary,
             reason: format!(
                 "`libcoblang_rt.a` not found; build it with `cargo build --release --target {triple} -p coblang-rt-abi` or pass `--wasm-sysroot=<dir>`"
@@ -588,7 +588,7 @@ pub fn discover_wasm_sysroot(
         locate_wasi_libc_dir(target_kind, &rt_dir, explicit_sysroot, env_lookup, fs_probe)
     else {
         return Err(CoblangError::WasmSysrootMissing {
-            triple: String::from(triple),
+            triple: target_kind,
             searched_paths: searched_summary,
             reason: format!(
                 "WASI `libc.a` not found for `{triple}`; install `wasi-sdk` (`WASI_SDK_PATH`) or provide `--wasm-sysroot=<dir>`"
@@ -912,14 +912,14 @@ pub fn invoke_wasm_linker(spec: &WasmLinkerSpec) -> Result<()> {
         .args(&args)
         .output()
         .map_err(|err| CoblangError::LinkerInvocation {
-            linker_bin: linker_disp.clone(),
-            exit_code: None,
+            linker_bin: PathBuf::from(linker_disp.clone()),
+            exit_code: coblang_common::ProcessExitStatus::Unavailable,
             stderr: err.to_string(),
         })?;
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: linker_disp,
-            exit_code: output.status.code(),
+            linker_bin: PathBuf::from(linker_disp),
+            exit_code: coblang_common::ProcessExitStatus::from_option(output.status.code()),
             stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
     }

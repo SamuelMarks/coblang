@@ -537,14 +537,11 @@ impl FixedDecimal {
                 SizeErrorStatus::Exact,
             );
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Guarded by -76 <= raw_scale <= 76 above."
-        )]
+        let [s0, s1, ..] = raw_scale.to_le_bytes();
         (
             Self {
                 mantissa: prod,
-                scale: raw_scale as i16,
+                scale: i16::from_le_bytes([s0, s1]),
             },
             SizeErrorStatus::Exact,
         )

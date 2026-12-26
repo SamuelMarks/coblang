@@ -591,7 +591,7 @@ fn extract_nul_string(str_table: &[u8], start: usize) -> Option<String> {
 fn ti_err(term_name: &str, path: &str, reason: &str) -> CoblangError {
     CoblangError::TerminfoDatabase {
         term_name: String::from(term_name),
-        path: String::from(path),
+        path: PathBuf::from(path),
         reason: String::from(reason),
     }
 }

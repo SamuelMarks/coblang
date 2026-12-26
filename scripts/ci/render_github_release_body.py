@@ -51,9 +51,7 @@ KNOWN_RELEASE_TARGETS: tuple[TargetAssetMetadata, ...] = (
     TargetAssetMetadata("aarch64-unknown-linux-gnu", "Linux GNU (aarch64)", False),
     TargetAssetMetadata("wasm32-wasip1", "WebAssembly WASI Preview 1", False),
     TargetAssetMetadata("wasm32-wasip2", "WebAssembly WASI Preview 2 Component", False),
-    TargetAssetMetadata(
-        "wasm32-unknown-unknown", "WebAssembly Browser / Edge ESM+TS SDK", False
-    ),
+    TargetAssetMetadata("wasm32-unknown-unknown", "WebAssembly Browser / Edge ESM+TS SDK", False),
 )
 
 
@@ -93,9 +91,7 @@ class ReleaseBodyInputs:
     wasm_scoreboard_json_path: pathlib.Path | None = None
 
 
-def parse_sha256sums_file(
-    sha256sums_path: pathlib.Path, assets_dir: pathlib.Path
-) -> dict[str, str]:
+def parse_sha256sums_file(sha256sums_path: pathlib.Path, assets_dir: pathlib.Path) -> dict[str, str]:
     """Parses `SHA256SUMS.txt` and verifies that every listed file exists in `assets_dir`.
 
     Args:
@@ -108,15 +104,9 @@ def parse_sha256sums_file(
     Raises:
         ValueError: If `SHA256SUMS.txt` is empty, malformed, or references a missing file.
     """
-    raw_lines = [
-        ln.strip()
-        for ln in sha256sums_path.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    raw_lines = [ln.strip() for ln in sha256sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not raw_lines:
-        raise ValueError(
-            f"`{sha256sums_path}` must contain at least one checksum entry"
-        )
+        raise ValueError(f"`{sha256sums_path}` must contain at least one checksum entry")
 
     digests: dict[str, str] = {}
     for line in raw_lines:
@@ -126,9 +116,7 @@ def parse_sha256sums_file(
         digest = parts[0].lower()
         fname = parts[-1].lstrip("*")
         if not (assets_dir / fname).is_file():
-            raise ValueError(
-                f"asset `{fname}` listed in `{sha256sums_path}` does not exist in `{assets_dir}`"
-            )
+            raise ValueError(f"asset `{fname}` listed in `{sha256sums_path}` does not exist in `{assets_dir}`")
         digests[fname] = digest
     return digests
 
@@ -198,16 +186,12 @@ def render_sdk_assets_table(tag: str, digests: dict[str, str]) -> str:
         else:
             pdb_cell = "DWARF / dSYM in SDK"
         short_sha = f"`{digests[sdk_name][:16]}…`"
-        rows.append(
-            f"| **{meta.os_arch_label}** | `{meta.target_triple}` | `{sdk_name}` | {pdb_cell} | {short_sha} |"
-        )
+        rows.append(f"| **{meta.os_arch_label}** | `{meta.target_triple}` | `{sdk_name}` | {pdb_cell} | {short_sha} |")
 
     for extra_name in sorted(digests):
         if extra_name not in matched:
             short_sha = f"`{digests[extra_name][:16]}…`"
-            rows.append(
-                f"| **Supplementary Artifact** | `—` | `{extra_name}` | `—` | {short_sha} |"
-            )
+            rows.append(f"| **Supplementary Artifact** | `—` | `{extra_name}` | `—` | {short_sha} |")
 
     return "\n".join(rows) + "\n"
 
@@ -228,21 +212,14 @@ def compose_release_notes_markdown(inputs: ReleaseBodyInputs) -> str:
     if not tag:
         raise ValueError("release tag must not be empty")
 
-    digests = parse_sha256sums_file(
-        inputs.assets_dir / "SHA256SUMS.txt", inputs.assets_dir
-    )
+    digests = parse_sha256sums_file(inputs.assets_dir / "SHA256SUMS.txt", inputs.assets_dir)
     scoreboard = load_scoreboard_summary(inputs.scoreboard_json_path)
     wasm_sb: ScoreboardSummary | None = None
-    if (
-        inputs.wasm_scoreboard_json_path is not None
-        and inputs.wasm_scoreboard_json_path.is_file()
-    ):
+    if inputs.wasm_scoreboard_json_path is not None and inputs.wasm_scoreboard_json_path.is_file():
         wasm_sb = load_scoreboard_summary(inputs.wasm_scoreboard_json_path)
     bench_md = inputs.benchmarks_md_path.read_text(encoding="utf-8").strip()
     if "| Platform |" not in bench_md:
-        raise ValueError(
-            f"`{inputs.benchmarks_md_path}` does not contain a rendered multi-platform benchmark table"
-        )
+        raise ValueError(f"`{inputs.benchmarks_md_path}` does not contain a rendered multi-platform benchmark table")
 
     overview = (
         f"Native MLIR/LLVM & WebAssembly COBOL compiler and pure-Rust runtime SDK release (`{tag}`). "
@@ -287,12 +264,8 @@ def parse_cli_args(argv: Sequence[str]) -> tuple[ReleaseBodyInputs | None, bool]
         Tuple of `(ReleaseBodyInputs | None, run_self_test_flag)`.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--tag", default="v0.0.2", help="Release tag name (e.g. v0.1.0)."
-    )
-    parser.add_argument(
-        "--assets-dir", default="release-assets", help="Release assets directory."
-    )
+    parser.add_argument("--tag", default="v0.0.2", help="Release tag name (e.g. v0.1.0).")
+    parser.add_argument("--assets-dir", default="release-assets", help="Release assets directory.")
     parser.add_argument(
         "--benchmarks-md",
         default="release-assets/RELEASE_BENCHMARKS.md",
@@ -313,15 +286,11 @@ def parse_cli_args(argv: Sequence[str]) -> tuple[ReleaseBodyInputs | None, bool]
         default="release-assets/RELEASE_NOTES.md",
         help="Output Markdown file path for action-gh-release body_path.",
     )
-    parser.add_argument(
-        "--self-test", action="store_true", help="Run unit self-tests and exit."
-    )
+    parser.add_argument("--self-test", action="store_true", help="Run unit self-tests and exit.")
     parsed = parser.parse_args(list(argv))
     if parsed.self_test:
         return None, True
-    wasm_sb_path = (
-        pathlib.Path(str(parsed.wasm_scoreboard)) if parsed.wasm_scoreboard else None
-    )
+    wasm_sb_path = pathlib.Path(str(parsed.wasm_scoreboard)) if parsed.wasm_scoreboard else None
     inputs = ReleaseBodyInputs(
         tag=str(parsed.tag),
         assets_dir=pathlib.Path(str(parsed.assets_dir)),
@@ -368,9 +337,7 @@ def run_self_test() -> int:
         sb = tmp / "SCOREBOARD.json"
         sb.write_text('{"total":{"pass":2477,"total":2527,"fail":0}}', encoding="utf-8")
         wsb = tmp / "SCOREBOARD_WASM.json"
-        wsb.write_text(
-            '{"total":{"pass":2412,"total":2527,"fail":0}}', encoding="utf-8"
-        )
+        wsb.write_text('{"total":{"pass":2412,"total":2527,"fail":0}}', encoding="utf-8")
         bmd = tmp / "RELEASE_BENCHMARKS.md"
         bmd.write_text(
             "## Multi-Platform Compiler & Runtime Benchmarks (`v0.1.0`)\n\n"
@@ -378,9 +345,7 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
         out_md = tmp / "out" / "RELEASE_NOTES.md"
-        rendered = compose_release_notes_markdown(
-            ReleaseBodyInputs("v0.1.0", assets, bmd, sb, out_md, wsb)
-        )
+        rendered = compose_release_notes_markdown(ReleaseBodyInputs("v0.1.0", assets, bmd, sb, out_md, wsb))
         assert "2477 / 2527" in rendered
         assert "2412 / 2527" in rendered
         assert "WebAssembly WASI Preview 1" in rendered
@@ -406,9 +371,7 @@ def run_self_test() -> int:
         # Error branches: blank tag, bad bench_md, empty/malformed/missing SHA256SUMS, bad scoreboard.
         for bad_tag, bad_bmd in (("  ", bmd), ("0.1.0", sb)):
             with tc.assertRaises(ValueError):
-                compose_release_notes_markdown(
-                    ReleaseBodyInputs(bad_tag, assets, bad_bmd, sb, out_md)
-                )
+                compose_release_notes_markdown(ReleaseBodyInputs(bad_tag, assets, bad_bmd, sb, out_md))
 
         for bad_sha in ("", "short  file.zip\n", f"{digest_hex}  missing.zip\n"):
             p = tmp / "bad_sha.txt"

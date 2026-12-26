@@ -515,7 +515,7 @@ pub fn verify_msvc_crt_compatibility(
             return Err(CoblangError::CrtLinkageMismatch {
                 expected_crt: expected,
                 detected_crt: String::from(raw_flag),
-                library_path: String::from(lib_dir_display),
+                library_path: PathBuf::from(lib_dir_display),
             });
         }
     }

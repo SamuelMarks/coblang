@@ -51,9 +51,7 @@ HttpResponseProtocol = contextlib.AbstractContextManager[_SupportsReadBytes]
 class HttpOpenerProtocol(Protocol):
     """Callable protocol matching `urllib.request.urlopen(req, timeout=...)`."""
 
-    def __call__(
-        self, req: urllib.request.Request, timeout: float = ...
-    ) -> HttpResponseProtocol:
+    def __call__(self, req: urllib.request.Request, timeout: float = ...) -> HttpResponseProtocol:
         """Opens `req` with `timeout` seconds.
 
         Args:
@@ -70,20 +68,15 @@ GNUCOBOL_COMMIT = "02294c68b67eef1e407f3567b50173593dd160af"
 GNUCOBOL_SHA256 = "fa1d5aaa042f29f631259ac4e79a7d64c24c9b77a797ec34e0f17568097af03c"
 
 GCC_COMMIT = "6e0de8bd5ebb9a2b9903cb7348ae015d9ec7d765"
-EXPECTED_GCC_MANIFEST_SHA256 = (
-    "86b47da19786a061b554ff7cd6f1898592a90718d73ff10f676c672bad632b93"
-)
+EXPECTED_GCC_MANIFEST_SHA256 = "86b47da19786a061b554ff7cd6f1898592a90718d73ff10f676c672bad632b93"
 
 NIST_URL = "https://gnucobol.sourceforge.io/files/newcob.val.tar.gz"
 NIST_FALLBACK_URL = (
-    "https://web.archive.org/web/20240322143655if_/"
-    "https://gnucobol.sourceforge.io/files/newcob.val.tar.gz"
+    "https://web.archive.org/web/20240322143655if_/https://gnucobol.sourceforge.io/files/newcob.val.tar.gz"
 )
 NIST_TAR_SHA256 = "e4513f26a9b38911f7bf882fe3d3339a80b45cabc2caf85eb3055b0f5ce87ee0"
 
-TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset(
-    {408, 425, 429, 500, 502, 503, 504}
-)
+TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 425, 429, 500, 502, 503, 504})
 DEFAULT_HTTP_MAX_ATTEMPTS = 6
 DEFAULT_GCC_FETCH_WORKERS = 8
 USER_AGENT = "coblang-test-fetcher/0.3"
@@ -120,9 +113,7 @@ def verify_sha256(path: pathlib.Path, expected: str) -> None:
     """
     actual = compute_file_sha256(path)
     if actual != expected:
-        raise RuntimeError(
-            f"SHA-256 mismatch for {path}: expected {expected}, got {actual}"
-        )
+        raise RuntimeError(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
 
 
 def compute_retry_delay_seconds(
@@ -153,9 +144,7 @@ def compute_retry_delay_seconds(
     return min(max_delay, base_delay * (2.0**exponent))
 
 
-def _default_urlopen(
-    req: urllib.request.Request, timeout: float = 45.0
-) -> HttpResponseProtocol:
+def _default_urlopen(req: urllib.request.Request, timeout: float = 45.0) -> HttpResponseProtocol:
     """Typed wrapper around `urllib.request.urlopen` returning [`HttpResponseProtocol`].
 
     Args:
@@ -194,7 +183,8 @@ def http_get_bytes_with_retry(
     """
     open_fn: HttpOpenerProtocol = _default_urlopen if opener is None else opener
     attempts = max(1, max_attempts)
-    for attempt in range(1, attempts + 1):
+    attempt = 1
+    while True:
         req = urllib.request.Request(url, headers=headers)
         try:
             with open_fn(req, timeout=timeout) as resp:
@@ -205,10 +195,9 @@ def http_get_bytes_with_retry(
                 exc.close()
             if exc.code in TRANSIENT_HTTP_STATUS_CODES and attempt < attempts:
                 sleep_fn(compute_retry_delay_seconds(attempt, retry_after))
+                attempt += 1
                 continue
-            raise RuntimeError(
-                f"HTTP {exc.code} fetching {url} (attempt {attempt}/{attempts}): {exc.reason}"
-            ) from exc
+            raise RuntimeError(f"HTTP {exc.code} fetching {url} (attempt {attempt}/{attempts}): {exc.reason}") from exc
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -217,11 +206,9 @@ def http_get_bytes_with_retry(
         ) as exc:
             if attempt < attempts:
                 sleep_fn(compute_retry_delay_seconds(attempt))
+                attempt += 1
                 continue
-            raise RuntimeError(
-                f"failed to fetch {url} after {attempts} attempts: {exc}"
-            ) from exc
-    raise RuntimeError(f"exhausted retries fetching {url}")  # pragma: no cover
+            raise RuntimeError(f"failed to fetch {url} after {attempts} attempts: {exc}") from exc
 
 
 def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
@@ -308,9 +295,7 @@ def safe_extract_tar_gz(
 
             parts = pathlib.PurePosixPath(rel_name).parts
             if ".." in parts:
-                raise RuntimeError(
-                    f"unsafe tar path traversal in {archive_path}: {member.name}"
-                )
+                raise RuntimeError(f"unsafe tar path traversal in {archive_path}: {member.name}")
 
             out_path = (dest_root / pathlib.Path(*parts)).resolve()
             if out_path != dest_root and dest_root not in out_path.parents:
@@ -405,9 +390,7 @@ def fetch_nist_suite(
             download_file(NIST_URL, nist_archive, opener=opener, sleep_fn=sleep_fn)
         except RuntimeError as primary_exc:
             try:
-                download_file(
-                    NIST_FALLBACK_URL, nist_archive, opener=opener, sleep_fn=sleep_fn
-                )
+                download_file(NIST_FALLBACK_URL, nist_archive, opener=opener, sleep_fn=sleep_fn)
             except RuntimeError as fallback_exc:
                 raise RuntimeError(
                     f"Primary NIST mirror failed ({primary_exc}) and fallback failed ({fallback_exc})"
@@ -497,13 +480,8 @@ def fetch_gcc_cobol_suite(
     print(f"==> [3/3] Fetching & blob-verifying GCC COBOL testsuite ({GCC_COMMIT})...")
     gcc_dir = cache_dir / "gcobol"
     stamp_file = gcc_dir / ".verified_commit"
-    if (
-        stamp_file.is_file()
-        and stamp_file.read_text(encoding="utf-8").strip() == GCC_COMMIT
-    ):
-        cob_count = len(
-            list((gcc_dir / "gcc" / "testsuite" / "cobol.dg").rglob("*.cob"))
-        )
+    if stamp_file.is_file() and stamp_file.read_text(encoding="utf-8").strip() == GCC_COMMIT:
+        cob_count = len(list((gcc_dir / "gcc" / "testsuite" / "cobol.dg").rglob("*.cob")))
         print(f"  Already verified GCC cobol.dg cache ({cob_count} .cob files)")
         return
 
@@ -531,9 +509,7 @@ def fetch_gcc_cobol_suite(
             targets.append((f"gcc/testsuite/cobol.dg/{item['name']}", str(item["sha"])))
         elif item.get("type") == "dir":
             sub_name = str(item["name"])
-            tree_data = github_api_get(
-                str(item["git_url"]), opener=opener, sleep_fn=sleep_fn
-            )
+            tree_data = github_api_get(str(item["git_url"]), opener=opener, sleep_fn=sleep_fn)
             if not isinstance(tree_data, dict):
                 raise TypeError(f"expected dict tree payload for {sub_name}")
             if tree_data.get("truncated"):
@@ -558,9 +534,7 @@ def fetch_gcc_cobol_suite(
         if isinstance(sub_items, list):
             for item in sub_items:
                 if isinstance(item, dict) and item.get("type") == "file":
-                    targets.append(
-                        (f"libgcobol/{sub}/{item['name']}", str(item["sha"]))
-                    )
+                    targets.append((f"libgcobol/{sub}/{item['name']}", str(item["sha"])))
 
     def fetch_one(entry: tuple[str, str]) -> tuple[str, str]:
         """Downloads and SHA-1-verifies one GCC blob entry with retry/backoff resilience.
@@ -580,9 +554,7 @@ def fetch_gcc_cobol_suite(
             existing = dest.read_bytes()
             if git_blob_sha1(existing) == expected_sha:
                 return rel_path, expected_sha
-        raw_url = (
-            f"https://raw.githubusercontent.com/gcc-mirror/gcc/{GCC_COMMIT}/{rel_path}"
-        )
+        raw_url = f"https://raw.githubusercontent.com/gcc-mirror/gcc/{GCC_COMMIT}/{rel_path}"
         data = http_get_bytes_with_retry(
             raw_url,
             headers={"User-Agent": USER_AGENT},
@@ -592,9 +564,7 @@ def fetch_gcc_cobol_suite(
         )
         actual_sha = git_blob_sha1(data)
         if actual_sha != expected_sha:
-            raise RuntimeError(
-                f"Git blob SHA-1 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}"
-            )
+            raise RuntimeError(f"Git blob SHA-1 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}")
         atomic_write_bytes(dest, data)
         return rel_path, actual_sha
 
@@ -612,9 +582,7 @@ def fetch_gcc_cobol_suite(
     gcc_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(gcc_dir / "MANIFEST.sha1", manifest_bytes)
     atomic_write_bytes(stamp_file, (GCC_COMMIT + "\n").encode("utf-8"))
-    print(
-        f"  Verified {len(results)} GCC COBOL files (tree manifest SHA-256: {manifest_sha256})"
-    )
+    print(f"  Verified {len(results)} GCC COBOL files (tree manifest SHA-256: {manifest_sha256})")
 
 
 @final
@@ -700,9 +668,7 @@ def run_self_test() -> int:
         _MockHttpResponse(b'{"ok": true}'),
     ]
 
-    def flaky_opener(
-        req: urllib.request.Request, timeout: float = 30.0
-    ) -> HttpResponseProtocol:
+    def flaky_opener(req: urllib.request.Request, timeout: float = 30.0) -> HttpResponseProtocol:
         """Pops the next synthetic failure or mock response for `req`.
 
         Args:
@@ -744,9 +710,7 @@ def run_self_test() -> int:
             headers={"User-Agent": USER_AGENT},
             max_attempts=4,
             opener=lambda req, timeout=30.0: (_ for _ in ()).throw(
-                urllib.error.HTTPError(
-                    req.full_url, 404, "Not Found", email.message.Message(), None
-                )
+                urllib.error.HTTPError(req.full_url, 404, "Not Found", email.message.Message(), None)
             ),
             sleep_fn=sleeps_404.append,
         )
@@ -758,15 +722,11 @@ def run_self_test() -> int:
             "https://example.test/down",
             headers={"User-Agent": USER_AGENT},
             max_attempts=2,
-            opener=lambda _req, timeout=30.0: (_ for _ in ()).throw(
-                urllib.error.URLError(f"reset {timeout}")
-            ),
+            opener=lambda _req, timeout=30.0: (_ for _ in ()).throw(urllib.error.URLError(f"reset {timeout}")),
             sleep_fn=lambda _: None,
         )
 
-    with unittest.mock.patch(
-        "urllib.request.urlopen", return_value=_MockHttpResponse(b"ok")
-    ):
+    with unittest.mock.patch("urllib.request.urlopen", return_value=_MockHttpResponse(b"ok")):
         req_obj = urllib.request.Request("https://example.test/default")
         with _default_urlopen(req_obj) as default_resp:
             assert default_resp.read() == b"ok"
@@ -829,12 +789,8 @@ def run_self_test() -> int:
         safe_extract_tar_gz(good_tar, out_dir, strip_prefix="pkg-1.0")
         assert (out_dir / "sub" / "hello.txt").read_bytes() == b"clean-tar"
 
-        with unittest.mock.patch.object(
-            tarfile.TarFile, "extractfile", return_value=None
-        ):
-            safe_extract_tar_gz(
-                good_tar, tmp / "extracted_none", strip_prefix="pkg-1.0/"
-            )
+        with unittest.mock.patch.object(tarfile.TarFile, "extractfile", return_value=None):
+            safe_extract_tar_gz(good_tar, tmp / "extracted_none", strip_prefix="pkg-1.0/")
 
         bad_tar = tmp / "bad.tar.gz"
         with tarfile.open(bad_tar, mode="w:gz") as tf:
@@ -866,9 +822,7 @@ def run_self_test() -> int:
         nist_tar_bytes = nist_tar_buf.getvalue()
         nist_sha = hashlib.sha256(nist_tar_bytes).hexdigest()
 
-        def nist_fallback_opener(
-            req: urllib.request.Request, timeout: float = 30.0
-        ) -> HttpResponseProtocol:
+        def nist_fallback_opener(req: urllib.request.Request, timeout: float = 30.0) -> HttpResponseProtocol:
             """Fails primary NIST URL and serves `nist_tar_bytes` on fallback URL.
 
             Args:
@@ -883,32 +837,22 @@ def run_self_test() -> int:
             """
             _ = timeout
             if req.full_url == NIST_URL:
-                raise urllib.error.HTTPError(
-                    req.full_url, 404, "Primary Down", email.message.Message(), None
-                )
+                raise urllib.error.HTTPError(req.full_url, 404, "Primary Down", email.message.Message(), None)
             return _MockHttpResponse(nist_tar_bytes)
 
         nist_cache = tmp / "nist_cache"
         nist_cache.mkdir()
         with (
-            unittest.mock.patch.object(
-                sys.modules[__name__], "NIST_TAR_SHA256", nist_sha
-            ),
+            unittest.mock.patch.object(sys.modules[__name__], "NIST_TAR_SHA256", nist_sha),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            fetch_nist_suite(
-                nist_cache, opener=nist_fallback_opener, sleep_fn=lambda _: None
-            )
-            fetch_nist_suite(
-                nist_cache, opener=nist_fallback_opener, sleep_fn=lambda _: None
-            )
+            fetch_nist_suite(nist_cache, opener=nist_fallback_opener, sleep_fn=lambda _: None)
+            fetch_nist_suite(nist_cache, opener=nist_fallback_opener, sleep_fn=lambda _: None)
             with tc.assertRaises(RuntimeError):
                 fetch_nist_suite(
                     tmp / "nist_fail",
                     opener=lambda r, timeout=30.0: (_ for _ in ()).throw(
-                        urllib.error.HTTPError(
-                            r.full_url, 404, "Down", email.message.Message(), None
-                        )
+                        urllib.error.HTTPError(r.full_url, 404, "Down", email.message.Message(), None)
                     ),
                     sleep_fn=lambda _: None,
                 )
@@ -940,9 +884,7 @@ def run_self_test() -> int:
         gnu_cache = tmp / "gnu_cache"
         (gnu_cache / "gnucobol").mkdir(parents=True)
         with (
-            unittest.mock.patch.object(
-                sys.modules[__name__], "GNUCOBOL_SHA256", gnu_sha
-            ),
+            unittest.mock.patch.object(sys.modules[__name__], "GNUCOBOL_SHA256", gnu_sha),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             fetch_gnucobol_suite(
@@ -959,9 +901,7 @@ def run_self_test() -> int:
             # `extractfile` returning `None` branch:
             gnu_none_cache = tmp / "gnu_none_cache"
             gnu_none_cache.mkdir()
-            with unittest.mock.patch.object(
-                tarfile.TarFile, "extractfile", return_value=None
-            ):
+            with unittest.mock.patch.object(tarfile.TarFile, "extractfile", return_value=None):
                 fetch_gnucobol_suite(
                     gnu_none_cache,
                     opener=lambda _r, timeout=60.0: _MockHttpResponse(gnu_bytes),
@@ -976,9 +916,7 @@ def run_self_test() -> int:
         evil_gnu_bytes = evil_gnu_buf.getvalue()
         evil_gnu_sha = hashlib.sha256(evil_gnu_bytes).hexdigest()
         with (
-            unittest.mock.patch.object(
-                sys.modules[__name__], "GNUCOBOL_SHA256", evil_gnu_sha
-            ),
+            unittest.mock.patch.object(sys.modules[__name__], "GNUCOBOL_SHA256", evil_gnu_sha),
             contextlib.redirect_stdout(io.StringIO()),
             tc.assertRaises(RuntimeError),
         ):
@@ -997,14 +935,10 @@ def run_self_test() -> int:
             ("gcc/testsuite/cobol.dg/group1/sub.cob", blob_sha),
             ("libgcobol/compat/t/c.cob", blob_sha),
         ]
-        manifest_txt = (
-            "\n".join(f"{s}  {p}" for p, s in sorted(expected_entries)) + "\n"
-        ).encode("utf-8")
+        manifest_txt = ("\n".join(f"{s}  {p}" for p, s in sorted(expected_entries)) + "\n").encode("utf-8")
         manifest_sha = hashlib.sha256(manifest_txt).hexdigest()
 
-        def gcc_opener(
-            req: urllib.request.Request, timeout: float = 30.0
-        ) -> HttpResponseProtocol:
+        def gcc_opener(req: urllib.request.Request, timeout: float = 30.0) -> HttpResponseProtocol:
             """Serves deterministic GitHub Contents/Trees JSON and raw blob payloads.
 
             Args:
@@ -1051,9 +985,7 @@ def run_self_test() -> int:
                     ).encode("utf-8")
                 )
             if u == "https://api.github.com/tree/g2":
-                return _MockHttpResponse(
-                    json.dumps({"truncated": False, "tree": None}).encode("utf-8")
-                )
+                return _MockHttpResponse(json.dumps({"truncated": False, "tree": None}).encode("utf-8"))
             if "contents/libgcobol/compat/t?" in u:
                 return _MockHttpResponse(
                     json.dumps(
@@ -1071,15 +1003,7 @@ def run_self_test() -> int:
         pre_top = gcc_cache / "gcobol" / "gcc" / "testsuite" / "cobol.dg" / "top.cob"
         pre_top.parent.mkdir(parents=True)
         pre_top.write_bytes(blob_bytes)
-        pre_sub = (
-            gcc_cache
-            / "gcobol"
-            / "gcc"
-            / "testsuite"
-            / "cobol.dg"
-            / "group1"
-            / "sub.cob"
-        )
+        pre_sub = gcc_cache / "gcobol" / "gcc" / "testsuite" / "cobol.dg" / "group1" / "sub.cob"
         pre_sub.parent.mkdir(parents=True)
         pre_sub.write_bytes(b"STALE")
 
@@ -1092,9 +1016,7 @@ def run_self_test() -> int:
                     opener=gcc_opener,
                     sleep_fn=lambda _: None,
                 )
-            with unittest.mock.patch.object(
-                sys.modules[__name__], "EXPECTED_GCC_MANIFEST_SHA256", manifest_sha
-            ):
+            with unittest.mock.patch.object(sys.modules[__name__], "EXPECTED_GCC_MANIFEST_SHA256", manifest_sha):
                 fetch_gcc_cobol_suite(
                     gcc_cache,
                     max_workers=2,
@@ -1133,9 +1055,7 @@ def run_self_test() -> int:
                 fetch_gcc_cobol_suite(
                     tmp / "gcc_t2",
                     opener=lambda r, timeout=30.0: (
-                        _MockHttpResponse(b'{"sha":"1"}')
-                        if "cobol-dg.exp" in r.full_url
-                        else _MockHttpResponse(b"{}")
+                        _MockHttpResponse(b'{"sha":"1"}') if "cobol-dg.exp" in r.full_url else _MockHttpResponse(b"{}")
                     ),
                     sleep_fn=lambda _: None,
                 )
@@ -1143,9 +1063,7 @@ def run_self_test() -> int:
                 fetch_gcc_cobol_suite(
                     tmp / "gcc_t3",
                     opener=lambda r, timeout=30.0: (
-                        _MockHttpResponse(b"[]")
-                        if "tree/g1" in r.full_url
-                        else gcc_opener(r, timeout)
+                        _MockHttpResponse(b"[]") if "tree/g1" in r.full_url else gcc_opener(r, timeout)
                     ),
                     sleep_fn=lambda _: None,
                 )
@@ -1153,9 +1071,7 @@ def run_self_test() -> int:
                 fetch_gcc_cobol_suite(
                     tmp / "gcc_trunc",
                     opener=lambda r, timeout=30.0: (
-                        _MockHttpResponse(b'{"truncated":true}')
-                        if "tree/g1" in r.full_url
-                        else gcc_opener(r, timeout)
+                        _MockHttpResponse(b'{"truncated":true}') if "tree/g1" in r.full_url else gcc_opener(r, timeout)
                     ),
                     sleep_fn=lambda _: None,
                 )
@@ -1209,11 +1125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_self_test()
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    cache_dir = (
-        pathlib.Path(args.cache_dir).resolve()
-        if args.cache_dir
-        else repo_root / ".upstream-cache"
-    )
+    cache_dir = pathlib.Path(args.cache_dir).resolve() if args.cache_dir else repo_root / ".upstream-cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -1224,9 +1136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"fetch_upstream_tests.py: error: {exc}", file=sys.stderr)
         return 1
 
-    print(
-        f"All upstream test suites fetched and cryptographically verified in {cache_dir}."
-    )
+    print(f"All upstream test suites fetched and cryptographically verified in {cache_dir}.")
     return 0
 
 

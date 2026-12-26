@@ -428,7 +428,7 @@ impl VirtualGridBackend {
 
     /// Returns the number of queued [`KeyEvent`] items remaining.
     #[must_use]
-    pub fn remaining_keys(&self) -> usize {
+    pub const fn remaining_keys(&self) -> usize {
         self.keys.len()
     }
 }
@@ -1183,7 +1183,7 @@ fn decode_csi_numeric(
         b'B' => Ok(KeyEvent::Down),
         b'H' => Ok(KeyEvent::Home),
         b'F' => Ok(KeyEvent::End),
-        b'P' | b'Q' | b'R' | b'S' => Ok(KeyEvent::Function(final_byte - b'P' + 1)),
+        b'P'..=b'S' => Ok(KeyEvent::Function(final_byte - b'P' + 1)),
         _ => Ok(KeyEvent::Escape),
     }
 }
@@ -1227,7 +1227,7 @@ fn decode_ss3_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result
         return Ok(KeyEvent::Escape);
     };
     match code {
-        b'P' | b'Q' | b'R' | b'S' => Ok(KeyEvent::Function(code - b'P' + 1)),
+        b'P'..=b'S' => Ok(KeyEvent::Function(code - b'P' + 1)),
         b'H' => Ok(KeyEvent::Home),
         b'F' => Ok(KeyEvent::End),
         b'A' => Ok(KeyEvent::Up),

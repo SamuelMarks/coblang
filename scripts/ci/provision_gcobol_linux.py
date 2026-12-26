@@ -31,7 +31,9 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 
 GCC_RELEASE_VERSION: str = "15.1.0"
-GCC_SOURCE_TARBALL_URL: str = f"https://ftpmirror.gnu.org/gcc/gcc-{GCC_RELEASE_VERSION}/gcc-{GCC_RELEASE_VERSION}.tar.xz"
+GCC_SOURCE_TARBALL_URL: str = (
+    f"https://ftpmirror.gnu.org/gcc/gcc-{GCC_RELEASE_VERSION}/gcc-{GCC_RELEASE_VERSION}.tar.xz"
+)
 APT_CANDIDATE_PACKAGES: tuple[str, ...] = (
     "gcobol-16",
     "gcc-16-gcobol",
@@ -95,9 +97,7 @@ def normalize_linux_arch(raw_arch: str) -> str:
         return "x86_64"
     if token in ("aarch64", "arm64"):
         return "aarch64"
-    raise ValueError(
-        f"unsupported Linux architecture `{raw_arch}` (expected x86_64 or aarch64)"
-    )
+    raise ValueError(f"unsupported Linux architecture `{raw_arch}` (expected x86_64 or aarch64)")
 
 
 def default_subprocess_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -155,9 +155,7 @@ def _try_apt_install_candidates(
     for pkg in APT_CANDIDATE_PACKAGES:
         probe = runner(["apt-cache", "show", pkg])
         if probe.returncode == 0 and "Package:" in probe.stdout:
-            install = runner(
-                ["sudo", "apt-get", "install", "-y", "--no-install-recommends", pkg]
-            )
+            install = runner(["sudo", "apt-get", "install", "-y", "--no-install-recommends", pkg])
             if install.returncode == 0:
                 for sdir in search_dirs:
                     for bname in APT_CANDIDATE_BINS:
@@ -167,9 +165,7 @@ def _try_apt_install_candidates(
     return None
 
 
-def probe_apt_gcobol(
-    runner: CommandRunner, search_dirs: Sequence[pathlib.Path]
-) -> GcobolResolvedPaths | None:
+def probe_apt_gcobol(runner: CommandRunner, search_dirs: Sequence[pathlib.Path]) -> GcobolResolvedPaths | None:
     """Attempts to locate or install `gcobol` via Debian/Ubuntu APT or Ubuntu Toolchain PPA.
 
     Args:
@@ -190,17 +186,12 @@ def probe_apt_gcobol(
         return direct
 
     ppa = runner(["sudo", "add-apt-repository", "-y", "ppa:ubuntu-toolchain-r/test"])
-    if (
-        ppa.returncode == 0
-        and runner(["sudo", "apt-get", "update", "-qq"]).returncode == 0
-    ):
+    if ppa.returncode == 0 and runner(["sudo", "apt-get", "update", "-qq"]).returncode == 0:
         return _try_apt_install_candidates(runner, search_dirs)
     return None
 
 
-def discover_system_lib_dirs(
-    gcobol_bin: pathlib.Path, runner: CommandRunner
-) -> GcobolResolvedPaths:
+def discover_system_lib_dirs(gcobol_bin: pathlib.Path, runner: CommandRunner) -> GcobolResolvedPaths:
     """Resolves the directory containing `libgcobol.so` via `-print-file-name=libgcobol.so`.
 
     Args:
@@ -244,7 +235,7 @@ def unpack_tarball_to_prefix(archive_path: pathlib.Path, prefix: pathlib.Path) -
                     raise ValueError(f"unsafe tar path traversal in `{member.name}`")
             tf.extractall(tmp_dir)
 
-        entries = [p for p in tmp_dir.iterdir()]
+        entries = list(tmp_dir.iterdir())
         src_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp_dir
         for item in src_root.iterdir():
             target = prefix / item.name
@@ -298,9 +289,7 @@ def build_gcc_cobol_from_source(prefix: pathlib.Path, runner: CommandRunner) -> 
         tar_path = tmp_dir / f"gcc-{GCC_RELEASE_VERSION}.tar.xz"
         dl = runner(["curl", "-fsSL", "-o", str(tar_path), GCC_SOURCE_TARBALL_URL])
         if dl.returncode != 0:
-            raise RuntimeError(
-                f"downloading GCC {GCC_RELEASE_VERSION} failed: {dl.stderr.strip()}"
-            )
+            raise RuntimeError(f"downloading GCC {GCC_RELEASE_VERSION} failed: {dl.stderr.strip()}")
         ex = runner(["tar", "-xf", str(tar_path), "-C", str(tmp_dir)])
         if ex.returncode != 0:
             raise RuntimeError(f"extracting GCC tarball failed: {ex.stderr.strip()}")
@@ -341,9 +330,7 @@ def build_gcc_cobol_from_source(prefix: pathlib.Path, runner: CommandRunner) -> 
             raise RuntimeError(f"GCC install-strip failed: {inst.stderr.strip()}")
 
 
-def export_github_env(
-    resolved: GcobolResolvedPaths, env_file: pathlib.Path | None
-) -> list[str]:
+def export_github_env(resolved: GcobolResolvedPaths, env_file: pathlib.Path | None) -> list[str]:
     """Formats and optionally appends `GCOBOL_*` exports to `$GITHUB_ENV`.
 
     Args:
@@ -410,9 +397,7 @@ def provision_gcobol(
 
     installed = inspect_cached_prefix(spec.prefix)
     if installed is None:
-        raise RuntimeError(
-            f"provisioning did not produce executable gcobol + libgcobol.so under `{spec.prefix}`"
-        )
+        raise RuntimeError(f"provisioning did not produce executable gcobol + libgcobol.so under `{spec.prefix}`")
     export_github_env(installed, spec.github_env_file)
     return installed
 
@@ -428,9 +413,7 @@ def download_url_to_file(url: str, dest: pathlib.Path) -> None:
         dest.write_bytes(resp.read())
 
 
-def build_spec_from_args(
-    argv: Sequence[str], env: Mapping[str, str]
-) -> tuple[GcobolProvisionSpec, bool]:
+def build_spec_from_args(argv: Sequence[str], env: Mapping[str, str]) -> tuple[GcobolProvisionSpec, bool]:
     """Parses CLI arguments and environment defaults into `(GcobolProvisionSpec, self_test)`.
 
     Args:
@@ -441,29 +424,15 @@ def build_spec_from_args(
         Tuple of `(spec, run_self_test_flag)`.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--arch", default="x86_64", help="Target Linux arch (x86_64 or aarch64)."
-    )
-    parser.add_argument(
-        "--prefix", default=None, help="Cache prefix (default: /opt/gcobol-15-<arch>)."
-    )
-    parser.add_argument(
-        "--no-apt", action="store_true", help="Skip APT package probing."
-    )
-    parser.add_argument(
-        "--tarball-url", default=None, help="Optional prebuilt tarball URL."
-    )
-    parser.add_argument(
-        "--self-test", action="store_true", help="Run unit self-tests and exit."
-    )
+    parser.add_argument("--arch", default="x86_64", help="Target Linux arch (x86_64 or aarch64).")
+    parser.add_argument("--prefix", default=None, help="Cache prefix (default: /opt/gcobol-15-<arch>).")
+    parser.add_argument("--no-apt", action="store_true", help="Skip APT package probing.")
+    parser.add_argument("--tarball-url", default=None, help="Optional prebuilt tarball URL.")
+    parser.add_argument("--self-test", action="store_true", help="Run unit self-tests and exit.")
     parsed = parser.parse_args(list(argv))
 
     arch = normalize_linux_arch(str(parsed.arch))
-    prefix = (
-        pathlib.Path(str(parsed.prefix)).resolve()
-        if parsed.prefix
-        else pathlib.Path(f"/opt/gcobol-15-{arch}")
-    )
+    prefix = pathlib.Path(str(parsed.prefix)).resolve() if parsed.prefix else pathlib.Path(f"/opt/gcobol-15-{arch}")
     tarball_url = parsed.tarball_url or env.get("COBLANG_GCOBOL_TARBALL_URL") or None
     gh_env_raw = env.get("GITHUB_ENV", "").strip()
     gh_env = pathlib.Path(gh_env_raw) if gh_env_raw else None
@@ -528,9 +497,7 @@ def run_self_test() -> int:
         assert inspect_cached_prefix(p1) is None
         _make_fake_prefix(p1)
         spec_cached = GcobolProvisionSpec("x86_64", p1, True, None, gh_env)
-        hit = provision_gcobol(
-            spec_cached, default_subprocess_runner, (), download_url_to_file
-        )
+        hit = provision_gcobol(spec_cached, default_subprocess_runner, (), download_url_to_file)
         assert hit.gcobol_bin.name == "gcobol"
         assert "GCOBOL_LD_LIBRARY_PATH=" in gh_env.read_text(encoding="utf-8")
 
@@ -551,22 +518,16 @@ def run_self_test() -> int:
                 Simulated `CompletedProcess`.
             """
             if cmd[0] == "apt-cache":
-                return subprocess.CompletedProcess(
-                    list(cmd), 0, "Package: gcobol-15\n", ""
-                )
+                return subprocess.CompletedProcess(list(cmd), 0, "Package: gcobol-15\n", "")
             if cmd[0] == "sudo":
                 b = apt_dir / "gcobol-15"
                 b.write_text("#!/bin/sh\n", encoding="utf-8")
                 b.chmod(0o755)
                 return subprocess.CompletedProcess(list(cmd), 0, "", "")
-            return subprocess.CompletedProcess(
-                list(cmd), 0, f"{apt_lib / 'libgcobol.so'}\n", ""
-            )
+            return subprocess.CompletedProcess(list(cmd), 0, f"{apt_lib / 'libgcobol.so'}\n", "")
 
         spec_apt = GcobolProvisionSpec("aarch64", tmp / "miss1", True, None, None)
-        apt_resolved = provision_gcobol(
-            spec_apt, apt_runner, (apt_dir,), download_url_to_file
-        )
+        apt_resolved = provision_gcobol(spec_apt, apt_runner, (apt_dir,), download_url_to_file)
         assert apt_resolved.gcobol_bin.name == "gcobol-15"
         # Direct pre-existing APT binary hit:
         apt_direct = probe_apt_gcobol(
@@ -628,9 +589,7 @@ def run_self_test() -> int:
         )
         no_lib_parent = discover_system_lib_dirs(
             ppa_hit.gcobol_bin,
-            lambda c: subprocess.CompletedProcess(
-                list(c), 0, str(tmp / "missing_lib_dir" / "libgcobol.so"), ""
-            ),
+            lambda c: subprocess.CompletedProcess(list(c), 0, str(tmp / "missing_lib_dir" / "libgcobol.so"), ""),
         )
         assert not no_lib_parent.lib_dirs
         assert export_github_env(no_lib_parent, None) == [
@@ -649,9 +608,7 @@ def run_self_test() -> int:
         _make_fake_prefix(tar_prefix)
         shutil.rmtree(tar_prefix / "lib64")
         (tar_prefix / "VERSION").write_text("old", encoding="utf-8")
-        spec_tar = GcobolProvisionSpec(
-            "x86_64", tar_prefix, False, "https://example.invalid/g.tar.gz", None
-        )
+        spec_tar = GcobolProvisionSpec("x86_64", tar_prefix, False, "https://example.invalid/g.tar.gz", None)
 
         def copy_tar_downloader(_url: str, dest: pathlib.Path) -> None:
             """Copies `good_tar` into `dest` as a deterministic mock tarball download.
@@ -751,9 +708,7 @@ def run_self_test() -> int:
         assert dl_file.read_bytes() == b"TARBYTES"
 
         with (
-            unittest.mock.patch.dict(
-                os.environ, {"PATH": f"{tmp}{os.pathsep}"}, clear=True
-            ),
+            unittest.mock.patch.dict(os.environ, {"PATH": f"{tmp}{os.pathsep}"}, clear=True),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             assert main(["--arch", "x86_64", "--prefix", str(p1)]) == 0
@@ -790,12 +745,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         spec, is_self_test = build_spec_from_args(raw, os.environ)
         if is_self_test:
             return run_self_test()
-        search_dirs = [
-            pathlib.Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p
-        ]
-        resolved = provision_gcobol(
-            spec, default_subprocess_runner, search_dirs, download_url_to_file
-        )
+        search_dirs = [pathlib.Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        resolved = provision_gcobol(spec, default_subprocess_runner, search_dirs, download_url_to_file)
         print(f"==> Provisioned gcobol: {resolved.gcobol_bin}")
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"provision_gcobol_linux.py: error: {exc}", file=sys.stderr)

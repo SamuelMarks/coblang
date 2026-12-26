@@ -376,8 +376,8 @@ pub fn locate_runtime_lib_dir(
 
     let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     Err(CoblangError::LinkerInvocation {
-        linker_bin: String::from("coblang-rt-locator"),
-        exit_code: None,
+        linker_bin: PathBuf::from("coblang-rt-locator"),
+        exit_code: coblang_common::ProcessExitStatus::Unavailable,
         stderr: format!(
             "could not locate `libcoblang_rt` in: {}",
             searched.join(", ")
@@ -487,15 +487,15 @@ fn run_unix_cc_driver(linker_bin: &str, args: &[String], output_path: &Path) -> 
     cmd.args(args);
     ensure_valid_child_temp_env(&mut cmd, fallback_dir);
     let output = cmd.output().map_err(|err| CoblangError::LinkerInvocation {
-        linker_bin: String::from(linker_bin),
-        exit_code: None,
+        linker_bin: PathBuf::from(linker_bin),
+        exit_code: coblang_common::ProcessExitStatus::Unavailable,
         stderr: err.to_string(),
     })?;
 
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: String::from(linker_bin),
-            exit_code: output.status.code(),
+            linker_bin: PathBuf::from(linker_bin),
+            exit_code: coblang_common::ProcessExitStatus::from_option(output.status.code()),
             stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
     }
@@ -526,14 +526,14 @@ pub fn run_macos_codesign_with_bin(codesign_bin: &str, output_path: &Path) -> Re
         .arg(output_path)
         .output()
         .map_err(|err| CoblangError::LinkerInvocation {
-            linker_bin: String::from(codesign_bin),
-            exit_code: None,
+            linker_bin: PathBuf::from(codesign_bin),
+            exit_code: coblang_common::ProcessExitStatus::Unavailable,
             stderr: err.to_string(),
         })?;
     if !cs_out.status.success() {
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: String::from(codesign_bin),
-            exit_code: cs_out.status.code(),
+            linker_bin: PathBuf::from(codesign_bin),
+            exit_code: coblang_common::ProcessExitStatus::from_option(cs_out.status.code()),
             stderr: format_combined_command_error(&cs_out.stdout, &cs_out.stderr),
         });
     }
@@ -588,14 +588,14 @@ pub fn invoke_msvc_linker(spec: &MsvcLinkerSpec) -> Result<()> {
     cmd.args(&args);
     ensure_valid_child_temp_env(&mut cmd, fallback_dir);
     let output = cmd.output().map_err(|err| CoblangError::LinkerInvocation {
-        linker_bin: spec.linker_bin.clone(),
-        exit_code: None,
+        linker_bin: PathBuf::from(spec.linker_bin.clone()),
+        exit_code: coblang_common::ProcessExitStatus::Unavailable,
         stderr: err.to_string(),
     })?;
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: spec.linker_bin.clone(),
-            exit_code: output.status.code(),
+            linker_bin: PathBuf::from(spec.linker_bin.clone()),
+            exit_code: coblang_common::ProcessExitStatus::from_option(output.status.code()),
             stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
     }

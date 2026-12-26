@@ -239,14 +239,14 @@ pub fn parse_module_baseline(text: &str, module_file: &str) -> Result<Vec<NistBa
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
         let [filename, total_s, pass_s, _, deleted_s, inspect_s, _] = cols.as_slice() else {
             return Err(CoblangError::ImportParse {
-                source_file: String::from(module_file),
+                source_file: std::path::PathBuf::from(module_file),
                 line: coblang_common::LineNumber::from_one_based_clamped(idx + 1),
                 message: format!("expected 7 columns in baseline row `{trimmed}`"),
             });
         };
         let parse_col = |s: &str| -> Result<u32> {
             s.parse::<u32>().map_err(|_err| CoblangError::ImportParse {
-                source_file: String::from(module_file),
+                source_file: std::path::PathBuf::from(module_file),
                 line: coblang_common::LineNumber::from_one_based_clamped(idx + 1),
                 message: format!("invalid count `{s}` in `{trimmed}`"),
             })
@@ -328,7 +328,7 @@ pub fn extract_newcob_from_str(text: &str, cfg: &Exec85Config) -> Result<Extract
 
     if !found_any {
         return Err(CoblangError::ImportParse {
-            source_file: String::from("newcob.val"),
+            source_file: std::path::PathBuf::from("newcob.val"),
             line: coblang_common::LineNumber::ONE,
             message: String::from("no *HEADER records found in newcob.val"),
         });
@@ -519,7 +519,7 @@ fn build_single_nist_manifest(
 ) -> Result<TestManifest> {
     let Some((src_line, src_text)) = archive.programs.get(&row.filename) else {
         return Err(CoblangError::ImportParse {
-            source_file: String::from("newcob.val"),
+            source_file: std::path::PathBuf::from("newcob.val"),
             line: coblang_common::LineNumber::ONE,
             message: format!("NIST program `{}` missing from newcob.val", row.filename),
         });

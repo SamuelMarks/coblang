@@ -37,26 +37,20 @@ repos:
   # ---------------------------------------------------------------------------
   - repo: local
     hooks:
-      - id: cargo-fmt-fix
-        name: Auto-format Rust code (cargo fmt)
-        description: Runs `cargo fmt --all` to auto-format all workspace Rust code in place.
-        entry: bash -c 'source scripts/precommit-env.sh && cargo fmt --all'
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: cargo-fmt-check
-        name: Recheck Rust code formatting (cargo fmt --check)
-        description: Re-verifies that all workspace Rust code conforms to rustfmt (`--check`).
-        entry: bash -c 'source scripts/precommit-env.sh && cargo fmt --all -- --check'
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: cargo-build
-        name: Build workspace (cargo build)
-        description: Builds all workspace library, CLI binary, and test targets across LLVM/MLIR 20 or 23.
-        entry: bash -c 'source scripts/precommit-env.sh && cargo build --workspace --all-targets --locked --quiet'
+      - id: cargo-fmt
+        name: Verify or auto-format Rust code (cargo fmt)
+        description: Verifies workspace Rust formatting in a single pass, auto-formatting on drift.
+        entry: >-
+          bash -c 'STAGED="$(git diff --cached --name-only 2>/dev/null || true)" &&
+          if [[ -n "$STAGED" ]] && ! grep -Eq "(\.rs$|rustfmt\.toml$|(^|/)Cargo\.toml$)" <<<"$STAGED"; then
+            exit 0;
+          fi &&
+          source scripts/precommit-env.sh &&
+          if ! cargo fmt --all -- --check >/dev/null 2>&1; then
+            cargo fmt --all &&
+            echo "rustfmt auto-formatted modified Rust files; stage the changes and re-commit." >&2 &&
+            exit 1;
+          fi'
         language: system
         pass_filenames: false
         always_run: true
@@ -71,7 +65,7 @@ repos:
 
       - id: cargo-test
         name: Test workspace, 100% branch coverage & conformance ratchet
-        description: Runs all unit/integration tests, enforces 100% fn/line/branch coverage, and runs the 2,527-test ratchet.
+        description: Runs all unit/integration tests, enforces 100% fn/line/branch coverage, and runs the 2,586-test ratchet.
         entry: ./scripts/precommit-test.sh
         language: system
         pass_filenames: false
@@ -79,19 +73,21 @@ repos:
 
       - id: readme-doc-coverage-shield
         name: Add/update '% doc coverage' shield in README.md
-        description: Computes workspace documentation coverage % and adds/updates the '% doc coverage' shield in README.md.
-        entry: python3 scripts/update-readme-shields.py --metric doc --readme README.md
+        description: Reuses cached workspace documentation coverage summary to update '% doc coverage' shield in README.md.
+        entry: >-
+          bash -c 'source scripts/precommit-env.sh &&
+          DOC_JSON="${COBLANG_PRECOMMIT_CACHE_DIR}/doc-coverage-summary.json" &&
+          python3 scripts/update-readme-shields.py --metric doc --readme README.md --trust-prior-clippy --doc-summary-json "$DOC_JSON"'
         language: system
         pass_filenames: false
         always_run: true
 
       - id: readme-test-coverage-shield
         name: Add/update '% test coverage' shield in README.md
-        description: Computes workspace function/line/branch test coverage % and adds/updates the '% test coverage' shield in README.md.
+        description: Reuses cached workspace function/line/branch test coverage summary to update '% test coverage' shield in README.md.
         entry: >-
           bash -c 'source scripts/precommit-env.sh &&
-          BASE_TGT="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)[\"target_directory\"])")}" &&
-          SUMMARY_JSON="${CARGO_LLVM_COV_TARGET_DIR:-$BASE_TGT/llvm-cov-coblang}/llvm-cov-summary.json" &&
+          SUMMARY_JSON="${CARGO_LLVM_COV_TARGET_DIR}/llvm-cov-summary.json" &&
           python3 scripts/update-readme-shields.py --metric test --readme README.md --summary-json "$SUMMARY_JSON"'
         language: system
         pass_filenames: false

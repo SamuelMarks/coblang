@@ -137,7 +137,7 @@ impl CopybookResolver for FilesystemCopybookResolver {
         }
 
         Err(CoblangError::PreprocessError {
-            file: String::from(clean_name),
+            file: PathBuf::from(clean_name),
             line: coblang_common::LineNumber::ONE,
             column: coblang_common::ColumnNumber::ONE,
             message: format!("copybook `{clean_name}`: No such file or directory"),
@@ -379,7 +379,7 @@ impl CopybookResolver for InMemoryCopybookResolver {
             .get(&key)
             .cloned()
             .ok_or_else(|| CoblangError::PreprocessError {
-                file: String::from(name),
+                file: PathBuf::from(name),
                 line: coblang_common::LineNumber::ONE,
                 column: coblang_common::ColumnNumber::ONE,
                 message: format!("copybook `{}`: No such file or directory", unquote(name)),

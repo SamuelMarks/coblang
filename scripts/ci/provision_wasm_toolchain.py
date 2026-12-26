@@ -120,9 +120,7 @@ class ProvisionedWasmToolchain:
     wasm_tools_bin: pathlib.Path
 
 
-def detect_host_platform(
-    sys_platform: str | None = None, machine: str | None = None
-) -> HostPlatformKey:
+def detect_host_platform(sys_platform: str | None = None, machine: str | None = None) -> HostPlatformKey:
     """Normalizes Python `sys.platform` and `platform.machine()` into a [`HostPlatformKey`].
 
     Args:
@@ -157,9 +155,7 @@ def detect_host_platform(
     return HostPlatformKey(os_name=os_name, arch_name=arch_name)
 
 
-def resolve_tool_assets(
-    host: HostPlatformKey, env: dict[str, str]
-) -> tuple[ToolDownloadAsset, ...]:
+def resolve_tool_assets(host: HostPlatformKey, env: dict[str, str]) -> tuple[ToolDownloadAsset, ...]:
     """Builds the deterministic download manifest for `host`, honoring SHA-256 env overrides.
 
     Args:
@@ -198,9 +194,7 @@ def resolve_tool_assets(
     )
 
     tools_ext = "zip" if host.os_name == "windows" else "tar.gz"
-    tools_name = (
-        f"wasm-tools-{WASM_TOOLS_VERSION}-{host.arch_name}-{host.os_name}.{tools_ext}"
-    )
+    tools_name = f"wasm-tools-{WASM_TOOLS_VERSION}-{host.arch_name}-{host.os_name}.{tools_ext}"
     tools_url = env.get(
         "COBLANG_WASM_TOOLS_URL",
         f"https://github.com/bytecodealliance/wasm-tools/releases/download/v{WASM_TOOLS_VERSION}/{tools_name}",
@@ -272,9 +266,7 @@ def verify_sha256(path: pathlib.Path, expected_sha256: str | None) -> str:
     """
     actual = sha256_of_file(path)
     if expected_sha256 is not None and actual != expected_sha256.strip().lower():
-        raise ValueError(
-            f"SHA-256 mismatch for {path.name}: expected {expected_sha256.strip().lower()}, got {actual}"
-        )
+        raise ValueError(f"SHA-256 mismatch for {path.name}: expected {expected_sha256.strip().lower()}, got {actual}")
     return actual
 
 
@@ -284,9 +276,7 @@ from typing import Literal, Protocol
 class _TarExtractable(Protocol):
     """Protocol for `TarFile`-like objects supporting `extractall`."""
 
-    def extractall(
-        self, path: pathlib.Path, *, filter: Literal["data"] | None = None
-    ) -> None:
+    def extractall(self, path: pathlib.Path, *, filter: Literal["data"] | None = None) -> None:
         """Extracts archive contents into `path`.
 
         Args:
@@ -507,9 +497,7 @@ def provision_wasm_toolchain(
         dst_adapter = adapters_dir / adapter_name
         if not dst_adapter.is_file():
             url_key = (
-                "COBLANG_WASI_COMMAND_ADAPTER_URL"
-                if "command" in adapter_name
-                else "COBLANG_WASI_REACTOR_ADAPTER_URL"
+                "COBLANG_WASI_COMMAND_ADAPTER_URL" if "command" in adapter_name else "COBLANG_WASI_REACTOR_ADAPTER_URL"
             )
             sha_key = (
                 "COBLANG_WASI_COMMAND_ADAPTER_SHA256"
@@ -532,11 +520,7 @@ def provision_wasm_toolchain(
     else:
         libc_hit = resolved_paths["wasi-sdk"]
         wasi_sysroot_dir = libc_hit.parent.parent.parent
-        wasi_sdk_dir = (
-            wasi_sysroot_dir.parent.parent
-            if wasi_sysroot_dir.parent.name == "share"
-            else wasi_sysroot_dir
-        )
+        wasi_sdk_dir = wasi_sysroot_dir.parent.parent if wasi_sysroot_dir.parent.name == "share" else wasi_sysroot_dir
 
     toolchain = ProvisionedWasmToolchain(
         wasi_sdk_dir=wasi_sdk_dir,
@@ -560,9 +544,7 @@ def parse_cli_args(argv: Sequence[str]) -> argparse.Namespace:
     Returns:
         Parsed `argparse.Namespace`.
     """
-    parser = argparse.ArgumentParser(
-        description="Provision deterministic WebAssembly SDK & runtime tools for CI."
-    )
+    parser = argparse.ArgumentParser(description="Provision deterministic WebAssembly SDK & runtime tools for CI.")
     parser.add_argument(
         "--cache-dir",
         type=pathlib.Path,
@@ -682,9 +664,7 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
             self.assertTrue(tc.wasmtime_bin.is_file())
             self.assertTrue(tc.wasm_opt_bin.is_file())
             self.assertTrue(tc.wasm_tools_bin.is_file())
-            self.assertTrue(
-                (tc.wasi_sysroot_dir / "lib" / "wasm32-wasip1" / "libc.a").is_file()
-            )
+            self.assertTrue((tc.wasi_sysroot_dir / "lib" / "wasm32-wasip1" / "libc.a").is_file())
             self.assertEqual(len(rustup_calls), 1)
             self.assertIn("WASI_SDK_PATH=", gh_env_file.read_text(encoding="utf-8"))
             self.assertNotEqual(gh_path_file.read_text(encoding="utf-8").strip(), "")
@@ -780,9 +760,7 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
             lx_assets = resolve_tool_assets(linux_host, lx_env)
             shutil.copyfile(lx_wasi, lx_cache / "downloads" / lx_assets[0].archive_name)
             with contextlib.redirect_stdout(io.StringIO()):
-                lx_tc = provision_wasm_toolchain(
-                    lx_cache, linux_host, lx_env, skip_rustup=True
-                )
+                lx_tc = provision_wasm_toolchain(lx_cache, linux_host, lx_env, skip_rustup=True)
             self.assertEqual(lx_tc.wasi_sdk_dir, lx_tc.wasi_sysroot_dir)
 
             empty_tar = src_archives / "empty_tool.tar.gz"
@@ -795,9 +773,7 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
                 self.assertRaises(FileNotFoundError),
             ):
-                provision_wasm_toolchain(
-                    tmp / "bad-cache", linux_host, bad_env, skip_rustup=True
-                )
+                provision_wasm_toolchain(tmp / "bad-cache", linux_host, bad_env, skip_rustup=True)
 
             with (
                 unittest.mock.patch.dict(os.environ, {}, clear=True),
@@ -826,9 +802,7 @@ def run_self_tests() -> int:
     Returns:
         Exit status code.
     """
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(
-        ProvisionWasmToolchainSelfTests
-    )
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProvisionWasmToolchainSelfTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
@@ -847,11 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_self_tests()
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent.parent
-    cache_dir = (
-        args.cache_dir.resolve()
-        if args.cache_dir is not None
-        else (repo_root / ".wasm-cache")
-    )
+    cache_dir = args.cache_dir.resolve() if args.cache_dir is not None else (repo_root / ".wasm-cache")
     host = detect_host_platform()
     tc = provision_wasm_toolchain(
         cache_dir=cache_dir,

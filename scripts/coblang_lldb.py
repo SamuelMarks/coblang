@@ -35,9 +35,7 @@ _ensure_scripts_dir_on_path(sys.path, _SCRIPTS_DIR)
 import coblang_gdb
 
 
-def coblang_lldb_summary_provider(
-    valobj: object, internal_dict: dict[str, object]
-) -> str:
+def coblang_lldb_summary_provider(valobj: object, internal_dict: dict[str, object]) -> str:
     """Formats an `lldb.SBValue` whose DWARF typedef starts with `__cobol_`.
 
     Args:
@@ -84,10 +82,7 @@ def __lldb_init_module(debugger: object, internal_dict: dict[str, object]) -> No
     _ = internal_dict
     handle_cmd = getattr(debugger, "HandleCommand", None)
     if callable(handle_cmd):
-        handle_cmd(
-            'type summary add -x "^__cobol_.*" '
-            "-F coblang_lldb.coblang_lldb_summary_provider -w coblang"
-        )
+        handle_cmd('type summary add -x "^__cobol_.*" -F coblang_lldb.coblang_lldb_summary_provider -w coblang')
         handle_cmd("type category enable coblang")
 
 
@@ -205,18 +200,8 @@ def run_self_test() -> int:
             self.commands.append(cmd)
 
     assert coblang_lldb_summary_provider(object(), {}) == "<unavailable>"
-    assert (
-        coblang_lldb_summary_provider(
-            _FakeSbValue("__cobol_comp3_s5v2", 0, object()), {}
-        )
-        == "<empty>"
-    )
-    assert (
-        coblang_lldb_summary_provider(
-            _FakeSbValue("__cobol_comp3_s5v2", 3, object()), {}
-        )
-        == "<unavailable>"
-    )
+    assert coblang_lldb_summary_provider(_FakeSbValue("__cobol_comp3_s5v2", 0, object()), {}) == "<empty>"
+    assert coblang_lldb_summary_provider(_FakeSbValue("__cobol_comp3_s5v2", 3, object()), {}) == "<unavailable>"
     assert (
         coblang_lldb_summary_provider(
             _FakeSbValue("__cobol_comp3_s5v2", 3, _FakeSbDataUint8(b"\x04\x56\x7c")),

@@ -954,12 +954,8 @@ impl RecordLockSlotOffset {
 
     /// Returns the offset as a non-negative `i64` suitable for POSIX `flock.l_start` (`off_t`).
     #[must_use]
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "Invariants guarantee `self.0 <= i64::MAX as u64`."
-    )]
     pub const fn as_posix_off_t(self) -> i64 {
-        self.0 as i64
+        self.0.cast_signed()
     }
 }
 

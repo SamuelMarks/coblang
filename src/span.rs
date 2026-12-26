@@ -206,13 +206,8 @@ impl LineNumber {
         let capped = if raw > u32::MAX as usize {
             u32::MAX
         } else {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Guarded by `raw <= u32::MAX as usize`."
-            )]
-            {
-                raw as u32
-            }
+            let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
+            u32::from_le_bytes([b0, b1, b2, b3])
         };
         Self::from_one_based_u32_clamped(capped)
     }
@@ -296,13 +291,8 @@ impl ColumnNumber {
         let capped = if raw > u32::MAX as usize {
             u32::MAX
         } else {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Guarded by `raw <= u32::MAX as usize`."
-            )]
-            {
-                raw as u32
-            }
+            let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
+            u32::from_le_bytes([b0, b1, b2, b3])
         };
         Self::from_one_based_u32_clamped(capped)
     }

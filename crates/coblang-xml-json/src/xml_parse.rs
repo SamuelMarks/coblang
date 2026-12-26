@@ -476,7 +476,7 @@ impl XmlParseSession {
         let body = self.rest().get(..end_rel).unwrap_or("").to_owned();
         self.advance(end_rel + 2);
 
-        let Ok(attrs) = parse_pseudo_attributes(&body) else {
+        let Some(attrs) = parse_pseudo_attributes(&body) else {
             self.push_exception(XmlCode::INVALID_XML_DECLARATION, &body);
             return;
         };
@@ -1048,43 +1048,36 @@ const fn is_xml_ws_byte(byte: u8) -> bool {
 ///
 /// # Arguments
 /// * `body` - Raw interior text between `<?xml` and `?>`.
-///
-/// # Errors
-///
-/// Returns `Err(())` when validation, decoding, or execution fails.
-fn parse_pseudo_attributes(body: &str) -> core::result::Result<Vec<(String, String)>, ()> {
+fn parse_pseudo_attributes(body: &str) -> Option<Vec<(String, String)>> {
     let mut rest = body;
     let mut out = Vec::new();
     loop {
         let ws = rest.bytes().take_while(|b| is_xml_ws_byte(*b)).count();
         rest = rest.get(ws..).unwrap_or("");
         if rest.is_empty() {
-            return Ok(out);
+            return Some(out);
         }
         if ws == 0 {
-            return Err(());
+            return None;
         }
         let name_len = rest.bytes().take_while(u8::is_ascii_lowercase).count();
         if name_len == 0 {
-            return Err(());
+            return None;
         }
         let key = rest.get(..name_len).unwrap_or("").to_owned();
         rest = rest
             .get(name_len..)
             .unwrap_or("")
             .trim_start_matches([' ', CH_TAB, CH_CR, CH_LF]);
-        let Some(after_eq) = rest.strip_prefix('=') else {
-            return Err(());
-        };
+        let after_eq = rest.strip_prefix('=')?;
         rest = after_eq.trim_start_matches([' ', CH_TAB, CH_CR, CH_LF]);
         let (quote, quoted_tail) = if let Some(s) = rest.strip_prefix(CH_DQUOTE) {
             (CH_DQUOTE, s)
-        } else if let Some(s) = rest.strip_prefix(CH_SQUOTE) {
-            (CH_SQUOTE, s)
         } else {
-            return Err(());
+            let s = rest.strip_prefix(CH_SQUOTE)?;
+            (CH_SQUOTE, s)
         };
-        let end_idx = quoted_tail.find(quote).ok_or(())?;
+        let end_idx = quoted_tail.find(quote)?;
         let val = quoted_tail.get(..end_idx).unwrap_or("").to_owned();
         rest = quoted_tail.get(end_idx + 1..).unwrap_or("");
         out.push((key, val));

@@ -1,0 +1,1192 @@
+//! Modularized unit tests for `m14_fileio`.
+
+use super::*;
+use crate::lower_compilation_group;
+use coblang_common::{Dialect, SourceFormat};
+use coblang_diag::{
+    DiagnosticSink, DialectConfig, ExplicitSyntaxRelaxation, SourceMap, SymbolInterner,
+    WarningPolicy,
+};
+use coblang_pp::{
+    DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+};
+use coblang_syntax::parse_preprocessed_unit;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Unit test slice `part2`.
+mod part2;
+
+/// Asserts `cond` without introducing an untaken branch in `mod tests`.
+///
+/// # Arguments
+///
+/// * `cond` - Condition that must hold.
+fn must(cond: bool) {
+    let _ignored = 1_usize / usize::from(cond);
+}
+
+/// Compiles free-form COBOL `src` through preprocessing, parsing, and HIR lowering.
+///
+/// # Arguments
+///
+/// * `src` - Free-form COBOL source text.
+/// * `dcfg` - Active [`DialectConfig`].
+/// * `wflags` - Extra `-W*` flags to apply.
+fn check_cobol(src: &str, dcfg: &DialectConfig, wflags: &[&str]) -> Vec<String> {
+    let mem = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm = SourceMap::new();
+    let mut pol = WarningPolicy::new();
+    for &fl in wflags {
+        let _ignored = pol.apply_cli_flag(fl);
+    }
+    let mut sink = DiagnosticSink::new(pol, 200);
+    let mut interner = SymbolInterner::new();
+    let _ignored = preprocess_source_file(
+        "prog.cob",
+        Path::new("prog.cob"),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )
+    .ok()
+    .and_then(|pp| parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink).ok())
+    .map(|grp| {
+        let _ignored = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
+    });
+    sink.diagnostics()
+        .iter()
+        .map(|d| format!("{}: {}", d.severity.as_str(), d.message))
+        .collect()
+}
+
+/// COBOL fixture for `START`/`DELETE`/`REWRITE`/`OPEN`/`WRITE FILE FROM` diagnostics (`T2`).
+const T2_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. T2.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-SEQ ASSIGN "a.dat" ORGANIZATION SEQUENTIAL.
+SELECT F-LS ASSIGN "b.dat" ORGANIZATION LINE SEQUENTIAL.
+SELECT F-BAD ASSIGN "c.dat" ORGANIZATION SEQUENTIAL ACCESS RANDOM.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ.
+01 R-SEQ.
+   05 R-SUB PIC X(2).
+FD F-LS.
+01 R-LS PIC 9(4).
+FD F-BAD.
+01 R-BAD PIC X(2).
+WORKING-STORAGE SECTION.
+01 WS-X PIC X(2).
+   88 C-OK VALUE "AA".
+PROCEDURE DIVISION.
+OPEN INPUT F-SEQ REVERSED.
+OPEN OUTPUT F-SEQ WITH NO REWIND.
+START F-SEQ.
+DELETE F-SEQ.
+DELETE F-LS.
+REWRITE R-LS.
+REWRITE FILE F-LS FROM "1234".
+WRITE C-OK.
+WRITE WS-X.
+WRITE R-SUB.
+WRITE F-SEQ.
+WRITE FILE R-SEQ.
+WRITE FILE F-LS.
+WRITE FILE F-LS FROM ZERO.
+WRITE FILE F-LS FROM 0.
+WRITE FILE F-LS FROM "AB".
+STOP RUN.
+"#;
+
+/// COBOL fixture for `RECORD VARYING`, `CODE-SET`, `RELATIVE KEY`, and `FILE STATUS` checks (`T3`).
+const T3_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. T3.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+ALPHABET A-ASC IS ASCII.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F1 ASSIGN "f1" FILE STATUS FS-NUM FS-VSAM.
+SELECT F2 ASSIGN "f2" ORGANIZATION RELATIVE ACCESS RANDOM RELATIVE KEY RK-ALPHA.
+SELECT F3 ASSIGN "f3" ORGANIZATION RELATIVE ACCESS RANDOM RELATIVE KEY RK-OCC.
+SELECT F4 ASSIGN "f4" ORGANIZATION RELATIVE ACCESS RANDOM RELATIVE KEY R4-KEY.
+SELECT F5 ASSIGN "f5" ORGANIZATION RELATIVE ACCESS RANDOM RELATIVE KEY RK-DEC.
+SELECT F6 ASSIGN "f6" ORGANIZATION INDEXED RECORD KEY R6-KEY COLLATING SEQUENCE A-ASC.
+SELECT F7 ASSIGN "f7" ORGANIZATION INDEXED RELATIVE KEY RK-INT.
+SELECT F8 ASSIGN DA-S-EXTF.
+DATA DIVISION.
+FILE SECTION.
+FD F1 RECORD VARYING CODE-SET A-ASC.
+01 R1-A PIC X(4).
+01 R1-B PIC 9(4).
+FD F2 RECORD VARYING 5 TO 5 CODE-SET NO-SUCH.
+01 R2 PIC X(5).
+FD F3 RECORD CONTAINS 4 TO 4 CODE-SET EBCDIC.
+01 R3 PIC X(4).
+FD F4 RECORD CONTAINS 2 TO 3.
+01 R4-KEY PIC 9(4).
+FD F5 RECORD VARYING FROM 2 TO 8 DEPENDING ON F1.
+01 R5 PIC X(1).
+FD F6 RECORD VARYING FROM 2 TO 8 DEPENDING ON R6-DEP.
+01 R6-REC.
+   05 R6-DEP PIC 9(2).
+   05 R6-KEY PIC 9(4) COMP.
+FD F7 RECORD VARYING FROM 2 TO 8 DEPENDING ON WS-ALPHA-DEP.
+01 R7-REC.
+   05 R7-A PIC X(4).
+FD F8 RECORD CONTAINS 3.
+01 R8 PIC X(5).
+WORKING-STORAGE SECTION.
+01 FS-NUM PIC 99.
+01 FS-VSAM PIC X(6).
+01 RK-ALPHA PIC XX.
+01 RK-TBL.
+   05 RK-OCC OCCURS 2 PIC 99.
+01 RK-DEC PIC 9V9.
+01 RK-INT PIC 99.
+01 WS-ALPHA-DEP PIC XX.
+PROCEDURE DIVISION.
+STOP RUN.
+"#;
+
+/// COBOL fixture exercising valid Phase-2 file verbs, split keys, `EBCDIC`, and `GLOBAL` files.
+const VALID_VERBS_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FVVALID.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+CONSOLE IS CRT-DEV.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-IDX ASSIGN WS-PATH
+    ORGANIZATION INDEXED
+    ACCESS DYNAMIC
+    RECORD KEY IS SPLIT-PK = R-K1 R-K2
+    ALTERNATE RECORD KEY IS SPLIT-AK = R-A1 R-A2 WITH DUPLICATES SUPPRESS WHEN ALL LOW-VALUES
+    ALTERNATE RECORD KEY IS R-A3 SUPPRESS WHEN ALL HIGH-VALUES
+    ALTERNATE RECORD KEY IS R-A4 SUPPRESS WHEN ALL QUOTES
+    COLLATING SEQUENCE IS EBCDIC
+    FILE STATUS IS WS-ST.
+SELECT F-MULTI ASSIGN AS-MFILE
+    ORGANIZATION SEQUENTIAL.
+SELECT F-REL ASSIGN S-RFILE
+    ORGANIZATION RELATIVE
+    ACCESS DYNAMIC
+    RELATIVE KEY IS WS-RK.
+SELECT F-RPT ASSIGN "rpt.txt".
+SELECT S-WORK ASSIGN "sort.tmp".
+DATA DIVISION.
+FILE SECTION.
+FD F-IDX IS GLOBAL.
+01 R-IDX.
+   05 R-K1 PIC X(2).
+   05 R-K2 PIC X(2).
+   05 R-A1 PIC X(2).
+   05 R-A2 PIC X(2).
+   05 R-A3 PIC X(2).
+   05 R-A4 PIC X(2).
+FD F-MULTI
+   LINAGE IS WS-BODY LINES
+   WITH FOOTING AT WS-FOOT
+   LINES AT TOP WS-TOP
+   LINES AT BOTTOM WS-BOT.
+01 R-M1 PIC X(4).
+01 R-M2 PIC X(8).
+FD F-REL IS GLOBAL.
+01 R-REL PIC X(4).
+FD F-RPT REPORT IS RPT1.
+SD S-WORK RECORD IS VARYING IN SIZE FROM 2 TO 8 DEPENDING ON WS-DEP.
+01 R-SD PIC X(8).
+WORKING-STORAGE SECTION.
+01 WS-PATH PIC X(16) IS GLOBAL VALUE "idx.dat".
+01 WS-ST PIC XX IS GLOBAL.
+01 WS-RK PIC 9(4) IS GLOBAL VALUE 1.
+01 WS-DEP PIC 9(4) COMP-5 VALUE 4.
+01 WS-BODY PIC 99 IS GLOBAL VALUE 20.
+01 WS-FOOT PIC 99 IS GLOBAL VALUE 18.
+01 WS-TOP PIC 99 IS GLOBAL VALUE 1.
+01 WS-BOT PIC 99 IS GLOBAL VALUE 1.
+01 WS-GRP.
+   05 WS-G1 PIC X(4).
+01 WS-NUM PIC 9(6) VALUE 12.
+REPORT SECTION.
+RD RPT1 PAGE LIMIT 40.
+01 D1 TYPE DETAIL LINE PLUS 1.
+   03 COLUMN 1 PIC X VALUE "A".
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-SEC SECTION.
+USE AFTER ERROR PROCEDURE ON INPUT OUTPUT I-O EXTEND.
+D-P.
+CONTINUE.
+D-SEC2 SECTION.
+USE AFTER ERROR PROCEDURE ON INPUT OUTPUT I-O EXTEND.
+D-P2.
+CONTINUE.
+END DECLARATIVES.
+MAIN-SEC SECTION.
+OPEN I-O F-IDX F-REL OUTPUT F-MULTI
+START F-IDX KEY IS = SPLIT-PK
+START F-IDX KEY IS >= R-K1
+START F-IDX KEY IS > R-A3 WITH LENGTH 2
+START F-IDX KEY IS <= SPLIT-AK
+START F-IDX KEY IS < R-K1(1:1)
+START F-IDX FIRST
+START F-IDX LAST
+READ F-IDX KEY IS SPLIT-PK INTO WS-GRP
+READ F-IDX KEY IS R-A3 INTO WS-G1
+READ F-IDX NEXT
+WRITE FILE F-MULTI FROM WS-GRP
+WRITE R-M2 FROM WS-G1
+REWRITE R-IDX FROM WS-GRP
+UNLOCK F-IDX
+CLOSE F-IDX F-REL F-MULTI
+SORT S-WORK ON ASCENDING KEY R-SD INPUT PROCEDURE S-IN GIVING F-MULTI
+MERGE S-WORK ON ASCENDING KEY R-SD USING F-MULTI F-MULTI GIVING F-MULTI
+STOP RUN.
+S-IN SECTION.
+RELEASE R-SD FROM WS-G1.
+"#;
+
+/// COBOL fixture for Phase-2 invalid file verb and `MicroFocus` literal substitution checks.
+const VERB_ERR_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FVERR.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-SEQ ASSIGN PRINTER
+    ORGANIZATION SEQUENTIAL.
+SELECT F-ERR ASSIGN STDERR
+    ORGANIZATION LINE SEQUENTIAL.
+SELECT F-NUM ASSIGN "n.dat".
+SELECT F-RPT ASSIGN "r2.txt".
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ.
+01 R-SEQ PIC X(4).
+FD F-ERR.
+01 R-ERR PIC X(4).
+FD F-NUM.
+01 R-NUM PIC 9(4).
+FD F-RPT REPORT IS RP2.
+WORKING-STORAGE SECTION.
+01 WS-X PIC X(4).
+REPORT SECTION.
+RD RP2 PAGE LIMIT 20.
+01 D2 TYPE DETAIL LINE PLUS 1.
+   03 COLUMN 1 PIC X VALUE "B".
+PROCEDURE DIVISION.
+OPEN INPUT UNDEF-F
+CLOSE UNDEF-F
+READ UNDEF-F INVALID KEY CONTINUE END-READ
+WRITE FILE F-RPT FROM WS-X
+WRITE FILE F-NUM FROM "abcd"
+REWRITE FILE F-NUM FROM "wxyz"
+START UNDEF-F KEY = WS-X WITH LENGTH 2 INVALID KEY CONTINUE END-START
+START F-SEQ KEY NOT = R-SEQ
+UNLOCK UNDEF-F
+DELETE UNDEF-F INVALID KEY CONTINUE END-DELETE
+DELETE FILE UNDEF-F
+SORT UNDEF-SD ON ASCENDING KEY WS-X USING UNDEF-F GIVING UNDEF-F
+MERGE UNDEF-SD ON ASCENDING KEY WS-X USING UNDEF-F UNDEF-F GIVING UNDEF-F
+RELEASE R-SEQ FROM WS-X
+STOP RUN.
+"#;
+
+/// COBOL fixture for ODO `FILE STATUS`, out-of-FD keys, and `assign-variable` dialect rules.
+const ODO_AND_KEYS_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FODO.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-S1 ASSIGN IMPLICIT-V1
+    FILE STATUS IS ST-AFTER-ODO.
+SELECT F-S2 ASSIGN WS-AVAR
+    ORGANIZATION SEQUENTIAL
+    RECORD KEY IS R2-K
+    FILE STATUS IS ST-SCALE.
+SELECT F-S3 ASSIGN DA-S-IBMF
+    ORGANIZATION INDEXED
+    RECORD KEY IS WS-OUTSIDE
+    ALTERNATE RECORD KEY IS WS-OUTSIDE
+    FILE STATUS IS ST-LEN3.
+DATA DIVISION.
+FILE SECTION.
+FD F-S1 RECORD CONTAINS 4 TO 8 CHARACTERS.
+01 R1-A PIC X(4).
+01 R1-B PIC X(8).
+FD F-S2 RECORD CONTAINS 8 CHARACTERS.
+01 R2-A.
+   05 R2-K PIC X(4).
+01 R2-B PIC X(8).
+FD F-S3.
+01 R3-A PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-CNT PIC 99 VALUE 2.
+01 WS-AVAR PIC X(12) VALUE "av.dat".
+01 WS-OUTSIDE PIC X(4).
+01 ODO-GRP.
+   05 ODO-TBL OCCURS 1 TO 5 DEPENDING ON WS-CNT PIC X.
+   05 ST-AFTER-ODO PIC XX.
+01 ST-SCALE PIC 9V9.
+01 ST-LEN3 PIC 999.
+PROCEDURE DIVISION.
+STOP RUN.
+"#;
+
+/// Comprehensive positive + negative fixture covering `APPLY COMMIT`, `SAME RECORD AREA`,
+/// `EXTERNAL`, `DYNAMIC`, devices, `FILE STATUS` types, `LINAGE`, `SORT`/`MERGE`, and nested `GLOBAL`.
+const FULL_M14_MATRIX_SRC: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14-FULL.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+OBJECT-COMPUTER. DEV-BOX PROGRAM COLLATING SEQUENCE IS EBCDIC.
+SPECIAL-NAMES.
+ALPHABET REV-ALPHA IS 'Z' THRU 'A'
+C01 IS TOP-CH
+CSP IS NO-SPACE-CH.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT OPTIONAL F-SEQ ASSIGN TO PRINTER 'seq.prt'
+    ORGANIZATION IS SEQUENTIAL
+    PADDING CHARACTER IS 'P'
+    FILE STATUS IS WS-ST WS-ST2.
+SELECT F-LS ASSIGN TO DISK
+    ORGANIZATION IS LINE SEQUENTIAL
+    SHARING WITH ALL OTHER
+    LOCK MODE IS AUTOMATIC.
+SELECT F-REL ASSIGN TO DYNAMIC WS-DYN-PATH
+    ORGANIZATION IS RELATIVE
+    ACCESS MODE IS DYNAMIC
+    RELATIVE F-REL-KEY
+    LOCK MODE IS MANUAL
+    SHARING WITH READ ONLY
+    FILE STATUS IS WS-ST.
+SELECT F-IDX ASSIGN TO EXTERNAL DD_IDX
+    ORGANIZATION IS INDEXED
+    ACCESS MODE IS DYNAMIC
+    RECORD KEY IS IDX-PK
+    ALTERNATE RECORD KEY IS IDX-AK1 = IDX-SEG1 IDX-SEG2 WITH DUPLICATES SUPPRESS WHEN ALL '*'
+    ALTERNATE RECORD KEY IS IDX-AK2 SOURCE IS IDX-SEG2, IDX-SEG1 SUPPRESS WHEN 'N/A'
+    ALTERNATE RECORD KEY IS IDX-AK3 SUPPRESS WHEN SPACES
+    ALTERNATE RECORD KEY IS IDX-AK4 SUPPRESS WHEN ZERO
+    LOCK MODE IS EXCLUSIVE
+    SHARING WITH NO OTHER
+    FILE STATUS IS WS-ST.
+SELECT F-DISP ASSIGN TO DISPLAY.
+SELECT F-KBD ASSIGN TO KEYBOARD.
+SELECT F-STDIN ASSIGN TO STDIN.
+SELECT F-STDOUT ASSIGN TO STDOUT.
+SELECT F-SLOW ASSIGN TO s-lowfile.
+SELECT SD-WORK.
+I-O-CONTROL.
+SAME RECORD AREA FOR F-SEQ F-LS.
+SAME SORT AREA FOR SD-WORK F-SEQ.
+APPLY COMMIT ON F-SEQ WS-OK.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ IS GLOBAL
+RECORD CONTAINS 10 TO 40 CHARACTERS DEPENDING ON WS-DEP
+LINAGE IS 20 LINES WITH FOOTING AT 18 LINES AT TOP 2 LINES AT BOTTOM 2.
+01 SEQ-R1 PIC X(10).
+01 SEQ-R2 PIC X(40).
+FD F-LS IS EXTERNAL AS 'EXT_LS'
+RECORD CONTAINS 20 CHARACTERS.
+01 LS-REC.
+   05 LS-CNT PIC 99.
+   05 LS-ITEM PIC X OCCURS 1 TO 10 TIMES DEPENDING ON LS-CNT.
+FD F-REL
+RECORD IS VARYING IN SIZE FROM 8 TO 16 CHARACTERS.
+01 REL-REC PIC X(16).
+FD F-IDX.
+01 IDX-REC.
+   05 IDX-PK PIC X(4).
+   05 IDX-SEG1 PIC X(2).
+   05 IDX-SEG2 PIC X(3).
+   05 IDX-AK3 PIC X(3).
+   05 IDX-AK4 PIC X(3).
+FD F-DISP.
+01 DISP-REC PIC X(8).
+FD F-KBD.
+01 KBD-REC PIC X(8).
+FD F-STDIN.
+01 STDIN-REC PIC X(8).
+FD F-STDOUT.
+01 STDOUT-REC PIC X(8).
+FD F-SLOW.
+01 SLOW-REC PIC X(8).
+SD SD-WORK.
+01 SD-REC.
+   05 SD-K1 PIC 9(4).
+   05 SD-K2 PIC X(4).
+WORKING-STORAGE SECTION.
+77 s-lowfile PIC X(12) VALUE 'slow.dat'.
+01 WS-OK PIC X(4).
+01 WS-ST PIC XX.
+01 WS-ST2 PIC X(4).
+01 WS-DYN-PATH PIC X(32) VALUE 'rel.dat'.
+01 F-REL-KEY PIC 9(4) VALUE 1.
+01 WS-DEP PIC 99 VALUE 10.
+01 WS-BUF PIC X(40).
+PROCEDURE DIVISION.
+DECLARATIVES.
+DECL-FILE SECTION.
+USE GLOBAL AFTER STANDARD ERROR PROCEDURE ON F-SEQ F-LS.
+CONTINUE.
+DECL-IN SECTION.
+USE AFTER EXCEPTION PROCEDURE INPUT.
+CONTINUE.
+DECL-OUT SECTION.
+USE AFTER ERROR PROCEDURE OUTPUT.
+CONTINUE.
+DECL-IO SECTION.
+USE AFTER ERROR PROCEDURE ON I-O.
+CONTINUE.
+DECL-EXT SECTION.
+USE AFTER ERROR PROCEDURE ON EXTEND.
+CONTINUE.
+END DECLARATIVES.
+MAIN-SEC SECTION.
+P-START.
+OPEN INPUT F-LS
+     OUTPUT F-SEQ WITH LOCK
+     I-O F-IDX SHARING WITH ALL OTHER
+     I-O F-REL SHARING WITH READ ONLY
+     EXTEND F-DISP SHARING WITH NO OTHER.
+WRITE SEQ-R1 FROM WS-BUF AFTER ADVANCING TOP-CH AT END-OF-PAGE CONTINUE NOT AT END-OF-PAGE CONTINUE END-WRITE.
+WRITE SEQ-R2 BEFORE ADVANCING NO-SPACE-CH.
+WRITE SEQ-R1 AFTER ADVANCING PAGE.
+WRITE SEQ-R1 BEFORE ADVANCING 2 LINES.
+WRITE FILE F-IDX FROM IDX-REC INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-WRITE.
+REWRITE FILE F-IDX FROM IDX-REC INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-REWRITE.
+READ F-IDX NEXT INTO WS-BUF WITH LOCK AT END CONTINUE NOT AT END CONTINUE END-READ.
+READ F-IDX PREVIOUS WITH KEPT LOCK AT END CONTINUE END-READ.
+READ F-IDX KEY IS IDX-AK1 WITH NO LOCK INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-READ.
+READ F-IDX IGNORING LOCK INVALID KEY CONTINUE END-READ.
+START F-IDX FIRST INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-START.
+START F-IDX LAST INVALID KEY CONTINUE END-START.
+START F-IDX KEY >= IDX-PK WITH SIZE 2 INVALID KEY CONTINUE END-START.
+DELETE F-IDX RECORD INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-DELETE.
+UNLOCK F-IDX.
+CLOSE F-SEQ WITH NO REWIND F-LS REEL FOR REMOVAL F-IDX WITH LOCK F-REL UNIT F-DISP.
+DELETE FILE F-REL F-LS ON EXCEPTION CONTINUE NOT ON EXCEPTION CONTINUE END-DELETE.
+SORT SD-WORK ON ASCENDING KEY SD-K1 DESCENDING SD-K2
+    WITH DUPLICATES IN ORDER
+    SEQUENCE REV-ALPHA
+    INPUT PROCEDURE IS IN-PROC
+    OUTPUT PROCEDURE IS OUT-PROC.
+SORT SD-WORK ON ASCENDING SD-K1 USING F-LS GIVING F-DISP.
+MERGE SD-WORK ON ASCENDING SD-K1 USING F-LS F-DISP OUTPUT PROCEDURE IS OUT-PROC.
+STOP RUN.
+IN-PROC.
+RELEASE SD-REC FROM WS-BUF.
+OUT-PROC.
+RETURN SD-WORK RECORD INTO WS-BUF AT END CONTINUE NOT AT END CONTINUE END-RETURN.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14-CHILD.
+PROCEDURE DIVISION.
+OPEN OUTPUT F-SEQ.
+WRITE SEQ-R1.
+REWRITE SEQ-R1.
+READ F-SEQ AT END CONTINUE END-READ.
+CLOSE F-SEQ.
+GOBACK.
+END PROGRAM M14-CHILD.
+END PROGRAM M14-FULL.
+";
+
+/// Negative edge fixture covering `APPLY COMMIT`, duplicate `SELECT`, `FILE STATUS` types, `LINAGE`, and `DYNAMIC ASSIGN`.
+const FULL_M14_NEG_SRC: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14-NEG.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-NO-ASSIGN.
+SELECT F-DUP ASSIGN 'a.dat'.
+SELECT F-DUP ASSIGN 'b.dat'
+    ORGANIZATION IS SEQUENTIAL
+    ORGANIZATION IS RELATIVE.
+SELECT F-BAD-IDX ASSIGN 'i.dat'
+    ORGANIZATION IS INDEXED.
+SELECT F-BAD-REL ASSIGN 'r.dat'
+    ORGANIZATION IS RELATIVE
+    ACCESS MODE IS RANDOM.
+SELECT F-DYN-UNDEF ASSIGN TO DYNAMIC UNDEF-DYN
+    FILE STATUS IS C78.
+SELECT F-ST-C88 ASSIGN 'c88.dat'
+    FILE STATUS IS IS-C88.
+SELECT F-ST-FS ASSIGN 'fs.dat'
+    FILE STATUS IS DUP-REC.
+SELECT F-ST-PTR ASSIGN 'ptr.dat'
+    FILE STATUS IS WS-PTR.
+SELECT F-ST-BIN ASSIGN 'bin.dat'
+    FILE STATUS IS WS-BIN.
+SELECT F-ST-PKD ASSIGN 'pkd.dat'
+    FILE STATUS IS WS-PKD.
+SELECT F-ST-FLT ASSIGN 'flt.dat'
+    FILE STATUS IS WS-FLT.
+SELECT F-SHORT ASSIGN S-.
+SELECT F-SHORT2 ASSIGN FOO-S-.
+SELECT SD-BAD.
+I-O-CONTROL.
+APPLY COMMIT ON F-DUP F-DUP SD-BAD UNDEF-CMT WS-OK WS-REDEF WS-SUB IS-C88.
+DATA DIVISION.
+FILE SECTION.
+FD F-NO-ASSIGN
+LINAGE IS 0 LINES WITH FOOTING AT 20 LINES AT TOP -1 LINES AT BOTTOM WS-PTR.
+01 NA-REC PIC X(4).
+FD F-DUP IS EXTERNAL.
+01 DUP-REC PIC X(2).
+FD F-BAD-IDX.
+01 BI-REC PIC X(4).
+FD F-BAD-REL.
+01 BR-REC PIC X(4).
+FD F-DYN-UNDEF.
+01 DU-REC PIC X(4).
+FD F-ST-C88.
+01 C88-REC PIC X(4).
+FD F-ST-FS.
+01 FS-REC PIC X(4).
+FD F-ST-PTR.
+01 PTR-REC PIC X(4).
+FD F-ST-BIN.
+01 BIN-REC PIC X(4).
+FD F-ST-PKD.
+01 PKD-REC PIC X(4).
+FD F-ST-FLT.
+01 FLT-REC PIC X(4).
+FD F-SHORT.
+01 SH-REC PIC X(4).
+FD F-SHORT2.
+01 SH2-REC PIC X(4).
+SD SD-BAD.
+01 SDB-REC PIC X(4).
+WORKING-STORAGE SECTION.
+01 C78 CONSTANT AS 10.
+01 WS-OK.
+   05 WS-SUB PIC X(2).
+  88 IS-C88 VALUE 'AA'.
+01 WS-REDEF REDEFINES WS-OK PIC X(2).
+01 WS-PTR USAGE POINTER.
+01 WS-BIN PIC 99 COMP-5.
+01 WS-PKD PIC 99 COMP-3.
+01 WS-FLT USAGE COMP-1.
+PROCEDURE DIVISION.
+SORT SD-BAD USING F-DUP GIVING F-DUP.
+SORT SD-BAD ON ASCENDING KEY SDB-REC GIVING F-DUP.
+SORT SD-BAD ON ASCENDING KEY SDB-REC USING F-DUP.
+MERGE SD-BAD ON ASCENDING KEY SDB-REC USING F-DUP GIVING F-DUP.
+MERGE SD-BAD ON ASCENDING KEY SDB-REC USING F-DUP F-DUP.
+STOP RUN.
+";
+
+/// COBOL fixture covering remaining semantic edge branches across `FILE-CONTROL`, `FD`/`SD`,
+/// `DECLARATIVES`, `SAME RECORD AREA`, `LINAGE`, `READ`/`WRITE`/`START`, and `SORT`/`MERGE`.
+const EDGE_BRANCHES_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14EDGES.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-NOFD-RK ASSIGN "a" ORGANIZATION SEQUENTIAL RELATIVE KEY WS-RK.
+SELECT F-SEQ-AK ASSIGN "b" ORGANIZATION SEQUENTIAL ALTERNATE RECORD KEY R-SAK.
+SELECT F-IDX-LK ASSIGN "c" ORGANIZATION INDEXED LOCK MODE IS MANUAL.
+SELECT F-REL-RK ASSIGN "d" ORGANIZATION RELATIVE ACCESS RANDOM RECORD KEY R-RRK.
+SELECT F-ST-NEST ASSIGN "e" FILE STATUS IS ST-NESTED.
+SELECT F-ST-ODO2 ASSIGN "e2" FILE STATUS IS ST-AFTER-ODO2.
+SELECT F-AS-DYN ASSIGN AS-DYNFILE.
+SELECT F-RC-ODO1 ASSIGN "f1".
+SELECT F-RC-ZERO ASSIGN "f2".
+SELECT F-RC-ODO2 ASSIGN "f3".
+SELECT F-NORC-ODO ASSIGN "f4".
+SELECT F-RV-MAX ASSIGN "f5".
+SELECT F-RV-DEP ASSIGN "f6".
+SELECT F-RV-EMPTY ASSIGN "f7".
+SELECT F-RV-DIFF ASSIGN "f8".
+SELECT F-RV-ODO ASSIGN "f9".
+SELECT F-RV-DEC ASSIGN "f10".
+SELECT F-RV-FLT ASSIGN "f11".
+SELECT F-IDX-UAK ASSIGN "ia"
+    ORGANIZATION INDEXED
+    ACCESS DYNAMIC
+    RECORD KEY IS R-IA-PK
+    ALTERNATE RECORD KEY IS UNDEF-ALT-KEY
+    ALTERNATE RECORD KEY IS R-IA-AK
+    COLLATING SEQUENCE IS UNKNOWN-ALPHA.
+SELECT F-QUAL-LIN ASSIGN "ql".
+SELECT F-NUM2 ASSIGN "n2".
+SELECT F-LOW-S ASSIGN s-low.
+SELECT F-SRA-E1 ASSIGN "se1".
+SELECT F-SRA-E2 ASSIGN "se2".
+SELECT F-RPT ASSIGN "rp".
+I-O-CONTROL.
+SAME RECORD AREA FOR UNDEF-SRA1 UNDEF-SRA2.
+SAME RECORD AREA FOR F-RV-EMPTY F-RC-ZERO.
+SAME RECORD AREA FOR F-SRA-E1 F-SRA-E2.
+APPLY COMMIT ON WS-C77.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ-AK.
+01 R-SAK PIC X(4).
+FD F-IDX-LK.
+01 R-ILK.
+   05 R-ILK-S PIC X(4).
+FD F-REL-RK.
+01 R-RRK PIC X(4).
+FD F-ST-NEST.
+01 R-STN PIC X(4).
+FD F-ST-ODO2.
+01 R-STO2 PIC X(4).
+FD F-AS-DYN.
+01 R-ASD PIC X(4).
+FD F-RC-ODO1 RECORD CONTAINS 4 TO 4 CHARACTERS.
+01 R-O1.
+   05 R-O1-T OCCURS 1 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-RC-ZERO RECORD CONTAINS 0 CHARACTERS.
+01 R-Z PIC X(4).
+FD F-RC-ODO2 RECORD CONTAINS 4 CHARACTERS.
+01 R-O2.
+   05 R-O2-T OCCURS 4 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-NORC-ODO.
+01 R-O3.
+   05 R-O3-T OCCURS 4 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-RV-MAX RECORD IS VARYING TO 8.
+01 R-VM PIC X(4).
+FD F-RV-DEP RECORD IS VARYING DEPENDING ON WS-CNT.
+01 R-VD PIC X(4).
+FD F-RV-EMPTY RECORD IS VARYING.
+FD F-RV-DIFF RECORD IS VARYING.
+01 R-VD1 PIC X(4).
+01 R-VD2 PIC X(8).
+FD F-RV-ODO RECORD IS VARYING.
+01 R-VO.
+   05 R-VO-T OCCURS 4 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-RV-DEC RECORD IS VARYING FROM 2 TO 8 DEPENDING ON WS-DEC.
+01 R-VDEC PIC X(8).
+FD F-RV-FLT RECORD IS VARYING FROM 2 TO 8 DEPENDING ON WS-FLT.
+01 R-VFLT PIC X(8).
+FD F-IDX-UAK.
+01 R-IA1.
+   05 R-IA-PK PIC X(2).
+   05 R-IA-AK PIC X(2).
+   05 R-IA-SUB OCCURS 2 PIC X(2).
+01 R-IA2.
+   05 R2-PK-ALIAS PIC X(2).
+   05 R2-AK-ALIAS PIC X(2).
+   05 R2-OTHER PIC X(4).
+FD F-QUAL-LIN LINAGE IS L-BODY OF WS-LIN-GRP LINES.
+01 R-QL PIC X(4).
+FD F-NUM2.
+01 R-NUM2 PIC 9(4).
+FD F-LOW-S.
+01 R-LOW-S PIC X(4).
+FD F-SRA-E1 RECORD IS VARYING.
+FD F-SRA-E2 RECORD IS VARYING.
+FD F-RPT REPORT IS RP1.
+FD F-NO-SEL.
+01 R-NO-SEL PIC X(4).
+WORKING-STORAGE SECTION.
+77 WS-C77 PIC X(2).
+01 WS-RK PIC 99 VALUE 1.
+01 WS-CNT PIC 99 VALUE 2.
+01 WS-DEC PIC 9V9.
+01 WS-FLT USAGE COMP-1.
+01 WS-X PIC X(8).
+01 WS-LIN-GRP.
+   05 L-BODY PIC 99 VALUE 20.
+01 ADV-GRP.
+   05 ADV-TBL OCCURS 2 PIC 99.
+01 OUTER-G.
+   05 FIXED-SIB PIC X(2).
+   05 INNER-G.
+  10 ST-NESTED PIC XX.
+01 ODO-G2.
+   05 ODO-T2 OCCURS 1 TO 3 DEPENDING ON WS-CNT PIC X.
+   05 ST-AFTER-ODO2 PIC XX.
+REPORT SECTION.
+RD RP1.
+01 RG1 TYPE DETAIL LINE 1 COLUMN 1 PIC X VALUE "A".
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-BAD SECTION.
+USE AFTER ERROR PROCEDURE ON WS-X UNDEF-DECL-T.
+CONTINUE.
+D-F1 SECTION.
+USE AFTER ERROR PROCEDURE ON F-RC-ZERO.
+CONTINUE.
+D-F2 SECTION.
+USE AFTER ERROR PROCEDURE ON F-RC-ZERO.
+CONTINUE.
+D-F3 SECTION.
+USE AFTER ERROR PROCEDURE ON F-NUM2.
+CONTINUE.
+D-I1 SECTION.
+USE AFTER ERROR PROCEDURE ON INPUT.
+CONTINUE.
+D-I2 SECTION.
+USE AFTER ERROR PROCEDURE ON INPUT.
+CONTINUE.
+D-O1 SECTION.
+USE AFTER ERROR PROCEDURE ON OUTPUT.
+CONTINUE.
+D-O2 SECTION.
+USE AFTER ERROR PROCEDURE ON OUTPUT.
+CONTINUE.
+D-IO1 SECTION.
+USE AFTER ERROR PROCEDURE ON I-O.
+CONTINUE.
+D-IO2 SECTION.
+USE AFTER ERROR PROCEDURE ON I-O.
+CONTINUE.
+D-EX1 SECTION.
+USE AFTER ERROR PROCEDURE ON EXTEND.
+CONTINUE.
+D-EX2 SECTION.
+USE AFTER ERROR PROCEDURE ON EXTEND.
+CONTINUE.
+END DECLARATIVES.
+MAIN-S SECTION.
+OPEN INPUT F-NO-SEL REVERSED
+OPEN INPUT F-RC-ZERO REVERSED
+START F-NO-SEL KEY = R-NO-SEL
+DELETE F-NO-SEL
+DELETE F-RPT
+START F-IDX-UAK KEY = R-IA-SUB(1)
+START F-IDX-UAK KEY = WS-X
+START F-IDX-UAK KEY = R2-PK-ALIAS
+START F-IDX-UAK KEY = R2-AK-ALIAS
+START F-IDX-UAK KEY = R2-OTHER
+START UNDEF-F KEY = WS-X
+WRITE R-Z AFTER ADVANCING L-BODY OF WS-LIN-GRP LINES
+WRITE R-Z AFTER ADVANCING ADV-TBL(1) LINES
+WRITE R-Z AFTER ADVANCING WS-X(1:1) LINES
+WRITE R-Z AFTER ADVANCING WS-CNT LINES
+WRITE FILE F-RV-DIFF FROM "ABCD"
+WRITE FILE F-NUM2 FROM "   "
+REWRITE UNDEF-REC FROM WS-X
+READ F-RC-ZERO INTO UNDEF-INTO-DST
+READ F-RV-EMPTY INTO WS-X
+READ F-RV-DIFF INTO WS-X
+STOP RUN.
+END PROGRAM M14EDGES.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14SRSHADOW.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-E1 ASSIGN "e1.dat".
+SELECT S-EDGE ASSIGN "se.tmp".
+DATA DIVISION.
+FILE SECTION.
+FD F-E1.
+01 R-E1 PIC X(4).
+SD S-EDGE.
+01 R-EDGE PIC X(4).
+WORKING-STORAGE SECTION.
+01 SORT-RETURN CONSTANT AS 0.
+01 WS-E PIC X(4).
+PROCEDURE DIVISION.
+SORT S-EDGE ON ASCENDING KEY UNDEF-SKEY INPUT PROCEDURE NO-SUCH-IN GIVING F-E1
+SORT S-EDGE ON ASCENDING KEY R-EDGE USING F-E1 OUTPUT PROCEDURE NO-SUCH-OUT
+SORT S-EDGE ON ASCENDING KEY R-EDGE USING UNDEF-SF GIVING UNDEF-SF
+MERGE S-EDGE ON ASCENDING KEY R-EDGE USING UNDEF-SF UNDEF-SF OUTPUT PROCEDURE NO-SUCH-OUT
+MERGE S-EDGE ON ASCENDING KEY R-EDGE USING F-E1 F-E1 GIVING F-E1
+RELEASE R-EDGE FROM WS-E
+RELEASE UNDEF-REC FROM WS-E
+STOP RUN.
+END PROGRAM M14SRSHADOW.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14SRFILE.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT SORT-RETURN ASSIGN "sr.dat".
+SELECT S-SR ASSIGN "ssr.tmp".
+DATA DIVISION.
+FILE SECTION.
+FD SORT-RETURN.
+01 R-SR PIC X(4).
+SD S-SR.
+01 R-SSR PIC X(4).
+PROCEDURE DIVISION.
+SORT S-SR ON ASCENDING KEY R-SSR USING SORT-RETURN GIVING SORT-RETURN
+STOP RUN.
+END PROGRAM M14SRFILE.
+"#;
+
+/// Exercises `AssignTarget::Device` (`SYSERR`, `PRINTER`, `TAPE`) and `match_indexed_key_slot_in_slices`.
+fn exercise_ast_device_targets() {
+    let dev_src = r"
+IDENTIFICATION DIVISION.
+CLASS-ID. DUMC.
+END CLASS DUMC.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. DEVAST.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F1 ASSIGN TO DISPLAY.
+SELECT F2 ASSIGN TO DISPLAY.
+SELECT F3 ASSIGN TO DISPLAY.
+DATA DIVISION.
+FILE SECTION.
+FD F1.
+01 R1 PIC X(4).
+FD F2.
+01 R2 PIC X(4).
+FD F3.
+01 R3 PIC X(4).
+PROCEDURE DIVISION.
+STOP RUN.
+";
+    let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mem = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+    let mut interner = SymbolInterner::new();
+    let s_syserr = interner.intern("SYSERR").unwrap_or(SymbolId::new(0));
+    let s_printer = interner.intern("PRINTER").unwrap_or(SymbolId::new(0));
+    let s_tape = interner.intern("TAPE").unwrap_or(SymbolId::new(0));
+    let grp_opt = preprocess_source_file(
+        "dev.cob",
+        Path::new("dev.cob"),
+        dev_src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )
+    .ok()
+    .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok());
+    must(grp_opt.is_some());
+    let _ignored = grp_opt.map(|mut grp| {
+        grp.units.iter_mut().for_each(|u| {
+            if let coblang_syntax::ast::CompilationUnit::Program(p) = u {
+                for (idx, dev_sym) in [(0_usize, s_syserr), (1, s_printer), (2, s_tape)] {
+                    let _ignored = p
+                        .environment
+                        .input_output
+                        .file_control
+                        .get_mut(idx)
+                        .map(|fc| {
+                            fc.assign_targets = vec![AssignTarget::Device(dev_sym)];
+                        });
+                }
+            }
+        });
+        let hir_res = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink).ok();
+        must(hir_res.is_some());
+        let _ignored = hir_res
+            .into_iter()
+            .flat_map(|h| h.0.programs)
+            .flat_map(|p| p.files)
+            .next()
+            .map(exercise_decl_set_slice_lookup);
+    });
+
+    exercise_remaining_m14_sema_edges();
+}
+
+/// Exercises `match_indexed_key_slot_in_slices` and `resolve_decl_set_from_slices` on `fc0`.
+///
+/// # Arguments
+///
+/// * `fc0` - Resolved [`HirFileConnector`] fixture.
+fn exercise_decl_set_slice_lookup(fc0: HirFileConnector) {
+    must(
+        match_indexed_key_slot_in_slices(
+            fc0.id,
+            DataItemId::new(9999),
+            core::slice::from_ref(&fc0),
+            &[],
+        ) == 0,
+    );
+    let fkey = connector_to_decl_key(&fc0);
+    let dref = HirDeclRef {
+        owner_unit: ProgramUnitId::new(0),
+        proc_start: ProcedureId::new(0),
+        proc_end: ProcedureId::new(0),
+    };
+    let rules = vec![
+        HirDeclarativeRule {
+            target: dref,
+            visibility: HirGlobalFlag::Local,
+            trigger: HirDeclarativeTrigger::Files(Vec::new()),
+        },
+        HirDeclarativeRule {
+            target: dref,
+            visibility: HirGlobalFlag::Local,
+            trigger: HirDeclarativeTrigger::Files(vec![fkey.clone()]),
+        },
+        HirDeclarativeRule {
+            target: dref,
+            visibility: HirGlobalFlag::Local,
+            trigger: HirDeclarativeTrigger::Files(vec![fkey]),
+        },
+    ];
+    let dset = resolve_decl_set_from_slices(fc0.id, &[fc0], &rules);
+    must(dset.on_file.is_some());
+}
+
+/// Multi-connector diagnostic fixture exercising `APPLY COMMIT`, `STATUS`, `RECORD KEY`, and `WRITE`/`REWRITE` edges.
+const EDGE_REMAINING_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. EDG2.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+OBJECT-COMPUTER.
+DEV-M PROGRAM COLLATING SEQUENCE IS UNDEF-ALPHA.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-SD ASSIGN "sd.dat"
+    ORGANIZATION SEQUENTIAL
+    RELATIVE KEY IS WS-RK.
+SELECT F-ST3 ASSIGN "st3.dat"
+    FILE STATUS IS WS-ST3 F-SD.
+SELECT F-UPK ASSIGN "upk.dat"
+    ORGANIZATION INDEXED
+    RECORD KEY IS UNDEF-PK.
+SELECT F-WPK ASSIGN "wpk.dat"
+    ORGANIZATION INDEXED
+    RECORD KEY IS WS-ST3.
+SELECT F-MREC ASSIGN "mrec.dat"
+    ORGANIZATION SEQUENTIAL.
+SELECT F-GRP ASSIGN "grp.dat"
+    ORGANIZATION SEQUENTIAL.
+SELECT F-LS ASSIGN "ls.dat"
+    ORGANIZATION LINE SEQUENTIAL.
+SELECT F-NOREC ASSIGN "norec.dat".
+SELECT F-GLOB ASSIGN "glob.dat".
+SELECT F-RPT ASSIGN "rpt.dat".
+I-O-CONTROL.
+APPLY COMMIT ON F-SD.
+DATA DIVISION.
+FILE SECTION.
+SD F-SD.
+01 R-SD PIC X(4).
+FD F-ST3.
+01 R-ST3 PIC X(4).
+FD F-UPK.
+01 R-UPK PIC X(4).
+FD F-WPK.
+01 R-WPK PIC X(4).
+FD F-MREC.
+01 R-M1 PIC X(4).
+01 R-M2 PIC X(8).
+FD F-GRP.
+01 R-GRP.
+   05 R-GF PIC X(4).
+FD F-LS.
+01 R-LS PIC X(4).
+FD F-NOREC.
+FD F-GLOB IS GLOBAL.
+01 R-GLOB PIC X(4).
+FD F-RPT REPORT IS RP1.
+01 R-RPTD PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-RK PIC 9(4) VALUE 1.
+01 WS-ST3 PIC XXX.
+01 WS-BUF PIC X(8).
+01 WS-GLOB PIC X(4) IS GLOBAL.
+01 WS-SR PIC X.
+   88 SORT-RETURN VALUE "A".
+REPORT SECTION.
+RD RP1 PAGE LIMIT 40.
+01 RG-D TYPE DETAIL.
+   03 LINE 1 COLUMN 1 PIC X VALUE "A".
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-DBG SECTION.
+USE FOR DEBUGGING ON ALL PROCEDURES.
+D-DBG-P.
+CONTINUE.
+D-MIX SECTION.
+USE AFTER ERROR PROCEDURE ON F-MREC INPUT EC-I-O.
+D-MIX-P.
+CONTINUE.
+END DECLARATIVES.
+MAIN-P.
+READ F-ST3 INTO WS-BUF
+READ F-MREC INTO WS-BUF
+READ F-GRP INTO WS-BUF
+WRITE FILE F-NOREC FROM WS-BUF
+WRITE FILE F-MREC FROM WS-BUF
+WRITE FILE F-RPT FROM WS-BUF
+WRITE R-RPTD
+REWRITE R-RPTD
+WRITE WS-BUF
+REWRITE UNDEF-REC
+REWRITE R-LS
+SORT F-SD ON ASCENDING KEY R-SD USING F-MREC GIVING F-GRP
+STOP RUN.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUBEDG.
+PROCEDURE DIVISION.
+WRITE R-GLOB
+WRITE WS-GLOB
+STOP RUN.
+END PROGRAM SUBEDG.
+END PROGRAM EDG2.
+"#;
+
+/// Exercises remaining edge diagnostics and helper fallbacks across `m14_fileio`.
+fn exercise_remaining_m14_sema_edges() {
+    let edge_src = EDGE_REMAINING_SRC;
+    let d2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
+    must(!check_cobol(edge_src, &d2023, &[]).is_empty());
+    let mut d_rel = DialectConfig::for_dialect(Dialect::Cobol2023);
+    d_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+    must(!check_cobol(edge_src, &d_rel, &[]).is_empty());
+    let d_mf = DialectConfig::for_dialect(Dialect::MicroFocus);
+    must(!check_cobol(edge_src, &d_mf, &[]).is_empty());
+    exercise_synthetic_m14_helpers(&d2023);
+}
+
+/// Exercises `SORT-RETURN` shadowing and synthetic `validate_select_entry_rules` / `resolve_linage_clause` guards.
+///
+/// # Arguments
+///
+/// * `d2023` - ISO 2023 [`DialectConfig`].
+fn exercise_synthetic_m14_helpers(d2023: &DialectConfig) {
+    let sp = SourceSpan::new(
+        FileId::new(0),
+        ByteOffset::new(0),
+        ByteLength::new(0),
+        ExpansionId::ROOT,
+    );
+    let lin_spec = LinageSpec {
+        body_lines: vec![SymbolId::new(0)],
+        footing_at: None,
+        lines_at_top: None,
+        lines_at_bottom: None,
+        span: sp,
+    };
+    let sr_shadow_src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SRSHAD.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+SELECT F-SD ASSIGN "s.tmp".
+DATA DIVISION.
+FILE SECTION.
+SD F-SD.
+01 R-SD PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-SR PIC X.
+   88 SORT-RETURN VALUE "A".
+PROCEDURE DIVISION.
+RELEASE R-SD
+STOP RUN.
+"#;
+    must(check_cobol(sr_shadow_src, d2023, &[]).is_empty());
+
+    let mut bound_layout = SolvedDataLayout::default();
+    bound_layout.fd_bindings = vec![(SymbolId::new(0), FileConnectorId::new(0), Vec::new(), 0, sp)];
+    let d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    let symtab = SymbolTable::default();
+    let interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 10);
+    let fenv = FileResolveEnv {
+        unit_id: ProgramUnitId::new(0),
+        scope: ScopeId::new(0),
+        layout: &bound_layout,
+        dialect: &d_gnu,
+        alphabets: &[],
+        prog_collating_seq: None,
+        symtab: &symtab,
+        interner: &interner,
+    };
+    let sel_syn = FileControlEntry {
+        file_name: SymbolId::new(0),
+        optionality: SelectOptionality::Required,
+        assign_targets: vec![AssignTarget::Literal(SymbolId::new(0))],
+        organization: FileOrganization::Sequential,
+        access_mode: AccessMode::Sequential,
+        record_key: None,
+        alternate_keys: Vec::new(),
+        relative_key: Some(vec![SymbolId::new(0)]),
+        file_status: None,
+        secondary_status: None,
+        lock_mode: None,
+        lock_batch_hint: coblang_common::FileLockBatchHint::None,
+        sharing_mode: None,
+        padding_char: None,
+        collating_sequence: None,
+        organization_clause_count: 1,
+        syntax_meta: coblang_syntax::ast::SelectSyntaxMeta::default(),
+        span: sp,
+    };
+    let _ignored = validate_select_entry_rules(
+        &sel_syn,
+        HirConnectorKind::Fd,
+        None,
+        &mut BTreeSet::new(),
+        &fenv,
+        &mut sink,
+    );
+    must(resolve_linage_clause(FileConnectorId::new(99), &lin_spec, &fenv, &mut sink).is_none());
+    must(lookup_sort_return_in_symtab(&symtab, ScopeId::new(0), &interner).is_none());
+    exercise_synthetic_m14_path_guards(&sel_syn, &fenv, sp, &mut sink);
+}
+
+/// Exercises empty/unresolved path guards and `ACTUAL KEY` mass-storage `SELECT` rules.
+///
+/// # Arguments
+///
+/// * `base_sel` - Template [`FileControlEntry`].
+/// * `fenv` - Shared [`FileResolveEnv`].
+/// * `sp` - Synthetic [`SourceSpan`].
+/// * `sink` - Mutable [`DiagnosticSink`].
+fn exercise_synthetic_m14_path_guards(
+    base_sel: &FileControlEntry,
+    fenv: &FileResolveEnv<'_>,
+    sp: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    must(validate_primary_status_path(&[], sp, fenv, sink).is_none());
+    must(validate_primary_status_path(&[SymbolId::new(0)], sp, fenv, sink).is_none());
+    must(resolve_and_validate_record_depending(&[], sp, fenv, sink).is_none());
+    must(resolve_and_validate_record_depending(&[SymbolId::new(0)], sp, fenv, sink).is_none());
+    let mut ak_sel = base_sel.clone();
+    ak_sel.access_mode = AccessMode::Random;
+    ak_sel.syntax_meta.organization_span = None;
+    ak_sel.syntax_meta.actual_key = Some((vec![SymbolId::new(0)], sp));
+    let _ignored = validate_select_entry_rules(
+        &ak_sel,
+        HirConnectorKind::Fd,
+        None,
+        &mut BTreeSet::new(),
+        fenv,
+        sink,
+    );
+}

@@ -28,7 +28,7 @@ pub use codecs::{
     float::{
         Decimal64Bid, Decimal128Bid, FloatBinary128, decode_comp1_ne, decode_comp2_ne,
         encode_comp1_ne, encode_comp2_ne, format_f32_general, format_f64_general,
-        format_f64_ibm_hfp, pack_dpd_declet, unpack_dpd_declet,
+        format_f64_ibm_hfp, narrow_f64_to_f32, pack_dpd_declet, unpack_dpd_declet,
     },
     packed::{
         PackedKind, PackedLayout, PackedSignPolicy, all_bcd_digit_pairs_valid_16, decode_packed,

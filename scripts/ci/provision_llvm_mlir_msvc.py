@@ -31,7 +31,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 LLVM_GIT_REFS: dict[str, str] = {
     "20": "llvmorg-20.1.8",
@@ -172,9 +172,7 @@ class ProvisionSpec:
     dry_run: bool
 
 
-def default_prefix_for(
-    llvm_version: str, arch: str, is_windows: bool = os.name == "nt"
-) -> pathlib.Path:
+def default_prefix_for(llvm_version: str, arch: str, is_windows: bool = os.name == "nt") -> pathlib.Path:
     """Computes the canonical installation prefix for `(llvm_version, arch)`.
 
     Args:
@@ -205,21 +203,15 @@ def is_valid_staged_sdk(prefix: pathlib.Path) -> bool:
     llvm_hdr = prefix / "include" / "llvm-c" / "Core.h"
     lib_dir = prefix / "lib"
     if not (
-        llvm_cfg.is_file()
-        and wasm_ld.is_file()
-        and mlir_hdr.is_file()
-        and llvm_hdr.is_file()
-        and lib_dir.is_dir()
+        llvm_cfg.is_file() and wasm_ld.is_file() and mlir_hdr.is_file() and llvm_hdr.is_file() and lib_dir.is_dir()
     ):
         return False
-    has_mlir_lib = (
-        (lib_dir / "MLIRIR.lib").is_file()
-        and (lib_dir / "MLIRCAPITarget.lib").is_file()
-    ) or (lib_dir / "MLIRPublicAPI.lib").is_file()
-    has_llvm_lib = (
-        (lib_dir / "LLVMCore.lib").is_file()
-        and (lib_dir / "LLVMWebAssemblyCodeGen.lib").is_file()
-    ) or (lib_dir / "LLVM-C.lib").is_file()
+    has_mlir_lib = ((lib_dir / "MLIRIR.lib").is_file() and (lib_dir / "MLIRCAPITarget.lib").is_file()) or (
+        lib_dir / "MLIRPublicAPI.lib"
+    ).is_file()
+    has_llvm_lib = ((lib_dir / "LLVMCore.lib").is_file() and (lib_dir / "LLVMWebAssemblyCodeGen.lib").is_file()) or (
+        lib_dir / "LLVM-C.lib"
+    ).is_file()
     return has_mlir_lib and has_llvm_lib
 
 
@@ -227,7 +219,7 @@ def build_cmake_configure_args(
     source_llvm_dir: pathlib.Path,
     build_dir: pathlib.Path,
     install_dir: pathlib.Path,
-    which_fn: object = None,
+    which_fn: Callable[[str], str | None] | None = None,
 ) -> list[str]:
     """Constructs minimal Release `/MD` CMake configuration arguments for `llvm-project/llvm`.
 
@@ -280,7 +272,7 @@ def build_cmake_configure_args(
         "-DMLIR_ENABLE_EXECUTION_ENGINE=OFF",
         "-DMLIR_ENABLE_BINDINGS_PYTHON=OFF",
     ]
-    clang_cl = lookup("clang-cl")  # type: ignore[operator]
+    clang_cl = lookup("clang-cl")
     if clang_cl:
         args.append(f"-DCMAKE_C_COMPILER={clang_cl}")
         args.append(f"-DCMAKE_CXX_COMPILER={clang_cl}")
@@ -289,17 +281,15 @@ def build_cmake_configure_args(
             "-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH "
             "/D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING"
         )
-        lld_link = lookup("lld-link")  # type: ignore[operator]
+        lld_link = lookup("lld-link")
         if lld_link:
             args.append(f"-DCMAKE_LINKER={lld_link}")
     else:
-        cl_bin = lookup("cl")  # type: ignore[operator]
+        cl_bin = lookup("cl")
         if cl_bin:
             args.append(f"-DCMAKE_C_COMPILER={cl_bin}")
             args.append(f"-DCMAKE_CXX_COMPILER={cl_bin}")
-            args.append(
-                "-DCMAKE_CXX_FLAGS=/D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING"
-            )
+            args.append("-DCMAKE_CXX_FLAGS=/D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING")
     return args
 
 
@@ -349,9 +339,7 @@ from typing import Literal, Protocol
 class _TarSdkExtractable(Protocol):
     """Protocol for `TarFile`-like objects supporting `extractall`."""
 
-    def extractall(
-        self, path: pathlib.Path, *, filter: Literal["data"] | None = None
-    ) -> None:
+    def extractall(self, path: pathlib.Path, *, filter: Literal["data"] | None = None) -> None:
         """Extracts archive contents into `path`.
 
         Args:
@@ -397,9 +385,7 @@ def download_and_extract_sdk(
         tmp_dir = pathlib.Path(tmp_str)
         archive_name = url.rsplit("/", 1)[-1] or "llvm-sdk.zip"
         archive_path = tmp_dir / archive_name
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "coblang-msvc-llvm-provisioner/0.1"}
-        )
+        req = urllib.request.Request(url, headers={"User-Agent": "coblang-msvc-llvm-provisioner/0.1"})
         with (
             urllib.request.urlopen(req, timeout=300) as resp,
             archive_path.open("wb") as out,
@@ -409,9 +395,7 @@ def download_and_extract_sdk(
         if expected_sha256:
             digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
             if digest.lower() != expected_sha256.lower():
-                raise RuntimeError(
-                    f"SDK SHA-256 mismatch: expected {expected_sha256}, got {digest}"
-                )
+                raise RuntimeError(f"SDK SHA-256 mismatch: expected {expected_sha256}, got {digest}")
 
         if prefix.exists():
             shutil.rmtree(prefix)
@@ -427,9 +411,7 @@ def download_and_extract_sdk(
             raise RuntimeError(f"unsupported SDK archive format: {archive_name}")
 
 
-def build_and_stage_from_source(
-    spec: ProvisionSpec, is_windows: bool = os.name == "nt"
-) -> None:
+def build_and_stage_from_source(spec: ProvisionSpec, is_windows: bool = os.name == "nt") -> None:
     """Clones `llvm-project`, builds minimal LLVM + MLIR with Ninja, and stages compact artifacts.
 
     Args:
@@ -468,12 +450,8 @@ def build_and_stage_from_source(
             check=True,
         )
 
-        cmake_cmd = build_cmake_configure_args(
-            src_dir / "llvm", build_dir, raw_install_dir
-        )
-        print(
-            "==> Configuring minimal MSVC Release (/MD) LLVM + MLIR via CMake + Ninja..."
-        )
+        cmake_cmd = build_cmake_configure_args(src_dir / "llvm", build_dir, raw_install_dir)
+        print("==> Configuring minimal MSVC Release (/MD) LLVM + MLIR via CMake + Ninja...")
         subprocess.run(cmake_cmd, check=True)
 
         print("==> Building & installing LLVM + MLIR libraries, headers, and tools...")
@@ -487,18 +465,12 @@ def build_and_stage_from_source(
         shutil.rmtree(work_root, ignore_errors=True)
 
     if not is_valid_staged_sdk(spec.prefix):
-        raise RuntimeError(
-            f"staged MSVC LLVM/MLIR SDK at {spec.prefix} failed post-build validation"
-        )
+        raise RuntimeError(f"staged MSVC LLVM/MLIR SDK at {spec.prefix} failed post-build validation")
     if is_windows:
         llvm_cfg_exe = str(spec.prefix / "bin" / "llvm-config.exe")
-        ver_out = subprocess.check_output(
-            [llvm_cfg_exe, "--version"], text=True
-        ).strip()
+        ver_out = subprocess.check_output([llvm_cfg_exe, "--version"], text=True).strip()
         if not ver_out.startswith(f"{spec.llvm_version}."):
-            raise RuntimeError(
-                f"staged llvm-config reported `{ver_out}`, expected `{spec.llvm_version}.x`"
-            )
+            raise RuntimeError(f"staged llvm-config reported `{ver_out}`, expected `{spec.llvm_version}.x`")
         subprocess.run(
             [llvm_cfg_exe, "--link-static", "--libnames", *REQUIRED_LLVM_COMPONENTS],
             stdout=subprocess.DEVNULL,
@@ -570,12 +542,8 @@ def run_self_test() -> int:
         (fake_prefix / "lib").mkdir(parents=True)
         (fake_prefix / "bin" / "llvm-config.exe").write_bytes(b"MZ")
         (fake_prefix / "bin" / "wasm-ld.exe").write_bytes(b"MZ")
-        (fake_prefix / "include" / "mlir-c" / "IR.h").write_text(
-            "/* ir */\n", encoding="utf-8"
-        )
-        (fake_prefix / "include" / "llvm-c" / "Core.h").write_text(
-            "/* core */\n", encoding="utf-8"
-        )
+        (fake_prefix / "include" / "mlir-c" / "IR.h").write_text("/* ir */\n", encoding="utf-8")
+        (fake_prefix / "include" / "llvm-c" / "Core.h").write_text("/* core */\n", encoding="utf-8")
         (fake_prefix / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
         (fake_prefix / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
         (fake_prefix / "lib" / "LLVMWebAssemblyCodeGen.lib").write_bytes(b"LIB")
@@ -612,9 +580,7 @@ def run_self_test() -> int:
         assert "-DLLVM_OPTIMIZED_TABLEGEN=OFF" in cmake_both
         assert "-DCMAKE_CXX_COMPILER=C:/LLVM/clang-cl.exe" in cmake_both
         assert "-DCMAKE_LINKER=C:/LLVM/lld-link.exe" in cmake_both
-        assert (
-            "-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" in cmake_both
-        )
+        assert "-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" in cmake_both
 
         cmake_cl_only = build_cmake_configure_args(
             tmp / "src",
@@ -623,10 +589,7 @@ def run_self_test() -> int:
             which_fn=lambda name: "C:/VC/cl.exe" if name == "cl" else None,
         )
         assert "-DCMAKE_CXX_COMPILER=C:/VC/cl.exe" in cmake_cl_only
-        assert (
-            "-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
-            not in cmake_cl_only
-        )
+        assert "-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" not in cmake_cl_only
         assert LLVM_GIT_REFS["20"] == "llvmorg-20.1.8"
         assert LLVM_GIT_REFS["23"] == "llvmorg-23.1.7"
         assert "install-mlir-libraries" not in CMAKE_BUILD_TARGETS
@@ -651,12 +614,8 @@ def run_self_test() -> int:
         (bld_dir / "lib" / "unrelated.lib").write_bytes(b"LIB")
         (raw_inst / "include" / "mlir-c").mkdir(parents=True)
         (raw_inst / "include" / "llvm-c").mkdir(parents=True)
-        (raw_inst / "include" / "mlir-c" / "IR.h").write_text(
-            "/* ir */\n", encoding="utf-8"
-        )
-        (raw_inst / "include" / "llvm-c" / "Core.h").write_text(
-            "/* core */\n", encoding="utf-8"
-        )
+        (raw_inst / "include" / "mlir-c" / "IR.h").write_text("/* ir */\n", encoding="utf-8")
+        (raw_inst / "include" / "llvm-c" / "Core.h").write_text("/* core */\n", encoding="utf-8")
         staged_out = tmp / "staged-out"
         staged_out.mkdir()
         stage_compact_sdk(raw_inst, bld_dir, staged_out)
@@ -671,25 +630,17 @@ def run_self_test() -> int:
         import unittest.mock
 
         tc = unittest.TestCase()
-        assert "llvm-mlir-20-x64" in str(
-            default_prefix_for("20", "x64", is_windows=True)
-        )
-        assert "llvm-mlir-20-x64" in str(
-            default_prefix_for("20", "x64", is_windows=False)
-        )
+        assert "llvm-mlir-20-x64" in str(default_prefix_for("20", "x64", is_windows=True))
+        assert "llvm-mlir-20-x64" in str(default_prefix_for("20", "x64", is_windows=False))
 
         cmake_clang_no_lld = build_cmake_configure_args(
             tmp / "src",
             tmp / "build",
             fake_prefix,
-            which_fn=lambda name: (
-                "C:/LLVM/clang-cl.exe" if name == "clang-cl" else None
-            ),
+            which_fn=lambda name: "C:/LLVM/clang-cl.exe" if name == "clang-cl" else None,
         )
         assert not any(a.startswith("-DCMAKE_LINKER=") for a in cmake_clang_no_lld)
-        cmake_none = build_cmake_configure_args(
-            tmp / "src", tmp / "build", fake_prefix, which_fn=lambda _name: None
-        )
+        cmake_none = build_cmake_configure_args(tmp / "src", tmp / "build", fake_prefix, which_fn=lambda _name: None)
         assert not any(a.startswith("-DCMAKE_C_COMPILER=") for a in cmake_none)
 
         gh_env = tmp / "gh_env.txt"
@@ -731,23 +682,17 @@ def run_self_test() -> int:
             ),
             tc.assertRaises(RuntimeError),
         ):
-            download_and_extract_sdk(
-                "https://x.invalid/sdk.zip", "0" * 64, tmp / "bad-sha"
-            )
+            download_and_extract_sdk("https://x.invalid/sdk.zip", "0" * 64, tmp / "bad-sha")
 
         sdk_tar = tmp / "sdk.tar.gz"
         with tarfile.open(sdk_tar, "w:gz") as tf:
-            tf.add(
-                staged_out / "bin" / "llvm-config.exe", arcname="bin/llvm-config.exe"
-            )
+            tf.add(staged_out / "bin" / "llvm-config.exe", arcname="bin/llvm-config.exe")
         sdk_tar_bytes = sdk_tar.read_bytes()
         with unittest.mock.patch(
             "urllib.request.urlopen",
             return_value=contextlib.closing(io.BytesIO(sdk_tar_bytes)),
         ):
-            download_and_extract_sdk(
-                "https://x.invalid/sdk.tar.gz", None, tmp / "tar-dst"
-            )
+            download_and_extract_sdk("https://x.invalid/sdk.tar.gz", None, tmp / "tar-dst")
         assert (tmp / "tar-dst" / "bin" / "llvm-config.exe").is_file()
 
         with (
@@ -770,9 +715,7 @@ def run_self_test() -> int:
         ):
             build_and_stage_from_source(src_spec, is_windows=False)
 
-        def populate_stage(
-            _raw: pathlib.Path, _bld: pathlib.Path, dst: pathlib.Path
-        ) -> None:
+        def populate_stage(_raw: pathlib.Path, _bld: pathlib.Path, dst: pathlib.Path) -> None:
             """Populates `dst` with `staged_out` for `build_and_stage_from_source` tests.
 
             Args:
@@ -787,9 +730,7 @@ def run_self_test() -> int:
         with (
             contextlib.redirect_stdout(io.StringIO()),
             unittest.mock.patch("subprocess.run"),
-            unittest.mock.patch.object(
-                sys.modules[__name__], "stage_compact_sdk", populate_stage
-            ),
+            unittest.mock.patch.object(sys.modules[__name__], "stage_compact_sdk", populate_stage),
         ):
             build_and_stage_from_source(src_spec, is_windows=False)
             with (
@@ -797,15 +738,11 @@ def run_self_test() -> int:
                 tc.assertRaises(RuntimeError),
             ):
                 build_and_stage_from_source(src_spec, is_windows=True)
-            with unittest.mock.patch(
-                "subprocess.check_output", return_value="20.1.8\n"
-            ):
+            with unittest.mock.patch("subprocess.check_output", return_value="20.1.8\n"):
                 build_and_stage_from_source(src_spec, is_windows=True)
 
         # `main()` across cache hit, dry-run, sdk_url ok, sdk_url bad layout, and source build:
-        assert default_prefix_for("20", "x64", is_windows=True) == pathlib.Path(
-            "C:/llvm-mlir-20-x64"
-        )
+        assert default_prefix_for("20", "x64", is_windows=True) == pathlib.Path("C:/llvm-mlir-20-x64")
         assert (
             default_prefix_for("20", "x64", is_windows=False)
             == pathlib.Path(tempfile.gettempdir()) / "llvm-mlir-20-x64"
@@ -906,17 +843,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    prefix = (
-        pathlib.Path(args.prefix).resolve()
-        if args.prefix
-        else default_prefix_for(args.llvm_version, args.arch)
-    )
+    prefix = pathlib.Path(args.prefix).resolve() if args.prefix else default_prefix_for(args.llvm_version, args.arch)
     ver_url_var = f"COBLANG_MSVC_LLVM_{args.llvm_version}_{args.arch.upper()}_URL"
     ver_sha_var = f"COBLANG_MSVC_LLVM_{args.llvm_version}_{args.arch.upper()}_SHA256"
     sdk_url = os.environ.get(ver_url_var) or os.environ.get("COBLANG_MSVC_LLVM_SDK_URL")
-    sdk_sha256 = os.environ.get(ver_sha_var) or os.environ.get(
-        "COBLANG_MSVC_LLVM_SDK_SHA256"
-    )
+    sdk_sha256 = os.environ.get(ver_sha_var) or os.environ.get("COBLANG_MSVC_LLVM_SDK_SHA256")
 
     spec = ProvisionSpec(
         llvm_version=args.llvm_version,
@@ -928,16 +859,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if is_valid_staged_sdk(spec.prefix):
-        print(
-            f"==> Cache hit: verified MSVC LLVM/MLIR {spec.llvm_version} SDK at {spec.prefix}"
-        )
+        print(f"==> Cache hit: verified MSVC LLVM/MLIR {spec.llvm_version} SDK at {spec.prefix}")
         write_github_actions_exports(spec)
         return 0
 
     if spec.dry_run:
-        print(
-            f"[dry-run] Would provision MSVC LLVM/MLIR {spec.llvm_version} ({spec.arch}) -> {spec.prefix}"
-        )
+        print(f"[dry-run] Would provision MSVC LLVM/MLIR {spec.llvm_version} ({spec.arch}) -> {spec.prefix}")
         write_github_actions_exports(spec)
         return 0
 
@@ -946,9 +873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"==> Downloading prebuilt MSVC LLVM/MLIR SDK from {spec.sdk_url}...")
             download_and_extract_sdk(spec.sdk_url, spec.sdk_sha256, spec.prefix)
             if not is_valid_staged_sdk(spec.prefix):
-                raise RuntimeError(
-                    f"downloaded SDK archive did not populate {spec.prefix} with expected layout"
-                )
+                raise RuntimeError(f"downloaded SDK archive did not populate {spec.prefix} with expected layout")
         else:
             build_and_stage_from_source(spec)
     except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
