@@ -1,10 +1,6 @@
 //! Cohesive `watch_and_gpi_part2` submodule for `cob_lifecycle_abi`.
 
 use super::runtime_context::c_str_or_empty;
-#[cfg(target_family = "wasm")]
-use std::sync::Mutex;
-#[cfg(target_family = "wasm")]
-use std::sync::OnceLock;
 
 use super::watch_and_gpi::{resolve_live_symbol_target, resolve_target_symbol_module_name};
 
@@ -18,7 +14,6 @@ use coblang_pic::decode_numeric_field;
 
 use std::ffi::c_char;
 
-#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 /// Formats `(addr, len, attr)` into the printable representation expected by `cob_get_field_value`.

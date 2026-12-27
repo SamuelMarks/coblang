@@ -8,9 +8,6 @@ use crate::RTLD_OPEN_FLAGS;
 
 use super::pty_and_locks::{lookup_raw_symbol, open_shared_object_named};
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use super::RTLD_OPEN_FLAGS;
-
 use super::{
     CancelResetFn, CobolThunkFn, EntryProgramFlags, LoadedModuleHandle, ResolvedEntrySymbol,
     ResolvedTargetKind, SiblingScanPolicy, SymbolMangleStyle, SymbolVisibilityScope,
@@ -19,7 +16,7 @@ use super::{
 };
 
 #[cfg(windows)]
-use super::{WIN32_FORMAT_MESSAGE_FLAGS, WIN32_GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
+use super::{WIN32_FORMAT_MESSAGE_FLAGS, WIN32_GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, win32_dl};
 
 #[cfg(unix)]
 use crate::dlerror;

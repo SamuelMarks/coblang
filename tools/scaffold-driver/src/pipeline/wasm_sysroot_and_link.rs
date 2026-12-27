@@ -4,9 +4,10 @@ use super::cli_flags::effective_cli_label;
 
 use super::cobcrun_loader::clean_test_output_arg;
 
-use super::compile_units::{
-    compile_wasm_c_companion_object, has_explicit_c_std_flag, is_c_or_asm_companion_input,
-};
+use super::compile_units::{compile_wasm_c_companion_object, is_c_or_asm_companion_input};
+
+#[cfg(not(windows))]
+use super::compile_units::has_explicit_c_std_flag;
 
 use super::native_link_and_shims::is_force_main_requested;
 
@@ -19,8 +20,10 @@ use super::{
     BS, CTOR_SHIM_SEQ, CompanionCcLanguage, FrontendLoweringEnv, FrontendUnitBundle,
     ImplicitInitRegistration, MAX_DRIVER_EXPANSIONS, MAX_DRIVER_FILES, MAX_DRIVER_SOURCE_BYTES,
     MAX_DRIVER_SYMBOLS, ResolvedDriverConfigs, SIGTERM_SHIM_C_CORE, SIGTERM_SHIM_C_PREFIX,
-    resolve_unix_cross_cc,
 };
+
+#[cfg(not(windows))]
+use super::resolve_unix_cross_cc;
 
 use crate::cli_features::{
     collect_ordered_copybooks, ensure_parent_dir, render_diagnostics_with_caret,
@@ -33,10 +36,16 @@ use coblang_codegen::{
     HostWasmFsProbe, discover_wasm_sysroot, format_combined_command_error, resolve_output_path,
 };
 
+#[cfg(windows)]
+use coblang_codegen::host_default_target_triple;
+
 use coblang_common::{
-    CoblangError, CompilationMode, DriverFlavor, LtoMode, OptimizationLevel, Result,
-    WasmExecutionModel, WasmTargetTripleKind,
+    CoblangError, CompilationMode, DriverFlavor, OptimizationLevel, Result, WasmExecutionModel,
+    WasmTargetTripleKind,
 };
+
+#[cfg(not(windows))]
+use coblang_common::LtoMode;
 
 use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, SourceMap, SymbolInterner};
 
@@ -281,7 +290,7 @@ pub(super) fn compile_c_companion_object(
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: msvc.c_compiler_path.to_path_buf(),
+            linker_bin: msvc.c_compiler_path,
             exit_code: coblang_common::ProcessExitStatus::from_option(output.status.code()),
             stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });

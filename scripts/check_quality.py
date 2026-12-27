@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--policy-only",
         action="store_true",
-        help="Run Gate 5 (policies, file-size/suppression ratchets, 5-way docs, linters, & Py/Sh/TS 100% coverage).",
+        help="Run Gate 5 (policies, file-size/suppression ratchets, 5-way docs, linters, & Py/Sh/TS 100%% coverage).",
     )
     parser.add_argument(
         "--precommit-lint",

@@ -491,6 +491,8 @@ use std::io::BufReader;
 
 use std::io::Write as _;
 
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(not(target_family = "wasm"))]

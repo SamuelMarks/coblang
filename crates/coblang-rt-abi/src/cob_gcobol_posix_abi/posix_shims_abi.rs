@@ -1,7 +1,10 @@
 //! Cohesive `posix_shims_abi` submodule for `cob_gcobol_posix_abi`.
 
 #[cfg(windows)]
-use super::with_suppressed_ucrt_invalid_param;
+use super::{
+    __acrt_iob_func, __daylight, __timezone, __tzname, _close, _errno, _tzset, _write,
+    with_suppressed_ucrt_invalid_param,
+};
 #[cfg(any(all(unix, not(target_os = "macos")), target_os = "wasi"))]
 use super::{__errno_location, stderr, stdin, stdout};
 
@@ -47,7 +50,7 @@ use crate::cob_gcobol_posix_abi::tzset;
 #[cfg(unix)]
 use crate::cob_gcobol_posix_abi::waitpid;
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use std::ffi::c_int;
 
 use std::ffi::{CStr, c_char, c_void};

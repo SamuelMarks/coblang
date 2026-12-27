@@ -26,9 +26,9 @@ use coblang_mlir_ffi::llvm_c::error_handling::{
 use coblang_mlir_ffi::llvm_c::prelude::{LLVMMemoryBufferRef, LLVMModuleRef};
 use coblang_mlir_ffi::llvm_c::target::{LLVMCopyStringRepOfTargetData, LLVMDisposeTargetData};
 use coblang_mlir_ffi::llvm_c::target_machine::{
-    LLVMCodeGenFileType, LLVMCodeModel, LLVMCreateTargetDataLayout, LLVMCreateTargetMachine,
-    LLVMGetHostCPUFeatures, LLVMGetHostCPUName, LLVMGetTargetFromTriple, LLVMRelocMode,
-    LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef, LLVMTargetRef,
+    LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetDataLayout,
+    LLVMCreateTargetMachine, LLVMGetHostCPUFeatures, LLVMGetHostCPUName, LLVMGetTargetFromTriple,
+    LLVMRelocMode, LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef, LLVMTargetRef,
 };
 use coblang_mlir_ffi::llvm_c::transforms::{
     LLVMCreatePassBuilderOptions, LLVMPassBuilderOptionsSetLoopUnrolling,
@@ -666,7 +666,11 @@ pub(super) fn create_configured_target_machine_with_options(
     } else {
         LLVMRelocMode::LLVMRelocPIC
     };
-    let cg_opt = map_codegen_opt_level(opt);
+    let cg_opt = if is_wasm && opt == OptimizationLevel::O0 {
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelLess
+    } else {
+        map_codegen_opt_level(opt)
+    };
 
     #[expect(
         unsafe_code,

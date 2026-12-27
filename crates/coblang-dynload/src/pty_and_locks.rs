@@ -29,12 +29,7 @@ use super::{
 #[cfg(windows)]
 use super::{
     Kernel32ConPtyBackend, WIN32_LOAD_WITH_ALTERED_SEARCH_PATH, Win32ConPtyBackend,
-    WinConPtySession,
-};
-
-#[cfg(all(unix, not(target_os = "macos")))]
-use super::{
-    PTY_NONBLOCK_FLAG, PTY_OPEN_FLAGS, PTY_TIOCSWINSZ, RTLD_GLOBAL_OPEN_FLAGS, RTLD_OPEN_FLAGS,
+    WinConPtySession, win32_dl,
 };
 
 #[cfg(unix)]

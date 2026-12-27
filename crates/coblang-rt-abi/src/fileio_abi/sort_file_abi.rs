@@ -5,10 +5,6 @@ use super::extfh_bridge::{
     thunk_cbl_gc_write_vfile64, thunk_cbl_oc_commit, thunk_cbl_oc_rollback, thunk_cbl_open_vfile,
     thunk_cbl_read_vfile, thunk_cbl_write_vfile, thunk_extfh, zero_arg_noop,
 };
-#[cfg(target_family = "wasm")]
-use std::path::Path;
-#[cfg(target_family = "wasm")]
-use std::path::PathBuf;
 
 use super::fh_registers_abi::{
     execute_delete_on_connector, execute_rewrite_on_connector, execute_start_on_connector,
@@ -57,7 +53,6 @@ use coblang_rt_core::fileio_wire::{
 
 use std::cell::Cell;
 
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 /// Registers `CBL_OC_COMMIT`, `CBL_OC_ROLLBACK`, `EXTFH`, and `CBL_*_VFILE*` built-in symbols.

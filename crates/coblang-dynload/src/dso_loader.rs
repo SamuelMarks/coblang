@@ -15,6 +15,15 @@ use super::{RawCFn0, RawCFn1, RawCFn2, RawCFn3, RawCFn4, RawCFn5, RawCFn6};
 #[cfg(unix)]
 use crate::dlclose;
 
+#[cfg(windows)]
+use super::win32_dl;
+
+#[cfg(windows)]
+use std::ffi::c_void;
+
+#[cfg(windows)]
+use std::ptr::NonNull;
+
 use coblang_common::{CoblangError, Result};
 
 use std::collections::BTreeSet;

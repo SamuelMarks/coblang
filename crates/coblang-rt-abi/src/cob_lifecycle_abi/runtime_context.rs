@@ -1,6 +1,8 @@
 //! Cohesive `runtime_context` submodule for `cob_lifecycle_abi`.
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(windows)]
+use super::_open_osfhandle;
+#[cfg(unix)]
 use super::POSIX_SIGPIPE;
 use super::{
     CAbiRuntimeState, CAbiThreadState, CobInspectAbiSession, CobStringAbiSession,

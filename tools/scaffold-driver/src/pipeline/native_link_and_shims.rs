@@ -16,9 +16,12 @@ use super::wasm_sysroot_and_link::{
 
 use super::{
     BS, FrontendLoweringEnv, FrontendUnitBundle, LinkStagingState, LlvmArtifactUnitCtx,
-    ResolvedDriverConfigs, execute_cobcrun_driver, is_prebuilt_link_input, resolve_unix_cross_cc,
+    ResolvedDriverConfigs, execute_cobcrun_driver, is_prebuilt_link_input,
     wrap_command_with_runner_wrapper,
 };
+
+#[cfg(not(windows))]
+use super::resolve_unix_cross_cc;
 
 use crate::cli_features::{ensure_parent_dir, format_makefile_rule, write_dependency_rules};
 

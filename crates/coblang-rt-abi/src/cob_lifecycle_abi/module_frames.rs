@@ -11,6 +11,12 @@ use super::{
     has_pending_wasm_exception_jump, record_signal_stmt_location, with_c_abi_state,
 };
 
+#[cfg(windows)]
+use super::{
+    cob_enter_exception_check, cob_finish_exception_check, cob_leave_exception_check,
+    win32_fiber_exception,
+};
+
 use crate::cob_types::{
     COB_FLAG_HAVE_SIGN, COB_FLAG_REAL_BINARY, COB_TYPE_NUMERIC_BINARY, CobField, CobFieldAttr,
     CobModule, cob_attr_to_move_desc,

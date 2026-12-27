@@ -358,6 +358,85 @@ fn shell_driver_wasm_shims_and_malformed_at_branches() -> Result<()> {
     Ok(())
 }
 
+/// Verifies Windows host + WebAssembly cross-target sandbox environment and shell preamble separation.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary directory creation fails.
+///
+/// # Panics
+///
+/// Panics if Windows native vs WebAssembly cross-target extensions or `_return_path` helpers regress.
+#[test]
+fn shell_driver_windows_wasm_cross_target_env_and_preamble() -> Result<()> {
+    let tmp = make_temp_dir()?;
+    assert!(!coblang_test_runner::shell_driver::is_wasm_cross_backend(
+        &CompilerBackend::InProcessCompiler
+    ));
+    assert!(!coblang_test_runner::shell_driver::is_wasm_cross_backend(
+        &CompilerBackend::InProcessCrossTarget {
+            target_triple: String::from("x86_64-unknown-linux-gnu"),
+            wasm_runner: WasmRunnerMode::Auto,
+            wasm_sysroot: None,
+            runner_wrapper: None,
+        }
+    ));
+    assert!(coblang_test_runner::shell_driver::is_wasm_cross_backend(
+        &CompilerBackend::InProcessCrossTarget {
+            target_triple: String::from("wasm32-wasip1"),
+            wasm_runner: WasmRunnerMode::Auto,
+            wasm_sysroot: None,
+            runner_wrapper: None,
+        }
+    ));
+
+    let win_native_env = coblang_test_runner::shell_driver::build_sandbox_env_for_os_and_target(
+        &tmp,
+        None,
+        r"C:\Windows\System32",
+        coblang_common::TargetOsFamily::Windows,
+        false,
+    );
+    assert!(
+        win_native_env
+            .iter()
+            .any(|(k, v)| k == "COB_EXE_EXT" && v == ".exe")
+    );
+    let win_wasm_env = coblang_test_runner::shell_driver::build_sandbox_env_for_os_and_target(
+        &tmp,
+        None,
+        r"C:\Windows\System32",
+        coblang_common::TargetOsFamily::Windows,
+        true,
+    );
+    assert!(!win_wasm_env.iter().any(|(k, _)| k == "COB_EXE_EXT"));
+
+    let win_native_pre = coblang_test_runner::shell_driver::build_shell_preamble_for_target_mode(
+        Path::new("clang.exe"),
+        coblang_common::TargetOsFamily::Windows,
+        false,
+        PointerByteWidth::Bytes8,
+        None,
+    );
+    assert!(win_native_pre.contains("COB_MODULE_EXT='dll'"));
+    assert!(win_native_pre.contains("cygpath -m"));
+    let win_wasm_pre = coblang_test_runner::shell_driver::build_shell_preamble_for_target_mode(
+        Path::new("clang.exe"),
+        coblang_common::TargetOsFamily::Windows,
+        true,
+        PointerByteWidth::Bytes4,
+        None,
+    );
+    assert!(win_wasm_pre.contains("COB_MODULE_EXT='so'"));
+    assert!(win_wasm_pre.contains("COB_EXE_EXT=''"));
+    assert!(win_wasm_pre.contains("COB_ON_WINDOWS='no'"));
+    assert!(win_wasm_pre.contains("_coblang_cmpile()"));
+    assert!(win_wasm_pre.contains("cygpath -m"));
+
+    let _ignored = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
 /// Covers all 13 sidecar/shim filesystem write collision error arms in `shell_driver.rs`.
 ///
 /// # Errors

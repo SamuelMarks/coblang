@@ -844,26 +844,25 @@ pub unsafe extern "C" fn CBL_CREATE_FILE(
         return 30;
     };
     let mapped_path = map_cbl_filename(&path_str);
-    let entry = if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+    let open_res = if crate::wasm_host_abi::is_memory_vfs_mode_active() {
         crate::rt_pal::ensure_wasi_pal_initialized();
-        let _ignored = crate::rt_pal::rt_fs_write(&mapped_path, b"");
-        OpenByteStreamFile::VfsFile {
+        crate::rt_pal::rt_fs_write(&mapped_path, b"").map(|()| OpenByteStreamFile::VfsFile {
             path: mapped_path,
             writable: true,
-        }
+        })
     } else {
-        let file = match OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(&mapped_path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 35,
-            Err(_) => return 30,
-        };
-        OpenByteStreamFile::OsFile(file)
+            .map(OpenByteStreamFile::OsFile)
+    };
+    let entry = match open_res {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 35,
+        Err(_) => return 30,
     };
     let handle_id = with_c_abi_state(|st| {
         let id = st.next_file_handle;

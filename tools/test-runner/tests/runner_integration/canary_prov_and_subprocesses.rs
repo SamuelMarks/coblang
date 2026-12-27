@@ -1,6 +1,8 @@
 //! Diagnostic matcher, capability probing, PTY/pipe subprocess, and Windows `.exe` fallback tests.
 
 use super::driver_cli_and_bundle_writer::{simple_canary, write_exec_script};
+#[cfg(windows)]
+use coblang_common::WorkspaceFile;
 use coblang_common::{
     Capability, CompilationMode, CompileCSpec, CompileCobolSpec, DiagnosticSeverity, Dialect,
     DriverFlavor, ExpectedDiagnostic, OptimizationLevel, OutputMatcher, Provenance, Result,
@@ -23,6 +25,8 @@ use coblang_test_runner::process::{
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command;
 
 /// Creates a default [`Provenance`] record for synthetic canary manifests.
 ///

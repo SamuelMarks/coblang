@@ -29,6 +29,8 @@ use super::tx_and_wal::{flush_connector_buffers, replay_closed_isam_wal};
 
 #[cfg(not(target_family = "wasm"))]
 use super::register_fileio_builtin_symbols;
+#[cfg(windows)]
+use super::win32_flock;
 use super::{
     CachedConnectorEnv, CallfhCallbackFn, ConnectorEngine, ConnectorRegistryKey, ExtfhThreadState,
     FILEIO_ENV_EPOCH, FileIoThreadState, ManagedConnector, OsByteRangeLockAdapter,

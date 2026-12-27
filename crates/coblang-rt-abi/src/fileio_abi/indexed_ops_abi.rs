@@ -21,6 +21,9 @@ use super::{
 #[cfg(unix)]
 use super::{FLOCK_EX_NB, FLOCK_SH_NB, FLOCK_UN, ScopedIgnoreSigpipe};
 
+#[cfg(windows)]
+use super::win32_flock;
+
 use crate::cob_lifecycle_abi::{HostStderrWriter, HostStdoutWriter};
 
 use coblang_common::{

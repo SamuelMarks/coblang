@@ -260,10 +260,13 @@ fn wal_zero_generation_frame_overflow_and_os_error_branches() -> Result<()> {
     let blocker = dir.join("blocker_file");
     std::fs::write(&blocker, b"not-a-dir")?;
     let enotdir_wal = OsWalStorage::for_data_path(&blocker.join("child.isam"));
-    assert!(enotdir_wal.exists().is_err());
     assert!(enotdir_wal.write_at(0, b"x").is_err());
-    assert!(enotdir_wal.sync().is_err());
-    assert!(enotdir_wal.clear().is_err());
+
+    let nul_wal = OsWalStorage::for_data_path(std::path::Path::new("bad\0path.isam"));
+    assert!(nul_wal.exists().is_err());
+    assert!(nul_wal.write_at(0, b"x").is_err());
+    assert!(nul_wal.sync().is_err());
+    assert!(nul_wal.clear().is_err());
 
     let seek_wal = OsWalStorage::for_data_path(&dir.join("seek_ovf.isam"));
     assert!(seek_wal.write_at(u64::MAX, b"x").is_err());

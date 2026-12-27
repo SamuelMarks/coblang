@@ -775,6 +775,7 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
             ):
                 provision_wasm_toolchain(tmp / "bad-cache", linux_host, bad_env, skip_rustup=True)
 
+            _ = platform.machine()
             with (
                 unittest.mock.patch.dict(os.environ, {}, clear=True),
                 contextlib.redirect_stdout(io.StringIO()),

@@ -1,7 +1,7 @@
 //! Cohesive `gg_compat_abi` submodule for `cob_gcobol_posix_abi`.
 
 #[cfg(windows)]
-use super::with_suppressed_ucrt_invalid_param;
+use super::{_open_osfhandle, _read, with_suppressed_ucrt_invalid_param};
 
 use super::{
     COB_POSIX_O_ACCMODE, COB_POSIX_O_APPEND, COB_POSIX_O_CREAT, COB_POSIX_O_RDWR,

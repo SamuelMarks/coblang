@@ -785,6 +785,31 @@ fn sh_single_quote(token: &str) -> String {
     format!("'{}'", token.replace('\'', "'\\''"))
 }
 
+/// Quotes `token` in Windows `cmd.exe` double quotes (`"..."`), escaping embedded double quotes.
+///
+/// # Arguments
+///
+/// * `token` - Argument string to quote for `cmd /D /S /C`.
+#[must_use]
+fn cmd_double_quote(token: &str) -> String {
+    format!("\"{}\"", token.replace('"', "\\\""))
+}
+
+/// Quotes `token` for either Windows `cmd.exe` (`use_cmd_quotes == true`) or POSIX `sh` (`false`).
+///
+/// # Arguments
+///
+/// * `token` - Argument string to quote.
+/// * `use_cmd_quotes` - `true` for `"..."` double-quoting (`cmd.exe`), `false` for `'...'` single-quoting (`sh`).
+#[must_use]
+fn quote_shell_arg(token: &str, use_cmd_quotes: bool) -> String {
+    if use_cmd_quotes {
+        cmd_double_quote(token)
+    } else {
+        sh_single_quote(token)
+    }
+}
+
 /// Overrides or appends `(key, value)` inside `env_list`.
 ///
 /// # Arguments
@@ -808,12 +833,14 @@ fn upsert_env_pair(env_list: &mut Vec<(String, String)>, key: &str, value: Strin
 /// * `cwd` - Sandbox working directory.
 /// * `wasmtime_bin` - Host `wasmtime` executable path.
 /// * `base_env` - Inherited `(KEY, VALUE)` environment overrides.
+/// * `use_cmd_quotes` - `true` to emit `"..."` double quotes for `cmd.exe`, `false` for POSIX `'...'` quotes.
 #[must_use]
 fn rewrite_wasm_shell_segment(
     segment: &str,
     cwd: &Path,
     wasmtime_bin: &Path,
     base_env: &[(String, String)],
+    use_cmd_quotes: bool,
 ) -> String {
     let bytes = segment.as_bytes();
     let mut i = 0_usize;
@@ -875,10 +902,10 @@ fn rewrite_wasm_shell_segment(
             invoke_export: auto_inv.as_ref().map(|(n, _)| n.as_str()),
         };
         let wt_args = build_wasmtime_run_args(&plan);
-        let mut replacement = sh_single_quote(&wasmtime_bin.to_string_lossy());
+        let mut replacement = quote_shell_arg(&wasmtime_bin.to_string_lossy(), use_cmd_quotes);
         for a in &wt_args {
             replacement.push(' ');
-            replacement.push_str(&sh_single_quote(a));
+            replacement.push_str(&quote_shell_arg(a, use_cmd_quotes));
         }
         let prefix = segment.get(..tok_start).unwrap_or("");
         let suffix = segment.get(i..).unwrap_or("");
@@ -887,7 +914,7 @@ fn rewrite_wasm_shell_segment(
 }
 
 /// Rewrites any `\0asm` executable invocations across top-level shell segments (`;`, `|`, `&&`, `||`)
-/// in `command` to execute through `wasmtime run`.
+/// in `command` to execute through `wasmtime run` using POSIX single quotes.
 ///
 /// # Arguments
 ///
@@ -901,6 +928,27 @@ pub fn rewrite_wasm_shell_command(
     cwd: &Path,
     wasmtime_bin: &Path,
     base_env: &[(String, String)],
+) -> String {
+    rewrite_wasm_shell_command_for_shell(command, cwd, wasmtime_bin, base_env, false)
+}
+
+/// Rewrites any `\0asm` executable invocations across top-level shell segments (`;`, `|`, `&&`, `||`)
+/// in `command` to execute through `wasmtime run`, quoting arguments for POSIX `sh` or Windows `cmd.exe`.
+///
+/// # Arguments
+///
+/// * `command` - Raw shell command string from `CALL "SYSTEM"` or pipe `ASSIGN`.
+/// * `cwd` - Sandbox working directory.
+/// * `wasmtime_bin` - Host `wasmtime` executable path.
+/// * `base_env` - Inherited `(KEY, VALUE)` environment overrides.
+/// * `use_cmd_quotes` - `true` for Windows `cmd.exe` `"..."` quoting, `false` for POSIX `'...'` quoting.
+#[must_use]
+pub fn rewrite_wasm_shell_command_for_shell(
+    command: &str,
+    cwd: &Path,
+    wasmtime_bin: &Path,
+    base_env: &[(String, String)],
+    use_cmd_quotes: bool,
 ) -> String {
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len() + 128);
@@ -922,6 +970,7 @@ pub fn rewrite_wasm_shell_command(
                 cwd,
                 wasmtime_bin,
                 base_env,
+                use_cmd_quotes,
             ));
             out.push(';');
             i += 1;
@@ -937,6 +986,7 @@ pub fn rewrite_wasm_shell_command(
                 cwd,
                 wasmtime_bin,
                 base_env,
+                use_cmd_quotes,
             ));
             out.push_str(command.get(i..i + sep_len).unwrap_or(""));
             i += sep_len;
@@ -951,6 +1001,7 @@ pub fn rewrite_wasm_shell_command(
         cwd,
         wasmtime_bin,
         base_env,
+        use_cmd_quotes,
     ));
     out
 }
@@ -1077,6 +1128,136 @@ pub fn host_shell_command_args(is_windows: bool, command: &str) -> (&'static str
     }
 }
 
+/// Resolves a POSIX `sh` executable for WebAssembly `"EXEC"` RPC requests (`"sh"` on Unix,
+/// or `COBLANG_SH_BIN` / Git for Windows / MSYS2 `sh.exe` on Windows when installed).
+///
+/// Returns `None` on Windows only when no POSIX `sh.exe` installation is found.
+///
+/// # Arguments
+///
+/// * `sh_override` - Optional `COBLANG_SH_BIN` environment override.
+/// * `path_var` - Host `PATH` string searched (`';'`-delimited on Windows).
+/// * `is_windows` - `true` when running on a Windows host.
+/// * `is_file_fn` - File-existence predicate injected for deterministic testing.
+#[must_use]
+pub fn resolve_rpc_posix_shell_from(
+    sh_override: Option<&str>,
+    path_var: &str,
+    is_windows: bool,
+    is_file_fn: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !is_windows {
+        return Some(PathBuf::from("sh"));
+    }
+    if let Some(ov) = sh_override.filter(|s| !s.is_empty()) {
+        let cand = PathBuf::from(ov);
+        if is_file_fn(&cand) {
+            return Some(cand);
+        }
+    }
+    for fixed in [
+        r"C:\Program Files\Git\usr\bin\sh.exe",
+        r"C:\Program Files\Git\bin\sh.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\sh.exe",
+        r"C:\Program Files (x86)\Git\bin\sh.exe",
+        r"C:\msys64\usr\bin\sh.exe",
+    ] {
+        let cand = PathBuf::from(fixed);
+        if is_file_fn(&cand) {
+            return Some(cand);
+        }
+    }
+    for dir in path_var.split(';').filter(|d| !d.is_empty()) {
+        let cand = Path::new(dir).join("sh.exe");
+        if is_file_fn(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Borrowed inputs for [`plan_wasm_rpc_shell_exec`] describing a guest `"EXEC"` command and host environment.
+#[derive(Debug, Clone, Copy)]
+pub struct WasmRpcShellExecInput<'a> {
+    /// Raw shell command string (with trailing `&` stripped when backgrounded).
+    pub cmd_src: &'a str,
+    /// Preopened guest/sandbox working directory.
+    pub cwd: &'a Path,
+    /// Host `wasmtime` executable path.
+    pub wasmtime_bin: &'a Path,
+    /// Merged `(KEY, VALUE)` guest environment variables.
+    pub merged_env: &'a [(String, String)],
+    /// Optional `COBLANG_SH_BIN` override string.
+    pub sh_override: Option<&'a str>,
+    /// Host `PATH` string.
+    pub host_path: &'a str,
+    /// `true` when running on a Windows host.
+    pub is_windows: bool,
+}
+
+/// Plans `(shell_program, shell_args, effective_host_path)` for a WebAssembly `"EXEC"` RPC request.
+///
+/// Prefers POSIX `sh` / Git Bash `sh.exe` (`-c` with POSIX single-quoting) across all platforms,
+/// appending `sh.exe`'s directory to `effective_host_path` on Windows so POSIX tools (`cat`, `sleep`,
+/// `grep`) resolve under PowerShell CI, and falls back to `cmd /D /S /C` with double-quoting only
+/// when no `sh.exe` exists on Windows.
+///
+/// # Arguments
+///
+/// * `input` - Borrowed [`WasmRpcShellExecInput`] command and host environment descriptor.
+/// * `is_file_fn` - File-existence predicate injected for deterministic testing.
+#[must_use]
+pub fn plan_wasm_rpc_shell_exec(
+    input: &WasmRpcShellExecInput<'_>,
+    is_file_fn: &dyn Fn(&Path) -> bool,
+) -> (PathBuf, Vec<String>, String) {
+    resolve_rpc_posix_shell_from(
+        input.sh_override,
+        input.host_path,
+        input.is_windows,
+        is_file_fn,
+    )
+    .map_or_else(
+        || {
+            let rewritten = rewrite_wasm_shell_command_for_shell(
+                input.cmd_src,
+                input.cwd,
+                input.wasmtime_bin,
+                input.merged_env,
+                true,
+            );
+            let (prog, args) = host_shell_command_args(true, &rewritten);
+            (
+                PathBuf::from(prog),
+                args.into_iter().map(String::from).collect(),
+                String::from(input.host_path),
+            )
+        },
+        |sh_bin| {
+            let rewritten = rewrite_wasm_shell_command_for_shell(
+                input.cmd_src,
+                input.cwd,
+                input.wasmtime_bin,
+                input.merged_env,
+                false,
+            );
+            let eff_path = if input.is_windows {
+                let raw = sh_bin.to_string_lossy();
+                raw.rfind(['/', '\\'])
+                    .and_then(|idx| raw.get(..idx))
+                    .filter(|d| !d.is_empty())
+                    .map_or_else(
+                        || String::from(input.host_path),
+                        |dir| format!("{};{dir}", input.host_path),
+                    )
+            } else {
+                String::from(input.host_path)
+            };
+            (sh_bin, vec![String::from("-c"), rewritten], eff_path)
+        },
+    )
+}
+
 /// Executes an `"EXEC"` host RPC request (`CALL "SYSTEM"`, pipe `ASSIGN`, or `COB_DISPLAY_PRINT_PIPE`).
 ///
 /// # Arguments
@@ -1098,14 +1279,25 @@ fn handle_wasm_rpc_exec(
     } else {
         req.arg.as_str()
     };
-    let rewritten =
-        rewrite_wasm_shell_command(cmd_src, &spec.cwd, &spec.wasmtime_bin, &req.merged_env);
-    let (shell_prog, shell_args) = host_shell_command_args(cfg!(windows), &rewritten);
+    let default_path = String::from("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    let raw_host_path = std::env::var("PATH").unwrap_or(default_path);
+    let sh_override = std::env::var("COBLANG_SH_BIN").ok();
+    let (shell_prog, shell_args, host_path) = plan_wasm_rpc_shell_exec(
+        &WasmRpcShellExecInput {
+            cmd_src,
+            cwd: &spec.cwd,
+            wasmtime_bin: &spec.wasmtime_bin,
+            merged_env: &req.merged_env,
+            sh_override: sh_override.as_deref(),
+            host_path: &raw_host_path,
+            is_windows: cfg!(windows),
+        },
+        &Path::is_file,
+    );
     let mut cmd = Command::new(shell_prog);
     cmd.args(shell_args);
     cmd.current_dir(&spec.cwd);
-    let default_path = String::from("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    let host_path = std::env::var("PATH").unwrap_or(default_path);
+    cmd.env("PATH", &host_path);
     for (k, v) in &req.merged_env {
         if k == "PATH" && v.contains("$PATH") {
             cmd.env(k, v.replace("$PATH", &host_path));

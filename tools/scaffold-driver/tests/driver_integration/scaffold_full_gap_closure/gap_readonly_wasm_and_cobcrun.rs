@@ -365,6 +365,112 @@ fn close_wasm_sidecars_hex_and_shell_rewriter() -> Result<()> {
     Ok(())
 }
 
+/// Closes `plan_wasm_rpc_shell_exec`, `resolve_rpc_posix_shell_from`, and `cmd_double_quote` branches across Windows and POSIX.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary fixture creation fails.
+///
+/// # Panics
+///
+/// Panics if any POSIX `sh.exe` lookup, `PATH` enrichment, or `cmd.exe` double-quoting fallback assertion fails.
+#[test]
+fn close_wasm_rpc_shell_exec_windows_and_posix_planning() -> Result<()> {
+    let tmp = make_temp_dir("wasm-rpc-plan")?;
+    std::fs::write(tmp.join("cmd.wasm"), MIN_CMD_WASM)?;
+    let base_env = evec(&[("FOO", "0")]);
+    let win_wt = PathBuf::from(r#"C:\wt"bin\wasmtime.exe"#);
+    let base_in = coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+        cmd_src: "./cmd.wasm",
+        cwd: &tmp,
+        wasmtime_bin: &win_wt,
+        merged_env: &base_env,
+        sh_override: None,
+        host_path: r";C:\tools\bin",
+        is_windows: false,
+    };
+    let (p_unix, a_unix, h_unix) =
+        coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(&base_in, &|_| false);
+    assert_eq!(p_unix, PathBuf::from("sh"));
+    assert_eq!(a_unix.first().map(String::as_str), Some("-c"));
+    assert_eq!(h_unix, r";C:\tools\bin");
+
+    let (p_ov, _, h_ov) = coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(
+        &coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+            is_windows: true,
+            sh_override: Some(r"C:\CustomGit\usr\bin\sh.exe"),
+            ..base_in
+        },
+        &|p| p == Path::new(r"C:\CustomGit\usr\bin\sh.exe"),
+    );
+    assert_eq!(p_ov, PathBuf::from(r"C:\CustomGit\usr\bin\sh.exe"));
+    assert!(h_ov.ends_with(r";C:\CustomGit\usr\bin"));
+
+    let (p_bare, _, h_bare) = coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(
+        &coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+            is_windows: true,
+            sh_override: Some("sh.exe"),
+            ..base_in
+        },
+        &|p| p == Path::new("sh.exe"),
+    );
+    assert_eq!(p_bare, PathBuf::from("sh.exe"));
+    assert_eq!(h_bare, r";C:\tools\bin");
+
+    let (p_root, _, h_root) = coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(
+        &coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+            is_windows: true,
+            sh_override: Some("/sh.exe"),
+            ..base_in
+        },
+        &|p| p == Path::new("/sh.exe"),
+    );
+    assert_eq!(p_root, PathBuf::from("/sh.exe"));
+    assert_eq!(h_root, r";C:\tools\bin");
+
+    let (p_fixed, _, _) = coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(
+        &coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+            is_windows: true,
+            sh_override: Some(""),
+            ..base_in
+        },
+        &|p| p == Path::new(r"C:\Program Files\Git\usr\bin\sh.exe"),
+    );
+    assert_eq!(
+        p_fixed,
+        PathBuf::from(r"C:\Program Files\Git\usr\bin\sh.exe")
+    );
+
+    let (p_path, _, _) = coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(
+        &coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+            is_windows: true,
+            sh_override: Some(r"C:\missing\sh.exe"),
+            ..base_in
+        },
+        &|p| p == Path::new(r"C:\tools\bin").join("sh.exe"),
+    );
+    assert_eq!(p_path, Path::new(r"C:\tools\bin").join("sh.exe"));
+
+    let (p_cmd, a_cmd, h_cmd) = coblang_scaffold_driver::wasm_runtime::plan_wasm_rpc_shell_exec(
+        &coblang_scaffold_driver::wasm_runtime::WasmRpcShellExecInput {
+            is_windows: true,
+            ..base_in
+        },
+        &|_| false,
+    );
+    assert_eq!(p_cmd, PathBuf::from("cmd"));
+    assert_eq!(a_cmd.first().map(String::as_str), Some("/D"));
+    assert!(
+        a_cmd
+            .last()
+            .is_some_and(|s| s.contains(r#"\"bin\wasmtime.exe""#))
+    );
+    assert_eq!(h_cmd, r";C:\tools\bin");
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
 /// Closes `WasmHostRpcGuard` request polling, malformed envelopes, and `EXEC` foreground/background branches.
 ///
 /// # Errors

@@ -16,7 +16,7 @@ use coblang_rt_core::with_global_runtime;
 
 use std::io::Write as _;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 /// Handles `-fdump` / `COB_STACKTRACE` frame lifecycle opcodes (`0x109`, `0x10A`, `0x10C`).

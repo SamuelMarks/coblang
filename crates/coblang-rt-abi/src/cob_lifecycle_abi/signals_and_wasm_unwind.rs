@@ -27,6 +27,9 @@ use crate::cob_lifecycle_abi::fileno;
 #[cfg(unix)]
 use crate::cob_lifecycle_abi::write;
 
+#[cfg(windows)]
+use super::{_open_osfhandle, _write};
+
 use super::{
     ACTIVE_JMP_ENV, ACTIVE_JMP_FN, CAbiRuntimeState, COB_SET_RUNTIME_RESCAN_ENV,
     COB_SET_RUNTIME_STDERR_FILE, COB_SET_RUNTIME_STDIN_FILE, COB_SET_RUNTIME_STDOUT_FILE,

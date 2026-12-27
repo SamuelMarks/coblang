@@ -10,6 +10,7 @@ use coblang_common::{
     encode_manifest_bundle,
 };
 use coblang_test_runner::capabilities::HostCapabilities;
+#[cfg(not(windows))]
 use coblang_test_runner::cli::resolve_oracle_backend;
 use coblang_test_runner::engine::{
     CompilerBackend, RunnerConfig, SandboxRetention, build_driver_cli_args, execute_single_test,
@@ -19,6 +20,8 @@ use coblang_test_runner::matcher::DiagnosticMessagePolicy;
 use coblang_test_runner::process::compile_c_companion;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command;
 
 /// Exercises all Phase 1.3 canary scenarios against the mock compiler and real `cobc` oracle.
 ///

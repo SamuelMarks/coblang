@@ -714,12 +714,12 @@ fn m19_same_row_cursor_bounds_and_escape() -> Result<()> {
     core::hint::black_box(Ok(()))
 }
 
+#[cfg(windows)]
+/// Exercises every `Kernel32ScreenIoBackend`, console, pipe, wait-handle, timeout, and EOF branch on Windows.
 ///
 /// # Errors
 ///
 /// Returns `CoblangError` if any invariant check under test fails.
-#[cfg(windows)]
-/// Exercises every `Kernel32ScreenIoBackend`, console, pipe, wait-handle, timeout, and EOF branch on Windows.
 ///
 /// # Panics
 ///
@@ -802,5 +802,5 @@ fn win32_screen_console_and_pipe_branches() -> Result<()> {
     close_test_fd(wfd);
     assert!(matches!(poll_stdin_byte(rfd, &mut la, 10), Some(Err(_))));
     close_test_fd(rfd);
-    Ok(())
+    core::hint::black_box(Ok(()))
 }

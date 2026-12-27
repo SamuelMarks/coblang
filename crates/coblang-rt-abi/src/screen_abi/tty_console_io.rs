@@ -5,6 +5,9 @@ use super::{ESCAPE_SEQ_POLL_MS, LiveAnsiBackend, RtCoord, SCREEN_STATE, ScreenRu
 #[cfg(any(unix, target_os = "wasi"))]
 use super::{POLLIN_MASK, PollFd};
 
+#[cfg(windows)]
+use super::win32_console;
+
 #[cfg(any(unix, target_os = "wasi"))]
 #[cfg(unix)]
 use crate::screen_abi::isatty;

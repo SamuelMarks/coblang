@@ -1,6 +1,8 @@
 //! Ratchet policies, CLI subcommands, benchmark dispatch, Windows MSVC helpers, and cache tests.
 
-use super::canary_prov_and_subprocesses::{base_cobol_spec, mark_exec_permissions};
+use super::canary_prov_and_subprocesses::base_cobol_spec;
+#[cfg(not(windows))]
+use super::canary_prov_and_subprocesses::mark_exec_permissions;
 use super::driver_cli_and_bundle_writer::simple_canary;
 use coblang_common::{
     CompilationMode, CompileCSpec, DriverFlavor, FeatureTag, OutputMatcher, Result, RunBinarySpec,

@@ -178,6 +178,7 @@ pub fn try_execute_shell_driver_with_rt(
         next_id: 0,
     };
     let host_os = current_host_os_family();
+    let is_wasm_target = is_wasm_cross_backend(&config.backend);
     let (ptr_width, direct_runner) = match &config.backend {
         CompilerBackend::InProcessCrossTarget {
             target_triple,
@@ -191,9 +192,10 @@ pub fn try_execute_shell_driver_with_rt(
         ),
         _ => (PointerByteWidth::default(), None),
     };
-    let mut script = build_shell_preamble_for_target_with_runner(
+    let mut script = build_shell_preamble_for_target_mode(
         &eff_cc,
         host_os,
+        is_wasm_target,
         ptr_width,
         direct_runner.as_deref(),
     );
@@ -701,6 +703,20 @@ pub fn resolve_embedded_shims_from(exe: Option<&Path>) -> (String, String) {
     )
 }
 
+/// Returns `true` when `backend` cross-compiles to a WebAssembly target triple (`wasm32-*` / `wasm64-*`).
+///
+/// # Arguments
+///
+/// * `backend` - Active [`CompilerBackend`].
+#[must_use]
+pub fn is_wasm_cross_backend(backend: &CompilerBackend) -> bool {
+    matches!(
+        backend,
+        CompilerBackend::InProcessCrossTarget { target_triple, .. }
+            if WasmTargetTripleKind::parse_triple(target_triple).is_ok()
+    )
+}
+
 /// Builds the environment variable vector passed to `/bin/sh` inside `sandbox`.
 ///
 /// # Arguments
@@ -716,8 +732,13 @@ fn build_sandbox_env(
 ) -> Vec<(String, String)> {
     let fallback_path = String::from("/usr/bin:/bin");
     let ambient_path = std::env::var("PATH").unwrap_or(fallback_path);
-    let mut env_vars =
-        build_sandbox_env_for_os(sandbox, rt_lib_dir, &ambient_path, current_host_os_family());
+    let mut env_vars = build_sandbox_env_for_os_and_target(
+        sandbox,
+        rt_lib_dir,
+        &ambient_path,
+        current_host_os_family(),
+        is_wasm_cross_backend(backend),
+    );
     append_cross_isa_sandbox_env(&mut env_vars, backend, &|k| std::env::var(k).ok());
     env_vars
 }
@@ -785,6 +806,27 @@ pub fn build_sandbox_env_for_os(
     ambient_path: &str,
     host_os: TargetOsFamily,
 ) -> Vec<(String, String)> {
+    build_sandbox_env_for_os_and_target(sandbox, rt_lib_dir, ambient_path, host_os, false)
+}
+
+/// Pure cross-platform environment builder for `.at` shell-driver sandboxes parameterized by
+/// host [`TargetOsFamily`] and whether the target uses WebAssembly/POSIX artifact extensions.
+///
+/// # Arguments
+///
+/// * `sandbox` - Sandbox root directory.
+/// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}` or `coblang_rt.dll`.
+/// * `ambient_path` - Ambient `PATH` string.
+/// * `host_os` - Host [`TargetOsFamily`].
+/// * `is_wasm_target` - `true` when cross-compiling to WebAssembly (`COB_EXE_EXT=""`, `COB_MODULE_EXT="so"`).
+#[must_use]
+pub fn build_sandbox_env_for_os_and_target(
+    sandbox: &Path,
+    rt_lib_dir: Option<&Path>,
+    ambient_path: &str,
+    host_os: TargetOsFamily,
+    is_wasm_target: bool,
+) -> Vec<(String, String)> {
     let bin_dir = sandbox.join("_coblang_bin");
     let cfg_dir = sandbox.join("_coblang_cfg");
     let path_sep = if host_os == TargetOsFamily::Windows {
@@ -828,7 +870,7 @@ pub fn build_sandbox_env_for_os(
         ),
         (String::from("LC_ALL"), String::from("C")),
     ];
-    if host_os == TargetOsFamily::Windows {
+    if host_os == TargetOsFamily::Windows && !is_wasm_target {
         env_vars.push((String::from("COB_EXE_EXT"), String::from(".exe")));
         env_vars.push((String::from("COB_MODULE_EXT"), String::from("dll")));
         env_vars.push((String::from("COB_OBJECT_EXT"), String::from("obj")));
@@ -948,6 +990,27 @@ pub fn build_shell_preamble_for_target_with_runner(
     ptr_width: PointerByteWidth,
     direct_runner: Option<&str>,
 ) -> String {
+    build_shell_preamble_for_target_mode(c_compiler, host_os, false, ptr_width, direct_runner)
+}
+
+/// Emits the Autotest-compatible POSIX shell preamble parameterized by host [`TargetOsFamily`],
+/// WebAssembly cross-target mode, [`PointerByteWidth`], and optional `COBCRUN_DIRECT` wrapper.
+///
+/// # Arguments
+///
+/// * `c_compiler` - Host or target-shim C compiler path.
+/// * `host_os` - Host [`TargetOsFamily`].
+/// * `is_wasm_target` - `true` when targeting WebAssembly (keeps POSIX `.o`/`.so`/extensionless launchers on Windows hosts).
+/// * `ptr_width` - Target machine [`PointerByteWidth`] (`Bytes4` or `Bytes8`).
+/// * `direct_runner` - Optional `COBCRUN_DIRECT` command prefix (e.g. `"qemu-s390x -L /usr/s390x-linux-gnu"`).
+#[must_use]
+pub fn build_shell_preamble_for_target_mode(
+    c_compiler: &Path,
+    host_os: TargetOsFamily,
+    is_wasm_target: bool,
+    ptr_width: PointerByteWidth,
+    direct_runner: Option<&str>,
+) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
     let direct_quoted = shell_single_quote(direct_runner.unwrap_or(""));
     let inc_raw = concat!(
@@ -955,34 +1018,37 @@ pub fn build_shell_preamble_for_target_with_runner(
         "/../../crates/coblang-rt-abi/include"
     );
     let inc_quoted = shell_single_quote(inc_raw);
-    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd, cmpile_fn, ret_path_fn) =
-        if host_os == TargetOsFamily::Windows {
-            (
-                "obj",
-                "dll",
-                ".exe",
-                ";",
-                "yes",
-                String::from("cobc -x -o caller.exe"),
-                String::new(),
-                format!(
-                    "_return_path() {{ cygpath -m -l {DQ}$1{DQ} 2>/dev/null || cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
-                ),
-            )
-        } else {
-            (
-                "o",
-                "so",
-                "",
-                ":",
-                "no",
-                String::from("_coblang_cmpile"),
-                format!(
-                    "_coblang_cmpile() {{ if [ -f _coblang_cfg/wasm_target.txt ]; then _n=$#; while [ $_n -gt 0 ]; do case {DQ}$1{DQ} in -ldl|-lpthread|-lcob|-L.) ;; *) set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; esac; shift; _n=$((_n - 1)); done; cobc -x -o caller {DQ}$@{DQ}; return $?; fi; _dlm_inc={SQ}{SQ}; if [ -f _coblang_cfg/dlmopen_compat.h ]; then _dlm_inc={SQ}-include _coblang_cfg/dlmopen_compat.h{SQ}; fi; {cc_quoted} -std=gnu11 -w $_dlm_inc -o caller {DQ}$@{DQ}; }}{LF}"
-                ),
-                format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"),
-            )
-        };
+    let ret_path_fn = if host_os == TargetOsFamily::Windows {
+        format!(
+            "_return_path() {{ cygpath -m -l {DQ}$1{DQ} 2>/dev/null || cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
+        )
+    } else {
+        format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}")
+    };
+    let target_is_windows = host_os == TargetOsFamily::Windows && !is_wasm_target;
+    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd, cmpile_fn) = if target_is_windows {
+        (
+            "obj",
+            "dll",
+            ".exe",
+            ";",
+            "yes",
+            String::from("cobc -x -o caller.exe"),
+            String::new(),
+        )
+    } else {
+        (
+            "o",
+            "so",
+            "",
+            ":",
+            "no",
+            String::from("_coblang_cmpile"),
+            format!(
+                "_coblang_cmpile() {{ if [ -f _coblang_cfg/wasm_target.txt ]; then _n=$#; while [ $_n -gt 0 ]; do case {DQ}$1{DQ} in -ldl|-lpthread|-lcob|-L.) ;; *) set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; esac; shift; _n=$((_n - 1)); done; cobc -x -o caller {DQ}$@{DQ}; return $?; fi; _dlm_inc={SQ}{SQ}; if [ -f _coblang_cfg/dlmopen_compat.h ]; then _dlm_inc={SQ}-include _coblang_cfg/dlmopen_compat.h{SQ}; fi; {cc_quoted} -std=gnu11 -w $_dlm_inc -o caller {DQ}$@{DQ}; }}{LF}"
+            ),
+        )
+    };
     let mut pre = String::with_capacity(1536);
     let _ignored = writeln!(pre, "#!/bin/sh");
     if host_os == TargetOsFamily::Windows {

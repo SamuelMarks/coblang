@@ -77,8 +77,8 @@ NIST_FALLBACK_URL = (
 NIST_TAR_SHA256 = "e4513f26a9b38911f7bf882fe3d3339a80b45cabc2caf85eb3055b0f5ce87ee0"
 
 TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 425, 429, 500, 502, 503, 504})
-DEFAULT_HTTP_MAX_ATTEMPTS = 6
-DEFAULT_GCC_FETCH_WORKERS = 8
+DEFAULT_HTTP_MAX_ATTEMPTS = 8
+DEFAULT_GCC_FETCH_WORKERS = 4
 USER_AGENT = "coblang-test-fetcher/0.3"
 
 
@@ -366,6 +366,43 @@ def github_api_get(
         raise RuntimeError(f"invalid JSON from {url}: {exc}") from exc
 
 
+def fetch_github_raw_blob(
+    blob_sha: str,
+    opener: HttpOpenerProtocol | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """Fetches raw Git blob bytes by `blob_sha` from GitHub's REST Git Blobs API.
+
+    Used as an authenticated fallback when Fastly's `raw.githubusercontent.com` CDN
+    throttles parallel CI jobs with `HTTP 503 Backend.max_conn reached`.
+
+    Args:
+        blob_sha: Expected 40-character Git blob SHA-1 digest.
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
+
+    Returns:
+        Raw Git blob content bytes.
+
+    Raises:
+        RuntimeError: On HTTP or network failure after retries.
+    """
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github.raw+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return http_get_bytes_with_retry(
+        f"https://api.github.com/repos/gcc-mirror/gcc/git/blobs/{blob_sha}",
+        headers=headers,
+        timeout=30.0,
+        opener=opener,
+        sleep_fn=sleep_fn,
+    )
+
+
 def fetch_nist_suite(
     cache_dir: pathlib.Path,
     opener: HttpOpenerProtocol | None = None,
@@ -555,13 +592,20 @@ def fetch_gcc_cobol_suite(
             if git_blob_sha1(existing) == expected_sha:
                 return rel_path, expected_sha
         raw_url = f"https://raw.githubusercontent.com/gcc-mirror/gcc/{GCC_COMMIT}/{rel_path}"
-        data = http_get_bytes_with_retry(
-            raw_url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=30.0,
-            opener=opener,
-            sleep_fn=sleep_fn,
-        )
+        try:
+            data = http_get_bytes_with_retry(
+                raw_url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=30.0,
+                opener=opener,
+                sleep_fn=sleep_fn,
+            )
+        except RuntimeError:
+            data = fetch_github_raw_blob(
+                expected_sha,
+                opener=opener,
+                sleep_fn=sleep_fn,
+            )
         actual_sha = git_blob_sha1(data)
         if actual_sha != expected_sha:
             raise RuntimeError(f"Git blob SHA-1 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}")
@@ -1030,6 +1074,48 @@ def run_self_test() -> int:
                     opener=gcc_opener,
                     sleep_fn=lambda _: None,
                 )
+
+                # Fastly `raw.githubusercontent.com` 503 fallback to `git/blobs/{sha}` (with & without token):
+                def raw_503_fallback_opener(
+                    req: urllib.request.Request,
+                    timeout: float = 30.0,
+                ) -> HttpResponseProtocol:
+                    """Simulates `raw.githubusercontent.com` HTTP 503 while serving `git/blobs` normally.
+
+                    Args:
+                        req: Outbound HTTP request.
+                        timeout: Per-attempt timeout.
+
+                    Returns:
+                        `_MockHttpResponse` for GitHub REST metadata and `git/blobs` endpoints.
+
+                    Raises:
+                        urllib.error.HTTPError: Always (`503`) for `raw.githubusercontent.com`.
+                    """
+                    if "raw.githubusercontent.com" in req.full_url:
+                        raise urllib.error.HTTPError(
+                            req.full_url,
+                            503,
+                            "Backend.max_conn reached",
+                            email.message.Message(),
+                            None,
+                        )
+                    return gcc_opener(req, timeout)
+
+                with unittest.mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=True):
+                    fetch_gcc_cobol_suite(
+                        tmp / "gcc_blob_api_authed",
+                        max_workers=2,
+                        opener=raw_503_fallback_opener,
+                        sleep_fn=lambda _: None,
+                    )
+                with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                    fetch_gcc_cobol_suite(
+                        tmp / "gcc_blob_api_anon",
+                        max_workers=1,
+                        opener=raw_503_fallback_opener,
+                        sleep_fn=lambda _: None,
+                    )
 
             # Blob SHA-1 mismatch error:
             with tc.assertRaises(RuntimeError):
