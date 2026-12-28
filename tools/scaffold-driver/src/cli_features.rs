@@ -10,8 +10,9 @@ use coblang_diag::ebcdic_table::generate_translation_table;
 use coblang_diag::{DiagnosticCode, DiagnosticSink, DialectConfig, SourceMap};
 use coblang_pp::{CopybookResolver, FilesystemCopybookResolver, PpToken, PpTokenKind};
 
+pub use crate::pipeline::format_makefile_rule_for_target;
 use crate::{
-    DependencyEmissionMode, DependencyOutputSpec, DependencyTarget, DriverQuery, LinkBindingMode,
+    DependencyEmissionMode, DependencyOutputSpec, DriverQuery, LinkBindingMode,
     ParsedDriverInvocation,
 };
 
@@ -346,14 +347,8 @@ pub fn collect_ordered_copybooks(
     ordered
 }
 
-/// Host-default object extension emitted in Makefile dependency rules when no `-MT`/`-MQ` is specified.
-#[cfg(windows)]
-const DEFAULT_MAKEFILE_OBJ_EXT: &str = "obj";
-/// Host-default object extension emitted in Makefile dependency rules when no `-MT`/`-MQ` is specified.
-#[cfg(not(windows))]
-const DEFAULT_MAKEFILE_OBJ_EXT: &str = "o";
-
-/// Formats a single Makefile dependency rule (`<targets>:` + prerequisites + optional `-MP` phonies).
+/// Formats a single Makefile dependency rule (`<targets>:` + prerequisites + optional `-MP` phonies)
+/// using the host target's default object extension when no `-MT`/`-MQ` target is specified.
 ///
 /// # Arguments
 ///
@@ -366,40 +361,7 @@ pub fn format_makefile_rule(
     input_display: &str,
     copybooks: &[String],
 ) -> String {
-    let target_header = if spec.targets.is_empty() {
-        let stem = Path::new(input_display)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("a");
-        format!("{stem}.{DEFAULT_MAKEFILE_OBJ_EXT}")
-    } else {
-        spec.targets
-            .iter()
-            .map(|t| match t {
-                DependencyTarget::Literal(s) => s.clone(),
-                DependencyTarget::Quoted(s) => quote_makefile_target(s),
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-
-    let mut all_prereqs = Vec::with_capacity(1 + copybooks.len());
-    all_prereqs.push(input_display.replace(BS, "/"));
-    all_prereqs.extend(copybooks.iter().cloned());
-
-    let mut out = format!("{target_header}:");
-    for item in &all_prereqs {
-        let _ignored = write!(out, " {BS}{LF} {item}");
-    }
-    out.push(LF);
-    out.push(LF);
-
-    if spec.emit_phony_targets {
-        for dep in copybooks {
-            let _ignored = write!(out, "{dep}:{LF}{LF}");
-        }
-    }
-    out
+    format_makefile_rule_for_target(spec, input_display, copybooks, None)
 }
 
 /// Escapes `$`, `#`, and spaces in a Make target string (`-MQ`).

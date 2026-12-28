@@ -1080,7 +1080,7 @@ fn mock_host_link_directives_coverage() -> Result<()> {
 /// Returns `CoblangError` if any invariant check under test fails.
 #[test]
 fn mock_host_full_build_workflow_coverage() -> Result<()> {
-    let cfg = PathBuf::from("/llvm/bin/llvm-config");
+    let cfg = Path::new("/llvm").join("bin").join("llvm-config");
     let lib_dir = PathBuf::from("/llvm/lib");
     let names = vec![String::from("libMLIRIR.a")];
 
@@ -1110,7 +1110,7 @@ fn mock_host_full_build_workflow_coverage() -> Result<()> {
     );
     step_host
         .files
-        .insert(PathBuf::from("/llvm/include/mlir-c/IR.h"));
+        .insert(Path::new("/llvm/include").join("mlir-c").join("IR.h"));
     assert!(try_run_mlir_ffi_build_with_host(&mut step_host, &mut |_| {}).is_err());
 
     step_host.cmds.insert(

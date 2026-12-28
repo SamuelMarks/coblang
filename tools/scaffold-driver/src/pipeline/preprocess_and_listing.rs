@@ -12,8 +12,8 @@ use super::{
 };
 
 use crate::cli_features::{
-    MgFallbackResolver, collect_ordered_copybooks, ensure_parent_dir, format_makefile_rule,
-    render_diagnostics_with_caret, write_dependency_rules,
+    MgFallbackResolver, collect_ordered_copybooks, ensure_parent_dir,
+    format_makefile_rule_for_target, render_diagnostics_with_caret, write_dependency_rules,
 };
 
 use crate::runtime_conf::is_known_compiler_conf_key;
@@ -727,7 +727,12 @@ pub(super) fn run_dependency_only_mode(
         )
         .map(|unit| {
             let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
-            all_rules.push_str(&format_makefile_rule(dep_spec, &disp_name, &copybooks));
+            all_rules.push_str(&format_makefile_rule_for_target(
+                dep_spec,
+                &disp_name,
+                &copybooks,
+                parsed.target_triple_override(),
+            ));
         })
     });
 

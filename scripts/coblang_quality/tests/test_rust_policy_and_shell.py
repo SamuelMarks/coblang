@@ -21,6 +21,7 @@ from coblang_quality.rust_policy import (
 )
 from coblang_quality.shell_coverage import (
     instrument_shell_script,
+    to_posix_shell_path,
     verify_shell_branch_coverage,
 )
 from coblang_quality.tests.test_toolchain_env import create_compliant_workspace
@@ -229,6 +230,9 @@ class RustPolicyAndShellCovTest(unittest.TestCase):
             self.assertEqual(len(sup_errs), 9)
 
             # `shell_coverage`
+            self.assertEqual(to_posix_shell_path(r"C:\Users\runner\tmp\ws"), "/c/Users/runner/tmp/ws")
+            self.assertEqual(to_posix_shell_path("D:/a/coblang"), "/d/a/coblang")
+            self.assertEqual(to_posix_shell_path("/tmp/ws"), "/tmp/ws")
             inst_txt, tgts = instrument_shell_script(
                 '# comment\nf() {\n  for x in a b; do\n    if [ "$x" = a ]; then\n      echo a\n    elif [ "$x" = b ]; then\n      echo b\n    else\n      echo c\n    fi\n    if [ "$x" = a ]; then\n      echo a2\n    fi\n  done\n}\n',
                 "t.sh",

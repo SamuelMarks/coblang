@@ -577,6 +577,37 @@ pub(crate) const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
 pub(crate) const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
     coblang_common::TargetOsFamily::Linux;
 
+/// Resolves the effective runtime [`coblang_common::TargetOsFamily`] for `cobcrun` configuration checks.
+///
+/// Selects [`coblang_common::TargetOsFamily::Linux`] (POSIX `':'` path-list separator) whenever
+/// `cwd` or `COB_CONFIG_DIR` contains a WebAssembly cross-target marker (`wasm_target.txt`), and
+/// falls back to `host_os` otherwise.
+///
+/// # Arguments
+///
+/// * `env_vars` - Ambient `(KEY, VALUE)` environment slice.
+/// * `cwd` - Working directory.
+/// * `host_os` - Host [`coblang_common::TargetOsFamily`].
+#[must_use]
+pub fn effective_runtime_config_os_family(
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    host_os: coblang_common::TargetOsFamily,
+) -> coblang_common::TargetOsFamily {
+    let has_cwd_wasm = cwd.join("_coblang_cfg").join("wasm_target.txt").is_file();
+    let has_cfg_wasm = env_vars
+        .iter()
+        .rfind(|(k, _)| k == "COB_CONFIG_DIR")
+        .map(|(_, v)| v.as_str())
+        .filter(|s| !s.is_empty())
+        .is_some_and(|dir| cwd.join(dir).join("wasm_target.txt").is_file());
+    if has_cwd_wasm || has_cfg_wasm {
+        coblang_common::TargetOsFamily::Linux
+    } else {
+        host_os
+    }
+}
+
 /// Loads, validates, and merges environment variables and `.cfg` files for `cobcrun`.
 ///
 /// # Arguments
@@ -591,7 +622,8 @@ pub fn evaluate_runtime_config(
     cwd: &Path,
     stderr: &mut dyn Write,
 ) -> Option<EvaluatedRuntimeConfig> {
-    evaluate_runtime_config_for_os(explicit_cfg, env_vars, cwd, HOST_RUNTIME_OS_FAMILY, stderr)
+    let eff_os = effective_runtime_config_os_family(env_vars, cwd, HOST_RUNTIME_OS_FAMILY);
+    evaluate_runtime_config_for_os(explicit_cfg, env_vars, cwd, eff_os, stderr)
 }
 
 /// Loads, validates, and merges environment variables and `.cfg` files for `cobcrun` under `host_os`.

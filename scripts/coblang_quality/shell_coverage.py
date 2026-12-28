@@ -184,6 +184,27 @@ def instrument_shell_script(src: str, rel_label: str) -> tuple[str, ShellStaticT
     )
 
 
+def to_posix_shell_path(raw_path: str | pathlib.Path) -> str:
+    """Normalizes a host filesystem path into an MSYS2/Git-Bash-safe POSIX path without drive colons.
+
+    Converts Windows drive-letter paths (such as `C:\\Users\\runner\\tmp` or `D:/a/coblang`) into
+    colon-free MSYS2 mount paths (`/c/Users/runner/tmp`, `/d/a/coblang`) so `IFS=':'` path-list
+    splitting and double-quoted Bash interpolation behave identically on Windows Git Bash and Unix.
+
+    Args:
+        raw_path: Host `pathlib.Path` or string path to normalize.
+
+    Returns:
+        Colon-free forward-slash POSIX shell path string.
+    """
+    text = str(raw_path)
+    if len(text) >= 3 and text[0].isascii() and text[0].isalpha() and text[1] == ":" and text[2] in ("/", "\\"):
+        drive = text[0].lower()
+        rest = text[2:].replace("\\", "/")
+        return f"/{drive}{rest}"
+    return text
+
+
 def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Path) -> None:
     """Executes every instrumented `.sh` wrapper and `precommit-env.sh` branch in a hermetic sandbox.
 
@@ -195,6 +216,10 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
     sh_bin = shutil.which("sh") or "/bin/sh"
     mock_bin = stage_root / "mock_bin"
     mock_bin.mkdir(parents=True, exist_ok=True)
+    p_stage = to_posix_shell_path(stage_root)
+    p_mock_bin = to_posix_shell_path(mock_bin)
+    p_home_with_rust = to_posix_shell_path(stage_root / "home_with_rust")
+    p_no_home = to_posix_shell_path(stage_root / "no_home")
 
     # Stub python3 recording invocations cleanly and exiting 0.
     mock_py = mock_bin / "python3"
@@ -212,10 +237,10 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
         (stage_root / stub_py).write_text("# stub\n", encoding="utf-8")
 
     base_env = {
-        "PATH": f"{mock_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        "HOME": str(stage_root / "home_with_rust"),
-        "COBLANG_SH_COV_LOG": str(cov_log),
-        "COBLANG_ENV_SESSION_CACHE_DIR": str(stage_root / "session_env_cache"),
+        "PATH": f"{mock_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": p_home_with_rust,
+        "COBLANG_SH_COV_LOG": to_posix_shell_path(cov_log),
+        "COBLANG_ENV_SESSION_CACHE_DIR": to_posix_shell_path(stage_root / "session_env_cache"),
     }
     (stage_root / "home_with_rust" / ".cargo" / "bin").mkdir(parents=True, exist_ok=True)
     (stage_root / "home_with_rust" / ".rustup").mkdir(parents=True, exist_ok=True)
@@ -223,9 +248,10 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
     # 1. Exercise POSIX /bin/sh wrapper (`benchmarks/run_benchmarks.sh`) in direct AND source-only modes.
     bench_sh = stage_root / "benchmarks" / "run_benchmarks.sh"
     if bench_sh.is_file():
-        subprocess.run([sh_bin, str(bench_sh), "--help"], env=base_env, check=True)
+        p_bench_sh = to_posix_shell_path(bench_sh)
+        subprocess.run([sh_bin, p_bench_sh, "--help"], env=base_env, check=True)
         subprocess.run(
-            [sh_bin, "-c", f'COBLANG_SH_SOURCE_ONLY=1 . "{bench_sh}"'],
+            [sh_bin, "-c", f'COBLANG_SH_SOURCE_ONLY=1 . "{p_bench_sh}"'],
             env=base_env,
             check=True,
         )
@@ -239,9 +265,10 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
     ):
         sh_file = stage_root / rel_sh
         if sh_file.is_file():
-            subprocess.run([bash_bin, str(sh_file)], env=base_env, check=True)
+            p_sh_file = to_posix_shell_path(sh_file)
+            subprocess.run([bash_bin, p_sh_file], env=base_env, check=True)
             subprocess.run(
-                [bash_bin, "-c", f'COBLANG_SH_SOURCE_ONLY=1 source "{sh_file}"'],
+                [bash_bin, "-c", f'COBLANG_SH_SOURCE_ONLY=1 source "{p_sh_file}"'],
                 env=base_env,
                 check=True,
             )
@@ -249,6 +276,7 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
     # 3. Exhaustively exercise every function and True/False branch arm in `scripts/precommit-env.sh`.
     env_sh = stage_root / "scripts" / "precommit-env.sh"
     if env_sh.is_file():
+        p_env_sh = to_posix_shell_path(env_sh)
         fake_llvm20 = stage_root / "opt_llvm20"
         fake_llvm20.mkdir(parents=True, exist_ok=True)
         fake_llvm23_ok = stage_root / "opt_llvm23_ok"
@@ -268,6 +296,17 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
         shared_sibling = stage_root.parent / "shared-cargo-target" / "global-target"
         shared_sibling.mkdir(parents=True, exist_ok=True)
 
+        p_no20 = to_posix_shell_path(stage_root / "no20")
+        p_no23 = to_posix_shell_path(stage_root / "no23")
+        p_llvm20 = to_posix_shell_path(fake_llvm20)
+        p_llvm23_ok = to_posix_shell_path(fake_llvm23_ok)
+        p_llvm23_bad = to_posix_shell_path(fake_llvm23_badver)
+        p_brew = to_posix_shell_path(fake_brew)
+        p_nobrew = to_posix_shell_path(stage_root / "nobrew")
+        p_shared_vol = to_posix_shell_path(shared_vol)
+        p_no_vol = to_posix_shell_path(stage_root / "no_vol")
+        p_custom_tgt = to_posix_shell_path(stage_root / "custom_tgt")
+
         # Mock `df` controllable via `MOCK_DF_KB` to test both `< 15728640` and `>= 15728640` and empty.
         mock_df = mock_bin / "df"
         mock_df.write_text(
@@ -281,58 +320,58 @@ def _run_hermetic_shell_exercises(stage_root: pathlib.Path, cov_log: pathlib.Pat
         driver_script = f"""
 set -euo pipefail
 # Direct source (cache miss -> probes + cache write, then cache hit -> fast return, then COBLANG_NO_ENV_CACHE=1)
-source "{env_sh}"
-source "{env_sh}"
-COBLANG_NO_ENV_CACHE=1 source "{env_sh}"
+source "{p_env_sh}"
+source "{p_env_sh}"
+COBLANG_NO_ENV_CACHE=1 source "{p_env_sh}"
 # Source-only -> False branch of bottom guard
-COBLANG_SH_SOURCE_ONLY=1 source "{env_sh}"
+COBLANG_SH_SOURCE_ONLY=1 source "{p_env_sh}"
 
 # Cargo & rustup: present, already on PATH / RUSTUP_HOME set, and missing home dir
 unset RUSTUP_HOME
-PATH="{mock_bin}:/usr/bin:/bin"
-coblang_prepend_cargo_bin "{stage_root / "home_with_rust"}"
-coblang_prepend_cargo_bin "{stage_root / "home_with_rust"}"
-coblang_prepend_cargo_bin "{stage_root / "no_home"}"
-coblang_configure_rustup_home "{stage_root / "home_with_rust"}"
-coblang_configure_rustup_home "{stage_root / "home_with_rust"}"
+PATH="{p_mock_bin}:/usr/bin:/bin"
+coblang_prepend_cargo_bin "{p_home_with_rust}"
+coblang_prepend_cargo_bin "{p_home_with_rust}"
+coblang_prepend_cargo_bin "{p_no_home}"
+coblang_configure_rustup_home "{p_home_with_rust}"
+coblang_configure_rustup_home "{p_home_with_rust}"
 unset RUSTUP_HOME
-coblang_configure_rustup_home "{stage_root / "no_home"}"
+coblang_configure_rustup_home "{p_no_home}"
 
 # LLVM 23 explicit match, non-exec miss, wrong-version miss, preset prefix, & complete miss
 unset MLIR_SYS_230_PREFIX LLVM_SYS_231_PREFIX TABLEGEN_230_PREFIX MLIR_SYS_200_PREFIX LLVM_SYS_201_PREFIX TABLEGEN_200_PREFIX
-coblang_configure_llvm_prefixes "23" "" "{stage_root / "no23"}:{fake_llvm23_badver}:{fake_llvm23_ok}"
+coblang_configure_llvm_prefixes "23" "" "{p_no23}:{p_llvm23_bad}:{p_llvm23_ok}"
 coblang_configure_llvm_prefixes "23" "" ""
 unset MLIR_SYS_230_PREFIX LLVM_SYS_231_PREFIX TABLEGEN_230_PREFIX
-coblang_configure_llvm_prefixes "23" "" "{stage_root / "no23"}"
+coblang_configure_llvm_prefixes "23" "" "{p_no23}"
 
 # LLVM 20 match, preset prefix, fallback to 23 (hit & miss), and explicit 20 miss (no fallback)
 unset MLIR_SYS_230_PREFIX LLVM_SYS_231_PREFIX TABLEGEN_230_PREFIX MLIR_SYS_200_PREFIX LLVM_SYS_201_PREFIX TABLEGEN_200_PREFIX
-coblang_configure_llvm_prefixes "" "{stage_root / "no20"}:{fake_llvm20}" ""
+coblang_configure_llvm_prefixes "" "{p_no20}:{p_llvm20}" ""
 coblang_configure_llvm_prefixes "" "" ""
 unset MLIR_SYS_200_PREFIX LLVM_SYS_201_PREFIX TABLEGEN_200_PREFIX
-coblang_configure_llvm_prefixes "" "{stage_root / "no20"}" "{stage_root / "no23"}:{fake_llvm23_ok}"
+coblang_configure_llvm_prefixes "" "{p_no20}" "{p_no23}:{p_llvm23_ok}"
 unset MLIR_SYS_230_PREFIX LLVM_SYS_231_PREFIX TABLEGEN_230_PREFIX
-coblang_configure_llvm_prefixes "" "{stage_root / "no20"}" "{stage_root / "no23"}"
-coblang_configure_llvm_prefixes "20" "{stage_root / "no20"}" "{fake_llvm23_ok}"
+coblang_configure_llvm_prefixes "" "{p_no20}" "{p_no23}"
+coblang_configure_llvm_prefixes "20" "{p_no20}" "{p_llvm23_ok}"
 
 # Brew libs: add once, duplicate skip, missing dir skip
 unset LIBRARY_PATH
-coblang_configure_brew_libs "{fake_brew}:{fake_brew}:{stage_root / "nobrew"}"
+coblang_configure_brew_libs "{p_brew}:{p_brew}:{p_nobrew}"
 
 # Cache & TMPDIR: CARGO_TARGET_DIR set vs sibling shared-cargo-target vs fallback target; low vs high vs empty df
-CARGO_TARGET_DIR="{stage_root / "custom_tgt"}" MOCK_DF_KB="1024" coblang_configure_cache_and_tmpdir "{stage_root}" "{shared_vol}"
+CARGO_TARGET_DIR="{p_custom_tgt}" MOCK_DF_KB="1024" coblang_configure_cache_and_tmpdir "{p_stage}" "{p_shared_vol}"
 unset CARGO_TARGET_DIR
-MOCK_DF_KB="99999999" coblang_configure_cache_and_tmpdir "{stage_root}" "{shared_vol}"
+MOCK_DF_KB="99999999" coblang_configure_cache_and_tmpdir "{p_stage}" "{p_shared_vol}"
 unset CARGO_TARGET_DIR
-MOCK_DF_KB="" coblang_configure_cache_and_tmpdir "{stage_root}" "{stage_root / "no_vol"}"
+MOCK_DF_KB="" coblang_configure_cache_and_tmpdir "{p_stage}" "{p_no_vol}"
 """
         subprocess.run([bash_bin, "-c", driver_script], env=base_env, check=True)
         shutil.rmtree(shared_sibling.parent, ignore_errors=True)
         no_sib_script = f"""
 set -euo pipefail
-COBLANG_SH_SOURCE_ONLY=1 source "{env_sh}"
+COBLANG_SH_SOURCE_ONLY=1 source "{p_env_sh}"
 unset CARGO_TARGET_DIR
-coblang_configure_cache_and_tmpdir "{stage_root}" "{stage_root / "no_vol"}"
+coblang_configure_cache_and_tmpdir "{p_stage}" "{p_no_vol}"
 """
         subprocess.run([bash_bin, "-c", no_sib_script], env=base_env, check=True)
 

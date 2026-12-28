@@ -23,7 +23,9 @@ use super::{
 #[cfg(not(windows))]
 use super::resolve_unix_cross_cc;
 
-use crate::cli_features::{ensure_parent_dir, format_makefile_rule, write_dependency_rules};
+use crate::cli_features::{
+    ensure_parent_dir, format_makefile_rule_for_target, write_dependency_rules,
+};
 
 use crate::wasm_runtime::{
     WasmtimeInvocationPlan, emit_wasm_interface_sidecars_if_requested, execute_wasm_via_wasmtime,
@@ -174,9 +176,7 @@ pub(super) fn run_codegen_mode(
             cobol_idx = cobol_idx.saturating_add(1);
             continue;
         };
-        if let Some(dep_spec) = &parsed.dependency_spec {
-            md_rules.push_str(&format_makefile_rule(dep_spec, input, &bundle.copybooks));
-        }
+        append_codegen_makefile_rule(&mut md_rules, parsed, input, &bundle.copybooks);
         if had_frontend_error {
             cobol_idx = cobol_idx.saturating_add(1);
             continue;
@@ -218,6 +218,30 @@ pub(super) fn run_codegen_mode(
         return run_compiled_job(parsed, job, artifact_path, env_vars, cwd, stdout, stderr);
     }
     Ok(0)
+}
+
+/// Appends a target-aware `-MD` Makefile dependency rule when `parsed.dependency_spec` is set.
+///
+/// # Arguments
+///
+/// * `md_rules` - Mutable Makefile rule accumulator.
+/// * `parsed` - Parsed driver CLI options.
+/// * `input` - Root COBOL source path displayed as the first prerequisite.
+/// * `copybooks` - Ordered list of copybook prerequisites.
+fn append_codegen_makefile_rule(
+    md_rules: &mut String,
+    parsed: &ParsedDriverInvocation,
+    input: &str,
+    copybooks: &[String],
+) {
+    if let Some(dep_spec) = &parsed.dependency_spec {
+        md_rules.push_str(&format_makefile_rule_for_target(
+            dep_spec,
+            input,
+            copybooks,
+            parsed.target_triple_override(),
+        ));
+    }
 }
 
 /// Writes `-MD` / `-MMD` Makefile dependency sidecars when `parsed.dependency_spec` is present.

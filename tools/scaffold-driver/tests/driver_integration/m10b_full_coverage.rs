@@ -984,3 +984,89 @@ fn runtime_conf_os_pathsep_trace_file_coverage() -> Result<()> {
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
+
+/// Verifies that WebAssembly cross-target sandboxes (`wasm_target.txt`) enforce POSIX `':'`
+/// `trace_file` diagnostics and `.o` Makefile dependency rules even when hosted on Windows.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary fixture creation or cleanup fails.
+///
+/// # Panics
+///
+/// Panics if any cross-target runtime configuration or Makefile rule assertion fails.
+#[test]
+fn wasm_sandbox_runtime_conf_and_makefile_ext_coverage() -> Result<()> {
+    use coblang_common::TargetOsFamily;
+    use coblang_scaffold_driver::cli_features::format_makefile_rule_for_target;
+    use coblang_scaffold_driver::runtime_conf::{
+        effective_runtime_config_os_family, evaluate_runtime_config,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("coblang-10b-wasm-rtsep-{}", std::process::id()));
+    let _ignored = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    std::fs::write(
+        tmp.join("unix_bad_trace.cfg"),
+        format!("trace_file /tmp:/temp{LF}"),
+    )?;
+
+    let empty_cfg_env = vec![
+        (String::from("COB_CONFIG_DIR"), String::new()),
+        (String::from("LC_ALL"), String::from("C")),
+    ];
+    assert_eq!(
+        effective_runtime_config_os_family(&empty_cfg_env, &tmp, TargetOsFamily::Windows),
+        TargetOsFamily::Windows
+    );
+    let custom_cfg_dir = tmp.join("custom_cfg");
+    std::fs::create_dir_all(&custom_cfg_dir)?;
+    let cfg_env = vec![
+        (String::from("COB_CONFIG_DIR"), String::from("custom_cfg")),
+        (String::from("LC_ALL"), String::from("C")),
+    ];
+    assert_eq!(
+        effective_runtime_config_os_family(&cfg_env, &tmp, TargetOsFamily::Windows),
+        TargetOsFamily::Windows
+    );
+    std::fs::write(custom_cfg_dir.join("wasm_target.txt"), "wasm32-wasip1\n")?;
+    assert_eq!(
+        effective_runtime_config_os_family(&cfg_env, &tmp, TargetOsFamily::Windows),
+        TargetOsFamily::Linux
+    );
+    std::fs::create_dir_all(tmp.join("_coblang_cfg"))?;
+    std::fs::write(
+        tmp.join("_coblang_cfg").join("wasm_target.txt"),
+        "wasm32-wasip1\n",
+    )?;
+    assert_eq!(
+        effective_runtime_config_os_family(&[], &tmp, TargetOsFamily::Windows),
+        TargetOsFamily::Linux
+    );
+    let mut err = Vec::new();
+    assert!(evaluate_runtime_config(Some("unix_bad_trace.cfg"), &[], &tmp, &mut err).is_none());
+    assert!(String::from_utf8_lossy(&err).contains("should not contain ':'"));
+
+    let default_dep_spec = DependencyOutputSpec {
+        mode: DependencyEmissionMode::PreprocessOnlyM,
+        output_file: None,
+        targets: Vec::new(),
+        emit_phony_targets: false,
+        assume_missing_generated: false,
+    };
+    let root_rule = format_makefile_rule_for_target(&default_dep_spec, "/", &[], None);
+    assert!(root_rule.starts_with("a."));
+    let wasm_rule =
+        format_makefile_rule_for_target(&default_dep_spec, "prog.cob", &[], Some("wasm32-wasip1"));
+    assert!(wasm_rule.starts_with("prog.o:"));
+    let win_rule = format_makefile_rule_for_target(
+        &default_dep_spec,
+        "prog.cob",
+        &[],
+        Some("x86_64-pc-windows-msvc"),
+    );
+    assert!(win_rule.starts_with("prog.obj:"));
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}

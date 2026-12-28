@@ -486,7 +486,7 @@ pub(super) fn decode_nul_terminated_strings(raw: &[u8], max_count: usize) -> Vec
     out
 }
 
-/// Loads initial `KEY=VALUE` host environment variables via the active [`WasiSyscallVtable`].
+/// Loads initial `KEY=VALUE` host environment variables via the active [`super::WasiSyscallVtable`].
 pub(super) fn load_host_environ_map() -> BTreeMap<String, Option<String>> {
     let sys = wasi_sys();
     let mut map = BTreeMap::new();

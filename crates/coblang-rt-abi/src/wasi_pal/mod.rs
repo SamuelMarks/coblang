@@ -534,15 +534,15 @@ pub struct WasiStatSummary {
     pub is_dir: bool,
 }
 
-/// [`Write`] adapter writing directly to WASI file descriptor `1` (`stdout`).
+/// [`std::io::Write`] adapter writing directly to WASI file descriptor `1` (`stdout`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasiStdoutWriter;
 
-/// [`Write`] adapter writing directly to WASI file descriptor `2` (`stderr`).
+/// [`std::io::Write`] adapter writing directly to WASI file descriptor `2` (`stderr`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasiStderrWriter;
 
-/// [`Read`] adapter reading directly from WASI file descriptor `0` (`stdin`).
+/// [`std::io::Read`] adapter reading directly from WASI file descriptor `0` (`stdin`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasiStdinReader;
 
@@ -553,7 +553,7 @@ pub struct WasiPalStream {
     fd: i32,
 }
 
-/// [`VirtualFsBackend`] and [`StorageBackend`] backed by WASI Preview 1 preopened host directories.
+/// [`coblang_fileio::VirtualFsBackend`] and [`coblang_fileio::StorageBackend`] backed by WASI Preview 1 preopened host directories.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasiPalVfs;
 

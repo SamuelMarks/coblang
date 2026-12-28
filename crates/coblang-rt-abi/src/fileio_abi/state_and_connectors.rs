@@ -654,7 +654,7 @@ pub(super) fn has_cross_proc_lock_fs() -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError`] if `path` cannot be opened.
+/// Returns [`coblang_common::CoblangError`] if `path` cannot be opened.
 pub(super) fn open_existing_page_io(path: &Path, perm: DiskAccessPerm) -> Result<Box<dyn PageIo>> {
     if crate::wasm_host_abi::is_memory_vfs_mode_active() {
         Ok(Box::new(VfsPageIo::open_existing(

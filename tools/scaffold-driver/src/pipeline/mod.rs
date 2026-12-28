@@ -309,3 +309,65 @@ enum CobcrunParseOutcome {
     /// Parsed options ready for runtime config validation and execution.
     Ready(CobcrunReadyPlan),
 }
+
+/// Formats a Makefile dependency rule (`<targets>:` + prerequisites + optional `-MP` phonies)
+/// using the object file extension of `target_triple_override` (or the host default when `None`).
+///
+/// # Arguments
+///
+/// * `spec` - [`crate::DependencyOutputSpec`] (`-MT`, `-MQ`, `-MP`).
+/// * `input_display` - Root COBOL source path displayed as the first prerequisite.
+/// * `copybooks` - Ordered list of copybook prerequisites.
+/// * `target_triple_override` - Optional `--target=<triple>` override (`wasm32-*` -> `"o"`, `*-windows-msvc` -> `"obj"`).
+#[must_use]
+pub fn format_makefile_rule_for_target(
+    spec: &crate::DependencyOutputSpec,
+    input_display: &str,
+    copybooks: &[String],
+    target_triple_override: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let target_header = if spec.targets.is_empty() {
+        let obj_ext = target_triple_override.map_or_else(
+            || {
+                cobcrun_loader::default_object_extension(
+                    &coblang_codegen::host_default_target_triple(),
+                )
+            },
+            cobcrun_loader::default_object_extension,
+        );
+        let stem = Path::new(input_display)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("a");
+        format!("{stem}.{obj_ext}")
+    } else {
+        spec.targets
+            .iter()
+            .map(|t| match t {
+                crate::DependencyTarget::Literal(s) => s.clone(),
+                crate::DependencyTarget::Quoted(s) => crate::cli_features::quote_makefile_target(s),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let mut all_prereqs = Vec::with_capacity(1 + copybooks.len());
+    all_prereqs.push(input_display.replace(BS, "/"));
+    all_prereqs.extend(copybooks.iter().cloned());
+
+    let mut out = format!("{target_header}:");
+    for item in &all_prereqs {
+        let _ignored = write!(out, " {BS}{LF} {item}");
+    }
+    out.push(LF);
+    out.push(LF);
+
+    if spec.emit_phony_targets {
+        for dep in copybooks {
+            let _ignored = write!(out, "{dep}:{LF}{LF}");
+        }
+    }
+    out
+}
