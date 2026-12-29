@@ -466,7 +466,10 @@ pub extern "C" fn cob_tidy() {
     report_abi::reset_report_runtime_state();
     screen_abi::reset_screen_runtime_state();
     sort_abi::reset_all_sort_sessions();
-    with_c_abi_state(CAbiRuntimeState::reset);
+    with_c_abi_state(|st| {
+        st.reset();
+        st.restore_signal_handlers();
+    });
     cob_lifecycle_abi::reset_all_static_tu_entries();
     clear_dynamic_module_registry();
     restore_static_tu_entries();

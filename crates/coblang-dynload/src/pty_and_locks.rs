@@ -69,6 +69,9 @@ use crate::posix_openpt;
 use crate::ptsname;
 
 #[cfg(unix)]
+use crate::signal;
+
+#[cfg(unix)]
 use crate::tcgetattr;
 
 #[cfg(unix)]
@@ -389,6 +392,103 @@ pub(super) fn to_c_arg_buffer(text: &str) -> Vec<u8> {
     buf
 }
 
+#[cfg(unix)]
+/// Acquires the process-wide mutex serializing in-process `cob_init`/`cob_tidy` signal changes
+/// against concurrent child-pipe writes.
+fn lock_unix_session_signals() -> std::sync::MutexGuard<'static, ()> {
+    /// Process-wide mutex coordinating temporary POSIX `SIGPIPE`/`SIGSEGV` handler transitions.
+    static UNIX_SESSION_SIGNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    UNIX_SESSION_SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+/// RAII guard serializing an in-process `cob_init`/`cob_tidy` session and restoring the host
+/// process's `SIGPIPE` (`13`) and `SIGSEGV` (`11`) dispositions before DSO handles are unloaded.
+struct ScopedUnixSessionSignalRestore {
+    /// Held process-wide session signal mutex guard.
+    _lock: std::sync::MutexGuard<'static, ()>,
+    /// Host `SIGPIPE` (`13`) disposition captured prior to `cob_init`.
+    prev_sigpipe: usize,
+    /// Host `SIGSEGV` (`11`) disposition captured prior to `cob_init`.
+    prev_sigsegv: usize,
+}
+
+#[cfg(unix)]
+impl ScopedUnixSessionSignalRestore {
+    /// Locks `UNIX_SESSION_SIGNAL_LOCK` and snapshots the caller's `SIGPIPE` and `SIGSEGV` handlers.
+    #[expect(
+        unsafe_code,
+        reason = "Audited POSIX `signal` probe-and-restore of `SIGPIPE` (`13`) and `SIGSEGV` (`11`) under `UNIX_SESSION_SIGNAL_LOCK`."
+    )]
+    fn enter() -> Self {
+        let lock = lock_unix_session_signals();
+        // SAFETY: Probes and immediately restores `SIGPIPE` (`13`) and `SIGSEGV` (`11`) while `lock` is held.
+        let (prev_sigpipe, prev_sigsegv) = unsafe {
+            let p_pipe = signal(13, 1);
+            let _ignored_p = signal(13, p_pipe);
+            let p_segv = signal(11, 0);
+            let _ignored_s = signal(11, p_segv);
+            (p_pipe, p_segv)
+        };
+        Self {
+            _lock: lock,
+            prev_sigpipe,
+            prev_sigsegv,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ScopedUnixSessionSignalRestore {
+    /// Restores the host `SIGPIPE` (`13`) and `SIGSEGV` (`11`) dispositions captured in [`Self::enter`].
+    #[expect(
+        unsafe_code,
+        reason = "Audited restoration of prior POSIX `SIGPIPE` and `SIGSEGV` dispositions before `_lock` drops."
+    )]
+    fn drop(&mut self) {
+        // SAFETY: `self._lock` is still held during `drop`, and both values came from `signal` in `enter()`.
+        unsafe {
+            let _ignored_p = signal(13, self.prev_sigpipe);
+            let _ignored_s = signal(11, self.prev_sigsegv);
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// Writes and flushes `bytes` into `writer` with `SIGPIPE` (`13`) masked to `SIG_IGN` (`1`) on Unix.
+///
+/// Coordinates with [`execute_cobcrun_session`] via `UNIX_SESSION_SIGNAL_LOCK` on Unix so writing to
+/// an already-exited child `stdin` pipe always returns `BrokenPipe` cleanly without raising `SIGPIPE`.
+///
+/// # Arguments
+///
+/// * `writer` - Destination stream (such as a child process `stdin` pipe).
+/// * `bytes` - Payload bytes to write before flushing `writer`.
+pub fn write_all_ignoring_sigpipe(writer: &mut dyn std::io::Write, bytes: &[u8]) {
+    #[cfg(unix)]
+    let _sig_lock = lock_unix_session_signals();
+    #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "Temporarily masks POSIX `SIGPIPE` (`13`) to `SIG_IGN` (`1`) under `UNIX_SESSION_SIGNAL_LOCK`."
+    )]
+    // SAFETY: `13` is POSIX `SIGPIPE` and `1` is `SIG_IGN`; restored below while `_sig_lock` is held.
+    let prev_pipe = unsafe { signal(13, 1) };
+    let _ignored_w = writer.write_all(bytes);
+    let _ignored_f = writer.flush();
+    #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "Restores prior POSIX `SIGPIPE` (`13`) disposition under `UNIX_SESSION_SIGNAL_LOCK`."
+    )]
+    // SAFETY: `prev_pipe` was returned by `signal(13, 1)` above while `_sig_lock` is held.
+    unsafe {
+        let _ignored_r = signal(13, prev_pipe);
+    }
+}
+
 /// Loads `libcoblang_rt`, preloads any requested shared objects, resolves and executes `spec.target`
 /// (`cob_init` -> `entry.call()` -> `cob_tidy`), and returns `(exit_status_u8, failed_preloads)`.
 ///
@@ -434,9 +534,14 @@ pub fn execute_cobcrun_session(spec: &CobcrunExecSpec<'_>) -> Result<(u8, Vec<St
     let c_ptrs: Vec<*const c_char> = c_bufs.iter().map(|b| b.as_ptr().cast::<c_char>()).collect();
     let argc = c_int::try_from(c_ptrs.len()).unwrap_or(c_int::MAX);
 
-    cob_init_fn(argc, c_ptrs.as_ptr());
-    let rc = entry.call();
-    cob_tidy_fn();
+    let rc = {
+        #[cfg(unix)]
+        let _signal_guard = ScopedUnixSessionSignalRestore::enter();
+        cob_init_fn(argc, c_ptrs.as_ptr());
+        let call_rc = entry.call();
+        cob_tidy_fn();
+        call_rc
+    };
     drop(kept_handles);
     let [exit_byte, _, _, _] = rc.to_le_bytes();
     Ok((exit_byte, failed_preloads))

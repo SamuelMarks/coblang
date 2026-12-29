@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use coblang_common::{
     Capability, CompilationMode, CompileCSpec, CompileCobolSpec, DiagnosticSeverity, Dialect,
-    DriverFlavor, ExpectedDiagnostic, OptimizationLevel, OutputMatcher, Provenance, Result,
-    RunBinarySpec, SourceFormat, SuiteId, TestManifest, TestOutcome, TestStep, TextEncoding,
-    WorkspaceFile,
+    DriverFlavor, ExpectedDiagnostic, OptimizationLevel, OutputMatcher, PointerByteWidth,
+    Provenance, Result, RunBinarySpec, SourceFormat, SuiteId, TestManifest, TestOutcome, TestStep,
+    TextEncoding, WorkspaceFile,
 };
 use coblang_scaffold_driver::execute_compiler_driver;
 use coblang_test_runner::capabilities::HostCapabilities;
 use coblang_test_runner::engine::{
     CompilerBackend, RunnerConfig, SandboxRetention, WasmRunnerMode, execute_single_test,
-    normalize_upstream_draft_manifest,
+    normalize_upstream_draft_manifest, normalize_upstream_draft_manifest_for_target,
 };
 
 /// Monotonic counter for isolated temporary directories in this test binary.
@@ -348,6 +348,31 @@ fn normalize_upstream_run_file_0079_and_0138_arms() -> Result<()> {
         n0138.files.first().map(|f| f.contents.as_slice()),
         Some(b">>TURN EC-I-O CHECKING OFF\n".as_slice())
     );
+
+    let m0089 = build_manifest(
+        "gnucobol/run_file/0089_extfh_line_sequential_files_direct_extfh",
+        SuiteId::GnuCobol,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        normalize_upstream_draft_manifest_for_target(&m0089, PointerByteWidth::Bytes8),
+        Cow::Borrowed(_)
+    ));
+
+    let m0097 = build_manifest(
+        "gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit",
+        SuiteId::GnuCobol,
+        Vec::new(),
+        vec![TestStep::WriteFile(WorkspaceFile {
+            relative_path: String::from("prog.cob"),
+            contents: b"IDENTIFICATION DIVISION.\n".to_vec(),
+        })],
+    );
+    assert!(matches!(
+        normalize_upstream_draft_manifest_for_target(&m0097, PointerByteWidth::Bytes8),
+        Cow::Owned(_)
+    ));
     core::hint::black_box(Ok(()))
 }
 
@@ -420,6 +445,7 @@ fn normalize_upstream_screen_misc_and_refmod_draft_manifests_all_arms() -> Resul
         "gnucobol/run_manual_screen/0062_crt_status_clause",
         "gnucobol/run_misc/0008_currency_sign_with_picture_symbol",
         "gnucobol/run_misc/0014_external_data_item_size_mismatch",
+        "gnucobol/run_misc/0193_test_cobol_c_interface",
         "gnucobol/run_refmod/0012_reference_modification_checks_in_group",
     ] {
         let mut cb = make_cobol_step(CompilationMode::BuildExecutable, "prog.cob", "prog", true);
@@ -429,7 +455,7 @@ fn normalize_upstream_screen_misc_and_refmod_draft_manifests_all_arms() -> Resul
             SuiteId::GnuCobol,
             vec![WorkspaceFile {
                 relative_path: String::from("prog.cob"),
-                contents: b"ACCEPT scr\n       77  EUROS    PIC U99v99.\nPIC c9,999.\n77  DOLLARS  Pic $$,$$9.99.\n           MOVE 12.34 TO EUROS\n           MULTIPLY euros BY 1000 GIVING cents.\n".to_vec(),
+                contents: b"ACCEPT scr\n       77  EUROS    PIC U99v99.\nPIC c9,999.\n77  DOLLARS  Pic $$,$$9.99.\n           MOVE 12.34 TO EUROS\n           MULTIPLY euros BY 1000 GIVING cents.\nPROCEDURE DIVISION USING BY VALUE n, x, BY REFERENCE y.\n".to_vec(),
             }],
             vec![
                 TestStep::CompileCobol(cb),
@@ -530,6 +556,17 @@ fn normalize_upstream_syn_draft_manifests_and_borrowed_fallback() -> Result<()> 
     let n_fall = normalize_upstream_draft_manifest(&m_fall);
     if let Some(TestStep::CompileCobol(cb)) = n_fall.steps.get(2) {
         assert!(cb.expected_success);
+    }
+
+    for syn_unskip_id in [
+        "gnucobol/syn_literals/0012_acucobol_32bit_literal_size",
+        "gnucobol/syn_misc/0055_any_length_item_as_formal_parameter",
+        "gnucobol/syn_misc/0056_any_length_item_as_by_value_formal_parameter",
+    ] {
+        let mut m_unskip = build_manifest(syn_unskip_id, SuiteId::GnuCobol, Vec::new(), Vec::new());
+        m_unskip.skip_reason = Some(String::from("draft"));
+        let n_unskip = normalize_upstream_draft_manifest(&m_unskip);
+        assert!(n_unskip.skip_reason.is_none());
     }
 
     let m_other = build_manifest(

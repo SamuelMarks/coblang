@@ -473,24 +473,7 @@ pub(super) fn is_apply_commit_file_allowed(file_name: &str) -> bool {
         .with_borrow(|sc| !sc.active || sc.enrolled_files.contains(&file_name.to_ascii_uppercase()))
 }
 
-/// Records a non-null 2-byte `FILE STATUS` storage pointer for `file_name`.
-///
-/// # Arguments
-///
-/// * `file_name` - Logical COBOL `FD` connector name.
-/// * `status_ptr` - Optional 2-byte Working-Storage `FILE STATUS` buffer pointer.
-pub(super) fn remember_connector_status_ptr(file_name: &str, status_ptr: *mut u8) {
-    if !status_ptr.is_null() {
-        TX_APPLY_SCOPE.with_borrow_mut(|sc| {
-            let _ignored = sc.status_ptrs.insert(
-                file_name.to_ascii_uppercase(),
-                status_ptr.expose_provenance(),
-            );
-        });
-    }
-}
-
-/// Writes `status` into the registered 2-byte `FILE STATUS` slot for `file_name` (and raises `EC-I-O-*` when non-`"00"`).
+/// Writes `status` into the enrolled 2-byte `FILE STATUS` slot for `file_name` (and raises `EC-I-O-*` when non-`"00"`).
 ///
 /// # Arguments
 ///
@@ -498,14 +481,14 @@ pub(super) fn remember_connector_status_ptr(file_name: &str, status_ptr: *mut u8
 /// * `status` - Two-byte ASCII `FILE STATUS` code (`*b"00"` or `*b"30"`).
 #[expect(
     unsafe_code,
-    reason = "Restores provenanced Working-Storage `FILE STATUS` pointer registered by `OPEN` or `APPLY COMMIT`."
+    reason = "Restores provenanced Working-Storage `FILE STATUS` pointer enrolled via `coblang_rt_tx_enroll_file`."
 )]
 pub(super) fn propagate_tx_file_status(file_name: &str, status: [u8; 2]) {
     let addr_opt = TX_APPLY_SCOPE
         .with_borrow(|sc| sc.status_ptrs.get(&file_name.to_ascii_uppercase()).copied());
     if let Some(addr) = addr_opt {
         let ptr = core::ptr::with_exposed_provenance_mut::<[u8; 2]>(addr);
-        // SAFETY: `addr` points to a live 2-byte `Working-Storage` `FILE STATUS` buffer for the active run unit.
+        // SAFETY: `addr` points to a live 2-byte `Working-Storage` `FILE STATUS` buffer enrolled for the active run unit via `coblang_rt_tx_enroll_file`.
         unsafe {
             *ptr = status;
         }

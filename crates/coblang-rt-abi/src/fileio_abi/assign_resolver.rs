@@ -22,8 +22,7 @@ use super::open_close_abi::{
 };
 
 use super::state_and_connectors::{
-    active_callfh_handler, mark_tx_connector_dirty, remember_connector_status_ptr,
-    with_fileio_state_mut,
+    active_callfh_handler, mark_tx_connector_dirty, with_fileio_state_mut,
 };
 
 use super::{
@@ -95,7 +94,6 @@ pub unsafe extern "C" fn coblang_rt_file_close(
             ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            remember_connector_status_ptr(&conn.spec.file_name, status_ptr);
             let pm = conn.active_mode;
             let trace_on = is_connector_trace_enabled(conn);
             let code = if let Some(callfh) = active_callfh_handler() {
@@ -206,7 +204,6 @@ pub unsafe extern "C" fn coblang_rt_file_read(
             ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            remember_connector_status_ptr(&conn.spec.file_name, status_ptr);
             let resolved_kidx = u16::try_from(key_idx.max(0)).unwrap_or(0);
             let code = if let Some(callfh) = active_callfh_handler() {
                 let fh_reg = ensure_connector_fh_reg(
@@ -513,7 +510,6 @@ pub unsafe extern "C" fn coblang_rt_file_rewrite(
             ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            remember_connector_status_ptr(&conn.spec.file_name, status_ptr);
             let code = if let Some(callfh) = active_callfh_handler() {
                 let fh_reg = ensure_connector_fh_reg(
                     &mut st.fh_regs,
@@ -693,7 +689,6 @@ pub unsafe extern "C" fn coblang_rt_file_delete_physical(
             ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            remember_connector_status_ptr(&conn.spec.file_name, status_ptr);
             let (raw_bytes, code) = if let Some(callfh) = active_callfh_handler() {
                 let fh_reg = ensure_connector_fh_reg(&mut st.fh_regs, &key, conn, 0);
                 // SAFETY: `fh_reg.fcd_buf` is a pinned `FCD3` block and `dyn_opt` spans valid caller bytes.
@@ -896,7 +891,6 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
             ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            remember_connector_status_ptr(&conn.spec.file_name, status_ptr);
             let code = if let Some(callfh) = active_callfh_handler() {
                 let fh_reg = ensure_connector_fh_reg(&mut st.fh_regs, &key, conn, 0);
                 // SAFETY: `fh_reg.fcd_buf` is a pinned `FCD3` block.

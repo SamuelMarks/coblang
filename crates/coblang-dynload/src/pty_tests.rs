@@ -5,6 +5,15 @@ use super::*;
 #[cfg(unix)]
 use std::io::{Read, Write};
 
+/// Serializes unit tests that read or override the process-wide [`DynloadFsProbe`] table.
+fn lock_dynload_fs_probe_test() -> std::sync::MutexGuard<'static, ()> {
+    /// Shared mutex guarding [`register_dynload_fs_probe`] mutations against concurrent probe readers.
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(unix)]
 /// Configurable mock [`PtyBackend`] for deterministic error-branch testing.
 struct MockPtyBackend {
@@ -218,6 +227,7 @@ impl Win32ConPtyBackend for MockWin32ConPtyBackend {
 /// Panics if any assertion in this test fails.
 #[test]
 fn win32_conpty_and_dl_all_branches() {
+    let _probe_guard = lock_dynload_fs_probe_test();
     assert!(open_conpty_session(25, 0, "zero_c").is_err());
     for (r, c) in [(0_u16, 80_u16), (25_u16, 80_u16)] {
         if let Ok(sess) = open_conpty_session(r, c, "live_conpty") {
@@ -289,6 +299,7 @@ fn win32_conpty_and_dl_all_branches() {
 /// Panics if any assertion in this test fails.
 #[test]
 fn macho_or_elf_extensionless_binary_probe() {
+    let _probe_guard = lock_dynload_fs_probe_test();
     let dir = std::env::temp_dir().join(format!("coblang-binprobe-{}", std::process::id()));
     let _ignored = std::fs::create_dir_all(&dir);
     assert!(!is_macho_or_elf_file(&dir.join("missing")));
@@ -397,6 +408,7 @@ fn custom_dynload_fs_probe_registration_and_reset() {
         PathBuf::from("/virtual_pwd")
     }
 
+    let _probe_guard = lock_dynload_fs_probe_test();
     register_dynload_fs_probe(Some(DynloadFsProbe {
         is_file: fake_is_file,
         is_dir: fake_is_dir,

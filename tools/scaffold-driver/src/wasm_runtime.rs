@@ -1332,8 +1332,7 @@ fn handle_wasm_rpc_exec(
     };
     if let Some(input) = &req.stdin_bytes {
         let _piped = child.stdin.take().map(|mut sin| {
-            let _ignored = sin.write_all(input);
-            let _ignored = sin.flush();
+            coblang_dynload::write_all_ignoring_sigpipe(&mut sin, input);
         });
     }
     let (rc, out_b, err_b) = child

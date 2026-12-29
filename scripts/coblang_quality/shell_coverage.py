@@ -369,9 +369,10 @@ MOCK_DF_KB="" coblang_configure_cache_and_tmpdir "{p_stage}" "{p_no_vol}"
         shutil.rmtree(shared_sibling.parent, ignore_errors=True)
         no_sib_script = f"""
 set -euo pipefail
+PATH="{p_mock_bin}:/usr/bin:/bin"
 COBLANG_SH_SOURCE_ONLY=1 source "{p_env_sh}"
 unset CARGO_TARGET_DIR
-coblang_configure_cache_and_tmpdir "{p_stage}" "{p_no_vol}"
+MOCK_DF_KB="" coblang_configure_cache_and_tmpdir "{p_stage}" "{p_no_vol}"
 """
         subprocess.run([bash_bin, "-c", no_sib_script], env=base_env, check=True)
 

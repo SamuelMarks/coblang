@@ -22,8 +22,8 @@ use super::seq_rel_ops_abi::{execute_open_on_connector, resolve_effective_io_ove
 use super::state_and_connectors::{
     acquire_wal_owner_lock, active_callfh_handler, bind_active_engine_tx_journal,
     commit_enrolled_ws_snapshots, is_apply_commit_file_allowed, open_existing_page_io,
-    propagate_tx_file_status, remember_connector_status_ptr, rollback_enrolled_ws_snapshots,
-    with_fileio_state, with_fileio_state_mut,
+    propagate_tx_file_status, rollback_enrolled_ws_snapshots, with_fileio_state,
+    with_fileio_state_mut,
 };
 
 use super::{
@@ -974,7 +974,6 @@ pub unsafe extern "C" fn coblang_rt_file_open(
             ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            remember_connector_status_ptr(&conn.spec.file_name, status_ptr);
             if let Some(callfh) = active_callfh_handler() {
                 let fh_reg = ensure_connector_fh_reg(&mut st.fh_regs, &key, conn, 0);
                 // SAFETY: `fh_reg.fcd_buf` is a pinned 216-byte `FCD3` block and `dyn_opt` spans valid caller bytes.

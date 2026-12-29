@@ -441,12 +441,12 @@ fn cobcrun_session_dispatch_and_error_branches() -> Result<()> {
 
     let rt_valid = dir.join("rt_valid");
     fs::create_dir_all(&rt_valid)?;
-    compile_c_shared(
-        &dir,
-        "rt3",
-        "void cob_init(int c, const char **v) { (void)c; (void)v; }\nvoid cob_tidy(void) {}",
-        &rt_valid.join("libcoblang_rt.so"),
-    )?;
+    let rt3_c = if cfg!(unix) {
+        "#include <signal.h>\nvoid leaked_sigpipe(int s) { (void)s; }\nvoid cob_init(int c, const char **v) { (void)c; (void)v; signal(13, leaked_sigpipe); }\nvoid cob_tidy(void) { signal(13, leaked_sigpipe); }"
+    } else {
+        "void cob_init(int c, const char **v) { (void)c; (void)v; }\nvoid cob_tidy(void) {}"
+    };
+    compile_c_shared(&dir, "rt3", rt3_c, &rt_valid.join("libcoblang_rt.so"))?;
 
     let preloads = vec![String::from("submod"), String::from("no_such_preload")];
     let args_nul = vec![String::from("arg\0one")];
@@ -459,6 +459,13 @@ fn cobcrun_session_dispatch_and_error_branches() -> Result<()> {
     })?;
     assert_eq!(rc_bare, 12);
     assert_eq!(failed_list, vec![String::from("no_such_preload")]);
+    {
+        use std::io::Write as _;
+        let (pr, mut pw) = std::io::pipe()?;
+        drop(pr);
+        assert!(pw.write_all(b"after_session").is_err());
+        coblang_dynload::write_all_ignoring_sigpipe(&mut pw, b"masked_sigpipe");
+    }
 
     let slash_target = sub.join("submod").to_string_lossy().into_owned();
     for (args_slice, expected_rc) in [

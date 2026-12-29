@@ -219,6 +219,9 @@ pub use self::pty_and_locks::{
     preload_module_by_name, preload_module_with_scope, run_target_cobcrun_session_cli,
 };
 
+#[cfg(not(target_family = "wasm"))]
+pub use self::pty_and_locks::write_all_ignoring_sigpipe;
+
 #[cfg(windows)]
 pub use self::pty_and_locks::{open_conpty_session, win32_pipe_available_bytes};
 
@@ -642,6 +645,13 @@ unsafe extern "C" {
     /// * `optional_actions` - `TCSANOW` (`0`).
     /// * `termios_p` - Input `termios` buffer pointer.
     fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const RawPtyTermios) -> c_int;
+    /// Installs a POSIX signal disposition for `sig`, returning the previous handler word.
+    ///
+    /// # Arguments
+    ///
+    /// * `sig` - POSIX signal number (`11` = `SIGSEGV`, `13` = `SIGPIPE`).
+    /// * `handler` - Handler function address or `SIG_DFL` (`0`) / `SIG_IGN` (`1`).
+    fn signal(sig: c_int, handler: usize) -> usize;
 }
 
 #[cfg(unix)]
