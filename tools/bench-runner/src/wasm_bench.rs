@@ -546,7 +546,10 @@ fn run_wasm_hyperfine(
         ],
         cwd: slot_dir.to_path_buf(),
         env: wctx.subproc_env.to_vec(),
-        timeout: wctx.args.timeout,
+        timeout: wctx
+            .args
+            .timeout
+            .for_hyperfine_batch(wctx.args.warmup_runs, wctx.args.measured_runs),
     };
     let _ignored = run_checked_stdout(&spec, json_name, wctx.runner)?;
     let raw_json = wctx.fs.read_to_string(&json_path)?;

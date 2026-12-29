@@ -787,6 +787,7 @@ fn close_pipeline_save_temps_and_output_blocker_errors() -> Result<()> {
         "st_ch/p.c.h",
         "st_clh/p.c.l.h",
         "st_o/p.o",
+        "st_o/p.obj",
         "out_blk.c/p.c",
         "out_h.c.h",
         "out_lh.c.l.h",
@@ -861,6 +862,65 @@ fn close_pipeline_save_temps_and_output_blocker_errors() -> Result<()> {
     Ok(())
 }
 
+/// Asserts companion `.c` compilation failure paths across missing `COBLANG_CLANG` and invalid C syntax.
+///
+/// # Arguments
+///
+/// * `tmp` - Temporary workspace directory.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if staging companion `.c` fixtures fails.
+///
+/// # Panics
+///
+/// Panics if any malformed companion `.c` compilation unexpectedly succeeds.
+fn assert_companion_c_compile_errors(tmp: &Path) -> Result<()> {
+    std::fs::write(tmp.join("comp.c"), b"int comp_helper(void) { return 0; }\n")?;
+    std::fs::write(tmp.join("bad_comp.c"), b"int broken( { return ; }\n")?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let bad_clang = evec(&[("COBLANG_CLANG", "/nonexistent_coblang_clang_xyz")]);
+    #[cfg(not(windows))]
+    assert!(
+        execute_compiler_driver_typed(
+            DriverFlavor::Coblang,
+            &svec(&["-c", "-flto", "comp.c", "-o", "comp.o"]),
+            &bad_clang,
+            tmp,
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+    for (bad_c_args, env_ref) in [
+        (
+            &[
+                "-c",
+                "--target=wasm32-wasip1",
+                "comp.c",
+                "-o",
+                "comp_wasm.o",
+            ][..],
+            bad_clang.as_slice(),
+        ),
+        (&["-c", "bad_comp.c", "-o", "bad_comp.o"][..], &[][..]),
+    ] {
+        assert!(
+            execute_compiler_driver_typed(
+                DriverFlavor::Coblang,
+                &svec(bad_c_args),
+                env_ref,
+                tmp,
+                &mut out,
+                &mut err,
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
 /// Closes read-only `cwd`, broken `-flto` clang, `-x -j` NUL-env, and duplicate `PROGRAM-ID` branches.
 ///
 /// # Errors
@@ -875,21 +935,9 @@ fn close_pipeline_readonly_cwd_job_and_duplicate_unit_arms() -> Result<()> {
     let tmp = make_temp_dir("pipe-ro-job")?;
     std::fs::write(tmp.join("p.cob"), MIN_COB.as_bytes())?;
     std::fs::write(tmp.join("p2.cob"), MIN_COB.as_bytes())?;
-    std::fs::write(tmp.join("comp.c"), b"int comp_helper(void) { return 0; }\n")?;
+    assert_companion_c_compile_errors(&tmp)?;
     let mut out = Vec::new();
     let mut err = Vec::new();
-
-    assert!(
-        execute_compiler_driver_typed(
-            DriverFlavor::Coblang,
-            &svec(&["-c", "-flto", "comp.c", "-o", "comp.o"]),
-            &evec(&[("COBLANG_CLANG", "/nonexistent_coblang_clang_xyz")]),
-            &tmp,
-            &mut out,
-            &mut err,
-        )
-        .is_err()
-    );
 
     assert_eq!(
         execute_compiler_driver(

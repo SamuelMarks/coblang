@@ -46,6 +46,101 @@ const MIN_REACTOR_WASM: &[u8] = b"\0asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\
 /// Minimal valid WebAssembly core module carrying `shared` + `memory64` linear memory flags (`0x07`).
 const SHARED_MEM64_WASM: &[u8] = b"\0asm\x01\x00\x00\x00\x05\x04\x01\x07\x01\x02";
 
+/// Cached compiled cross-platform mock WebAssembly tool dispatcher executable path.
+static MOCK_WASM_STUB_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Mutex serializing one-time `rustc` compilation of [`MOCK_WASM_STUB_BIN`].
+static MOCK_WASM_STUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Standalone Rust source compiled once into [`MOCK_WASM_STUB_BIN`] to emulate `wasm-ld`, `clang`,
+/// `wasmtime`, and failing tool stubs portably across Windows (`CreateProcessW` PE `.exe`) and POSIX.
+const MOCK_WASM_STUB_RS: &str = concat!(
+    "use std::io::Write as _;\n",
+    "const MIN_CMD: &[u8] = b\"\\0asm\\x01\\x00\\x00\\x00\\x01\\x04\\x01\\x60\\x00\\x00\\x03\\x02\\x01\\x00\\x07\\x0a\\x01\\x06_start\\x00\\x00\\x0a\\x04\\x01\\x02\\x00\\x0b\";\n",
+    "fn last_dash_o(args: &[String]) -> Option<&str> {\n",
+    "    let mut out = None;\n",
+    "    let mut idx = 0;\n",
+    "    while idx < args.len() {\n",
+    "        if args.get(idx).map(String::as_str) == Some(\"-o\") {\n",
+    "            idx += 1;\n",
+    "            if let Some(val) = args.get(idx) {\n",
+    "                out = Some(val.as_str());\n",
+    "            }\n",
+    "        }\n",
+    "        idx += 1;\n",
+    "    }\n",
+    "    out\n",
+    "}\n",
+    "fn main() {\n",
+    "    let stem = std::env::current_exe()\n",
+    "        .ok()\n",
+    "        .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from))\n",
+    "        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))\n",
+    "        .unwrap_or_default();\n",
+    "    if stem.contains(\"fail\") {\n",
+    "        std::process::exit(1);\n",
+    "    }\n",
+    "    let args: Vec<String> = std::env::args().skip(1).collect();\n",
+    "    if stem.contains(\"wasm-ld\") {\n",
+    "        if std::env::var(\"MOCK_LD_FAIL\").as_deref() == Ok(\"1\") {\n",
+    "            std::process::exit(1);\n",
+    "        }\n",
+    "        if let Some(dst) = last_dash_o(&args) {\n",
+    "            let body: &[u8] = if dst.contains(\"nonwasm\") { b\"not_wasm_text\\n\" } else { MIN_CMD };\n",
+    "            if std::fs::write(dst, body).is_err() {\n",
+    "                std::process::exit(1);\n",
+    "            }\n",
+    "        }\n",
+    "        std::process::exit(0);\n",
+    "    }\n",
+    "    if stem.contains(\"clang\") {\n",
+    "        if std::env::var(\"MOCK_CLANG_FAIL\").as_deref() == Ok(\"1\") {\n",
+    "            std::process::exit(1);\n",
+    "        }\n",
+    "        if let Some(dst) = last_dash_o(&args) {\n",
+    "            if std::fs::write(dst, MIN_CMD).is_err() {\n",
+    "                std::process::exit(1);\n",
+    "            }\n",
+    "        }\n",
+    "        std::process::exit(0);\n",
+    "    }\n",
+    "    let mut sleep_ms = std::env::var(\"MOCK_WT_SLEEP_MS\").unwrap_or_default();\n",
+    "    let mut out_s = std::env::var(\"MOCK_WT_OUT\").unwrap_or_default();\n",
+    "    let mut err_s = std::env::var(\"MOCK_WT_ERR\").unwrap_or_default();\n",
+    "    let mut rc_s = std::env::var(\"MOCK_WT_RC\").unwrap_or_default();\n",
+    "    let mut idx = 0;\n",
+    "    while idx < args.len() {\n",
+    "        if args.get(idx).map(String::as_str) == Some(\"--env\") {\n",
+    "            idx += 1;\n",
+    "            if let Some(kv) = args.get(idx) {\n",
+    "                if let Some(v) = kv.strip_prefix(\"MOCK_WT_SLEEP_MS=\") {\n",
+    "                    sleep_ms = String::from(v);\n",
+    "                } else if let Some(v) = kv.strip_prefix(\"MOCK_WT_OUT=\") {\n",
+    "                    out_s = String::from(v);\n",
+    "                } else if let Some(v) = kv.strip_prefix(\"MOCK_WT_ERR=\") {\n",
+    "                    err_s = String::from(v);\n",
+    "                } else if let Some(v) = kv.strip_prefix(\"MOCK_WT_RC=\") {\n",
+    "                    rc_s = String::from(v);\n",
+    "                }\n",
+    "            }\n",
+    "        }\n",
+    "        idx += 1;\n",
+    "    }\n",
+    "    if !sleep_ms.is_empty() && sleep_ms != \"0\" {\n",
+    "        std::thread::sleep(std::time::Duration::from_millis(40));\n",
+    "    }\n",
+    "    if !out_s.is_empty() {\n",
+    "        let _ = std::io::stdout().write_all(out_s.as_bytes());\n",
+    "        let _ = std::io::stdout().flush();\n",
+    "    }\n",
+    "    if !err_s.is_empty() {\n",
+    "        let _ = std::io::stderr().write_all(err_s.as_bytes());\n",
+    "        let _ = std::io::stderr().flush();\n",
+    "    }\n",
+    "    std::process::exit(rc_s.parse::<i32>().unwrap_or(0));\n",
+    "}\n",
+);
+
 /// Writer implementation that unconditionally fails with `std::io::ErrorKind::BrokenPipe`.
 struct FailingWriter;
 
@@ -188,7 +283,63 @@ fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Creates mock `wasm-ld`, `clang`, and `wasmtime` shell scripts plus WASI and freestanding sysroots.
+/// Compiles [`MOCK_WASM_STUB_RS`] once per test process and copies it to `<dst_dir>/<stem>[.exe]`.
+///
+/// # Arguments
+///
+/// * `dst_dir` - Directory into which the mock tool binary is copied.
+/// * `stem` - Executable stem determining dispatch behavior (`mock-wasm-ld`, `mock-clang`, `mock-wasmtime`, `*fail*`).
+///
+/// # Errors
+///
+/// Returns `CoblangError` if invoking `rustc`, copying the binary, or updating permissions fails.
+fn stage_mock_wasm_tool_bin(dst_dir: &Path, stem: &str) -> Result<PathBuf> {
+    let master = if let Some(cached) = MOCK_WASM_STUB_BIN.get() {
+        cached.clone()
+    } else {
+        let _guard = MOCK_WASM_STUB_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = MOCK_WASM_STUB_BIN.get() {
+            cached.clone()
+        } else {
+            let build_dir =
+                std::env::temp_dir().join(format!("coblang-scaf-mock-stub-{}", std::process::id()));
+            std::fs::create_dir_all(&build_dir)?;
+            let src_path = build_dir.join("mock_wasm_stub.rs");
+            let bin_name = if cfg!(windows) {
+                "mock_wasm_stub.exe"
+            } else {
+                "mock_wasm_stub"
+            };
+            let bin_path = build_dir.join(bin_name);
+            std::fs::write(&src_path, MOCK_WASM_STUB_RS)?;
+            let status = std::process::Command::new("rustc")
+                .arg(&src_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .status()?;
+            if !status.success() {
+                return Err(coblang_common::CoblangError::Io(std::io::Error::other(
+                    "rustc failed to compile mock_wasm_stub.rs",
+                )));
+            }
+            let _stored = MOCK_WASM_STUB_BIN.set(bin_path.clone());
+            bin_path
+        }
+    };
+    let file_name = if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        String::from(stem)
+    };
+    let dst = dst_dir.join(file_name);
+    let _copied = std::fs::copy(&master, &dst)?;
+    set_unix_mode(&dst, 0o755)?;
+    Ok(dst)
+}
+
+/// Creates mock `wasm-ld`, `clang`, and `wasmtime` executables plus WASI and freestanding sysroots.
 ///
 /// # Arguments
 ///
@@ -196,36 +347,14 @@ fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns `CoblangError::Io` if staging any mock script or sysroot file fails.
+/// Returns `CoblangError::Io` if staging any mock executable or sysroot file fails.
 fn stage_mock_wasm_toolchain(root: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
     let mocks = root.join("_mocks");
     std::fs::create_dir_all(&mocks)?;
 
-    let valid_blob = mocks.join("valid_stub.wasm");
-    std::fs::write(&valid_blob, MIN_CMD_WASM)?;
-    let blob_s = valid_blob.display().to_string();
-
-    let mock_ld = mocks.join("mock-wasm-ld");
-    write_exec_script(
-        &mock_ld,
-        &format!(
-            "#!/bin/sh\nif [ \"$MOCK_LD_FAIL\" = \"1\" ]; then exit 1; fi\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n  shift\ndone\ncase \"$out\" in\n  *nonwasm*) printf 'not_wasm_text\\n' > \"$out\" ;;\n  *) cat '{blob_s}' > \"$out\" ;;\nesac\nexit 0\n"
-        ),
-    )?;
-
-    let mock_clang = mocks.join("mock-clang");
-    write_exec_script(
-        &mock_clang,
-        &format!(
-            "#!/bin/sh\nif [ \"$MOCK_CLANG_FAIL\" = \"1\" ]; then exit 1; fi\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n  shift\ndone\ncat '{blob_s}' > \"$out\"\nexit 0\n"
-        ),
-    )?;
-
-    let mock_wt = mocks.join("mock-wasmtime");
-    write_exec_script(
-        &mock_wt,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--env\" ]; then\n    shift\n    case \"$1\" in\n      MOCK_WT_SLEEP_MS=*) MOCK_WT_SLEEP_MS=$(printf '%s' \"$1\" | cut -d= -f2-) ;;\n      MOCK_WT_OUT=*) MOCK_WT_OUT=$(printf '%s' \"$1\" | cut -d= -f2-) ;;\n      MOCK_WT_ERR=*) MOCK_WT_ERR=$(printf '%s' \"$1\" | cut -d= -f2-) ;;\n      MOCK_WT_RC=*) MOCK_WT_RC=$(printf '%s' \"$1\" | cut -d= -f2-) ;;\n    esac\n  fi\n  shift\ndone\nif [ -n \"$MOCK_WT_SLEEP_MS\" ] && [ \"$MOCK_WT_SLEEP_MS\" != \"0\" ]; then sleep 0.04; fi\nif [ -n \"$MOCK_WT_OUT\" ]; then printf '%s' \"$MOCK_WT_OUT\"; fi\nif [ -n \"$MOCK_WT_ERR\" ]; then printf '%s' \"$MOCK_WT_ERR\" >&2; fi\nif [ -n \"$MOCK_WT_RC\" ]; then exit \"$MOCK_WT_RC\"; fi\nexit 0\n",
-    )?;
+    let mock_ld = stage_mock_wasm_tool_bin(&mocks, "mock-wasm-ld")?;
+    let mock_clang = stage_mock_wasm_tool_bin(&mocks, "mock-clang")?;
+    let mock_wt = stage_mock_wasm_tool_bin(&mocks, "mock-wasmtime")?;
 
     let wasi_sys = root.join("fake_wasi_sysroot");
     std::fs::create_dir_all(wasi_sys.join("include").join("wasm32-wasip1"))?;
@@ -637,8 +766,7 @@ fn assert_wasm_linker_and_postprocess_errors(
 ) -> Result<()> {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let fail_ld = tmp.join("fail-wasm-ld");
-    write_exec_script(&fail_ld, "#!/bin/sh\nexit 1\n")?;
+    let fail_ld = stage_mock_wasm_tool_bin(tmp, "fail-wasm-ld")?;
     let fail_tool_s = fail_ld.display().to_string();
     let fail_ld_flag = format!("--wasm-ld={fail_tool_s}");
     for (bad_w_args, extra_kv) in [

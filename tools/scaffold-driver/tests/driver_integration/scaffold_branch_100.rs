@@ -150,8 +150,9 @@ fn parsed_sysroot_fuse_ld_and_multi_unit_force_main_branches() -> Result<()> {
         &mut err,
     )?;
     assert_eq!(rc_multi_main, CobolExitCode::SUCCESS);
-    assert!(tmp.join("u1.o").is_file());
-    assert!(tmp.join("u2.o").is_file());
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    assert!(tmp.join(format!("u1.{obj_ext}")).is_file());
+    assert!(tmp.join(format!("u2.{obj_ext}")).is_file());
     fs::remove_dir_all(&tmp)?;
     Ok(())
 }

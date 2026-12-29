@@ -538,7 +538,10 @@ pub(super) fn measure_with_hyperfine(
         ],
         cwd: sandbox.to_path_buf(),
         env: slot_env.to_vec(),
-        timeout: ctx.args.timeout,
+        timeout: ctx
+            .args
+            .timeout
+            .for_hyperfine_batch(ctx.args.warmup_runs, ctx.args.measured_runs),
     };
     let _ignored = run_checked_stdout(&spec, json_name, ctx.runner)?;
     let raw_json = ctx.fs.read_to_string(&json_path)?;

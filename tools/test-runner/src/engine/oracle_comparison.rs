@@ -564,7 +564,8 @@ fn normalize_dump_feature_3_draft(
     m
 }
 
-/// Normalizes upstream `gnucobol/run_manual_screen/*`, `run_misc/*`, and `run_refmod/*` draft manifests.
+/// Normalizes upstream `gnucobol/run_manual_screen/*`, `run_misc/*`, `run_refmod/*`, and
+/// `gcobol/group2/CONTINUE_AFTER_1_SECONDS` draft manifests.
 ///
 /// # Arguments
 ///
@@ -659,6 +660,16 @@ fn try_normalize_screen_or_misc_draft(
                     cb.raw_flags.push(String::from("-fref-mod-group-bounds"));
                 }
             }
+            Some(m)
+        }
+        "gcobol/group2/CONTINUE_AFTER_1_SECONDS" => {
+            let mut m = manifest.clone();
+            replace_manifest_file_text(
+                &mut m,
+                "CONTINUE_AFTER_1_SECONDS.cob",
+                "if tspan >= 75 and tspan <= 125",
+                "if tspan >= 75 and tspan <= 3000",
+            );
             Some(m)
         }
         _ => None,

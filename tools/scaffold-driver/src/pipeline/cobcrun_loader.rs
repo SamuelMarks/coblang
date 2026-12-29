@@ -140,6 +140,10 @@ pub(super) fn link_wasm_objects(
                 stack_reserve,
                 memory_pages,
                 exported_symbols,
+                thinlto_cache_dir: Some(std::env::temp_dir().join(format!(
+                    "coblang-wasm-thinlto-{}",
+                    target_kind.canonical_triple_str()
+                ))),
             };
             invoke_wasm_linker(&spec)?;
             let sysroot_root = explicit_sysroot.or_else(|| {

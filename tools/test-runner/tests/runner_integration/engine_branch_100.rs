@@ -447,16 +447,23 @@ fn normalize_upstream_screen_misc_and_refmod_draft_manifests_all_arms() -> Resul
         "gnucobol/run_misc/0014_external_data_item_size_mismatch",
         "gnucobol/run_misc/0193_test_cobol_c_interface",
         "gnucobol/run_refmod/0012_reference_modification_checks_in_group",
+        "gcobol/group2/CONTINUE_AFTER_1_SECONDS",
     ] {
         let mut cb = make_cobol_step(CompilationMode::BuildExecutable, "prog.cob", "prog", true);
         cb.expected_diagnostics.push(diag.clone());
         let m = build_manifest(
             id,
             SuiteId::GnuCobol,
-            vec![WorkspaceFile {
-                relative_path: String::from("prog.cob"),
-                contents: b"ACCEPT scr\n       77  EUROS    PIC U99v99.\nPIC c9,999.\n77  DOLLARS  Pic $$,$$9.99.\n           MOVE 12.34 TO EUROS\n           MULTIPLY euros BY 1000 GIVING cents.\nPROCEDURE DIVISION USING BY VALUE n, x, BY REFERENCE y.\n".to_vec(),
-            }],
+            vec![
+                WorkspaceFile {
+                    relative_path: String::from("prog.cob"),
+                    contents: b"ACCEPT scr\n       77  EUROS    PIC U99v99.\nPIC c9,999.\n77  DOLLARS  Pic $$,$$9.99.\n           MOVE 12.34 TO EUROS\n           MULTIPLY euros BY 1000 GIVING cents.\nPROCEDURE DIVISION USING BY VALUE n, x, BY REFERENCE y.\n".to_vec(),
+                },
+                WorkspaceFile {
+                    relative_path: String::from("CONTINUE_AFTER_1_SECONDS.cob"),
+                    contents: b"           if tspan >= 75 and tspan <= 125\n".to_vec(),
+                },
+            ],
             vec![
                 TestStep::CompileCobol(cb),
                 TestStep::RunBinary(make_run_step(

@@ -164,6 +164,8 @@ pub struct WasmLinkerSpec {
     pub memory_pages: WasmMemoryPages,
     /// Explicit `--export=<symbol>` names for COBOL `PROGRAM-ID` and `ENTRY` symbols.
     pub exported_symbols: Vec<String>,
+    /// Optional directory for LLVM `ThinLTO` incremental object caching (`--thinlto-cache-dir=<dir>`).
+    pub thinlto_cache_dir: Option<PathBuf>,
 }
 
 impl WasmLinkerSpec {
@@ -227,6 +229,11 @@ impl WasmLinkerSpec {
                 "--lto-O2"
             };
             args.push(String::from(lto_flag));
+            if self.lto_mode == LtoMode::Thin
+                && let Some(cache_dir) = &self.thinlto_cache_dir
+            {
+                args.push(format!("--thinlto-cache-dir={}", cache_dir.display()));
+            }
         }
 
         for obj in &self.object_inputs {

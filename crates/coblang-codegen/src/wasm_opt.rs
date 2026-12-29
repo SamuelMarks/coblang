@@ -28,7 +28,7 @@ pub struct WasmOptSpec {
     pub features: WasmFeatureSet,
     /// Preserve DWARF debug sections and function names (`--debuginfo` when `-g` is active).
     pub preserve_debug_info: bool,
-    /// Iterate passes to fixed-point convergence (`--converge`, automatically enabled at `O3` and `Oz`).
+    /// Iterate passes to fixed-point convergence (`--converge`, automatically enabled at `Oz`).
     pub converge: bool,
 }
 
@@ -51,12 +51,7 @@ impl WasmOptSpec {
     pub fn build_args(&self) -> Option<Vec<String>> {
         let level_flag = self.opt_flag()?;
         let mut args = vec![String::from(level_flag)];
-        if self.converge
-            || matches!(
-                self.opt_level,
-                OptimizationLevel::O3 | OptimizationLevel::Oz
-            )
-        {
+        if self.converge || self.opt_level == OptimizationLevel::Oz {
             args.push(String::from("--converge"));
         }
         if self.preserve_debug_info {
@@ -218,7 +213,7 @@ pub fn maybe_run_wasm_opt(
         opt_level,
         features,
         preserve_debug_info,
-        converge: matches!(opt_level, OptimizationLevel::O3 | OptimizationLevel::Oz),
+        converge: opt_level == OptimizationLevel::Oz,
     };
     invoke_wasm_opt(&spec)
 }

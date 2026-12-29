@@ -44,7 +44,9 @@ fn domain_types_and_formatters_cover_all_branches() -> Result<()> {
         t_min.get() == MIN_TIMEOUT_MS
             && BenchmarkTimeoutMs::TEN_SECONDS.get() == 10_000
             && t_def.get() == 120_000
-            && BenchmarkTimeoutMs::parse_str("500")?.get() == 500,
+            && BenchmarkTimeoutMs::parse_str("500")?.get() == 500
+            && t_min.for_hyperfine_batch(w0, r1).get() == MIN_TIMEOUT_MS
+            && t_def.for_hyperfine_batch(w_def, r_def).get() == MAX_TIMEOUT_MS,
         "timeout valid",
     )?;
     assert_value_traits(&t_min, &t_def)?;

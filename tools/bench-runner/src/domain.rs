@@ -185,6 +185,24 @@ impl BenchmarkTimeoutMs {
     pub const fn get(self) -> u64 {
         self.0
     }
+
+    /// Scales this single-command timeout across a `hyperfine` batch of `warmup + runs` iterations,
+    /// clamping at [`MAX_TIMEOUT_MS`].
+    ///
+    /// # Arguments
+    ///
+    /// * `warmup` - Number of `hyperfine --warmup` iterations.
+    /// * `runs` - Number of `hyperfine --runs` measured iterations.
+    #[must_use]
+    pub fn for_hyperfine_batch(self, warmup: WarmupCount, runs: MeasuredRunCount) -> Self {
+        let total_runs = u64::from(warmup.get()).saturating_add(u64::from(runs.get()));
+        let scaled = self.0.saturating_mul(total_runs);
+        Self(if scaled > MAX_TIMEOUT_MS {
+            MAX_TIMEOUT_MS
+        } else {
+            scaled
+        })
+    }
 }
 
 /// Exact non-negative duration in microseconds (`10^-6 s`).

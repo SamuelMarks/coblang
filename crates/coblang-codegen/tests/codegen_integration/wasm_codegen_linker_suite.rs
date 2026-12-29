@@ -839,7 +839,7 @@ fn wasm_sysroot_discovery_wasi_and_linker_spec_args() -> Result<()> {
 ///
 /// Panics if an assertion checking expected invariants fails.
 fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
-    for (target_kind, exec_model, opt, lto, dbg, has_reactor_crt) in [
+    for (target_kind, exec_model, opt, lto, dbg, has_reactor_crt, cache_dir) in [
         (
             WasmTargetTripleKind::Wasm32Wasip1Threads,
             WasmExecutionModel::WasiCommand,
@@ -847,6 +847,16 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
             LtoMode::Thin,
             false,
             true,
+            Some(PathBuf::from("/tmp/coblang-thinlto-cache")),
+        ),
+        (
+            WasmTargetTripleKind::Wasm32Wasip1,
+            WasmExecutionModel::WasiCommand,
+            OptimizationLevel::O2,
+            LtoMode::Thin,
+            false,
+            true,
+            None,
         ),
         (
             WasmTargetTripleKind::Wasm32Wasip2,
@@ -855,6 +865,7 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
             LtoMode::Disabled,
             false,
             false,
+            None,
         ),
         (
             WasmTargetTripleKind::Wasm32Wasip1,
@@ -863,6 +874,7 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
             LtoMode::Fat,
             false,
             true,
+            Some(PathBuf::from("/tmp/ignored-for-fat")),
         ),
         (
             WasmTargetTripleKind::Wasm32Wasip1,
@@ -871,6 +883,7 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
             LtoMode::Disabled,
             true,
             false,
+            None,
         ),
         (
             WasmTargetTripleKind::Wasm64UnknownUnknown,
@@ -879,6 +892,7 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
             LtoMode::Disabled,
             false,
             false,
+            None,
         ),
     ] {
         let mut sys = wasi_sys.clone();
@@ -886,6 +900,7 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
             sys.crt1_reactor_obj = None;
             sys.crt1_command_obj = None;
         }
+        let expect_cache = lto == LtoMode::Thin && cache_dir.is_some();
         let spec = WasmLinkerSpec {
             linker: DiscoveredWasmLd {
                 path: PathBuf::from("rust-lld"),
@@ -908,10 +923,15 @@ fn assert_all_linker_spec_modes(wasi_sys: &DiscoveredWasmSysroot) {
                 WasmMemoryPages::DEFAULT_WASM32
             },
             exported_symbols: vec![String::from("MY_PROG")],
+            thinlto_cache_dir: cache_dir,
         };
         let args = spec.build_args();
         assert!(args.contains(&String::from("--stack-first")));
         assert!(args.contains(&String::from("--export=MY_PROG")));
+        assert_eq!(
+            args.iter().any(|a| a.starts_with("--thinlto-cache-dir=")),
+            expect_cache
+        );
     }
 }
 
@@ -948,6 +968,7 @@ fn assert_custom_initial_memory_pages(wasi_sys: &DiscoveredWasmSysroot) -> Resul
         stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
         memory_pages: pages,
         exported_symbols: Vec::new(),
+        thinlto_cache_dir: None,
     };
     assert!(
         custom_mem_spec
@@ -995,6 +1016,7 @@ fn wasm_linker_invocation_errors_and_real_link() -> Result<()> {
         stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
         memory_pages: WasmMemoryPages::DEFAULT_WASM32,
         exported_symbols: Vec::new(),
+        thinlto_cache_dir: None,
     };
     assert!(invoke_wasm_linker(&spec).is_err());
 
@@ -1238,19 +1260,21 @@ fn wasm_opt_invocation_and_maybe_run_all_branches() -> Result<()> {
     };
     let mut ok_probe = FakeWasmFsProbe::default();
     ok_probe.files.insert(ok_bin.clone());
-    assert!(maybe_run_wasm_opt(
-        &coblang_codegen::WasmOptRunRequest {
-            mode: WasmOptMode::Required,
-            wasm_path: &dummy_wasm,
-            opt_level: OptimizationLevel::Oz,
-            features,
-            preserve_debug_info: true,
-        },
-        None,
-        host_os,
-        &|k| (k == "COBLANG_WASM_OPT").then(|| ok_bin.display().to_string()),
-        &ok_probe,
-    )?);
+    for opt_ok in [OptimizationLevel::Oz, OptimizationLevel::O3] {
+        assert!(maybe_run_wasm_opt(
+            &coblang_codegen::WasmOptRunRequest {
+                mode: WasmOptMode::Required,
+                wasm_path: &dummy_wasm,
+                opt_level: opt_ok,
+                features,
+                preserve_debug_info: true,
+            },
+            None,
+            host_os,
+            &|k| (k == "COBLANG_WASM_OPT").then(|| ok_bin.display().to_string()),
+            &ok_probe,
+        )?);
+    }
 
     fs::remove_dir_all(&tmp)?;
     Ok(())

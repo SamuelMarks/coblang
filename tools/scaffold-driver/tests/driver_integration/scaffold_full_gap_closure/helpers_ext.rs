@@ -114,8 +114,7 @@ pub(super) fn exercise_wasm_staged_cobcrun(
     );
     set_unix_mode(&tmp.join("_coblang_cfg"), 0o755)?;
 
-    let fail_ld = tmp.join("fail_cobcrun_ld");
-    write_exec_script(&fail_ld, "#!/bin/sh\nexit 1\n")?;
+    let fail_ld = stage_mock_wasm_tool_bin(tmp, "fail_cobcrun_ld")?;
     let mut env_fail_ld = env_pl.clone();
     env_fail_ld.push((
         String::from("COBLANG_WASM_LD"),
