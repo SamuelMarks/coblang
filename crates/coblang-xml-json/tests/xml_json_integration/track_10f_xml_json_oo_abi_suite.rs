@@ -1,7 +1,6 @@
 //! Integration tests for `track_10f_xml_json_oo_abi_suite` (track 10f xml json oo abi suite).
 
 use core::ptr;
-use std::sync::Mutex;
 
 use coblang_common::{DigitCount, ScaleFactor};
 use coblang_decimal::{OverpunchDialect, PackedSignPolicy};
@@ -31,15 +30,7 @@ use coblang_xml_json::{
     CobolFieldName, FieldAssignState, ParseTargetKind, ParseTargetNode, ValueCategory,
 };
 
-/// Process-wide mutex serializing tests that mutate singleton M20 runtime state.
-static M20_LOCK: Mutex<()> = Mutex::new(());
-
-/// Acquires [`M20_LOCK`], recovering cleanly if poisoned.
-fn lock_m20() -> std::sync::MutexGuard<'static, ()> {
-    M20_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use crate::lock_m20_process as lock_m20;
 
 /// Pre-encoded M20 schema and rule buffers shared across test cases.
 struct RichFixtures {

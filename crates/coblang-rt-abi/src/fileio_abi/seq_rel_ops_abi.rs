@@ -871,7 +871,8 @@ pub fn is_missing_local_command_with_probe(cmd: &str, exists_fn: &dyn Fn(&Path) 
 ///
 /// * `command` - Shell command string following `<`, `>`, or `|`.
 #[cfg(not(target_family = "wasm"))]
-pub(super) fn build_pipe_shell_command(command: &str) -> Command {
+#[must_use]
+pub fn build_pipe_shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

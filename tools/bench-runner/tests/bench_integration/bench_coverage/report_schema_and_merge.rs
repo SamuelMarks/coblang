@@ -222,6 +222,18 @@ fn wasm_domain_cli_and_report_io_cover_all_branches() -> Result<()> {
 /// Returns `CoblangError` if any fallible setup, compilation, or runtime step under test fails.
 #[test]
 fn wasm_toolchain_resolution_missing_and_inactive_branches() -> Result<()> {
+    let BenchmarkCliCommand::Execute(wasm_plat_default) = parse_benchmark_cli(
+        &cli_vec(&["--platform", "wasm32-wasip1", "--update-mode", "print-only"]),
+        Path::new("/repo"),
+    )?
+    else {
+        return check(false, "expected Execute");
+    };
+    check(
+        wasm_plat_default.wasm_mode == CompilerAvailabilityMode::Required,
+        "--platform wasm32-wasip1 defaults wasm_mode to Required",
+    )?;
+
     let BenchmarkCliCommand::Execute(mut base_args) = parse_benchmark_cli(
         &cli_vec(&["--update-mode", "print-only"]),
         Path::new("/repo"),

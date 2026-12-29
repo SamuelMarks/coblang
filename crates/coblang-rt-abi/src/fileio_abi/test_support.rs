@@ -676,7 +676,6 @@ pub fn run_forked_fatal_abort(spec: &[u8]) -> i32 {
                 .args([
                     "--test-threads=1",
                     "--ignored",
-                    "--exact",
                     "isolated_windows_fatal_abort_worker",
                     "--nocapture",
                 ])

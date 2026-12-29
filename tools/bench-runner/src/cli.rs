@@ -445,6 +445,7 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
         max_wasm_oz_bytes: None,
     };
 
+    let mut explicit_wasm_mode = false;
     let mut idx: usize = usize::from(args.first().map(String::as_str) == Some("run-suite"));
     while let Some(arg) = args.get(idx).map(String::as_str) {
         if matches!(arg, "-h" | "--help" | "help") {
@@ -460,10 +461,17 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
                 message: format!("unknown benchmark option `{arg}`"),
             });
         };
+        if flag == ValuedBenchFlag::WasmMode {
+            explicit_wasm_mode = true;
+        }
         idx = idx.saturating_add(1);
         let val = require_flag_value(args, idx, arg)?;
         apply_valued_flag(&mut cfg, flag, arg, val, cwd)?;
         idx = idx.saturating_add(1);
+    }
+
+    if !explicit_wasm_mode && cfg.platform_override == Some(BenchmarkHostPlatform::Wasm32Wasip1) {
+        cfg.wasm_mode = CompilerAvailabilityMode::Required;
     }
 
     Ok(BenchmarkCliCommand::Execute(Box::new(cfg)))

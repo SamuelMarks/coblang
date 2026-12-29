@@ -608,18 +608,7 @@ pub(super) fn write_to_print_pipe(pipe_cmd: String, payload: &[u8]) -> io::Resul
             drop(old.stdin.take());
             let _ignored = old.wait();
         }
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = std::process::Command::new("cmd");
-            let _ignored = c.arg("/C").arg(&pipe_cmd);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = std::process::Command::new("sh");
-            let _ignored = c.arg("-c").arg(&pipe_cmd);
-            c
-        };
+        let mut cmd = crate::fileio_abi::build_pipe_shell_command(&pipe_cmd);
         cmd.stdin(std::process::Stdio::piped())
             .spawn()
             .map(|child| {

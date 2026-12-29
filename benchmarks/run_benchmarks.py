@@ -312,6 +312,7 @@ def build_default_bench_flags(
     coblang_bin: pathlib.Path,
     release_dir: pathlib.Path,
     forwarded_args: Sequence[str],
+    wasm_mode: str = "disabled",
 ) -> list[str]:
     """Supplies default `coblang-bench` path flags only when not explicitly overridden in `forwarded_args`.
 
@@ -321,6 +322,7 @@ def build_default_bench_flags(
         coblang_bin: Built `coblang` compiler binary path.
         release_dir: Directory containing `libcoblang_rt` / `coblang_rt.dll`.
         forwarded_args: Caller-supplied CLI flags forwarded to `coblang-bench`.
+        wasm_mode: Effective `--wasm-mode` value (`"auto"`, `"required"`, or `"disabled"`).
 
     Returns:
         Combined argument list ready to pass after `coblang-bench`.
@@ -333,6 +335,7 @@ def build_default_bench_flags(
         ("--work-dir", str(work_dir)),
         ("--coblang-bin", str(coblang_bin)),
         ("--rt-lib-dir", str(release_dir)),
+        ("--wasm-mode", wasm_mode),
     )
     prefix: list[str] = []
     for flag, default_val in defaults:
@@ -379,6 +382,15 @@ def run_self_test() -> int:
     )
     assert merged.count("--markdown-out") == 1
     assert "/custom/OUT.md" in merged
+    wasm_merged = build_default_bench_flags(
+        pathlib.Path("/repo"),
+        pathlib.Path("/work"),
+        pathlib.Path("/bin/coblang"),
+        pathlib.Path("/lib"),
+        ["--platform", "wasm32-wasip1"],
+        wasm_mode="required",
+    )
+    assert "--wasm-mode" in wasm_merged and "required" in wasm_merged
     passthrough = build_default_bench_flags(
         pathlib.Path("/repo"),
         pathlib.Path("/work"),
@@ -639,7 +651,14 @@ def main(argv: Sequence[str] | None = None, is_windows: bool = os.name == "nt") 
 
     bench_bin = release_dir / f"coblang-bench{exe_ext}"
     coblang_bin = release_dir / f"coblang{exe_ext}"
-    bench_flags = build_default_bench_flags(repo_root, work_dir, coblang_bin, release_dir, forwarded_args)
+    bench_flags = build_default_bench_flags(
+        repo_root,
+        work_dir,
+        coblang_bin,
+        release_dir,
+        forwarded_args,
+        wasm_mode=wasm_mode,
+    )
     print("==> Running benchmark suite and updating table in BENCHMARKS.md...")
     run_proc = subprocess.run(
         [str(bench_bin), *bench_flags],

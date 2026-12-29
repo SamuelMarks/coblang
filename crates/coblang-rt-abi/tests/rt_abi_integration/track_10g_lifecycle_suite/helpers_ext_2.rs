@@ -600,8 +600,22 @@ pub(super) fn run_strict_100_prof_tidy_and_call_error_edges() {
 )]
 pub(super) fn run_strict_100_branch_closure_part1(tmp_dir: &std::path::Path) {
     _ = tmp_dir;
-    assert_eq!(run_lifecycle_worker("argv_redir", &["2>"], None), 0);
-    assert_eq!(run_lifecycle_worker("argv_redir", &["2>/"], None), 0);
+    assert_eq!(
+        run_lifecycle_worker(
+            "argv_redir",
+            &["lifecycle_isolated_worker", "--skip", "2>"],
+            None,
+        ),
+        0
+    );
+    assert_eq!(
+        run_lifecycle_worker(
+            "argv_redir",
+            &["lifecycle_isolated_worker", "--skip", "2>/"],
+            None,
+        ),
+        0
+    );
     run_longjmp_checks_worker();
 
     // SAFETY: Serialized under `serial_lock` with valid C strings and stack pointers.
@@ -1162,7 +1176,10 @@ pub(super) fn set_rt_env_10g(key: &str, val: &str) {
     reason = "Tests C-ABI push/pop call frames, dynamic CALL/CANCEL, and profiler tidy flush."
 )]
 pub(super) fn verify_c_entry_init_cancel_policy_and_prof_tidy() {
-    assert_eq!(run_lifecycle_worker("c_entry_uninit_exit", &[], None), 1);
+    assert_eq!(
+        run_lifecycle_worker("c_entry_uninit_exit", &["lifecycle_isolated_worker"], None),
+        1
+    );
 
     let _serial = serial_lock();
     let dir = std::env::temp_dir().join(format!("coblang_10g_cpol_{}", std::process::id()));

@@ -487,6 +487,7 @@ fn dtd_compilation_and_validation() -> Result<()> {
 /// Panics if any assertion in this test fails.
 #[test]
 fn runtime_abi_validating_and_with_encoding_1140() -> Result<()> {
+    let _g = crate::lock_m20_process();
     reset_m20_state();
     set_force_memory_vfs_mode(false);
 

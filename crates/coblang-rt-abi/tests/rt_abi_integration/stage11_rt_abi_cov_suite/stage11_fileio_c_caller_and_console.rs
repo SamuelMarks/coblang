@@ -741,7 +741,13 @@ fn display_upon_printer_abi_coverage() -> Result<()> {
 
     let pipe_out1 = tmp.join("pipe1.log");
     let pipe_out2 = tmp.join("pipe2.log");
+    #[cfg(windows)]
+    let cmd1 = format!(r#"findstr "^" > "{}""#, pipe_out1.display());
+    #[cfg(not(windows))]
     let cmd1 = format!("cat > \"{}\"", pipe_out1.display());
+    #[cfg(windows)]
+    let cmd2 = format!(r#"findstr "^" > "{}""#, pipe_out2.display());
+    #[cfg(not(windows))]
     let cmd2 = format!("cat > \"{}\"", pipe_out2.display());
     for (cmd, msg) in [
         (&cmd1, &b"P1A"[..]),
@@ -757,8 +763,14 @@ fn display_upon_printer_abi_coverage() -> Result<()> {
         );
     }
     coblang_rt::field_abi::reset_display_upon_streams();
-    assert_eq!(fs::read(&pipe_out1)?, b"P1A\nP1B\n");
-    assert_eq!(fs::read(&pipe_out2)?, b"P2A\n");
+    assert_eq!(
+        String::from_utf8_lossy(&fs::read(&pipe_out1)?).replace("\r\n", "\n"),
+        "P1A\nP1B\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fs::read(&pipe_out2)?).replace("\r\n", "\n"),
+        "P2A\n"
+    );
     set_env_overrides(&[]);
     let _ignored = fs::remove_dir_all(&tmp);
     Ok(())

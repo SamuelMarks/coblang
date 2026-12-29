@@ -550,6 +550,8 @@ pub use self::assign_resolver::{
 
 pub use self::open_close_abi::coblang_rt_file_fh_keydef_ptr;
 
+#[cfg(not(target_family = "wasm"))]
+pub use self::seq_rel_ops_abi::build_pipe_shell_command;
 pub use self::seq_rel_ops_abi::{
     is_missing_local_command_with_probe, normalize_windows_pipe_command_with_probe,
 };
