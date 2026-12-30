@@ -286,11 +286,13 @@ def verify_wasm_guest_coverage_if_available(
         clean_workspace: When `True`, cleans workspace WASM artifacts and bypasses `.wasm-guest-cov-stamp.json`.
     """
     wasm_script = repo_root / "scripts" / "wasm_guest_coverage.py"
-    if not wasm_script.is_file():
+    if is_windows or not wasm_script.is_file():
         return
-    wt_ext = ".exe" if is_windows else ""
-    cached_wt = repo_root / ".wasm-cache" / "wasmtime" / "bin" / f"wasmtime{wt_ext}"
-    if not cached_wt.is_file() and shutil.which("wasmtime", path=env.get("PATH")) is None:
+    cached_wt = repo_root / ".wasm-cache" / "wasmtime" / "bin" / "wasmtime"
+    cached_adapter = repo_root / ".wasm-cache" / "adapters" / "wasi_snapshot_preview1.command.wasm"
+    if not cached_wt.is_file() and not (
+        cached_adapter.is_file() and shutil.which("wasmtime", path=env.get("PATH")) is not None
+    ):
         return
     if cov_dir is None:
         run_checked_step([sys.executable, str(wasm_script)], repo_root, env)
@@ -450,7 +452,7 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
 
     Args:
         env: Subprocess environment dictionary containing optional `MLIR_SYS_*_PREFIX` variables.
-        is_windows: Whether `.exe` executable suffixes should be probed.
+        is_windows: Whether `.exe` executable suffixes and MSVC LLVM paths should be probed.
 
     Returns:
         Tuple of `(clang_bin, llvm_profdata_bin, llvm_cov_bin)` executable paths.
@@ -468,6 +470,11 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
             "LLVM_SYS_201_PREFIX",
         )
     ]
+    vs_llvm_bins = [env.get(key, "").strip() for key in ("llvmX64", "llvmArm64")]
+    vc_install = env.get("VCINSTALLDIR", "").strip()
+    if vc_install:
+        vc_root = pathlib.Path(vc_install) / "Tools" / "Llvm"
+        vs_llvm_bins.extend((str(vc_root / "x64" / "bin"), str(vc_root / "ARM64" / "bin")))
     static_prefixes = (
         "/opt/homebrew/opt/llvm@23",
         "/opt/homebrew/opt/llvm",
@@ -485,17 +492,33 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
         "C:/llvm-mlir-20-arm64",
         "C:/Program Files/LLVM",
     )
-    for raw_prefix in [*env_prefixes, *static_prefixes]:
-        if not raw_prefix:
-            continue
-        bin_dir = pathlib.Path(raw_prefix) / "bin"
+    candidate_bin_dirs: list[pathlib.Path] = []
+    for raw_prefix in env_prefixes:
+        if raw_prefix:
+            candidate_bin_dirs.append(pathlib.Path(raw_prefix) / "bin")
+    for raw_bin in vs_llvm_bins:
+        if raw_bin:
+            candidate_bin_dirs.append(pathlib.Path(raw_bin))
+    candidate_bin_dirs.extend(pathlib.Path(raw_prefix) / "bin" for raw_prefix in static_prefixes)
+
+    for bin_dir in candidate_bin_dirs:
         clang_p = bin_dir / f"clang{ext}"
         prof_p = bin_dir / f"llvm-profdata{ext}"
         cov_p = bin_dir / f"llvm-cov{ext}"
         if clang_p.is_file() and prof_p.is_file() and cov_p.is_file():
             return str(clang_p), str(prof_p), str(cov_p)
 
-    path_arg = env.get("PATH")
+    raw_path = env.get("PATH")
+    if is_windows and raw_path is not None:
+        sep = ";"
+        filtered = [
+            entry
+            for entry in raw_path.split(sep)
+            if entry and not any(tok in entry.lower() for tok in ("mingw", "msys", "strawberry"))
+        ]
+        path_arg: str | None = sep.join(filtered)
+    else:
+        path_arg = raw_path
     clang_w = shutil.which("clang", path=path_arg)
     prof_w = shutil.which("llvm-profdata", path=path_arg)
     cov_w = shutil.which("llvm-cov", path=path_arg)
@@ -506,6 +529,36 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
         "c_ffi_cov",
         "C FFI coverage gate requires `clang`, `llvm-profdata`, and `llvm-cov`",
     )
+
+
+def _discover_windows_clang_profile_lib_dir(clang_bin: str) -> str | None:
+    """Locates the directory holding `clang_rt.profile*.lib` for `clang_bin` on Windows MSVC.
+
+    Args:
+        clang_bin: Resolved `clang.exe` path.
+
+    Returns:
+        Directory path string for `/LIBPATH:...`, or `None` if no `clang_rt.profile*.lib` is found.
+    """
+    clang_path = pathlib.Path(clang_bin)
+    search_dirs: list[pathlib.Path] = []
+    res_proc = subprocess.run(
+        [clang_bin, "-print-resource-dir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res_proc.returncode == 0 and res_proc.stdout.strip():
+        res_dir = pathlib.Path(res_proc.stdout.strip())
+        search_dirs.extend((res_dir / "lib" / "windows", res_dir / "lib" / "x86_64-pc-windows-msvc"))
+    llvm_root = clang_path.parent.parent
+    for root in (llvm_root, llvm_root.parent):
+        if root.is_dir():
+            search_dirs.extend(sorted(root.glob("lib/clang/*/lib/windows"), reverse=True))
+    for cand_dir in search_dirs:
+        if cand_dir.is_dir() and any(cand_dir.glob("clang_rt.profile*.lib")):
+            return str(cand_dir)
+    return None
 
 
 def verify_c_ffi_llvm_cov_harness(
@@ -561,6 +614,9 @@ def verify_c_ffi_llvm_cov_harness(
         ]
         if is_windows:
             compile_cmd.insert(1, "-D_CRT_SECURE_NO_WARNINGS")
+            prof_lib_dir = _discover_windows_clang_profile_lib_dir(clang_bin)
+            if prof_lib_dir is not None:
+                compile_cmd.extend(("-Xlinker", f"/LIBPATH:{prof_lib_dir}"))
 
         run_checked_step(compile_cmd, repo_root, env)
         run_env = {**env, "LLVM_PROFILE_FILE": str(profraw_path)}

@@ -13,6 +13,7 @@ from unittest import mock
 
 from coblang_quality.errors import CoblangToolError
 from coblang_quality.llvm_cov_gate import (
+    _discover_windows_clang_profile_lib_dir,
     _resolve_clang_llvm_cov_tools,
     resolve_llvm_cov_dir,
     run_coverage_gate,
@@ -173,11 +174,22 @@ class CovAndOrchestratorTest(unittest.TestCase):
             ):
                 run_coverage_gate(tmp, {"CARGO_LLVM_COV_TARGET_DIR": str(cov_dir)})
 
-            verify_wasm_guest_coverage_if_available(tmp, {})
+            verify_wasm_guest_coverage_if_available(tmp, {}, is_windows=False)
             wasm_py = tmp / "scripts" / "wasm_guest_coverage.py"
             wasm_py.write_text("# stub\n", encoding="utf-8")
+            verify_wasm_guest_coverage_if_available(tmp, {}, is_windows=True)
+            verify_wasm_guest_coverage_if_available(tmp, {"PATH": ""}, is_windows=False)
+            cached_ad = tmp / ".wasm-cache" / "adapters" / "wasi_snapshot_preview1.command.wasm"
+            cached_ad.parent.mkdir(parents=True)
+            cached_ad.write_text("", encoding="utf-8")
             with mock.patch("shutil.which", return_value=None):
                 verify_wasm_guest_coverage_if_available(tmp, {"PATH": ""}, is_windows=False)
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/wasmtime"),
+                mock.patch("coblang_quality.llvm_cov_gate.run_checked_step") as m_ad_step,
+            ):
+                verify_wasm_guest_coverage_if_available(tmp, {}, is_windows=False)
+                m_ad_step.assert_called_once()
             cached_wt = tmp / ".wasm-cache" / "wasmtime" / "bin" / "wasmtime"
             cached_wt.parent.mkdir(parents=True)
             cached_wt.write_text("", encoding="utf-8")
@@ -200,6 +212,12 @@ class CovAndOrchestratorTest(unittest.TestCase):
                     "clang.exe"
                 )
             )
+            self.assertTrue(
+                _resolve_clang_llvm_cov_tools(
+                    {"llvmX64": str(fake_llvm / "bin"), "VCINSTALLDIR": str(tmp / "vc_none")},
+                    is_windows=True,
+                )[0].endswith("clang.exe")
+            )
             with (
                 mock.patch.object(pathlib.Path, "is_file", return_value=False),
                 mock.patch(
@@ -220,7 +238,31 @@ class CovAndOrchestratorTest(unittest.TestCase):
                 mock.patch("shutil.which", return_value=None),
                 self.assertRaises(CoblangToolError),
             ):
-                _resolve_clang_llvm_cov_tools({}, is_windows=False)
+                _resolve_clang_llvm_cov_tools({"PATH": r"C:\mingw64\bin;C:\llvm\bin"}, is_windows=True)
+
+            clang_exe_str = str(fake_llvm / "bin" / "clang.exe")
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["c"], 1, "", ""),
+            ):
+                self.assertIsNone(_discover_windows_clang_profile_lib_dir(clang_exe_str))
+            res_root = tmp / "clang_res"
+            (res_root / "lib" / "windows").mkdir(parents=True)
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["c"], 0, f"{res_root}\n", ""),
+            ):
+                self.assertIsNone(
+                    _discover_windows_clang_profile_lib_dir(str(tmp / "no_a" / "no_b" / "bin" / "clang.exe"))
+                )
+            prof_win_dir = fake_llvm / "lib" / "clang" / "20" / "lib" / "windows"
+            prof_win_dir.mkdir(parents=True)
+            (prof_win_dir / "clang_rt.profile-x86_64.lib").write_bytes(b"LIB")
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["c"], 1, "", ""),
+            ):
+                self.assertEqual(_discover_windows_clang_profile_lib_dir(clang_exe_str), str(prof_win_dir))
 
             env_win = {"MLIR_SYS_230_PREFIX": str(fake_llvm)}
             with (
@@ -232,6 +274,7 @@ class CovAndOrchestratorTest(unittest.TestCase):
                 self.assertRaises(CoblangToolError),
             ):
                 verify_c_ffi_llvm_cov_harness(tmp, env_win, is_windows=True)
+            (prof_win_dir / "clang_rt.profile-x86_64.lib").unlink()
 
             bad_c_json = json.dumps(
                 {

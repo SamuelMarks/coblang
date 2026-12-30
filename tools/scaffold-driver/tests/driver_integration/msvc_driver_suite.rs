@@ -273,6 +273,7 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
             String::from("PATH"),
             std::env::var("PATH").unwrap_or_default(),
         ),
+        (String::from("TMP"), dir.display().to_string()),
         (String::from("COBLANG_TEST_MARKER"), String::from("1")),
     ];
     let dbg_exe_code = execute_compiler_driver_typed(
@@ -313,7 +314,7 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
     verify_native_windows_msvc_c_call_and_errors(dir, &host_env)
 }
 
-/// Verifies companion C `CALL STATIC` auto-exports (`/OPT:REF`) and negative assembly/target/command errors on Windows MSVC.
+/// Verifies companion C `CALL STATIC` auto-exports (`/OPT:REF`) and stdin `-x -` `a.out` branches on Windows MSVC.
 ///
 /// # Arguments
 ///
@@ -332,11 +333,10 @@ fn verify_native_windows_msvc_c_call_and_errors(
     dir: &Path,
     host_env: &[(String, String)],
 ) -> Result<()> {
-    use coblang_scaffold_driver::execute_compiler_driver;
+    use coblang_scaffold_driver::execute_compiler_driver_with_stdin;
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    // Un-annotated companion C function linked into `.exe` at `-O2` (`/OPT:REF`) resolved via `CALL` (`GetProcAddress`).
     fs::write(
         dir.join("tiny_helper.c"),
         "int tiny_fn(void) { return 7; }\n",
@@ -363,6 +363,7 @@ fn verify_native_windows_msvc_c_call_and_errors(
             "-x",
             "-free",
             "-O2",
+            "--save-temps=saved_win_c",
             "-j",
             "-o",
             "call_c.exe",
@@ -376,13 +377,92 @@ fn verify_native_windows_msvc_c_call_and_errors(
     )?;
     assert_eq!(call_c_code, CobolExitCode::SUCCESS);
     assert!(String::from_utf8_lossy(&out).contains("C_RC=0007"));
+    assert!(dir.join("saved_win_c").is_dir());
 
-    // Companion `.s` UTF-8 read error, missing input error, unsupported target arch errors, and Win32 `CreateProcessW` overlong `cl.exe` command error.
+    assert_eq!(
+        execute_compiler_driver_with_stdin(
+            DriverFlavor::Cobc,
+            &svec(&["-x", "-free", "-", "-o", "stdin_custom.exe"]),
+            host_env,
+            dir,
+            &mut WINPROG_COBOL_SRC.as_bytes(),
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+    let stdin_blk_dir = dir.join("stdin_aout_blk");
+    fs::create_dir_all(stdin_blk_dir.join("a.out"))?;
+    assert_ne!(
+        execute_compiler_driver_with_stdin(
+            DriverFlavor::Cobc,
+            &svec(&["-x", "-free", "-"]),
+            host_env,
+            &stdin_blk_dir,
+            &mut WINPROG_COBOL_SRC.as_bytes(),
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+
+    verify_native_windows_msvc_asm_and_error_arms(dir, host_env)
+}
+
+/// Verifies native MC `.s` assembly compilation and negative assembly/save-temps/target/command errors on Windows MSVC.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary sandbox directory containing `winprog.obj` and `tiny_helper.c`.
+/// * `host_env` - Ambient `(KEY, VALUE)` environment passed to the compiler driver.
+///
+/// # Errors
+///
+/// Propagates driver compilation or I/O errors.
+///
+/// # Panics
+///
+/// Panics if any assertion in this test fails.
+#[cfg(windows)]
+fn verify_native_windows_msvc_asm_and_error_arms(
+    dir: &Path,
+    host_env: &[(String, String)],
+) -> Result<()> {
+    use coblang_scaffold_driver::execute_compiler_driver;
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    fs::write(dir.join("valid_win.s"), ".text\n")?;
+    assert_eq!(
+        execute_compiler_driver_typed(
+            DriverFlavor::Coblang,
+            &svec(&["-c", "valid_win.s", "-o", "ok_win_asm.o"]),
+            host_env,
+            dir,
+            &mut out,
+            &mut err,
+        )?,
+        CobolExitCode::SUCCESS
+    );
+
+    fs::write(dir.join("file_blk_win"), b"x")?;
+    fs::write(dir.join("bad_syntax_win.s"), "not_an_insn_xyz 1, 2, 3\n")?;
+    fs::create_dir_all(dir.join("dir_win_asm.o").join("valid_win.o"))?;
     fs::write(dir.join("invalid_utf8_asm.s"), [0xFF_u8, 0xFE_u8])?;
     let overlong_define = format!("-DOVERLONG={}", "a".repeat(40_000));
     for failing_args in [
         svec(&["-c", "nonexistent_missing_asm.s"]),
         svec(&["-c", "invalid_utf8_asm.s"]),
+        svec(&["-c", "bad_syntax_win.s", "-o", "bad_asm.o"]),
+        svec(&["-c", "valid_win.s", "-o", "file_blk_win/sub/a.o"]),
+        svec(&["-c", "valid_win.s", "-o", "dir_win_asm.o"]),
+        svec(&[
+            "-x",
+            "--save-temps=file_blk_win/sub",
+            "tiny_helper.c",
+            "-o",
+            "st_fail.exe",
+        ]),
         svec(&["-c", "--target=i686-pc-windows-msvc", "tiny_helper.c"]),
         svec(&["-c", "-A", &overlong_define, "tiny_helper.c"]),
         svec(&[

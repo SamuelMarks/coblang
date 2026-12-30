@@ -513,7 +513,6 @@ fn unix_c_companion_save_temps_and_link_llvm_clang_branches() -> Result<()> {
 /// # Errors
 ///
 /// Returns `CoblangError` if any invariant check under test fails.
-#[cfg(not(windows))]
 #[test]
 fn cross_isa_cc_resolution_and_runner_wrapper_branches() -> Result<()> {
     use coblang_common::LtoMode;
@@ -596,20 +595,51 @@ fn cross_isa_cc_resolution_and_runner_wrapper_branches() -> Result<()> {
 /// # Panics
 ///
 /// Panics if any assertion in this test fails.
-#[cfg(not(windows))]
 #[test]
 fn cross_isa_session_delegation_and_wrapped_job_branches() -> Result<()> {
     use coblang_scaffold_driver::execute_cobcrun_driver;
-    use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = make_temp_dir()?;
     fs::write(tmp.join("libcoblang_rt.so"), b"stub")?;
-    let wrap_sh = tmp.join("wrap.sh");
-    fs::write(&wrap_sh, "#!/bin/sh\nshift 2\nexec \"$@\"\n")?;
-    fs::set_permissions(&wrap_sh, fs::Permissions::from_mode(0o755))?;
-    let sess_sh = tmp.join("sess.sh");
-    fs::write(&sess_sh, "#!/bin/sh\nprintf 'SESS_OUT'\nexit 7\n")?;
-    fs::set_permissions(&sess_sh, fs::Permissions::from_mode(0o755))?;
+    let exe_sfx = std::env::consts::EXE_SUFFIX;
+    let wrap_rs = tmp.join("wrap_stub.rs");
+    let wrap_sh = tmp.join(format!("wrap_stub{exe_sfx}"));
+    fs::write(
+        &wrap_rs,
+        concat!(
+            "fn main() {\n",
+            "    let args: Vec<String> = std::env::args().skip(3).collect();\n",
+            "    if let Some((prog, rest)) = args.split_first() {\n",
+            "        if let Ok(st) = std::process::Command::new(prog).args(rest).status() {\n",
+            "            std::process::exit(st.code().unwrap_or(1));\n",
+            "        }\n",
+            "    }\n",
+            "    std::process::exit(1);\n",
+            "}\n",
+        ),
+    )?;
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&wrap_rs)
+            .arg("-o")
+            .arg(&wrap_sh)
+            .status()?
+            .success()
+    );
+    let sess_rs = tmp.join("sess_stub.rs");
+    let sess_sh = tmp.join(format!("sess_stub{exe_sfx}"));
+    fs::write(
+        &sess_rs,
+        "fn main() { print!(\"SESS_OUT\"); std::process::exit(7); }\n",
+    )?;
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&sess_rs)
+            .arg("-o")
+            .arg(&sess_sh)
+            .status()?
+            .success()
+    );
 
     let env_ok = vec![
         (

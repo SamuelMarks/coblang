@@ -363,6 +363,113 @@ pub fn classify_shell_driver_output(out: &crate::process::ProcessOutput) -> Shel
     }
 }
 
+/// Clean-room `dlmopen` compatibility header staged for non-glibc POSIX platforms.
+const DLMOPEN_COMPAT_SHIM_H: &str = concat!(
+    "/* Clean-room dlmopen compatibility shim for non-glibc POSIX platforms. */\n",
+    "#if !defined(__GLIBC__)\n",
+    "#include <dlfcn.h>\n",
+    "#include <pthread.h>\n",
+    "#ifndef LM_ID_NEWLM\n",
+    "#define LM_ID_NEWLM (-1L)\n",
+    "#endif\n",
+    "static pthread_mutex_t __coblang_dlm_mtx = PTHREAD_MUTEX_INITIALIZER;\n",
+    "static inline void *__coblang_dlmopen(long lmid, const char *path, int flags) {\n",
+    "    (void)lmid;\n",
+    "    pthread_mutex_lock(&__coblang_dlm_mtx);\n",
+    "    void *h = dlopen(path, flags);\n",
+    "    if (!h) { pthread_mutex_unlock(&__coblang_dlm_mtx); }\n",
+    "    return h;\n",
+    "}\n",
+    "static inline int __coblang_dlmclose(void *h) {\n",
+    "    int rc = dlclose(h);\n",
+    "    pthread_mutex_unlock(&__coblang_dlm_mtx);\n",
+    "    return rc;\n",
+    "}\n",
+    "#define dlmopen __coblang_dlmopen\n",
+    "#define dlclose __coblang_dlmclose\n",
+    "#endif\n",
+);
+
+/// Clean-room Win32 `unistd.h` stub staged for `GnuCOBOL` autotest companion C sources.
+const WIN_POSIX_UNISTD_H: &str =
+    "/* Clean-room Win32 unistd.h stub for GnuCOBOL autotest companion C sources. */\n";
+
+/// Clean-room Win32 `pthread.h` shim mapping `pthread_create`/`pthread_join` onto Win32 threads.
+const WIN_POSIX_PTHREAD_H: &str = concat!(
+    "#ifndef COBLANG_WIN_POSIX_PTHREAD_H\n",
+    "#define COBLANG_WIN_POSIX_PTHREAD_H\n",
+    "#ifndef WIN32_LEAN_AND_MEAN\n",
+    "#define WIN32_LEAN_AND_MEAN\n",
+    "#endif\n",
+    "#include <windows.h>\n",
+    "#include <stdlib.h>\n",
+    "typedef HANDLE pthread_t;\n",
+    "struct __cob_win_pt_ctx { void *(*start_fn)(void *); void *arg; };\n",
+    "static DWORD WINAPI __cob_win_pt_tramp(LPVOID raw) {\n",
+    "    struct __cob_win_pt_ctx *ctx = (struct __cob_win_pt_ctx *)raw;\n",
+    "    void *(*fn)(void *) = ctx->start_fn;\n",
+    "    void *a = ctx->arg;\n",
+    "    free(ctx);\n",
+    "    (void)fn(a);\n",
+    "    return 0;\n",
+    "}\n",
+    "static inline long pthread_self(void) { return (long)GetCurrentThreadId(); }\n",
+    "static inline int pthread_create(pthread_t *t, const void *at, void *(*fn)(void *), void *a) {\n",
+    "    (void)at;\n",
+    "    struct __cob_win_pt_ctx *ctx = (struct __cob_win_pt_ctx *)malloc(sizeof(*ctx));\n",
+    "    if (!ctx) { return 11; }\n",
+    "    ctx->start_fn = fn;\n",
+    "    ctx->arg = a;\n",
+    "    HANDLE h = CreateThread(NULL, 0, __cob_win_pt_tramp, ctx, 0, NULL);\n",
+    "    if (!h) { free(ctx); return 11; }\n",
+    "    *t = h;\n",
+    "    return 0;\n",
+    "}\n",
+    "static inline int pthread_join(pthread_t t, void **rv) {\n",
+    "    (void)rv;\n",
+    "    WaitForSingleObject(t, INFINITE);\n",
+    "    CloseHandle(t);\n",
+    "    return 0;\n",
+    "}\n",
+    "#endif\n",
+);
+
+/// Clean-room Win32 `dlfcn.h` shim serializing `dlmopen`/`dlsym`/`dlclose` onto `coblang_rt.dll`.
+const WIN_POSIX_DLFCN_H: &str = concat!(
+    "#ifndef COBLANG_WIN_POSIX_DLFCN_H\n",
+    "#define COBLANG_WIN_POSIX_DLFCN_H\n",
+    "#ifndef WIN32_LEAN_AND_MEAN\n",
+    "#define WIN32_LEAN_AND_MEAN\n",
+    "#endif\n",
+    "#include <windows.h>\n",
+    "#include <stdint.h>\n",
+    "#include <string.h>\n",
+    "#define LM_ID_NEWLM (-1L)\n",
+    "#define RTLD_NOW 2\n",
+    "static SRWLOCK __coblang_dlm_srw = SRWLOCK_INIT;\n",
+    "static inline const char *dlerror(void) { return \"Win32 dynamic loader error\"; }\n",
+    "static inline void *dlmopen(long lmid, const char *path, int flags) {\n",
+    "    (void)lmid;\n",
+    "    (void)flags;\n",
+    "    AcquireSRWLockExclusive(&__coblang_dlm_srw);\n",
+    "    const char *actual = (path && strcmp(path, \"libcob.dll\") == 0 &&\n",
+    "        GetFileAttributesA(\"coblang_rt.dll\") != INVALID_FILE_ATTRIBUTES)\n",
+    "        ? \"coblang_rt.dll\" : path;\n",
+    "    HMODULE h = LoadLibraryA(actual);\n",
+    "    if (!h) { ReleaseSRWLockExclusive(&__coblang_dlm_srw); }\n",
+    "    return (void *)h;\n",
+    "}\n",
+    "static inline void *dlsym(void *handle, const char *symbol) {\n",
+    "    return (void *)(uintptr_t)GetProcAddress((HMODULE)handle, symbol);\n",
+    "}\n",
+    "static inline int dlclose(void *handle) {\n",
+    "    BOOL ok = FreeLibrary((HMODULE)handle);\n",
+    "    ReleaseSRWLockExclusive(&__coblang_dlm_srw);\n",
+    "    return ok ? 0 : -1;\n",
+    "}\n",
+    "#endif\n",
+);
+
 /// Writes `_coblang_bin/{cobc,cobcrun}` wrapper scripts and `_coblang_cfg/{runtime.cfg,runtime_empty.cfg}`.
 ///
 /// # Arguments
@@ -382,7 +489,7 @@ fn prepare_sandbox_shims_and_configs(
     let bin_dir = sandbox.join("_coblang_bin");
     std::fs::create_dir_all(&bin_dir)?;
     let cfg_dir = sandbox.join("_coblang_cfg");
-    std::fs::create_dir_all(&cfg_dir)?;
+    std::fs::create_dir_all(cfg_dir.join("win_posix"))?;
     let empty_cfg = format!("# empty runtime cfg{LF}");
     for preset in [
         "runtime_empty.cfg",
@@ -409,33 +516,14 @@ fn prepare_sandbox_shims_and_configs(
     ] {
         std::fs::write(cfg_dir.join(preset), empty_cfg.as_bytes())?;
     }
-
-    let dlmopen_shim = concat!(
-        "/* Clean-room dlmopen compatibility shim for non-glibc POSIX platforms. */\n",
-        "#if !defined(__GLIBC__)\n",
-        "#include <dlfcn.h>\n",
-        "#include <pthread.h>\n",
-        "#ifndef LM_ID_NEWLM\n",
-        "#define LM_ID_NEWLM (-1L)\n",
-        "#endif\n",
-        "static pthread_mutex_t __coblang_dlm_mtx = PTHREAD_MUTEX_INITIALIZER;\n",
-        "static inline void *__coblang_dlmopen(long lmid, const char *path, int flags) {\n",
-        "    (void)lmid;\n",
-        "    pthread_mutex_lock(&__coblang_dlm_mtx);\n",
-        "    void *h = dlopen(path, flags);\n",
-        "    if (!h) { pthread_mutex_unlock(&__coblang_dlm_mtx); }\n",
-        "    return h;\n",
-        "}\n",
-        "static inline int __coblang_dlmclose(void *h) {\n",
-        "    int rc = dlclose(h);\n",
-        "    pthread_mutex_unlock(&__coblang_dlm_mtx);\n",
-        "    return rc;\n",
-        "}\n",
-        "#define dlmopen __coblang_dlmopen\n",
-        "#define dlclose __coblang_dlmclose\n",
-        "#endif\n",
-    );
-    std::fs::write(cfg_dir.join("dlmopen_compat.h"), dlmopen_shim.as_bytes())?;
+    for (rel_hdr, hdr_text) in [
+        ("dlmopen_compat.h", DLMOPEN_COMPAT_SHIM_H),
+        ("win_posix/unistd.h", WIN_POSIX_UNISTD_H),
+        ("win_posix/pthread.h", WIN_POSIX_PTHREAD_H),
+        ("win_posix/dlfcn.h", WIN_POSIX_DLFCN_H),
+    ] {
+        std::fs::write(cfg_dir.join(rel_hdr), hdr_text.as_bytes())?;
+    }
     write_sandbox_compiler_shims(&bin_dir, &cfg_dir, backend)?;
     if let Some(rt_dir) = rt_lib_dir {
         stage_runtime_aliases(rt_dir, sandbox);
@@ -1033,8 +1121,10 @@ pub fn build_shell_preamble_for_target_mode(
             ".exe",
             ";",
             "yes",
-            String::from("cobc -x -o caller.exe"),
-            String::new(),
+            String::from("_coblang_cmpile"),
+            format!(
+                "_coblang_cmpile() {{ _n=$#; while [ $_n -gt 0 ]; do case {DQ}$1{DQ} in -ldl|-lpthread|-lcob|-L.) ;; *) set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; esac; shift; _n=$((_n - 1)); done; cobc -x -I _coblang_cfg/win_posix -o caller.exe {DQ}$@{DQ}; }}{LF}"
+            ),
         )
     } else {
         (

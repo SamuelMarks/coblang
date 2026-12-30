@@ -312,6 +312,7 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
             wasm_sysroot: None,
             runner_wrapper: None,
         },
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         ..wasm_cfg
     };
     assert_eq!(

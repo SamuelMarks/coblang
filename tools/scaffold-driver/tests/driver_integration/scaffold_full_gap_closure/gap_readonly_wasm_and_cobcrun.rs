@@ -794,6 +794,7 @@ fn close_pipeline_save_temps_and_output_blocker_errors() -> Result<()> {
         "dir_blk.mlir/p.mlir",
         "dir_blk.s/p.s",
         "dir_blk.o/p.o",
+        "dir_blk.o/p.obj",
         "app_c_dir",
     ] {
         std::fs::create_dir_all(tmp.join(dir_rel))?;

@@ -815,6 +815,18 @@ def run_self_test() -> int:
                     )
                     == 0
                 )
+                assert (
+                    main(
+                        [
+                            "--metric",
+                            "test",
+                            "--verify-strict-100",
+                            "--summary-json",
+                            str(sum_file),
+                        ]
+                    )
+                    == 0
+                )
                 assert main(["--metric", "doc", "--readme", str(rm)]) == 0
                 assert (
                     main(
@@ -852,6 +864,18 @@ def run_self_test() -> int:
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 assert main(["--metric", "doc", "--verify-strict-100"]) == 1
+                assert (
+                    main(
+                        [
+                            "--metric",
+                            "test",
+                            "--verify-strict-100",
+                            "--summary-json",
+                            str(other_sum),
+                        ]
+                    )
+                    == 1
+                )
         finally:
             os.chdir(saved_cwd)
 
@@ -938,17 +962,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     doc_sum_out = pathlib.Path(args.write_doc_summary_json) if args.write_doc_summary_json else None
 
     if args.verify_strict_100:
-        doc_cov, doc_tot, errors = compute_doc_coverage(
-            root,
-            clippy_json_path=clippy_json_path,
-            trust_prior_clippy=bool(args.trust_prior_clippy),
-            doc_summary_json=doc_sum_in,
-            write_doc_summary_json=doc_sum_out,
-        )
-        if errors or doc_cov != doc_tot:
-            for err in errors:
-                print(err, file=sys.stderr)
-            return 1
+        if args.metric in ("doc", "all"):
+            doc_cov, doc_tot, errors = compute_doc_coverage(
+                root,
+                clippy_json_path=clippy_json_path,
+                trust_prior_clippy=bool(args.trust_prior_clippy),
+                doc_summary_json=doc_sum_in,
+                write_doc_summary_json=doc_sum_out,
+            )
+            if errors or doc_cov != doc_tot:
+                for err in errors:
+                    print(err, file=sys.stderr)
+                return 1
+        if args.metric in ("test", "all"):
+            summary_path = pathlib.Path(args.summary_json) if args.summary_json else None
+            test_cov, test_tot = compute_test_coverage(root, summary_path)
+            if test_tot == 0 or test_cov != test_tot:
+                print(
+                    f"Strict 100% test coverage check failed: {test_cov}/{test_tot}",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     ok = True

@@ -256,12 +256,12 @@ fn write_exec_script(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// Updates Unix permissions on `path` (no-op on non-Unix hosts).
+/// Updates directory/file write permissions on `path` (`chmod` on Unix, `icacls` DACL on Windows directories).
 ///
 /// # Arguments
 ///
 /// * `path` - Filesystem path to update.
-/// * `mode` - Octal Unix permission bits.
+/// * `mode` - Octal permission bits (`0o555` denies directory file creation; `0o755` restores write access).
 ///
 /// # Errors
 ///
@@ -277,8 +277,19 @@ fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        _ = mode;
+        let writable = (mode & 0o200) != 0;
         std::fs::set_permissions(path, meta.permissions())?;
+        if meta.is_dir() {
+            let icacls_args: [&str; 2] = if writable {
+                ["/remove:d", "*S-1-1-0"]
+            } else {
+                ["/deny", "*S-1-1-0:(WD,AD)"]
+            };
+            let _ignored = std::process::Command::new("icacls")
+                .arg(path)
+                .args(icacls_args)
+                .output();
+        }
     }
     Ok(())
 }

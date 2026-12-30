@@ -550,8 +550,9 @@ fn shell_driver_upstream_cache_single_test_integration() -> Result<()> {
     );
     if resolve_upstream_at_path(&real_skip, None).is_some() {
         let skip_rec = execute_single_test(&real_skip, &cfg, 98)?;
-        assert!(
-            matches!(skip_rec.outcome, TestOutcome::Skip | TestOutcome::Pass),
+        assert_eq!(
+            skip_rec.outcome,
+            TestOutcome::Pass,
             "outcome={:?} detail={}",
             skip_rec.outcome,
             skip_rec.detail

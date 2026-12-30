@@ -21,7 +21,6 @@ use coblang_rt::fileio_abi::{
     close_all_open_connectors, coblang_rt_tx_enroll_file, coblang_rt_tx_enroll_ws,
     set_suppress_fatal_exit_for_tests, try_dispatch_vfile_from_call_invoke,
 };
-#[cfg(unix)]
 use coblang_rt::m11_abi::coblang_rt_check_based;
 use coblang_rt::m11_abi::coblang_rt_dyntbl_control;
 use coblang_rt::m12_abi::{
@@ -34,7 +33,6 @@ use coblang_rt::m13_abi::{
     coblang_rt_m13_propagate_raising, coblang_rt_m13_raise, format_sigterm_termination_report,
     handle_sigterm_request_in_continue_after, reset_m13_state,
 };
-#[cfg(unix)]
 use coblang_rt::with_c_abi_state;
 use coblang_rt::xml_json_oo_abi::test_support::reset_m20_state;
 use coblang_rt::xml_json_oo_abi::{
@@ -614,6 +612,131 @@ fn exercise_cobol74_vfs_wal_and_fifo_commit_fault(dir: &Path) -> Result<()> {
             let _ignored = signal(13, prev_sig);
         }
     }
+    #[cfg(windows)]
+    exercise_windows_lockfile_commit_fault(dir)?;
+    Ok(())
+}
+
+/// Exercises the `!flush_ok` branch of `CBL_OC_COMMIT` on Windows using a mandatory `LockFileEx` byte-range lock.
+///
+/// # Arguments
+///
+/// * `dir` - Scratch directory for the sequential file fixture.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if opening the secondary lock handle fails.
+///
+/// # Panics
+///
+/// Panics if `LockFileEx` fails or `CBL_OC_COMMIT()` does not return status `30`.
+#[cfg(windows)]
+fn exercise_windows_lockfile_commit_fault(dir: &Path) -> Result<()> {
+    use core::ffi::c_void;
+    use std::os::windows::io::AsRawHandle as _;
+
+    /// Minimal Win32 `OVERLAPPED` layout for mandatory byte-range lock injection.
+    #[repr(C)]
+    struct Win32LockOverlapped {
+        /// Internal OS status word.
+        internal: usize,
+        /// Internal OS byte-count word.
+        internal_high: usize,
+        /// Lower 32 bits of lock byte offset.
+        offset: u32,
+        /// Upper 32 bits of lock byte offset.
+        offset_high: u32,
+        /// Event handle (`null`).
+        h_event: *mut c_void,
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32!LockFileEx`/`UnlockFileEx` declarations for `CBL_OC_COMMIT` flush-error test."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Acquires a mandatory Win32 byte-range lock on `hFile`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hFile` - Open Win32 file handle.
+        /// * `dwFlags` - `LOCKFILE_*` flags.
+        /// * `dwReserved` - Reserved (`0`).
+        /// * `nNumberOfBytesToLockLow` - Lower 32 bits of lock length.
+        /// * `nNumberOfBytesToLockHigh` - Upper 32 bits of lock length.
+        /// * `lpOverlapped` - `OVERLAPPED` byte-offset descriptor.
+        fn LockFileEx(
+            hFile: *mut c_void,
+            dwFlags: u32,
+            dwReserved: u32,
+            nNumberOfBytesToLockLow: u32,
+            nNumberOfBytesToLockHigh: u32,
+            lpOverlapped: *mut Win32LockOverlapped,
+        ) -> i32;
+        /// Releases a mandatory Win32 byte-range lock on `hFile`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hFile` - Open Win32 file handle.
+        /// * `dwReserved` - Reserved (`0`).
+        /// * `nNumberOfBytesToUnlockLow` - Lower 32 bits of lock length.
+        /// * `nNumberOfBytesToUnlockHigh` - Upper 32 bits of lock length.
+        /// * `lpOverlapped` - `OVERLAPPED` byte-offset descriptor.
+        fn UnlockFileEx(
+            hFile: *mut c_void,
+            dwReserved: u32,
+            nNumberOfBytesToUnlockLow: u32,
+            nNumberOfBytesToUnlockHigh: u32,
+            lpOverlapped: *mut Win32LockOverlapped,
+        ) -> i32;
+    }
+
+    let mut st = [b'0'; 2];
+    let slab_p = dir.join("tx_slab_fault_win.seq");
+    let w_slab = make_tx_wire_spec(
+        (724, 0),
+        "SLAB_FAULT_SEQ",
+        HirFileOrganization::Sequential,
+        &slab_p,
+    );
+    let _ignored = file_open(Some(&w_slab), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    assert_eq!(&st, b"00");
+    let _ignored = file_write(
+        Some(&w_slab),
+        Some(b"BUF_REC1"),
+        (0, 0),
+        (1, 0, 0),
+        Some(&mut st),
+        0,
+    );
+    assert_eq!(&st, b"00");
+    let blocker = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&slab_p)?;
+    let mut ov = Win32LockOverlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: ptr::null_mut(),
+    };
+    #[expect(
+        unsafe_code,
+        reason = "Locks bytes `0..64` on a separate handle so `CBL_OC_COMMIT` `WriteFile` fails with `ERROR_LOCK_VIOLATION`."
+    )]
+    // SAFETY: `blocker` is a valid open `File` handle and `ov` is a valid stack `OVERLAPPED` struct.
+    unsafe {
+        assert_ne!(
+            LockFileEx(blocker.as_raw_handle(), 0x0000_0003, 0, 64, 0, &raw mut ov),
+            0
+        );
+        assert_eq!(CBL_OC_COMMIT(), 30);
+        let _ignored = UnlockFileEx(blocker.as_raw_handle(), 0, 64, 0, &raw mut ov);
+    }
+    drop(blocker);
+    cob_tidy();
     Ok(())
 }
 

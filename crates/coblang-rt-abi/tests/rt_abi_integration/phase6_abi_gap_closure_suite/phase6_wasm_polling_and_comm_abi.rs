@@ -500,20 +500,63 @@ fn m13_sigterm_report_and_propagate_raising_coverage() -> Result<()> {
     core::hint::black_box(Ok(()))
 }
 
-/// Exercises forked `handle_sigterm_request_in_continue_after` exit (`143`) and `MemoryVfs` signal/exception checks.
-///
-/// # Panics
-///
-/// Panics if the forked child does not exit with status `143`.
+/// Isolated single-threaded child worker exercising `handle_sigterm_request_in_continue_after` exit (`143`) on Windows.
 ///
 /// # Errors
 ///
 /// Returns `CoblangError` if any invariant check under test fails.
+#[cfg(windows)]
 #[test]
-#[cfg(unix)]
+#[ignore = "invoked via --ignored subprocess by m13_sigterm_forked_continue_after_exit_coverage on Windows"]
 #[expect(
     unsafe_code,
-    reason = "Forks an isolated child process to verify `SIGTERM` status `143` exit."
+    reason = "Exercises `coblang_rt_check_based` and `handle_sigterm_request_in_continue_after` exit `143` in isolated child."
+)]
+fn phase6_windows_sigterm_continue_after_worker() -> Result<()> {
+    PHASE6_ENV_MAP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    register_host_env_lookup(Some(lookup_phase6_env));
+    set_phase6_env("COB_SIGNAL_REGIME", Some("0"));
+    set_force_memory_vfs_mode(true);
+    with_c_abi_state(|st| st.install_signal_regime_handlers(true));
+    // SAFETY: Valid stack/literal pointers in isolated single-threaded child process.
+    unsafe {
+        cob_enter_exception_check(ptr::null_mut(), None);
+        let rc_based = coblang_rt_check_based(
+            ptr::null(),
+            b"p.cob:9".as_ptr(),
+            7,
+            b"ROOT".as_ptr(),
+            4,
+            b"ITEM".as_ptr(),
+            4,
+        );
+        let _ignored = cob_finish_exception_check(rc_based);
+    }
+    set_force_memory_vfs_mode(false);
+    set_phase6_env("COB_SIGNAL_REGIME", None);
+    handle_sigterm_request_in_continue_after();
+    core::hint::black_box(Ok(()))
+}
+
+/// Exercises child-process `handle_sigterm_request_in_continue_after` exit (`143`) and `MemoryVfs` signal/exception checks.
+///
+/// # Panics
+///
+/// Panics if the child process does not exit with status `143`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if spawning the child process or any invariant check under test fails.
+#[test]
+#[cfg_attr(
+    unix,
+    expect(
+        unsafe_code,
+        reason = "Forks an isolated child process to verify `SIGTERM` status `143` exit."
+    )
 )]
 fn m13_sigterm_forked_continue_after_exit_coverage() -> Result<()> {
     let _g = lock_phase6_suite();
@@ -550,6 +593,20 @@ fn m13_sigterm_forked_continue_after_exit_coverage() -> Result<()> {
         let mut status: c_int = 0;
         let _ignored = waitpid(pid, &raw mut status, 0);
         assert_eq!((status >> 8) & 0xFF, 143);
+    }
+
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()?;
+        let status = std::process::Command::new(exe)
+            .args([
+                "--test-threads=1",
+                "--ignored",
+                "phase6_windows_sigterm_continue_after_worker",
+                "--nocapture",
+            ])
+            .status()?;
+        assert_eq!(status.code(), Some(143));
     }
 
     register_host_env_lookup(None);

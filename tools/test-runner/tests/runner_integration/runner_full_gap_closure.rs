@@ -248,12 +248,11 @@ fn process_vt100_dsr_pty_and_c_companion_missing_source() -> Result<()> {
     let c_res = compile_c_companion(&c_spec, &tmp, &ok_cc, 5_000, "c_gap")?;
     assert_eq!(c_res, None);
 
-    #[cfg(unix)]
     {
         let pty_script = tmp.join("pty_dsr.sh");
         write_mock_script(
             &pty_script,
-            "printf 'TIMEOUT TEST\\033[6n'\nsleep 0.05\nprintf \"\\033[2Jenter 'AB'\\033[6n\"\ndd bs=1 count=1 >/dev/null 2>&1\nexit 0",
+            "printf 'TIMEOUT TEST\\033[6n'\nsleep 0.2\nprintf \"\\033[2Jenter 'AB'\\033[6n\"\ndd bs=1 count=1 >/dev/null 2>&1\nexit 0",
         )?;
         let out = run_command_with_timeout(
             &CommandSpec {
@@ -900,7 +899,6 @@ fn engine_wasm_dual_use_and_curses_pty_branches() -> Result<()> {
         )?;
     }
 
-    #[cfg(unix)]
     {
         let mock_wt = tmp.join("mock_wt.sh");
         write_mock_script(&mock_wt, "exit 0")?;
@@ -929,7 +927,7 @@ fn engine_wasm_dual_use_and_curses_pty_branches() -> Result<()> {
                 backend: CompilerBackend::InProcessCompiler,
                 sandbox_root: tmp.clone(),
                 sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: PathBuf::from("cc"),
+                c_compiler: coblang_test_runner::process::default_host_c_compiler(),
                 capabilities: HostCapabilities::from_explicit(
                     &[Capability::CursesPty],
                     IconvProbePolicy::ExplicitOnly,
@@ -1588,7 +1586,6 @@ fn cross_isa_env_enrichment_and_shell_shim_branches() -> Result<()> {
 /// # Panics
 ///
 /// Panics if any assertion in this test fails.
-#[cfg(unix)]
 #[test]
 fn cross_isa_compile_c_companion_step_branches() -> Result<()> {
     use coblang_common::{CompileCSpec, TestOutcome};
