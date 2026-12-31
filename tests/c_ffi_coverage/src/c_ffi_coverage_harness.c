@@ -214,16 +214,16 @@ static void harness_signal(int sig, void (*handler)(int)) {
  */
 static int32_t harness_real_dbg_prep(
     uint8_t *di,
-    int64_t dil,
+    size_t dil,
     int32_t ln,
     const uint8_t *nm,
-    int64_t nml,
+    size_t nml,
     int32_t op,
     int64_t s1,
     int64_t s2,
     int64_t s3,
     const uint8_t *ct,
-    int64_t ctl
+    size_t ctl
 ) {
     (void)di;
     (void)dil;
@@ -338,9 +338,15 @@ static HMODULE harness_win_get_module(LPCSTR mod_name) {
  * @return Function address of `harness_real_dbg_prep`.
  */
 static FARPROC harness_win_get_proc(HMODULE hmod, LPCSTR proc_name) {
+    FARPROC fp = NULL;
+    int32_t (*target)(
+        uint8_t *, size_t, int32_t, const uint8_t *, size_t,
+        int32_t, int64_t, int64_t, int64_t, const uint8_t *, size_t
+    ) = &harness_real_dbg_prep;
     (void)hmod;
     (void)proc_name;
-    return (FARPROC)(void *)&harness_real_dbg_prep;
+    memcpy(&fp, &target, sizeof(fp));
+    return fp;
 }
 #elif defined(__APPLE__)
 /** @brief Mock `int *` returned by `harness_ns_get_argc` on macOS. */
@@ -376,8 +382,8 @@ static void *harness_dlsym(void *handle, const char *symbol) {
     void *fn_ptr = NULL;
     if (g_resolve_real_dbg_fn) {
         int32_t (*target)(
-            uint8_t *, int64_t, int32_t, const uint8_t *, int64_t,
-            int32_t, int64_t, int64_t, int64_t, const uint8_t *, int64_t
+            uint8_t *, size_t, int32_t, const uint8_t *, size_t,
+            int32_t, int64_t, int64_t, int64_t, const uint8_t *, size_t
         ) = &harness_real_dbg_prep;
         memcpy(&fn_ptr, &target, sizeof(fn_ptr));
     }
@@ -441,8 +447,8 @@ static void *harness_dlsym(void *handle, const char *symbol) {
     void *fn_ptr = NULL;
     if (g_resolve_real_dbg_fn) {
         int32_t (*target)(
-            uint8_t *, int64_t, int32_t, const uint8_t *, int64_t,
-            int32_t, int64_t, int64_t, int64_t, const uint8_t *, int64_t
+            uint8_t *, size_t, int32_t, const uint8_t *, size_t,
+            int32_t, int64_t, int64_t, int64_t, const uint8_t *, size_t
         ) = &harness_real_dbg_prep;
         memcpy(&fn_ptr, &target, sizeof(fn_ptr));
     }

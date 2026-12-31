@@ -430,7 +430,8 @@ int32_t coblang_rt_m13_debug_prepare(
 #ifdef _WIN32
         HMODULE rt_mod = GetModuleHandleA("coblang_rt.dll");
         if (rt_mod) {
-            real_fn = (__cob_real_dbg_prep_t)(void *)GetProcAddress(rt_mod, "coblang_rt_m13_debug_prepare");
+            FARPROC sym_fp = GetProcAddress(rt_mod, "coblang_rt_m13_debug_prepare");
+            memcpy(&real_fn, &sym_fp, sizeof(real_fn));
         }
 #else
         void *sym_ptr = dlsym(RTLD_NEXT, "coblang_rt_m13_debug_prepare");

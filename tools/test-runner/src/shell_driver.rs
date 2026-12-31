@@ -456,7 +456,12 @@ const WIN_POSIX_DLFCN_H: &str = concat!(
     "        GetFileAttributesA(\"coblang_rt.dll\") != INVALID_FILE_ATTRIBUTES)\n",
     "        ? \"coblang_rt.dll\" : path;\n",
     "    HMODULE h = LoadLibraryA(actual);\n",
-    "    if (!h) { ReleaseSRWLockExclusive(&__coblang_dlm_srw); }\n",
+    "    if (h) {\n",
+    "        HMODULE pinned = NULL;\n",
+    "        (void)GetModuleHandleExA(0x00000001U, actual, &pinned);\n",
+    "    } else {\n",
+    "        ReleaseSRWLockExclusive(&__coblang_dlm_srw);\n",
+    "    }\n",
     "    return (void *)h;\n",
     "}\n",
     "static inline void *dlsym(void *handle, const char *symbol) {\n",
@@ -1123,7 +1128,7 @@ pub fn build_shell_preamble_for_target_mode(
             "yes",
             String::from("_coblang_cmpile"),
             format!(
-                "_coblang_cmpile() {{ _n=$#; while [ $_n -gt 0 ]; do case {DQ}$1{DQ} in -ldl|-lpthread|-lcob|-L.) ;; *) set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; esac; shift; _n=$((_n - 1)); done; cobc -x -I _coblang_cfg/win_posix -o caller.exe {DQ}$@{DQ}; }}{LF}"
+                "_coblang_cmpile() {{ _n=$#; while [ $_n -gt 0 ]; do case {DQ}$1{DQ} in -ldl|-lpthread|-lcob|-L.) ;; *.c) sed -i {SQ}s/const int numThreads = \\([0-9][0-9]*\\);/enum {{ numThreads = \\1 }};/{SQ} {DQ}$1{DQ} 2>/dev/null || true; set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; *) set -- {DQ}$@{DQ} {DQ}$1{DQ} ;; esac; shift; _n=$((_n - 1)); done; cobc -x -I _coblang_cfg/win_posix -o caller.exe {DQ}$@{DQ}; }}{LF}"
             ),
         )
     } else {

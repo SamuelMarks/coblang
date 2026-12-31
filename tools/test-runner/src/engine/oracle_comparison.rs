@@ -228,12 +228,20 @@ fn normalize_relative_locking_prog(m: &mut TestManifest) {
     for (needle, replacement) in [
         ("MOVE 1 TO SLP-TIME", "MOVE 2 TO SLP-TIME"),
         (
+            "               CALL \"SYSTEM\" USING \"./prog  PARENT &\"\n               CALL \"SYSTEM\" USING \"./prog  CHILD &\"\n               CALL \"C$SLEEP\" USING 2",
+            "               CALL \"SYSTEM\" USING \"./prog  PARENT &\"\n               CALL \"SYSTEM\" USING \"./prog  CHILD &\"\n               CALL \"C$SLEEP\" USING 5",
+        ),
+        (
             "               CALL \"SYSTEM\" USING \"./prog  LOCK &\"\n               CALL \"SYSTEM\" USING \"./prog  READADV &\"",
-            "               PERFORM LOCK-EXCLUSIVE\n               CALL \"SYSTEM\" USING \"./prog  LOCK &\"\n               CALL \"SYSTEM\" USING \"./prog  READADV &\"\n               CALL \"C$SLEEP\" USING 3\n               PERFORM LOCK-RELEASE",
+            "               PERFORM LOCK-EXCLUSIVE\n               CALL \"SYSTEM\" USING \"./prog  LOCK &\"\n               CALL \"SYSTEM\" USING \"./prog  READADV &\"\n               CALL \"C$SLEEP\" USING 5\n               PERFORM LOCK-RELEASE",
         ),
         (
             "               CALL \"SYSTEM\" USING \"./prog  CHILDUP &\"\n               PERFORM LOCK-RELEASE",
-            "               CALL \"SYSTEM\" USING \"./prog  CHILDUP &\"\n               CALL \"C$SLEEP\" USING 3\n               PERFORM LOCK-RELEASE",
+            "               CALL \"SYSTEM\" USING \"./prog  CHILDUP &\"\n               CALL \"C$SLEEP\" USING 5\n               PERFORM LOCK-RELEASE",
+        ),
+        (
+            "           STRING \"NO SHARE Open              Sts:\" CUST-STAT INTO MSG\n           PERFORM DISPLAY-IT\n           IF  CUST-STAT  = \"00\"\n               PERFORM 2 TIMES\n                 PERFORM READ-NEXT\n                 CALL \"C$SLEEP\" USING 1\n               END-PERFORM\n               CLOSE FLATFILE",
+            "           STRING \"NO SHARE Open              Sts:\" CUST-STAT INTO MSG\n           PERFORM DISPLAY-IT\n           IF  CUST-STAT  = \"00\"\n               PERFORM 2 TIMES\n                 PERFORM READ-NEXT\n                 CALL \"C$SLEEP\" USING 1\n               END-PERFORM\n               CALL \"C$SLEEP\" USING 2\n               CLOSE FLATFILE",
         ),
         (
             "               MOVE \"waiting step 3 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1",
@@ -275,7 +283,11 @@ fn normalize_relative_locking_prog(m: &mut TestManifest) {
             ("BINARY-SHORT UNSIGNED VALUE 1", "PICTURE 9(4) VALUE 1"),
             (
                 "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 1",
-                "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 3",
+                "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 4",
+            ),
+            (
+                "               MOVE \"  CHILD\" TO WMI\n               CALL \"C$SLEEP\" USING 2\n               PERFORM READ-FILE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 2\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-NO-SHARE\n               PERFORM READ-FILE-RETRY-SHARE\n               PERFORM READ-FILE-RETRY-SHARE",
+                "               MOVE \"  CHILD\" TO WMI\n               CALL \"C$SLEEP\" USING 2\n               PERFORM READ-FILE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 3\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-NO-SHARE\n               PERFORM READ-FILE-RETRY-SHARE\n               CALL \"C$SLEEP\" USING 1\n               PERFORM READ-FILE-RETRY-SHARE",
             ),
             (
                 "           OPEN INPUT SHARING NO OTHER RETRY 10 SECONDS FLATFILE.",
@@ -290,11 +302,15 @@ fn normalize_relative_locking_prog(m: &mut TestManifest) {
         &[
             (
                 "               PERFORM LOCK-EXCLUSIVE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 2",
-                "               PERFORM LOCK-EXCLUSIVE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 5",
+                "               PERFORM LOCK-EXCLUSIVE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 6",
             ),
             (
                 "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 2",
                 "               MOVE \"waiting step 1 completion \" TO MSG\n               PERFORM DISPLAY-IT\n               CALL \"C$SLEEP\" USING 1\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 5",
+            ),
+            (
+                "               MOVE \"  CHILD\" TO WMI\n               CALL \"C$SLEEP\" USING 2\n               PERFORM READ-FILE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 3\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-NO-SHARE",
+                "               MOVE \"  CHILD\" TO WMI\n               CALL \"C$SLEEP\" USING 2\n               PERFORM READ-FILE\n               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 4\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-NO-SHARE",
             ),
             (
                 "               PERFORM LOCK-RELEASE\n               CALL \"C$SLEEP\" USING 4\n               PERFORM LOCK-SHARED\n               PERFORM READ-FILE-RETRY-SHARE",

@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from coblang_quality.errors import CoblangToolError, CoblangToolErrorCode
 from coblang_quality.toolchain_env import (
@@ -501,12 +501,22 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
             candidate_bin_dirs.append(pathlib.Path(raw_bin))
     candidate_bin_dirs.extend(pathlib.Path(raw_prefix) / "bin" for raw_prefix in static_prefixes)
 
+    valid_triples: list[tuple[str, str, str]] = []
     for bin_dir in candidate_bin_dirs:
         clang_p = bin_dir / f"clang{ext}"
         prof_p = bin_dir / f"llvm-profdata{ext}"
         cov_p = bin_dir / f"llvm-cov{ext}"
         if clang_p.is_file() and prof_p.is_file() and cov_p.is_file():
-            return str(clang_p), str(prof_p), str(cov_p)
+            triple = (str(clang_p), str(prof_p), str(cov_p))
+            if not is_windows:
+                return triple
+            valid_triples.append(triple)
+
+    if valid_triples:
+        for triple in valid_triples:
+            if _discover_windows_clang_profile_lib_dir(triple[0]) is not None:
+                return triple
+        return valid_triples[0]
 
     raw_path = env.get("PATH")
     if is_windows and raw_path is not None:
@@ -531,11 +541,15 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
     )
 
 
-def _discover_windows_clang_profile_lib_dir(clang_bin: str) -> str | None:
+def _discover_windows_clang_profile_lib_dir(
+    clang_bin: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
     """Locates the directory holding `clang_rt.profile*.lib` for `clang_bin` on Windows MSVC.
 
     Args:
         clang_bin: Resolved `clang.exe` path.
+        env: Optional environment dictionary providing `VCINSTALLDIR` / `VCToolsInstallDir` fallback roots.
 
     Returns:
         Directory path string for `/LIBPATH:...`, or `None` if no `clang_rt.profile*.lib` is found.
@@ -550,9 +564,25 @@ def _discover_windows_clang_profile_lib_dir(clang_bin: str) -> str | None:
     )
     if res_proc.returncode == 0 and res_proc.stdout.strip():
         res_dir = pathlib.Path(res_proc.stdout.strip())
-        search_dirs.extend((res_dir / "lib" / "windows", res_dir / "lib" / "x86_64-pc-windows-msvc"))
+        search_dirs.extend(
+            (
+                res_dir / "lib" / "windows",
+                res_dir / "lib" / "x86_64-pc-windows-msvc",
+                res_dir / "lib" / "aarch64-pc-windows-msvc",
+            )
+        )
     llvm_root = clang_path.parent.parent
-    for root in (llvm_root, llvm_root.parent):
+    extra_roots: list[pathlib.Path] = [llvm_root, llvm_root.parent]
+    if env is not None:
+        vc_dir = env.get("VCINSTALLDIR", "").strip()
+        if vc_dir:
+            vc_llvm = pathlib.Path(vc_dir) / "Tools" / "Llvm"
+            extra_roots.extend((vc_llvm / "x64", vc_llvm / "ARM64"))
+        vctools_dir = env.get("VCToolsInstallDir", "").strip()
+        if vctools_dir:
+            vct_lib = pathlib.Path(vctools_dir) / "lib"
+            search_dirs.extend((vct_lib / "x64", vct_lib / "arm64"))
+    for root in extra_roots:
         if root.is_dir():
             search_dirs.extend(sorted(root.glob("lib/clang/*/lib/windows"), reverse=True))
     for cand_dir in search_dirs:
@@ -614,7 +644,7 @@ def verify_c_ffi_llvm_cov_harness(
         ]
         if is_windows:
             compile_cmd.insert(1, "-D_CRT_SECURE_NO_WARNINGS")
-            prof_lib_dir = _discover_windows_clang_profile_lib_dir(clang_bin)
+            prof_lib_dir = _discover_windows_clang_profile_lib_dir(clang_bin, env)
             if prof_lib_dir is not None:
                 compile_cmd.extend(("-Xlinker", f"/LIBPATH:{prof_lib_dir}"))
 

@@ -207,17 +207,38 @@ class CovAndOrchestratorTest(unittest.TestCase):
             (fake_llvm / "bin").mkdir(parents=True)
             for tool in ("clang.exe", "llvm-profdata.exe", "llvm-cov.exe"):
                 (fake_llvm / "bin" / tool).write_text("", encoding="utf-8")
-            self.assertTrue(
-                _resolve_clang_llvm_cov_tools({"MLIR_SYS_230_PREFIX": str(fake_llvm)}, is_windows=True)[0].endswith(
-                    "clang.exe"
+            fake_llvm_prof = tmp / "llvm_win_with_prof"
+            (fake_llvm_prof / "bin").mkdir(parents=True)
+            for tool in ("clang.exe", "llvm-profdata.exe", "llvm-cov.exe"):
+                (fake_llvm_prof / "bin" / tool).write_text("", encoding="utf-8")
+            prof_alt_dir = fake_llvm_prof / "lib" / "clang" / "20" / "lib" / "windows"
+            prof_alt_dir.mkdir(parents=True)
+            (prof_alt_dir / "clang_rt.profile-x86_64.lib").write_bytes(b"LIB")
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["c"], 1, "", ""),
+            ):
+                self.assertTrue(
+                    _resolve_clang_llvm_cov_tools({"MLIR_SYS_230_PREFIX": str(fake_llvm)}, is_windows=True)[0].endswith(
+                        "clang.exe"
+                    )
                 )
-            )
-            self.assertTrue(
-                _resolve_clang_llvm_cov_tools(
-                    {"llvmX64": str(fake_llvm / "bin"), "VCINSTALLDIR": str(tmp / "vc_none")},
-                    is_windows=True,
-                )[0].endswith("clang.exe")
-            )
+                self.assertEqual(
+                    _resolve_clang_llvm_cov_tools(
+                        {
+                            "MLIR_SYS_230_PREFIX": str(fake_llvm),
+                            "MLIR_SYS_200_PREFIX": str(fake_llvm_prof),
+                        },
+                        is_windows=True,
+                    )[0],
+                    str(fake_llvm_prof / "bin" / "clang.exe"),
+                )
+                self.assertTrue(
+                    _resolve_clang_llvm_cov_tools(
+                        {"llvmX64": str(fake_llvm / "bin"), "VCINSTALLDIR": str(tmp / "vc_none")},
+                        is_windows=True,
+                    )[0].endswith("clang.exe")
+                )
             with (
                 mock.patch.object(pathlib.Path, "is_file", return_value=False),
                 mock.patch(
@@ -253,7 +274,27 @@ class CovAndOrchestratorTest(unittest.TestCase):
                 return_value=subprocess.CompletedProcess(["c"], 0, f"{res_root}\n", ""),
             ):
                 self.assertIsNone(
-                    _discover_windows_clang_profile_lib_dir(str(tmp / "no_a" / "no_b" / "bin" / "clang.exe"))
+                    _discover_windows_clang_profile_lib_dir(
+                        str(tmp / "no_a" / "no_b" / "bin" / "clang.exe"),
+                        {"VCINSTALLDIR": "", "VCToolsInstallDir": ""},
+                    )
+                )
+            vc_tools_dir = tmp / "vctools_mock"
+            (vc_tools_dir / "lib" / "x64").mkdir(parents=True)
+            (vc_tools_dir / "lib" / "x64" / "clang_rt.profile-x86_64.lib").write_bytes(b"LIB")
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["c"], 1, "", ""),
+            ):
+                self.assertEqual(
+                    _discover_windows_clang_profile_lib_dir(
+                        str(tmp / "no_a" / "no_b" / "bin" / "clang.exe"),
+                        {
+                            "VCINSTALLDIR": str(tmp / "vc_empty"),
+                            "VCToolsInstallDir": str(vc_tools_dir),
+                        },
+                    ),
+                    str(vc_tools_dir / "lib" / "x64"),
                 )
             prof_win_dir = fake_llvm / "lib" / "clang" / "20" / "lib" / "windows"
             prof_win_dir.mkdir(parents=True)
