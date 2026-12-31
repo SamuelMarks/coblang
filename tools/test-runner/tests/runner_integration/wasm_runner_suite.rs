@@ -331,12 +331,12 @@ fn shell_driver_wasm_cross_target_skip_and_fallback_coverage() -> Result<()> {
         "tests/canary/nc.cob",
         vec![WorkspaceFile {
             relative_path: String::from("bad_nc.c"),
-            contents: b"syntax_err;\n".to_vec(),
+            contents: b"#error intentional companion C failure\nint = ;\n".to_vec(),
         }],
         vec![TestStep::CompileC(CompileCSpec {
             sources: vec![String::from("bad_nc.c")],
             shared: false,
-            output: String::new(),
+            output: String::from("bad_nc.o"),
         })],
     );
     assert_eq!(

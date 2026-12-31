@@ -207,6 +207,10 @@ class CovAndOrchestratorTest(unittest.TestCase):
             (fake_llvm / "bin").mkdir(parents=True)
             for tool in ("clang.exe", "llvm-profdata.exe", "llvm-cov.exe"):
                 (fake_llvm / "bin" / tool).write_text("", encoding="utf-8")
+            fake_llvm_unix = tmp / "llvm_unix"
+            (fake_llvm_unix / "bin").mkdir(parents=True)
+            for tool in ("clang", "llvm-profdata", "llvm-cov"):
+                (fake_llvm_unix / "bin" / tool).write_text("", encoding="utf-8")
             fake_llvm_prof = tmp / "llvm_win_with_prof"
             (fake_llvm_prof / "bin").mkdir(parents=True)
             for tool in ("clang.exe", "llvm-profdata.exe", "llvm-cov.exe"):
@@ -214,9 +218,12 @@ class CovAndOrchestratorTest(unittest.TestCase):
             prof_alt_dir = fake_llvm_prof / "lib" / "clang" / "20" / "lib" / "windows"
             prof_alt_dir.mkdir(parents=True)
             (prof_alt_dir / "clang_rt.profile-x86_64.lib").write_bytes(b"LIB")
-            with mock.patch(
-                "subprocess.run",
-                return_value=subprocess.CompletedProcess(["c"], 1, "", ""),
+            with (
+                mock.patch("coblang_quality.llvm_cov_gate._DEFAULT_LLVM_STATIC_PREFIXES", ()),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["c"], 1, "", ""),
+                ),
             ):
                 self.assertTrue(
                     _resolve_clang_llvm_cov_tools({"MLIR_SYS_230_PREFIX": str(fake_llvm)}, is_windows=True)[0].endswith(
@@ -306,7 +313,9 @@ class CovAndOrchestratorTest(unittest.TestCase):
                 self.assertEqual(_discover_windows_clang_profile_lib_dir(clang_exe_str), str(prof_win_dir))
 
             env_win = {"MLIR_SYS_230_PREFIX": str(fake_llvm)}
+            env_unix = {"MLIR_SYS_230_PREFIX": str(fake_llvm_unix)}
             with (
+                mock.patch("coblang_quality.llvm_cov_gate._DEFAULT_LLVM_STATIC_PREFIXES", ()),
                 mock.patch("coblang_quality.llvm_cov_gate.run_checked_step"),
                 mock.patch(
                     "subprocess.run",
@@ -337,6 +346,7 @@ class CovAndOrchestratorTest(unittest.TestCase):
                 }
             )
             with (
+                mock.patch("coblang_quality.llvm_cov_gate._DEFAULT_LLVM_STATIC_PREFIXES", ()),
                 mock.patch("coblang_quality.llvm_cov_gate.run_checked_step"),
                 mock.patch(
                     "subprocess.run",
@@ -375,13 +385,14 @@ class CovAndOrchestratorTest(unittest.TestCase):
                 }
             )
             with (
+                mock.patch("coblang_quality.llvm_cov_gate._DEFAULT_LLVM_STATIC_PREFIXES", ()),
                 mock.patch("coblang_quality.llvm_cov_gate.run_checked_step"),
                 mock.patch(
                     "subprocess.run",
                     return_value=subprocess.CompletedProcess(["c"], 0, ok_c_json, ""),
                 ),
             ):
-                verify_c_ffi_llvm_cov_harness(tmp, env_win, is_windows=False)
+                verify_c_ffi_llvm_cov_harness(tmp, env_unix, is_windows=False)
 
             harness_file.unlink()
             with (

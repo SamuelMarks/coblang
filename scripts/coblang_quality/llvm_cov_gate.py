@@ -24,6 +24,24 @@ from coblang_quality.toolchain_env import (
 
 _STDLIB_IGNORE_REGEX: str = r"(/|\\)rustlib(/|\\)src(/|\\)rust(/|\\)library(/|\\)"
 
+_DEFAULT_LLVM_STATIC_PREFIXES: tuple[str, ...] = (
+    "/opt/homebrew/opt/llvm@23",
+    "/opt/homebrew/opt/llvm",
+    "/opt/homebrew/opt/llvm@20",
+    "/usr/local/opt/llvm@23",
+    "/usr/local/opt/llvm",
+    "/usr/local/opt/llvm@20",
+    "/usr/lib/llvm-23",
+    "/usr/lib/llvm-20",
+    "C:/llvm-mlir-23",
+    "C:/llvm-mlir-23-x64",
+    "C:/llvm-mlir-23-arm64",
+    "C:/llvm-mlir-20",
+    "C:/llvm-mlir-20-x64",
+    "C:/llvm-mlir-20-arm64",
+    "C:/Program Files/LLVM",
+)
+
 
 def resolve_llvm_cov_dir(repo_root: pathlib.Path, env: dict[str, str]) -> pathlib.Path:
     """Resolves `CARGO_LLVM_COV_TARGET_DIR` and marks it with `CACHEDIR.TAG`.
@@ -475,23 +493,6 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
     if vc_install:
         vc_root = pathlib.Path(vc_install) / "Tools" / "Llvm"
         vs_llvm_bins.extend((str(vc_root / "x64" / "bin"), str(vc_root / "ARM64" / "bin")))
-    static_prefixes = (
-        "/opt/homebrew/opt/llvm@23",
-        "/opt/homebrew/opt/llvm",
-        "/opt/homebrew/opt/llvm@20",
-        "/usr/local/opt/llvm@23",
-        "/usr/local/opt/llvm",
-        "/usr/local/opt/llvm@20",
-        "/usr/lib/llvm-23",
-        "/usr/lib/llvm-20",
-        "C:/llvm-mlir-23",
-        "C:/llvm-mlir-23-x64",
-        "C:/llvm-mlir-23-arm64",
-        "C:/llvm-mlir-20",
-        "C:/llvm-mlir-20-x64",
-        "C:/llvm-mlir-20-arm64",
-        "C:/Program Files/LLVM",
-    )
     candidate_bin_dirs: list[pathlib.Path] = []
     for raw_prefix in env_prefixes:
         if raw_prefix:
@@ -499,7 +500,7 @@ def _resolve_clang_llvm_cov_tools(env: dict[str, str], *, is_windows: bool = os.
     for raw_bin in vs_llvm_bins:
         if raw_bin:
             candidate_bin_dirs.append(pathlib.Path(raw_bin))
-    candidate_bin_dirs.extend(pathlib.Path(raw_prefix) / "bin" for raw_prefix in static_prefixes)
+    candidate_bin_dirs.extend(pathlib.Path(raw_prefix) / "bin" for raw_prefix in _DEFAULT_LLVM_STATIC_PREFIXES)
 
     valid_triples: list[tuple[str, str, str]] = []
     for bin_dir in candidate_bin_dirs:
