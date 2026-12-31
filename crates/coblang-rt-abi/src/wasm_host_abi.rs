@@ -821,7 +821,11 @@ pub fn send_wasm_host_rpc_full_in_dir(
         payload.push('\n');
     }
     crate::rt_pal::rt_fs_write(&tmp_path, payload.as_bytes())
-        .and_then(|()| crate::rt_pal::rt_fs_rename(&tmp_path, &req_path))
+        .and_then(|()| {
+            retry_transient_rpc_io(40, 2, &mut || {
+                crate::rt_pal::rt_fs_rename(&tmp_path, &req_path)
+            })
+        })
         .ok()?;
 
     let max_spins = WASM_RPC_MAX_SPINS.load(Ordering::Relaxed);
@@ -834,7 +838,10 @@ pub fn send_wasm_host_rpc_full_in_dir(
         }
         crate::rt_pal::rt_sleep_ms(1);
     }
-    let resp_text = crate::rt_pal::rt_fs_read_to_string(&done_path).ok()?;
+    let resp_text = retry_transient_rpc_io(40, 2, &mut || {
+        crate::rt_pal::rt_fs_read_to_string(&done_path)
+    })
+    .ok()?;
     let _ignored = crate::rt_pal::rt_fs_remove_file(&done_path);
     let mut lines = resp_text.lines();
     let rc = lines.next()?.trim().parse::<i32>().ok()?;
@@ -1000,7 +1007,8 @@ pub fn drain_completed_wasm_fork_stdio() {
         if crate::rt_pal::rt_fs_rename(&path, &claim).is_err() {
             continue;
         }
-        let text_opt = crate::rt_pal::rt_fs_read_to_string(&claim).ok();
+        let text_opt =
+            retry_transient_rpc_io(20, 2, &mut || crate::rt_pal::rt_fs_read_to_string(&claim)).ok();
         let _cleanup: io::Result<()> = crate::rt_pal::rt_fs_remove_file(&claim);
         let Some(text) = text_opt else {
             continue;
@@ -1018,6 +1026,137 @@ pub fn drain_completed_wasm_fork_stdio() {
             let _ignored = crate::rt_pal::rt_stderr().write_all(&err_b);
             let _ignored = crate::rt_pal::rt_stderr().flush();
         }
+    }
+}
+
+/// Retries a transient `.coblang_host_rpc` filesystem operation up to `retries` times with `sleep_ms` backoff.
+///
+/// # Arguments
+///
+/// * `retries` - Maximum retry count after an initial `io::Error`.
+/// * `sleep_ms` - Backoff delay in milliseconds between retry attempts.
+/// * `op` - Fallible filesystem operation to execute.
+///
+/// # Errors
+///
+/// Propagates the final [`io::Error`] when all retry attempts fail.
+pub fn retry_transient_rpc_io<T>(
+    retries: u32,
+    sleep_ms: u64,
+    op: &mut dyn FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut remaining = retries;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if remaining == 0 => return Err(err),
+            Err(_) => {
+                remaining -= 1;
+                crate::rt_pal::rt_sleep_ms(sleep_ms);
+            }
+        }
+    }
+}
+
+/// Returns the process-wide `(child_pid -> Child)` map for native replay `CBL_GC_FORK` / `CBL_GC_WAITPID`.
+#[cfg(not(target_family = "wasm"))]
+fn native_fork_children_slot()
+-> &'static Mutex<std::collections::BTreeMap<i32, std::process::Child>> {
+    /// Lazily initialized registry of active pre-fork replay child processes on native hosts.
+    static SLOT: OnceLock<Mutex<std::collections::BTreeMap<i32, std::process::Child>>> =
+        OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Performs deterministic native pre-fork child replay (`CBL_GC_FORK`) on non-POSIX hosts (`Windows`)
+/// when a COBOL run unit has been initialized by `cob_init`.
+///
+/// # Arguments
+///
+/// * `run_unit_active` - `true` when `cob_init` is currently active for the running OS process.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn try_native_replay_fork(run_unit_active: bool) -> Option<i32> {
+    let cur_exe = std::env::current_exe().ok();
+    try_native_replay_fork_with(run_unit_active, cur_exe.as_deref())
+}
+
+/// Performs deterministic native pre-fork child replay (`CBL_GC_FORK`) using `exe_override` as the replay binary.
+///
+/// # Arguments
+///
+/// * `run_unit_active` - `true` when `cob_init` is currently active for the running OS process.
+/// * `exe_override` - Path to the executable launched for the replay child (`None` returns `None`).
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn try_native_replay_fork_with(
+    run_unit_active: bool,
+    exe_override: Option<&Path>,
+) -> Option<i32> {
+    if !run_unit_active {
+        return None;
+    }
+    let seq = WASM_FORK_CALL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let target_seq = crate::rt_pal::rt_env_var("COBLANG_WASM_FORK_TARGET_SEQ")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if target_seq > 0 && seq == target_seq {
+        WASM_FORK_REPLAY_SUPPRESS_IO.store(false, Ordering::SeqCst);
+        set_wasm_guest_pid_override(0);
+        return Some(0);
+    }
+    let exe = exe_override?;
+    let parent_pid = coblang_common::current_process_id_or_sandbox();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .env("COBLANG_WASM_FORK_TARGET_SEQ", seq.to_string())
+        .env("COBLANG_WASM_FORK_PARENT_PID", parent_pid.to_string());
+    let overrides: Vec<(String, String)> = coblang_rt_core::with_global_runtime(|rt| {
+        rt.env_overrides()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    for (k, v) in overrides {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().ok()?;
+    let child_pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
+    let _prev = native_fork_children_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(child_pid, child);
+    Some(child_pid)
+}
+
+/// Waits for a child process previously spawned by [`try_native_replay_fork`] and returns its exit code (`0..=255`).
+///
+/// # Arguments
+///
+/// * `child_pid` - Positive OS process identifier returned by [`try_native_replay_fork`].
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn try_native_replay_waitpid(child_pid: i32) -> Option<i32> {
+    let mut child = native_fork_children_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&child_pid)?;
+    let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(1);
+    Some(code & 0xFF)
+}
+
+/// Waits for any remaining unwaited children spawned by [`try_native_replay_fork`] during run-unit teardown.
+#[cfg(not(target_family = "wasm"))]
+pub fn reap_unwaited_native_fork_children() {
+    let pending: Vec<std::process::Child> = {
+        let mut map = native_fork_children_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        core::mem::take(&mut *map).into_values().collect()
+    };
+    for mut child in pending {
+        let _waited = child.wait();
     }
 }
 

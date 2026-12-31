@@ -227,6 +227,84 @@ fn m11_dyntbl_control_write_set_and_whole_ops_coverage() -> Result<()> {
     core::hint::black_box(Ok(()))
 }
 
+/// Mock environment callback returning `"2"` for `COBLANG_WASM_FORK_TARGET_SEQ`.
+///
+/// # Arguments
+///
+/// * `key` - Environment variable name queried by the runtime.
+fn mock_fork_target_seq_two(key: &str) -> Option<String> {
+    (key == "COBLANG_WASM_FORK_TARGET_SEQ").then(|| String::from("2"))
+}
+
+/// Exercises `retry_transient_rpc_io`, `try_native_replay_fork_with`, and `try_native_replay_waitpid`.
+///
+/// # Panics
+///
+/// Panics if any retry or native fork-replay assertion fails.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if any invariant check under test fails.
+#[test]
+fn rpc_retry_and_native_fork_replay_helpers_coverage() -> Result<()> {
+    use coblang_rt::wasm_host_abi::{
+        init_wasm_fork_replay_from_env, reap_unwaited_native_fork_children, retry_transient_rpc_io,
+        try_native_replay_fork_with, try_native_replay_waitpid,
+    };
+    use std::io;
+
+    let _g = lock_phase6_suite();
+    let mut unit_attempts = 0_u32;
+    assert!(
+        retry_transient_rpc_io(2, 0, &mut || {
+            unit_attempts += 1;
+            if unit_attempts < 2 {
+                Err(io::Error::other("transient_unit"))
+            } else {
+                Ok(())
+            }
+        })
+        .is_ok()
+    );
+    assert!(
+        retry_transient_rpc_io::<()>(1, 0, &mut || Err(io::Error::other("perm_unit"))).is_err()
+    );
+
+    let mut str_attempts = 0_u32;
+    assert_eq!(
+        retry_transient_rpc_io(2, 0, &mut || {
+            str_attempts += 1;
+            if str_attempts < 2 {
+                Err(io::Error::other("transient_str"))
+            } else {
+                Ok(String::from("ok"))
+            }
+        })
+        .ok(),
+        Some(String::from("ok"))
+    );
+    assert!(
+        retry_transient_rpc_io::<String>(1, 0, &mut || Err(io::Error::other("perm_str"))).is_err()
+    );
+
+    assert_eq!(try_native_replay_fork_with(false, None), None);
+    assert_eq!(try_native_replay_fork_with(true, None), None);
+    assert_eq!(
+        try_native_replay_fork_with(true, Some(Path::new("/nonexistent_coblang_fork_exe"))),
+        None
+    );
+    assert_eq!(try_native_replay_waitpid(999_999), None);
+    reap_unwaited_native_fork_children();
+
+    register_host_env_lookup(Some(mock_fork_target_seq_two));
+    init_wasm_fork_replay_from_env();
+    assert_eq!(try_native_replay_fork_with(true, None), None);
+    assert_eq!(try_native_replay_fork_with(true, None), Some(0));
+    register_host_env_lookup(None);
+    init_wasm_fork_replay_from_env();
+    core::hint::black_box(Ok(()))
+}
+
 /// Exercises `m12_abi` module-path fallbacks, invalid `COB_CURRENT_DATE`, and numeric intrinsic `i64_at` / domain error regions.
 ///
 /// # Panics
@@ -241,10 +319,13 @@ fn m12_abi_module_path_and_numeric_overflow_coverage() -> Result<()> {
     let _g = lock_phase6_suite();
     assert_eq!(resolve_module_path_from_arg0_with_cwd(None, None), None);
     assert_eq!(resolve_module_path_from_arg0_with_cwd(Some(""), None), None);
+    let host_abs_mod = std::env::temp_dir().join("coblang_abs_mod_test");
+    let host_abs_str = host_abs_mod.to_string_lossy().into_owned();
     assert_eq!(
-        resolve_module_path_from_arg0_with_cwd(Some("/abs/mod"), None),
-        Some(PathBuf::from("/abs/mod"))
+        resolve_module_path_from_arg0_with_cwd(Some(&host_abs_str), None),
+        Some(host_abs_mod)
     );
+    assert!(resolve_module_path_from_arg0_with_cwd(Some("/abs/mod"), None).is_some());
     assert_eq!(
         resolve_module_path_from_arg0_with_cwd(Some("rel/mod"), None),
         Some(PathBuf::from("/rel/mod"))

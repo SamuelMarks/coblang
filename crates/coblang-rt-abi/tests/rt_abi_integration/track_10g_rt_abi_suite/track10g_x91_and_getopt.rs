@@ -106,9 +106,67 @@ fn isolated_fork_and_exit_worker() -> coblang_common::Result<()> {
                 );
             }
         }
+        "native_replay_fork_wait" => run_native_replay_fork_worker(true),
+        "native_replay_fork_reap" => run_native_replay_fork_worker(false),
         _ => {}
     }
     core::hint::black_box(Ok(()))
+}
+
+/// Executes isolated native fork-replay worker verification (`wait_child == true` tests `waitpid`,
+/// `false` tests `cob_tidy` reaping of unwaited replay children).
+///
+/// # Arguments
+///
+/// * `wait_child` - Whether the parent worker waits explicitly for the spawned replay child.
+///
+/// # Panics
+///
+/// Panics if PID override restoration or wait status assertions fail.
+#[expect(
+    unsafe_code,
+    reason = "Calls `cob_init` in single-threaded isolated subprocess worker."
+)]
+fn run_native_replay_fork_worker(wait_child: bool) {
+    // SAFETY: Single-threaded isolated worker initializes COBOL run unit.
+    unsafe {
+        coblang_rt::cob_init(0, core::ptr::null());
+    }
+    if wait_child {
+        with_global_runtime(|rt| {
+            rt.display_staging_mut().push_raw(b"COB_NATIVE_FORK_OVR");
+            rt.flush_display_to_env_target(
+                coblang_rt_core::accept_env::EnvDisplayTarget::EnvironmentName,
+            );
+            rt.display_staging_mut().push_raw(b"1");
+            rt.flush_display_to_env_target(
+                coblang_rt_core::accept_env::EnvDisplayTarget::EnvironmentValue,
+            );
+        });
+    }
+    let pre_pid = coblang_rt::C_GETPID();
+    #[cfg(windows)]
+    let f_pid = posix_fork_flushed();
+    #[cfg(not(windows))]
+    let f_pid =
+        coblang_rt::wasm_host_abi::try_native_replay_fork(coblang_rt::is_run_unit_initialized())
+            .unwrap_or(-1);
+    if f_pid == 0 {
+        assert_ne!(coblang_rt::C_GETPID(), pre_pid);
+        coblang_rt::cob_tidy();
+        return;
+    }
+    assert!(f_pid > 0);
+    if wait_child {
+        #[cfg(windows)]
+        assert_eq!(posix_waitpid_status(f_pid), 0);
+        #[cfg(not(windows))]
+        assert_eq!(
+            coblang_rt::wasm_host_abi::try_native_replay_waitpid(f_pid),
+            Some(0)
+        );
+    }
+    coblang_rt::cob_tidy();
 }
 
 /// Runs all Track 10G `coblang-rt-abi` builtin, POSIX, `CobFieldAttr`, and `m11_abi` scenarios sequentially.

@@ -127,9 +127,12 @@ pub fn resolve_wasmtime_binary(env_vars: &[(String, String)]) -> Option<PathBuf>
     let mut roots: Vec<&Path> = cwd.as_deref().into_iter().collect();
     roots.push(Path::new(env!("CARGO_MANIFEST_DIR")));
     let mut dirs = collect_wasmtime_cache_dirs(&roots);
-    dirs.extend(
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".wasmtime").join("bin")),
-    );
+    let home_os = env_vars
+        .iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case("HOME"))
+        .map(|(_, v)| std::ffi::OsString::from(v))
+        .or_else(|| std::env::var_os("HOME"));
+    dirs.extend(home_os.map(|home| PathBuf::from(home).join(".wasmtime").join("bin")));
     let path_os = env_vars
         .iter()
         .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
@@ -1081,6 +1084,35 @@ fn parse_rpc_request_payload(
     })
 }
 
+/// Retries a transient host `.coblang_host_rpc` filesystem operation up to `retries` times.
+///
+/// # Arguments
+///
+/// * `retries` - Maximum retry count after an initial `io::Error`.
+/// * `sleep_ms` - Backoff delay in milliseconds between retry attempts.
+/// * `op` - Fallible filesystem operation to attempt.
+///
+/// # Errors
+///
+/// Propagates the final [`std::io::Error`] when all retry attempts are exhausted.
+pub fn retry_host_rpc_io<T>(
+    retries: u32,
+    sleep_ms: u64,
+    op: &mut dyn FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut remaining = retries;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if remaining == 0 => return Err(err),
+            Err(_) => {
+                remaining -= 1;
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+    }
+}
+
 /// Atomically writes an `(rc, stdout_bytes, stderr_bytes)` RPC response to `<done_path>`.
 ///
 /// # Arguments
@@ -1097,7 +1129,7 @@ fn write_rpc_done_atomic(done_path: &Path, rc: i32, stdout_bytes: &[u8], stderr_
         rpc_hex_encode(stderr_bytes)
     );
     if fs::write(&tmp_done, body.as_bytes()).is_ok() {
-        let _ignored = fs::rename(&tmp_done, done_path);
+        let _ignored = retry_host_rpc_io(40, 2, &mut || fs::rename(&tmp_done, done_path));
     }
 }
 
@@ -1418,7 +1450,7 @@ fn handle_wasm_rpc_fork(
             let fin_p = rpc_dir_owned.join(format!("fork_stdio_{child_pid}.done"));
             let body = format!("{}\n{}\n", rpc_hex_encode(&stdout), rpc_hex_encode(&stderr));
             fs::write(&tmp_p, body.as_bytes())
-                .and_then(|()| fs::rename(&tmp_p, &fin_p))
+                .and_then(|()| retry_host_rpc_io(40, 2, &mut || fs::rename(&tmp_p, &fin_p)))
                 .is_ok()
         } else {
             false
@@ -1516,7 +1548,8 @@ impl WasmHostRpcGuard {
                         if fs::rename(&path, &work_path).is_err() {
                             continue;
                         }
-                        let raw_opt = fs::read_to_string(&work_path).ok();
+                        let raw_opt =
+                            retry_host_rpc_io(40, 2, &mut || fs::read_to_string(&work_path)).ok();
                         let _cleanup: std::io::Result<()> = fs::remove_file(&work_path);
                         let Some(raw) = raw_opt else {
                             write_rpc_done_atomic(&done_path, -1, &[], &[]);

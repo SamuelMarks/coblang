@@ -792,6 +792,23 @@ fn wasm_companion_c_freestanding_and_error_branches() -> Result<()> {
         )?,
         CobolExitCode::SUCCESS
     );
+    assert_eq!(
+        run_drv(
+            &[
+                "-c",
+                "--target=wasm32-unknown-unknown",
+                "-I",
+                "inc",
+                "-A",
+                "--std=c11",
+                "helper.c",
+                "-o",
+                "helper_gnu_c11.o"
+            ],
+            &[],
+        )?,
+        CobolExitCode::SUCCESS
+    );
     let bad_clang = [(
         String::from("COBLANG_CLANG"),
         String::from("/no/such/clang_bin"),

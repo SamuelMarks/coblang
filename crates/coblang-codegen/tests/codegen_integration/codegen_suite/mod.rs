@@ -1366,12 +1366,30 @@ fn coff_symbol_visibility_classifier_coverage() -> Result<()> {
             dso_local: false,
         })
     );
+    assert_eq!(
+        classify_coff_symbol_visibility(
+            b"coblang_rt_m13_debug_prepare",
+            true,
+            RuntimeLinkStrategy::DynamicRuntime,
+        ),
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+            dso_local: false,
+        })
+    );
     for stat_mode in [
         RuntimeLinkStrategy::StaticRuntime,
         RuntimeLinkStrategy::CrossLangThinLto,
     ] {
         assert_eq!(
             classify_coff_symbol_visibility(b"coblang_rt_display", true, stat_mode),
+            Some(CoffSymbolBinding {
+                storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+                dso_local: true,
+            })
+        );
+        assert_eq!(
+            classify_coff_symbol_visibility(b"coblang_rt_m13_debug_prepare", true, stat_mode),
             Some(CoffSymbolBinding {
                 storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
                 dso_local: true,

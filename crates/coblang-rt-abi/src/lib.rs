@@ -454,6 +454,8 @@ pub extern "C" fn cob_tidy() {
     wasm_host_abi::purge_current_pid_wasm_fs_locks_in(std::path::Path::new(".coblang_locks"));
     field_abi::reset_display_upon_streams();
     m13_abi::flush_prof_on_run_unit_exit();
+    #[cfg(not(target_family = "wasm"))]
+    wasm_host_abi::reap_unwaited_native_fork_children();
     wasm_host_abi::drain_completed_wasm_fork_stdio();
     set_run_unit_initialized(false);
     let _ignored = rt_pal::rt_stdout().flush();
@@ -489,6 +491,8 @@ pub extern "C" fn cob_tidy() {
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_prepare_stop_run(status: i32) -> i32 {
     m13_abi::flush_prof_on_run_unit_exit();
+    #[cfg(not(target_family = "wasm"))]
+    wasm_host_abi::reap_unwaited_native_fork_children();
     wasm_host_abi::drain_completed_wasm_fork_stdio();
     set_run_unit_initialized(false);
     field_abi::reset_display_upon_streams();

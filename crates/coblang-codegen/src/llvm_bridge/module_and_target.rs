@@ -279,7 +279,7 @@ pub fn classify_coff_symbol_visibility(
         return None;
     }
     if is_declaration {
-        if is_runtime_abi_symbol(sym_bytes) {
+        if is_runtime_abi_symbol(sym_bytes) && sym_bytes != b"coblang_rt_m13_debug_prepare" {
             return match rt_strategy {
                 RuntimeLinkStrategy::DynamicRuntime => Some(CoffSymbolBinding {
                     storage_class: LLVMDLLStorageClass::LLVMDLLImportStorageClass,
@@ -292,6 +292,17 @@ pub fn classify_coff_symbol_visibility(
                     })
                 }
             };
+        }
+        if sym_bytes == b"coblang_rt_m13_debug_prepare"
+            && matches!(
+                rt_strategy,
+                RuntimeLinkStrategy::StaticRuntime | RuntimeLinkStrategy::CrossLangThinLto
+            )
+        {
+            return Some(CoffSymbolBinding {
+                storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+                dso_local: true,
+            });
         }
         return Some(CoffSymbolBinding {
             storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,

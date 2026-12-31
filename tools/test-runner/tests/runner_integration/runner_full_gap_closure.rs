@@ -1094,6 +1094,30 @@ fn engine_compile_regex_and_external_spawn_error_arms() -> Result<()> {
         );
     }
 
+    let mut via_missing_cr = make_run_spec("MOD_X", OutputMatcher::Ignore, OutputMatcher::Ignore);
+    via_missing_cr.via_cobcrun = true;
+    let m_missing_cr = make_manifest(
+        "ext_cobcrun_spawn",
+        SuiteId::Canary,
+        Vec::new(),
+        vec![TestStep::RunBinary(via_missing_cr)],
+    );
+    assert!(
+        execute_single_test(
+            &m_missing_cr,
+            &RunnerConfig {
+                backend: CompilerBackend::CoblangCompiled {
+                    compiler_bin: PathBuf::from("coblang"),
+                    cobcrun_bin: PathBuf::from("/nonexistent_cobcrun_bin_xyz"),
+                    compile_timeout_ms: 1_000,
+                },
+                ..base_cfg
+            },
+            7,
+        )
+        .is_err()
+    );
+
     let _ignored = fs::remove_dir_all(&tmp);
     Ok(())
 }

@@ -484,10 +484,10 @@ pub(super) fn parse_cli_define(raw: &str) -> (String, CdfValue) {
 /// Returns [`CoblangError::Io`] on filesystem failure or [`CoblangError::InvalidDomainValue`] if
 /// the file exceeds `max_bytes`.
 pub fn read_bounded_source_bytes(path: &Path, max_bytes: u32) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
     let limit = u64::from(max_bytes).saturating_add(1);
     let mut buf = Vec::new();
-    let _ignored = file.take(limit).read_to_end(&mut buf)?;
+    let _ignored =
+        std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut buf))?;
     if buf.len() > max_bytes as usize {
         return Err(CoblangError::InvalidDomainValue {
             domain_type: "SourceFile",

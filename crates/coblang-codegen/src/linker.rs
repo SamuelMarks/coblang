@@ -664,6 +664,7 @@ fn is_auto_exportable_coff_c_function(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(['?', '@', '.'])
         && !name.starts_with("__")
+        && !name.starts_with("coblang_rt_")
         && !matches!(
             name,
             "main" | "wmain" | "WinMain" | "wWinMain" | "DllMain" | "_DllMainCRTStartup"

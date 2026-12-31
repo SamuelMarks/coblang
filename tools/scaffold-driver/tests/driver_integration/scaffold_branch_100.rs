@@ -531,6 +531,13 @@ fn cross_isa_cc_resolution_and_runner_wrapper_branches() -> Result<()> {
         .bin,
         PathBuf::from("/opt/clang")
     );
+    assert_eq!(
+        resolve_unix_cross_cc(None, false, LtoMode::Thin, &|k| {
+            (k == "COBLANG_CLANG").then(|| String::from("/opt/clang"))
+        })
+        .bin,
+        PathBuf::from("/opt/clang")
+    );
     let gcc_cc = resolve_unix_cross_cc(
         Some("s390x-unknown-linux-gnu"),
         false,

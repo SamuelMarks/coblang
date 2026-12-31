@@ -178,5 +178,45 @@ fn rt_abi_pal_screen_poll_and_wasm_shared_flock_closure() -> Result<()> {
             let _ignored = close(saved_stdin);
         }
     }
+
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Temporarily redirects Win32 `STD_INPUT_HANDLE` to `NUL` under `lock_phase6_suite()`."
+    )]
+    {
+        use coblang_rt::rt_pal::rt_stdin;
+        use core::ffi::c_void;
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Retrieves the active Win32 standard device handle.
+            ///
+            /// # Arguments
+            ///
+            /// * `n_std_handle` - Standard handle selector (`STD_INPUT_HANDLE`).
+            fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+            /// Replaces the active Win32 standard device handle.
+            ///
+            /// # Arguments
+            ///
+            /// * `n_std_handle` - Standard handle selector (`STD_INPUT_HANDLE`).
+            /// * `h_handle` - Replacement OS handle.
+            fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+        }
+
+        let std_input_handle = (-10_i32).cast_unsigned();
+        let nul_file = fs::File::open("NUL")?;
+        // SAFETY: Saves `STD_INPUT_HANDLE`, points it at valid `nul_file` handle, reads 0 bytes, and restores it.
+        unsafe {
+            let saved_stdin = GetStdHandle(std_input_handle);
+            let _set = SetStdHandle(std_input_handle, nul_file.as_raw_handle().cast());
+            let mut one = [0_u8; 1];
+            assert_eq!(rt_stdin().read(&mut one)?, 0);
+            let _restored = SetStdHandle(std_input_handle, saved_stdin);
+        }
+    }
     Ok(())
 }

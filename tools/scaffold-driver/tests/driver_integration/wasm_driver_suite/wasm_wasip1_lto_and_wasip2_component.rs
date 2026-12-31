@@ -144,8 +144,7 @@ fn wasm32_wasip1_cross_language_lto_link_and_wasmtime_execution() -> Result<()> 
 #[test]
 fn wasm_runtime_magic_wasmtime_and_cobcrun_discovery_coverage() -> Result<()> {
     use coblang_scaffold_driver::wasm_runtime::{
-        find_wasm_module_for_cobcrun, has_wasm_magic_header, resolve_wasmtime_binary,
-        resolve_wasmtime_with_candidates,
+        has_wasm_magic_header, resolve_wasmtime_binary, resolve_wasmtime_with_candidates,
     };
 
     let tmp = make_temp_dir()?;
@@ -213,15 +212,57 @@ fn wasm_runtime_magic_wasmtime_and_cobcrun_discovery_coverage() -> Result<()> {
         .is_some()
     );
 
+    assert_home_wasmtime_and_cobcrun_lookup(&tmp)?;
+    fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Verifies `HOME`-based `.wasmtime/bin` discovery and `find_wasm_module_for_cobcrun` probing.
+///
+/// # Arguments
+///
+/// * `tmp` - Scratch directory containing `valid_hdr.wasm`.
+///
+/// # Errors
+///
+/// Propagates filesystem setup errors.
+///
+/// # Panics
+///
+/// Panics if `HOME` `wasmtime` discovery or `cobcrun` `.wasm` lookup mismatches expectations.
+fn assert_home_wasmtime_and_cobcrun_lookup(tmp: &std::path::Path) -> Result<()> {
+    use coblang_scaffold_driver::wasm_runtime::{
+        find_wasm_module_for_cobcrun, resolve_wasmtime_binary,
+    };
+
+    let home_root = tmp.join("fake_home");
+    let home_wt_dir = home_root.join(".wasmtime").join("bin");
+    fs::create_dir_all(&home_wt_dir)?;
+    let home_wt_bin = home_wt_dir.join(if cfg!(windows) {
+        "wasmtime.exe"
+    } else {
+        "wasmtime"
+    });
+    fs::write(&home_wt_bin, b"stub")?;
+    let resolved_home_wt = resolve_wasmtime_binary(&[
+        (String::from("COBLANG_WASMTIME"), String::new()),
+        (String::from("HOME"), home_root.display().to_string()),
+        (String::from("PATH"), String::new()),
+    ]);
+    assert!(
+        resolved_home_wt
+            .as_deref()
+            .is_some_and(std::path::Path::is_file)
+    );
     assert_eq!(
-        find_wasm_module_for_cobcrun("valid_hdr.wasm", &[], &tmp),
+        find_wasm_module_for_cobcrun("valid_hdr.wasm", &[], tmp),
         Some(tmp.join("valid_hdr.wasm"))
     );
     let mod_dir = tmp.join("mods");
     fs::create_dir_all(&mod_dir)?;
     fs::write(mod_dir.join("SUBMOD.so"), b"\0asm\x01\x00\x00\x00")?;
     fs::write(mod_dir.join("notwasm.wasm"), b"TEXT")?;
-    let found_sub = find_wasm_module_for_cobcrun("submod", core::slice::from_ref(&mod_dir), &tmp);
+    let found_sub = find_wasm_module_for_cobcrun("submod", core::slice::from_ref(&mod_dir), tmp);
     assert!(found_sub.as_deref().is_some_and(|p| {
         p.parent() == Some(mod_dir.as_path())
             && p.file_name()
@@ -229,11 +270,9 @@ fn wasm_runtime_magic_wasmtime_and_cobcrun_discovery_coverage() -> Result<()> {
                 .is_some_and(|n| n.eq_ignore_ascii_case("SUBMOD.so"))
     }));
     assert_eq!(
-        find_wasm_module_for_cobcrun("notwasm", core::slice::from_ref(&mod_dir), &tmp),
+        find_wasm_module_for_cobcrun("notwasm", core::slice::from_ref(&mod_dir), tmp),
         None
     );
-
-    fs::remove_dir_all(&tmp)?;
     Ok(())
 }
 

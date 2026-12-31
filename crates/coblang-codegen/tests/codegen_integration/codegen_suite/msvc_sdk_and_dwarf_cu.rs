@@ -793,8 +793,10 @@ fn coff_defined_c_exports_scanner_all_branches() -> Result<()> {
     strtab_payload.extend_from_slice(b"__coblang_prog_WINPROG\0");
     let off_cpp = 4 + u32::try_from(strtab_payload.len()).unwrap_or(0);
     strtab_payload.extend_from_slice(b"?cpp_fn@@YAHXZ\0");
+    let off_rt_shim = 4 + u32::try_from(strtab_payload.len()).unwrap_or(0);
+    strtab_payload.extend_from_slice(b"coblang_rt_m13_debug_prepare\0");
 
-    let mut x64_obj = make_hdr(0x8664, 20, 11);
+    let mut x64_obj = make_hdr(0x8664, 20, 12);
     // 1. Defined inline C function `"dump"` with 1 auxiliary record (record 2 is skipped aux garbage).
     push_coff_sym(&mut x64_obj, *b"dump\0\0\0\0", 1, 0x0020, 2, 1);
     push_coff_sym(&mut x64_obj, *b"AUX_SKIP", 1, 0x0020, 2, 0);
@@ -826,6 +828,9 @@ fn coff_defined_c_exports_scanner_all_branches() -> Result<()> {
     // 11. Long C function `"long_c_companion_fn"` in string table.
     let [l0, l1, l2, l3] = off_long_fn.to_le_bytes();
     push_coff_sym(&mut x64_obj, [0, 0, 0, 0, l0, l1, l2, l3], 1, 0x0020, 2, 0);
+    // 12. Internal runtime interposer `"coblang_rt_m13_debug_prepare"` excluded from auto-export.
+    let [r0, r1, r2, r3] = off_rt_shim.to_le_bytes();
+    push_coff_sym(&mut x64_obj, [0, 0, 0, 0, r0, r1, r2, r3], 1, 0x0020, 2, 0);
 
     // Oversized string-table size header (`9999 > actual`) exercises `.unwrap_or(tail)`.
     x64_obj.extend_from_slice(&9999u32.to_le_bytes());

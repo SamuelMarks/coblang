@@ -148,6 +148,8 @@ fn hosted_globals_and_fork_waitpid_branches() {
     assert_eq!(posix_waitpid_status(-5), -1);
     assert_eq!(posix_waitpid_status(i32::MAX), -1);
     assert_eq!(run_isolated_worker("posix_fork"), 0);
+    assert_eq!(run_isolated_worker("native_replay_fork_wait"), 0);
+    assert_eq!(run_isolated_worker("native_replay_fork_reap"), 0);
 }
 
 /// Exercises `default_alphanumeric`, `is_numeric_cob_type`, and `COB_FLAG_REAL_BINARY` / `COB_TYPE_NUMERIC_COMP5` paths.

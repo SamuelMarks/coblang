@@ -9,7 +9,7 @@ use super::compile_units::{compile_wasm_c_companion_object, is_c_or_asm_companio
 #[cfg(not(windows))]
 use super::compile_units::has_explicit_c_std_flag;
 
-use super::native_link_and_shims::is_force_main_requested;
+use super::native_link_and_shims::{is_force_main_requested, resolve_runtime_link_strategy};
 
 use super::preprocess_and_listing::{
     emit_save_temps_sidecars, extract_save_temps_dir, format_gen_c_labels_comment,
@@ -40,8 +40,8 @@ use coblang_codegen::{
 use coblang_codegen::host_default_target_triple;
 
 use coblang_common::{
-    CoblangError, CompilationMode, DriverFlavor, OptimizationLevel, Result, WasmExecutionModel,
-    WasmTargetTripleKind,
+    CoblangError, CompilationMode, DriverFlavor, OptimizationLevel, Result, RuntimeLinkStrategy,
+    WasmExecutionModel, WasmTargetTripleKind,
 };
 
 #[cfg(not(windows))]
@@ -685,7 +685,8 @@ pub(super) fn stage_runtime_ctor_shim_if_needed(
         .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok());
     let need_sigterm = parsed.flavor == DriverFlavor::Cobc
         && parsed.mode == CompilationMode::BuildExecutable
-        && wasm_kind_opt.is_none();
+        && wasm_kind_opt.is_none()
+        && resolve_runtime_link_strategy(parsed) == RuntimeLinkStrategy::DynamicRuntime;
     let mut callfh_sym: Option<&str> = None;
     let mut implicit_init = false;
     for flag in &parsed.extra_flags {

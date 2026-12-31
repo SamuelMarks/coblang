@@ -151,7 +151,8 @@ pub fn current_process_id_or_sandbox() -> u32 {
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        std::process::id()
+        let ov = WASM_VIRTUAL_PID_OVERRIDE.load(Ordering::SeqCst);
+        if ov != 0 { ov } else { std::process::id() }
     }
 }
 

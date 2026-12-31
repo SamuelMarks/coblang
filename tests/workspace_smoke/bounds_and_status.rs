@@ -240,6 +240,7 @@ fn host_clock_and_sandbox_pid_roundtrip() -> Result<()> {
     assert!(current_process_id_or_sandbox() >= 1);
 
     set_wasm_virtual_pid_override(42);
+    assert_eq!(current_process_id_or_sandbox(), 42);
     set_wasm_virtual_pid_override(0);
     assert_eq!(resolve_wasm_virtual_pid(42, Some("99")), 42);
     assert_eq!(resolve_wasm_virtual_pid(0, Some(" 77 ")), 77);

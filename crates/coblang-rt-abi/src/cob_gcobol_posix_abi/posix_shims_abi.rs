@@ -639,14 +639,28 @@ pub fn posix_fork_flushed() -> i32 {
         fork()
     }
     #[cfg(windows)]
-    #[expect(
-        unsafe_code,
-        reason = "Flushes UCRT stdio buffers and sets `*_errno() = ENOSYS` (`40`) on Windows."
-    )]
-    // SAFETY: `fflush(NULL)` is valid in UCRT and `_errno()` returns the thread's writable `errno` slot.
-    unsafe {
-        let _ignored = fflush(core::ptr::null_mut());
-        *_errno() = 40;
+    {
+        #[expect(
+            unsafe_code,
+            reason = "Flushes UCRT stdio buffers before native replay fork or setting `*_errno() = ENOSYS` (`40`)."
+        )]
+        // SAFETY: `fflush(NULL)` is valid in UCRT.
+        unsafe {
+            let _ignored = fflush(core::ptr::null_mut());
+        }
+        if let Some(fork_rc) =
+            crate::wasm_host_abi::try_native_replay_fork(crate::is_run_unit_initialized())
+        {
+            return fork_rc;
+        }
+        #[expect(
+            unsafe_code,
+            reason = "Sets UCRT `*_errno() = ENOSYS` (`40`) when `cob_init` is inactive."
+        )]
+        // SAFETY: `_errno()` returns the calling thread's writable `errno` slot.
+        unsafe {
+            *_errno() = 40;
+        }
         -1
     }
     #[cfg(target_family = "wasm")]
@@ -692,6 +706,9 @@ pub fn posix_waitpid_status(pid: i32) -> i32 {
     }
     #[cfg(windows)]
     {
+        if let Some(wait_rc) = crate::wasm_host_abi::try_native_replay_waitpid(pid) {
+            return wait_rc;
+        }
         #[expect(unsafe_code, reason = "Sets UCRT `errno = ENOSYS` (`40`) on Windows.")]
         // SAFETY: `_errno()` returns the calling thread's writable `errno` slot.
         unsafe {

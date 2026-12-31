@@ -930,27 +930,42 @@ fn mock_host_coverage_clang_resolution_coverage() -> Result<()> {
         String::from("/cov_bad"),
     );
     host.cmds.insert(
-        (String::from("/cov_bad/clang"), String::from("--version")),
-        Some(String::from("clang version 20.1.8")),
-    );
-    host.cmds.insert(
-        (String::from("/good/bin/clang"), String::from("--version")),
-        Some(String::from("clang version 23.1.7")),
-    );
-    host.cmds.insert(
-        (String::from("/good/bin/clang++"), String::from("--version")),
+        (
+            Path::new("/cov_bad").join("clang").display().to_string(),
+            String::from("--version"),
+        ),
         Some(String::from("clang version 20.1.8")),
     );
     host.cmds.insert(
         (
-            String::from("/opt/homebrew/opt/llvm/bin/clang"),
+            Path::new("/good/bin").join("clang").display().to_string(),
             String::from("--version"),
         ),
         Some(String::from("clang version 23.1.7")),
     );
     host.cmds.insert(
         (
-            String::from("/opt/homebrew/opt/llvm/bin/clang++"),
+            Path::new("/good/bin").join("clang++").display().to_string(),
+            String::from("--version"),
+        ),
+        Some(String::from("clang version 20.1.8")),
+    );
+    host.cmds.insert(
+        (
+            Path::new("/opt/homebrew/opt/llvm/bin")
+                .join("clang")
+                .display()
+                .to_string(),
+            String::from("--version"),
+        ),
+        Some(String::from("clang version 23.1.7")),
+    );
+    host.cmds.insert(
+        (
+            Path::new("/opt/homebrew/opt/llvm/bin")
+                .join("clang++")
+                .display()
+                .to_string(),
             String::from("--version"),
         ),
         None,

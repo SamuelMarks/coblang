@@ -1772,8 +1772,13 @@ fn subdir_wasm_activation_and_logical_in_process_cancel_coverage() -> Result<()>
         reg.try_activate_subdir_in_binary_module("static_dir/STATIC_SUB_77", None)
             .is_some()
     );
+    let proc_sym = if cfg!(windows) {
+        "GetCurrentProcessId"
+    } else {
+        "getpid"
+    };
     assert_eq!(
-        reg.cancel_module_with_policy("getpid", false),
+        reg.cancel_module_with_policy(proc_sym, false),
         CancelOutcome::NotActive
     );
 

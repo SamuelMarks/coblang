@@ -68,6 +68,52 @@ fn close_wasmtime_run_args_ambient_and_memory_flags() -> Result<()> {
         &amb,
     );
     assert!(no_plan_env_args.iter().any(|a| a == "USER=coblang"));
+    let amb_user_set = evec(&[("USER", "bob")]);
+    let amb_user_args = build_wasmtime_run_args_with_ambient(
+        &WasmtimeInvocationPlan {
+            env_vars: &[],
+            ..bad_plan
+        },
+        &amb_user_set,
+    );
+    assert!(amb_user_args.iter().any(|a| a == "USER=bob"));
+    assert!(!amb_user_args.iter().any(|a| a == "USER=coblang"));
+
+    {
+        use coblang_scaffold_driver::wasm_runtime::retry_host_rpc_io;
+        let mut n_unit = 0_u32;
+        assert!(
+            retry_host_rpc_io(2, 0, &mut || {
+                n_unit += 1;
+                if n_unit < 2 {
+                    Err(std::io::Error::other("retry_u"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_ok()
+        );
+        assert!(
+            retry_host_rpc_io::<()>(1, 0, &mut || Err(std::io::Error::other("fail_u"))).is_err()
+        );
+        let mut n_str = 0_u32;
+        assert_eq!(
+            retry_host_rpc_io(2, 0, &mut || {
+                n_str += 1;
+                if n_str < 2 {
+                    Err(std::io::Error::other("retry_s"))
+                } else {
+                    Ok(String::from("done"))
+                }
+            })
+            .ok(),
+            Some(String::from("done"))
+        );
+        assert!(
+            retry_host_rpc_io::<String>(1, 0, &mut || Err(std::io::Error::other("fail_s")))
+                .is_err()
+        );
+    }
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
@@ -974,7 +1020,7 @@ fn close_pipeline_readonly_cwd_job_and_duplicate_unit_arms() -> Result<()> {
         &mut err,
     );
     set_unix_mode(&ro_dir, 0o755)?;
-
+    assert_cobc_ctor_static_and_debug_call_link(&tmp)?;
     assert!(
         execute_compiler_driver_typed(
             DriverFlavor::Cobc,
@@ -1002,6 +1048,63 @@ fn close_pipeline_readonly_cwd_job_and_duplicate_unit_arms() -> Result<()> {
     Ok(())
 }
 
+/// Verifies `cobc -x` constructor-shim nonexistent-`cwd` error, `-static` runtime strategy, and `-g -j` `CALL` linking.
+///
+/// # Arguments
+///
+/// * `tmp` - Scratch directory containing `pre.o`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if staging `call_dbg.cob` fails.
+///
+/// # Panics
+///
+/// Panics if nonexistent `cwd` succeeds or `cobc -x -g -j` fails.
+fn assert_cobc_ctor_static_and_debug_call_link(tmp: &Path) -> Result<()> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let out_app = tmp.join("ro_app").display().to_string();
+    let pre_abs = tmp.join("pre.o").display().to_string();
+    assert!(
+        execute_compiler_driver_typed(
+            DriverFlavor::Cobc,
+            &svec(&["-x", "-fimplicit-init", &pre_abs, "-o", &out_app]),
+            &[],
+            &tmp.join("nonexistent_ctor_cwd_dir"),
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+    let _static_cobc = execute_compiler_driver_typed(
+        DriverFlavor::Cobc,
+        &svec(&["-x", "-static", "pre.o", "-o", "static_probe_exe"]),
+        &[],
+        tmp,
+        &mut out,
+        &mut err,
+    );
+    std::fs::write(
+        tmp.join("call_dbg.cob"),
+        b"       IDENTIFICATION DIVISION.\n       PROGRAM-ID. CALLDBG.\n       PROCEDURE DIVISION.\n           CALL 'C$GETPID'.\n           MOVE 0 TO RETURN-CODE.\n           STOP RUN.\n",
+    )?;
+    assert_eq!(
+        execute_compiler_driver(
+            DriverFlavor::Cobc,
+            &svec(&["-x", "-g", "-j", "call_dbg.cob", "-o", "call_dbg_exe"]),
+            &[],
+            tmp,
+            &mut out,
+            &mut err,
+        ),
+        0,
+        "cobc -x -g -j err: {}",
+        String::from_utf8_lossy(&err)
+    );
+    Ok(())
+}
+
 /// Closes WebAssembly companion `.c`/`.s` sysroot/threads/dlmopen and freestanding `crt1-command.o` branches.
 ///
 /// # Errors
@@ -1018,7 +1121,9 @@ fn close_pipeline_wasm_companion_and_freestanding_arms() -> Result<()> {
     std::fs::write(tmp.join("p.cob"), MIN_COB.as_bytes())?;
     std::fs::write(tmp.join("file_blk"), b"x")?;
     std::fs::create_dir_all(tmp.join("dir_asm.o/valid.o"))?;
+    std::fs::create_dir_all(tmp.join("dir_asm.o/valid.obj"))?;
     std::fs::write(tmp.join("valid.s"), b".text\n")?;
+    std::fs::write(tmp.join("bad_syntax.s"), b"\t.invalid_wasm_insn_xyz\n")?;
     std::fs::write(tmp.join("bad_utf8.s"), [0xFF_u8, 0xFE])?;
     std::fs::write(
         tmp.join("dlm.c"),
@@ -1036,6 +1141,7 @@ fn close_pipeline_wasm_companion_and_freestanding_arms() -> Result<()> {
             "file_blk/a.o",
         ] as &[&str],
         &["-c", "--target=wasm32-wasip1", "bad_utf8.s", "-o", "b.o"],
+        &["-c", "--target=wasm32-wasip1", "bad_syntax.s", "-o", "bs.o"],
         &["-c", "--target=wasm32-wasip1", "valid.s", "-o", "dir_asm.o"],
     ] {
         assert!(
