@@ -14,6 +14,7 @@ EXCLUDED_REPO_DIRS: frozenset[str] = frozenset(
         "__pycache__",
         ".venv",
         ".wasm-cache",
+        ".llvm-osx64-cache",
         ".upstream-cache",
         ".mypy_cache",
         ".ruff_cache",

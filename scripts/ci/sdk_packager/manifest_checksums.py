@@ -7,9 +7,13 @@ import dataclasses
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import stat
+import subprocess
 import tarfile
+import tempfile
+from collections.abc import Sequence
 
 SDK_BINARY_STEMS: tuple[str, ...] = (
     "coblang",
@@ -144,40 +148,171 @@ def write_sha256_sidecar(archive_path: pathlib.Path) -> pathlib.Path:
     return sidecar
 
 
-def discover_host_wasm_ld(explicit: pathlib.Path | None, win_tgt: bool, env: dict[str, str]) -> pathlib.Path | None:
-    """Locates `wasm-ld` (or `wasm-ld.exe`) from `explicit`, LLVM 20 prefixes, or `PATH`.
+def parse_lld_major_version(version_output: str) -> int | None:
+    """Extracts the major LLVM/LLD release integer from `wasm-ld --version` output.
 
     Args:
-        explicit: Optional caller-supplied `wasm-ld` path.
-        win_tgt: `True` when packaging a Windows MSVC host SDK.
-        env: Process environment dictionary inspected for LLVM prefixes and `PATH`.
+        version_output: Combined `stdout` / `stderr` text from `wasm-ld --version`.
 
     Returns:
-        Resolved `pathlib.Path` to `wasm-ld[.exe]`, or `None` when absent.
+        Parsed integer major version (e.g. `23` from `"LLD 23.1.8"`), or `None` if absent.
+    """
+    match = re.search(r"\b(\d+)\.\d+", version_output)
+    return int(match.group(1)) if match is not None else None
+
+
+def query_rustc_llvm_info(env: dict[str, str]) -> tuple[int | None, pathlib.Path | None]:
+    """Queries `rustc -vV` and `rustc --print sysroot` for the active Rust LLVM major and sysroot.
+
+    Args:
+        env: Process environment dictionary passed to `rustc`.
+
+    Returns:
+        Tuple `(rustc_llvm_major, rustc_sysroot_dir)` where unavailable fields are `None`.
+    """
+    llvm_major: int | None = None
+    sysroot_dir: pathlib.Path | None = None
+    try:
+        ver_proc = subprocess.run(
+            ["rustc", "-vV"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ver_proc.returncode == 0:
+            for raw_line in ver_proc.stdout.splitlines():
+                if raw_line.strip().startswith("LLVM version:"):
+                    llvm_major = parse_lld_major_version(raw_line)
+                    break
+        sys_proc = subprocess.run(
+            ["rustc", "--print", "sysroot"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        raw_sys = sys_proc.stdout.strip()
+        if sys_proc.returncode == 0 and raw_sys:
+            cand_sys = pathlib.Path(raw_sys)
+            if cand_sys.is_dir():
+                sysroot_dir = cand_sys
+    except OSError:
+        return None, None
+    return llvm_major, sysroot_dir
+
+
+def is_relocatable_wasm_ld_compatible(
+    candidate: pathlib.Path,
+    win_tgt: bool,
+    min_llvm_major: int | None,
+    env: dict[str, str],
+) -> bool:
+    """Verifies `candidate` executes standalone from an isolated directory and meets `min_llvm_major`.
+
+    Prevents bundling non-self-contained Mach-O/ELF `wasm-ld` binaries that abort with missing
+    `@rpath/liblld*.dylib` / `libLLVM*.dylib` dependencies once unpacked outside Homebrew/Conda,
+    and prevents bundling older LLVM 20 `wasm-ld` binaries that reject newer `rustc` LLVM 23
+    `libcoblang_rt_lto.a` ThinLTO bitcode (`Unknown attribute kind`).
+
+    Args:
+        candidate: Candidate `wasm-ld` or `rust-lld` executable path.
+        win_tgt: Whether the packaged SDK targets Windows (`wasm-ld.exe`).
+        min_llvm_major: Optional minimum LLVM/LLD major version required for `libcoblang_rt_lto.a`.
+        env: Process environment dictionary.
+
+    Returns:
+        `True` when `candidate` executes cleanly in isolation and satisfies `min_llvm_major`.
+    """
+    exe_name = "wasm-ld.exe" if win_tgt else "wasm-ld"
+    with tempfile.TemporaryDirectory(prefix="coblang_wld_probe_") as tmp_str:
+        isolated = pathlib.Path(tmp_str) / "bin" / exe_name
+        isolated.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(candidate, isolated)
+            if not win_tgt:
+                isolated.chmod(isolated.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            proc = subprocess.run(
+                [str(isolated), "--version"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return False
+    if proc.returncode != 0:
+        return False
+    if min_llvm_major is not None:
+        detected_major = parse_lld_major_version(f"{proc.stdout}\n{proc.stderr}")
+        if detected_major is None or detected_major < min_llvm_major:
+            return False
+    return True
+
+
+DEFAULT_WASM_LD_DIRS: tuple[str, ...] = (
+    "C:/llvm-mlir-23-x64/bin",
+    "C:/llvm-mlir-23-arm64/bin",
+    "C:/llvm-mlir-20-x64/bin",
+    "C:/llvm-mlir-20-arm64/bin",
+    "/opt/homebrew/opt/lld@20/bin",
+    "/opt/homebrew/opt/llvm@20/bin",
+    "/usr/local/opt/lld@20/bin",
+    "/usr/local/opt/llvm@20/bin",
+    "/usr/lib/llvm-23/bin",
+    "/usr/lib/llvm-20/bin",
+)
+
+
+def discover_host_wasm_ld(
+    explicit: pathlib.Path | None,
+    win_tgt: bool,
+    env: dict[str, str],
+    *,
+    verify_standalone: bool = True,
+    std_dirs: Sequence[str] = DEFAULT_WASM_LD_DIRS,
+) -> pathlib.Path | None:
+    """Locates a standalone, bitcode-compatible `wasm-ld[.exe]` for bundling into a host SDK.
+
+    Args:
+        explicit: Optional caller-supplied `--wasm-ld` path (trusted directly when existing).
+        win_tgt: `True` when packaging a Windows MSVC host SDK.
+        env: Process environment dictionary inspected for `rustc`, LLVM prefixes, and `PATH`.
+        verify_standalone: When `True`, probes auto-discovered candidates on matching host OSes
+            via `is_relocatable_wasm_ld_compatible` so broken `@rpath` or older-LLVM linkers are skipped.
+        std_dirs: Standard fallback LLVM/LLD `bin` directories searched before `PATH`.
+
+    Returns:
+        Resolved `pathlib.Path` to `wasm-ld[.exe]`, or `None` when no standalone match exists.
     """
     if explicit is not None and explicit.is_file():
         return explicit
     exe_name = "wasm-ld.exe" if win_tgt else "wasm-ld"
+    rust_lld_name = "rust-lld.exe" if win_tgt else "rust-lld"
+    can_probe_host = verify_standalone and ((os.name == "nt") == win_tgt)
+    rustc_major, rustc_sysroot = query_rustc_llvm_info(env) if can_probe_host else (None, None)
+
     candidates: list[pathlib.Path] = []
-    for var in ("LLVM_SYS_201_PREFIX", "MLIR_SYS_200_PREFIX", "LLVM_SYS_231_PREFIX"):
+    if rustc_sysroot is not None:
+        rustlib = rustc_sysroot / "lib" / "rustlib"
+        if rustlib.is_dir():
+            candidates.extend(sorted(rustlib.glob(f"*/bin/{rust_lld_name}")))
+    for var in ("LLVM_SYS_231_PREFIX", "MLIR_SYS_230_PREFIX", "LLVM_SYS_201_PREFIX", "MLIR_SYS_200_PREFIX"):
         val = env.get(var, "").strip()
         if val:
             candidates.append(pathlib.Path(val) / "bin" / exe_name)
-    for std_dir in (
-        "C:/llvm-mlir-20-x64/bin",
-        "C:/llvm-mlir-20-arm64/bin",
-        "/opt/homebrew/opt/lld@20/bin",
-        "/opt/homebrew/opt/llvm@20/bin",
-        "/usr/local/opt/lld@20/bin",
-        "/usr/local/opt/llvm@20/bin",
-        "/usr/lib/llvm-20/bin",
-    ):
+    for std_dir in std_dirs:
         candidates.append(pathlib.Path(std_dir) / exe_name)
-    for cand in candidates:
-        if cand.is_file():
-            return cand
     which_hit = shutil.which(exe_name, path=env.get("PATH"))
-    return pathlib.Path(which_hit) if which_hit else None
+    if which_hit:
+        candidates.append(pathlib.Path(which_hit))
+
+    for cand in candidates:
+        if cand.is_file() and (
+            not can_probe_host or is_relocatable_wasm_ld_compatible(cand, win_tgt, rustc_major, env)
+        ):
+            return cand
+    return None
 
 
 def copy_common_sdk_metadata(stage_dir: pathlib.Path, repo_root: pathlib.Path) -> None:

@@ -19,6 +19,7 @@ import argparse
 import dataclasses
 import os
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -162,11 +163,133 @@ def compose_pgo_rustflags(base_rustflags: str, extra_flags: list[str]) -> str:
     return " ".join(parts)
 
 
-def build_cargo_release_cmd(cfg: PgoBuildConfig) -> list[str]:
+def detect_rustc_host_triple(env: dict[str, str]) -> str | None:
+    """Queries `rustc -vV` to determine the default host target triple.
+
+    Args:
+        env: Process environment dictionary passed to `rustc -vV`.
+
+    Returns:
+        Host target triple string (e.g. `"x86_64-unknown-linux-gnu"`), or `None` if unavailable.
+    """
+    proc = subprocess.run(
+        ["rustc", "-vV"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("host:"):
+            triple = raw_line.split(":", 1)[1].strip()
+            if triple:
+                return triple
+    return None
+
+
+def is_pgo_instrumentation_supported(
+    effective_triple: str | None,
+    *,
+    is_windows: bool = os.name == "nt",
+    host_machine: str | None = None,
+) -> bool:
+    """Checks whether LLVM `-Cprofile-generate` instrumentation is supported on `effective_triple`.
+
+    LLVM/Rust COFF ARM64 `InstrProfiling` on `aarch64-pc-windows-msvc` triggers `0xc0000005`
+    (`STATUS_ACCESS_VIOLATION`) in `rustc.exe` and emits malformed `.profraw` sections
+    (`rust-lang/rust#150123`), so Windows ARM64 builds use uninstrumented ThinLTO release mode.
+
+    Args:
+        effective_triple: Explicit or `rustc -vV`-detected Rust target triple, if available.
+        is_windows: Host OS fallback flag when `effective_triple` is `None`.
+        host_machine: Optional `platform.machine()` override when `effective_triple` is `None`.
+
+    Returns:
+        `True` when `-Cprofile-generate` / `-Cprofile-use` should run, `False` on `aarch64-pc-windows-msvc`.
+    """
+    if effective_triple is not None:
+        return effective_triple.strip().lower() != "aarch64-pc-windows-msvc"
+    arch = (host_machine if host_machine is not None else platform.machine()).strip().lower()
+    return not (is_windows and arch in ("arm64", "aarch64"))
+
+
+def cargo_target_rustflags_env_key(target_triple: str) -> str:
+    """Returns the Cargo target-scoped `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` variable name.
+
+    Using `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` together with `--target <triple>` ensures Cargo
+    applies `-Cprofile-generate` and `-Cprofile-use` exclusively to target crates and never
+    instruments host `build.rs` scripts or `proc-macro` shared libraries (`derive_more_impl`).
+
+    Args:
+        target_triple: Canonical Rust target triple string.
+
+    Returns:
+        Normalized `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` environment variable name.
+    """
+    normalized = target_triple.strip().upper().replace("-", "_").replace(".", "_")
+    return f"CARGO_TARGET_{normalized}_RUSTFLAGS"
+
+
+def configure_target_scoped_pgo_env(
+    base_env: dict[str, str],
+    effective_triple: str | None,
+    extra_flags: list[str],
+) -> dict[str, str]:
+    """Constructs a Cargo environment applying `extra_flags` only to target crates when possible.
+
+    Args:
+        base_env: Base environment dictionary.
+        effective_triple: Explicit or detected target triple (`None` falls back to `RUSTFLAGS`).
+        extra_flags: PGO flags (`-Cprofile-generate=...` or `-Cprofile-use=...`) to append.
+
+    Returns:
+        Updated environment dictionary for Cargo.
+    """
+    out = dict(base_env)
+    if effective_triple is not None:
+        key = cargo_target_rustflags_env_key(effective_triple)
+        seed = out.get(key) or out.pop("RUSTFLAGS", "")
+        out[key] = compose_pgo_rustflags(seed, extra_flags)
+        return out
+    out["RUSTFLAGS"] = compose_pgo_rustflags(out.get("RUSTFLAGS", ""), extra_flags)
+    return out
+
+
+def sync_target_release_artifacts(src_release_dir: pathlib.Path, dst_release_dir: pathlib.Path) -> int:
+    """Copies top-level release binaries, PDBs, and `coblang_rt` libraries into `dst_release_dir`.
+
+    Used when `--target` was omitted on the CLI (`cfg.target_triple is None`) while PGO built
+    via `--target <host_triple>` so callers expecting `<target_dir>/release/` (such as
+    `benchmarks/run_benchmarks.py --skip-build`) find the PGO-optimized outputs in place.
+
+    Args:
+        src_release_dir: `<target_dir>/<host_triple>/release` directory produced by Cargo.
+        dst_release_dir: `<target_dir>/release` directory expected by host-default callers.
+
+    Returns:
+        Count of top-level artifact files copied.
+    """
+    if not src_release_dir.is_dir() or src_release_dir.resolve() == dst_release_dir.resolve():
+        return 0
+    dst_release_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    prefixes = ("coblang", "cobc", "gcobol", "libcoblang_rt")
+    skip_exts = (".d", ".rlib", ".rmeta")
+    for item in sorted(src_release_dir.iterdir()):
+        if item.is_file() and item.name.startswith(prefixes) and item.suffix not in skip_exts:
+            shutil.copy2(item, dst_release_dir / item.name)
+            copied += 1
+    return copied
+
+
+def build_cargo_release_cmd(cfg: PgoBuildConfig, effective_triple: str | None = None) -> list[str]:
     """Constructs the `cargo build --release` command vector for all release SDK binaries and runtime.
 
     Args:
         cfg: Active `PgoBuildConfig`.
+        effective_triple: Optional resolved target triple overriding `cfg.target_triple`.
 
     Returns:
         Command argument vector for `subprocess.run`.
@@ -188,8 +311,9 @@ def build_cargo_release_cmd(cfg: PgoBuildConfig) -> list[str]:
     ]
     if cfg.locked:
         cmd.append("--locked")
-    if cfg.target_triple:
-        cmd.extend(["--target", cfg.target_triple])
+    triple = effective_triple if effective_triple is not None else cfg.target_triple
+    if triple:
+        cmd.extend(["--target", triple])
     if cfg.llvm_feature:
         cmd.extend(["--features", cfg.llvm_feature])
     return cmd
@@ -248,8 +372,10 @@ def execute_training_workloads(
     profraw_dir: pathlib.Path,
     env: dict[str, str],
     is_windows: bool = os.name == "nt",
+    *,
+    record_profraw: bool = True,
 ) -> None:
-    """Compiles and executes all 8 benchmark workloads at `-O2` and `-O3` to record `.profraw` traces.
+    """Compiles and executes all benchmark workloads at `-O2` and `-O3` to record `.profraw` traces.
 
     Args:
         cfg: Active `PgoBuildConfig`.
@@ -257,6 +383,7 @@ def execute_training_workloads(
         profraw_dir: Output directory receiving `LLVM_PROFILE_FILE` `.profraw` files.
         env: Base environment dictionary.
         is_windows: Whether dynamic loader Unix variables (`LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`) are skipped.
+        record_profraw: Whether to export `LLVM_PROFILE_FILE` (disabled on uninstrumented targets).
     """
     suffix = exe_suffix_for_target(cfg.target_triple, is_windows=is_windows)
     coblang_bin = release_dir / f"coblang{suffix}"
@@ -274,7 +401,10 @@ def execute_training_workloads(
         "COB_CC",
     ):
         train_env.pop(gnu_key, None)
-    train_env["LLVM_PROFILE_FILE"] = str(profraw_dir / "coblang-%p-%m.profraw")
+    if record_profraw:
+        train_env["LLVM_PROFILE_FILE"] = str(profraw_dir / "coblang-%p-%m.profraw")
+    else:
+        train_env.pop("LLVM_PROFILE_FILE", None)
     train_env["COBLANG_RT_LIB_DIR"] = str(release_dir)
     prev_path = train_env.get("PATH", "")
     train_env["PATH"] = f"{release_dir}{os.pathsep}{prev_path}" if prev_path else str(release_dir)
@@ -342,7 +472,7 @@ def prioritize_windows_msvc_path(
 
 
 def run_pgo_pipeline(cfg: PgoBuildConfig, base_env: dict[str, str]) -> int:
-    """Runs all 3 stages of the PGO build pipeline.
+    """Runs all 3 stages of the PGO build pipeline (or uninstrumented ThinLTO fallback on Windows ARM64).
 
     Args:
         cfg: Validated `PgoBuildConfig`.
@@ -353,22 +483,44 @@ def run_pgo_pipeline(cfg: PgoBuildConfig, base_env: dict[str, str]) -> int:
     """
     base_env = dict(base_env)
     prioritize_windows_msvc_path(base_env)
+    effective_triple = (
+        cfg.target_triple
+        if cfg.target_triple is not None
+        else (None if cfg.dry_run else detect_rustc_host_triple(base_env))
+    )
+    eff_cfg = dataclasses.replace(cfg, target_triple=effective_triple)
     profraw_dir = cfg.work_dir / "profraw"
     profraw_dir.mkdir(parents=True, exist_ok=True)
+
+    if not is_pgo_instrumentation_supported(effective_triple):
+        print(
+            f"==> [PGO] Skipping LLVM InstrProfiling on `{effective_triple or 'aarch64-pc-windows-msvc'}` "
+            "(upstream LLVM/rustc COFF ARM64 InstrProfiling defect); building ThinLTO release binaries..."
+        )
+        cargo_cmd = build_cargo_release_cmd(cfg, effective_triple=effective_triple)
+        run_step(cargo_cmd, cfg.repo_root, base_env, cfg.dry_run)
+        release_dir = cfg.repo_root / "target" / "release" if cfg.dry_run else resolve_release_dir(eff_cfg, base_env)
+        execute_training_workloads(eff_cfg, release_dir, profraw_dir, base_env, record_profraw=False)
+        if not cfg.dry_run and cfg.target_triple is None and effective_triple is not None:
+            host_release_dir = resolve_release_dir(cfg, base_env)
+            sync_target_release_artifacts(release_dir, host_release_dir)
+        print("ThinLTO release build completed successfully.")
+        return 0
+
     merged_profdata = cfg.work_dir / "merged.profdata"
 
     print("==> [PGO 1/3] Building instrumented compiler and runtime...")
-    gen_env = dict(base_env)
-    gen_env["RUSTFLAGS"] = compose_pgo_rustflags(
-        base_env.get("RUSTFLAGS", ""),
+    gen_env = configure_target_scoped_pgo_env(
+        base_env,
+        effective_triple,
         [f"-Cprofile-generate={profraw_dir}"],
     )
-    cargo_cmd = build_cargo_release_cmd(cfg)
+    cargo_cmd = build_cargo_release_cmd(cfg, effective_triple=effective_triple)
     run_step(cargo_cmd, cfg.repo_root, gen_env, cfg.dry_run)
 
     print("==> [PGO 2/3] Running COBOL training workloads across -O2 and -O3...")
-    release_dir = cfg.repo_root / "target" / "release" if cfg.dry_run else resolve_release_dir(cfg, base_env)
-    execute_training_workloads(cfg, release_dir, profraw_dir, base_env)
+    release_dir = cfg.repo_root / "target" / "release" if cfg.dry_run else resolve_release_dir(eff_cfg, base_env)
+    execute_training_workloads(eff_cfg, release_dir, profraw_dir, base_env)
 
     print("==> [PGO 3/3] Merging profiles and building PGO-optimized release binaries...")
     profdata_bin = pathlib.Path("llvm-profdata") if cfg.dry_run else discover_llvm_profdata(base_env)
@@ -386,15 +538,18 @@ def run_pgo_pipeline(cfg: PgoBuildConfig, base_env: dict[str, str]) -> int:
     ]
     run_step(merge_cmd, cfg.repo_root, base_env, cfg.dry_run)
 
-    use_env = dict(base_env)
-    use_env["RUSTFLAGS"] = compose_pgo_rustflags(
-        base_env.get("RUSTFLAGS", ""),
+    use_env = configure_target_scoped_pgo_env(
+        base_env,
+        effective_triple,
         [
             f"-Cprofile-use={merged_profdata}",
             "-Cllvm-args=-pgo-warn-missing-function=false",
         ],
     )
     run_step(cargo_cmd, cfg.repo_root, use_env, cfg.dry_run)
+    if not cfg.dry_run and cfg.target_triple is None and effective_triple is not None:
+        host_release_dir = resolve_release_dir(cfg, base_env)
+        sync_target_release_artifacts(release_dir, host_release_dir)
     print("PGO release build completed successfully.")
     return 0
 
@@ -548,6 +703,8 @@ def run_self_test() -> int:
         with contextlib.redirect_stdout(io.StringIO()):
             rc = run_pgo_pipeline(cfg, {"LD_LIBRARY_PATH": "/lib"})
             assert rc == 0
+            win_arm_cfg = dataclasses.replace(cfg, target_triple="aarch64-pc-windows-msvc")
+            assert run_pgo_pipeline(win_arm_cfg, {}) == 0
             execute_training_workloads(
                 cfg,
                 tmp_p / "rel",
@@ -555,11 +712,83 @@ def run_self_test() -> int:
                 {"LD_LIBRARY_PATH": "/lib"},
                 is_windows=False,
             )
-            execute_training_workloads(cfg, tmp_p / "rel", tmp_p / "prof", {}, is_windows=True)
+            execute_training_workloads(
+                cfg,
+                tmp_p / "rel",
+                tmp_p / "prof",
+                {"LLVM_PROFILE_FILE": "old.profraw"},
+                is_windows=True,
+                record_profraw=False,
+            )
+
+            # Host-triple detection, target-scoped RUSTFLAGS, Windows ARM64 fallback, and artifact sync:
+            assert not is_pgo_instrumentation_supported("aarch64-pc-windows-msvc")
+            assert is_pgo_instrumentation_supported("x86_64-pc-windows-msvc")
+            assert not is_pgo_instrumentation_supported(None, is_windows=True, host_machine="ARM64")
+            assert is_pgo_instrumentation_supported(None, is_windows=True, host_machine="AMD64")
+            assert is_pgo_instrumentation_supported(None, is_windows=False, host_machine="arm64")
+
+            scoped_env = configure_target_scoped_pgo_env(
+                {"RUSTFLAGS": "-Ctarget-feature=-crt-static"},
+                "x86_64-pc-windows-msvc",
+                ["-Cprofile-generate=C:/pgo"],
+            )
+            assert "RUSTFLAGS" not in scoped_env
+            assert scoped_env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"] == (
+                "-Ctarget-feature=-crt-static -Cprofile-generate=C:/pgo"
+            )
+            fallback_env = configure_target_scoped_pgo_env({}, None, ["-Cprofile-generate=/tmp/pgo"])
+            assert fallback_env["RUSTFLAGS"] == "-Cprofile-generate=/tmp/pgo"
+
             with unittest.mock.patch(
                 "subprocess.run",
-                return_value=subprocess.CompletedProcess(["cmd"], 0, "", ""),
+                return_value=subprocess.CompletedProcess(["rustc"], 1, "", ""),
             ):
+                assert detect_rustc_host_triple({}) is None
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["rustc"], 0, "rustc 1.101.0\nhost:   \n", ""),
+            ):
+                assert detect_rustc_host_triple({}) is None
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["rustc"],
+                    0,
+                    "rustc 1.101.0\nhost: x86_64-unknown-linux-gnu\n",
+                    "",
+                ),
+            ):
+                assert detect_rustc_host_triple({}) == "x86_64-unknown-linux-gnu"
+
+            sync_src = tmp_p / "ct" / "x86_64-unknown-linux-gnu" / "release"
+            sync_dst = tmp_p / "ct" / "release"
+            assert sync_target_release_artifacts(tmp_p / "missing_src", sync_dst) == 0
+            sync_src.mkdir(parents=True, exist_ok=True)
+            assert sync_target_release_artifacts(sync_src, sync_src) == 0
+            (sync_src / "coblang").write_bytes(b"ELF")
+            (sync_src / "libcoblang_rt.so").write_bytes(b"SO")
+            (sync_src / "coblang.d").write_text("dep", encoding="utf-8")
+            (sync_src / "unrelated").write_bytes(b"SKIP")
+            (sync_src / "subdir").mkdir(exist_ok=True)
+            assert sync_target_release_artifacts(sync_src, sync_dst) == 2
+            assert (sync_dst / "coblang").is_file() and (sync_dst / "libcoblang_rt.so").is_file()
+
+            def _mock_pgo_subproc(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                """Simulates `rustc -vV` and `cargo`/`coblang`/`llvm-profdata` calls for live pipeline tests.
+
+                Args:
+                    cmd: Command vector.
+                    **_kwargs: Ignored `subprocess.run` keyword arguments.
+
+                Returns:
+                    Simulated `CompletedProcess[str]`.
+                """
+                if cmd == ["rustc", "-vV"]:
+                    return subprocess.CompletedProcess(cmd, 0, "rustc 1.101.0\nhost: x86_64-unknown-linux-gnu\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with unittest.mock.patch("subprocess.run", side_effect=_mock_pgo_subproc):
                 live_cfg = dataclasses.replace(minimal_cfg, dry_run=False)
                 (live_cfg.work_dir / "profraw").mkdir(parents=True, exist_ok=True)
                 (live_cfg.work_dir / "profraw" / "a.profraw").write_bytes(b"P")
@@ -573,6 +802,67 @@ def run_self_test() -> int:
                     )
                     == 0
                 )
+
+            def _mock_win_arm_subproc(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                """Simulates `rustc -vV` returning `aarch64-pc-windows-msvc` for live fallback testing.
+
+                Args:
+                    cmd: Command vector.
+                    **_kwargs: Ignored `subprocess.run` keyword arguments.
+
+                Returns:
+                    Simulated `CompletedProcess[str]`.
+                """
+                if cmd == ["rustc", "-vV"]:
+                    return subprocess.CompletedProcess(cmd, 0, "rustc 1.101.0\nhost: aarch64-pc-windows-msvc\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            win_arm_rel = tmp_p / "ct" / "aarch64-pc-windows-msvc" / "release"
+            win_arm_rel.mkdir(parents=True, exist_ok=True)
+            (win_arm_rel / "coblang.exe").write_bytes(b"MZ")
+            with unittest.mock.patch("subprocess.run", side_effect=_mock_win_arm_subproc):
+                live_arm_cfg = dataclasses.replace(minimal_cfg, work_dir=tmp_p / "arm_work", dry_run=False)
+                assert run_pgo_pipeline(live_arm_cfg, {"CARGO_TARGET_DIR": str(tmp_p / "ct")}) == 0
+
+            with unittest.mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["cmd"], 1, "", ""),
+            ):
+                # Fallback when `rustc -vV` fails (`effective_triple is None`) and cargo succeeds:
+                pass
+
+            def _mock_no_rustc_host(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                """Simulates `rustc -vV` failing while Cargo and training steps succeed.
+
+                Args:
+                    cmd: Command vector.
+                    **_kwargs: Ignored `subprocess.run` keyword arguments.
+
+                Returns:
+                    Simulated `CompletedProcess[str]`.
+                """
+                if cmd == ["rustc", "-vV"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                unittest.mock.patch("subprocess.run", side_effect=_mock_no_rustc_host),
+                unittest.mock.patch("platform.machine", return_value="x86_64"),
+            ):
+                no_host_cfg = dataclasses.replace(minimal_cfg, work_dir=tmp_p / "no_host_work", dry_run=False)
+                (no_host_cfg.work_dir / "profraw").mkdir(parents=True, exist_ok=True)
+                (no_host_cfg.work_dir / "profraw" / "a.profraw").write_bytes(b"P")
+                assert (
+                    run_pgo_pipeline(
+                        no_host_cfg,
+                        {
+                            "CARGO_TARGET_DIR": str(tmp_p / "ct"),
+                            "LLVM_PROFDATA": str(fake_pd),
+                        },
+                    )
+                    == 0
+                )
+
             assert main(["--dry-run", "--work-dir", str(tmp_p / "cli_w")]) == 0
             assert main(["--dry-run"]) == 0
     ns_locked = parse_args(["--target", "x86_64-unknown-linux-gnu", "--locked", "--dry-run"])

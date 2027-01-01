@@ -1318,6 +1318,24 @@ pub fn resolve_coverage_clang_pair(
     None
 }
 
+/// Returns architecture-compatible fallback library directories (`/opt/homebrew/lib` vs `/usr/local/lib`).
+///
+/// Prevents Apple Silicon `/opt/homebrew/lib` (`arm64`) archives from poisoning `x86_64-apple-darwin`
+/// cross-links under Apple's `ld-prime` linker, and prevents Intel `/usr/local/lib` archives from
+/// shadowing `aarch64-apple-darwin` native links.
+///
+/// # Arguments
+///
+/// * `target_arch` - Cargo `CARGO_CFG_TARGET_ARCH` string (`"x86_64"`, `"aarch64"`, or `""`).
+#[must_use]
+pub fn fallback_unix_lib_dirs_for_arch(target_arch: &str) -> &'static [&'static str] {
+    match target_arch {
+        "x86_64" => &["/usr/local/lib"],
+        "aarch64" => &["/opt/homebrew/lib"],
+        _ => &["/opt/homebrew/lib", "/usr/local/lib"],
+    }
+}
+
 /// Builds all `cargo:rustc-link-lib` and `cargo:rustc-link-search` lines for MLIR, LLVM, and C++ stdlib.
 ///
 /// # Arguments
@@ -1343,15 +1361,16 @@ pub fn plan_mlir_and_llvm_link_directives(
     target_env: &str,
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for brew_candidate in ["/opt/homebrew/lib", "/usr/local/lib"] {
-        if host.is_dir(Path::new(brew_candidate)) {
-            out.push(format!("cargo:rustc-link-search=native={brew_candidate}"));
-        }
-    }
     out.push(format!(
         "cargo:rustc-link-search=native={}",
         lib_dir.display()
     ));
+    let target_arch = host.env_var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    for brew_candidate in fallback_unix_lib_dirs_for_arch(&target_arch) {
+        if host.is_dir(Path::new(brew_candidate)) {
+            out.push(format!("cargo:rustc-link-search=native={brew_candidate}"));
+        }
+    }
 
     match link_mode {
         LlvmLinkMode::Static => {

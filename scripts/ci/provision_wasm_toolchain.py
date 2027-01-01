@@ -167,8 +167,8 @@ def resolve_tool_assets(host: HostPlatformKey, env: dict[str, str]) -> tuple[Too
     """
     exe = host.exe_suffix()
 
-    wasi_arch = "arm64" if host.arch_name == "aarch64" else "x86_64"
     wasi_os = host.os_name
+    wasi_arch = "arm64" if (host.arch_name == "aarch64" and wasi_os != "windows") else "x86_64"
     wasi_tag = f"wasi-sdk-{WASI_SDK_VERSION.split('.')[0]}"
     wasi_name = f"wasi-sdk-{WASI_SDK_VERSION}-{wasi_arch}-{wasi_os}.tar.gz"
     wasi_url = env.get(
@@ -183,9 +183,12 @@ def resolve_tool_assets(host: HostPlatformKey, env: dict[str, str]) -> tuple[Too
         f"https://github.com/bytecodealliance/wasmtime/releases/download/v{WASMTIME_VERSION}/{wt_name}",
     )
 
-    bin_arch = "arm64" if host.arch_name == "aarch64" else "x86_64"
     bin_os = host.os_name
-    if bin_os == "windows" and bin_arch == "arm64":
+    if host.arch_name == "aarch64" and bin_os == "linux":
+        bin_arch = "aarch64"
+    elif host.arch_name == "aarch64" and bin_os == "macos":
+        bin_arch = "arm64"
+    else:
         bin_arch = "x86_64"
     bin_name = f"binaryen-version_{BINARYEN_VERSION}-{bin_arch}-{bin_os}.tar.gz"
     bin_url = env.get(
@@ -194,7 +197,8 @@ def resolve_tool_assets(host: HostPlatformKey, env: dict[str, str]) -> tuple[Too
     )
 
     tools_ext = "zip" if host.os_name == "windows" else "tar.gz"
-    tools_name = f"wasm-tools-{WASM_TOOLS_VERSION}-{host.arch_name}-{host.os_name}.{tools_ext}"
+    tools_arch = "x86_64" if host.os_name == "windows" else host.arch_name
+    tools_name = f"wasm-tools-{WASM_TOOLS_VERSION}-{tools_arch}-{host.os_name}.{tools_ext}"
     tools_url = env.get(
         "COBLANG_WASM_TOOLS_URL",
         f"https://github.com/bytecodealliance/wasm-tools/releases/download/v{WASM_TOOLS_VERSION}/{tools_name}",
@@ -573,16 +577,33 @@ class ProvisionWasmToolchainSelfTests(unittest.TestCase):
     """Branch-complete unit self-test suite for `scripts/ci/provision_wasm_toolchain.py`."""
 
     def test_platform_detection_and_asset_matrix(self) -> None:
-        """Verifies OS/CPU matrix normalization across Linux, macOS, and Windows x64/arm64."""
+        """Verifies OS/CPU matrix normalization across all 6 release host `(os, arch)` targets."""
         linux_x64 = detect_host_platform("linux", "x86_64")
+        linux_arm = detect_host_platform("linux", "aarch64")
         mac_arm = detect_host_platform("darwin", "arm64")
+        mac_x64 = detect_host_platform("darwin", "x86_64")
+        win_x64 = detect_host_platform("win32", "AMD64")
         win_arm = detect_host_platform("win32", "ARM64")
         self.assertEqual(linux_x64.exe_suffix(), "")
         self.assertEqual(win_arm.exe_suffix(), ".exe")
 
-        for host in (linux_x64, mac_arm, win_arm):
+        for host in (linux_x64, linux_arm, mac_arm, mac_x64, win_x64, win_arm):
             assets = resolve_tool_assets(host, {})
             self.assertEqual(len(assets), 4)
+
+        linux_arm_by_id = {a.tool_id: a.archive_name for a in resolve_tool_assets(linux_arm, {})}
+        self.assertEqual(linux_arm_by_id["wasi-sdk"], f"wasi-sdk-{WASI_SDK_VERSION}-arm64-linux.tar.gz")
+        self.assertEqual(linux_arm_by_id["binaryen"], f"binaryen-version_{BINARYEN_VERSION}-aarch64-linux.tar.gz")
+        self.assertEqual(linux_arm_by_id["wasm-tools"], f"wasm-tools-{WASM_TOOLS_VERSION}-aarch64-linux.tar.gz")
+
+        mac_arm_by_id = {a.tool_id: a.archive_name for a in resolve_tool_assets(mac_arm, {})}
+        self.assertEqual(mac_arm_by_id["binaryen"], f"binaryen-version_{BINARYEN_VERSION}-arm64-macos.tar.gz")
+
+        win_arm_by_id = {a.tool_id: a.archive_name for a in resolve_tool_assets(win_arm, {})}
+        self.assertEqual(win_arm_by_id["wasi-sdk"], f"wasi-sdk-{WASI_SDK_VERSION}-x86_64-windows.tar.gz")
+        self.assertEqual(win_arm_by_id["wasmtime"], f"wasmtime-v{WASMTIME_VERSION}-aarch64-windows.zip")
+        self.assertEqual(win_arm_by_id["binaryen"], f"binaryen-version_{BINARYEN_VERSION}-x86_64-windows.tar.gz")
+        self.assertEqual(win_arm_by_id["wasm-tools"], f"wasm-tools-{WASM_TOOLS_VERSION}-x86_64-windows.zip")
 
         with self.assertRaises(ValueError):
             detect_host_platform("plan9", "x86_64")

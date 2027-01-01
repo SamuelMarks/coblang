@@ -29,12 +29,6 @@ pub fn collect_codegen_build_directives(
         out.push(format!("cargo:rerun-if-env-changed={env_key}"));
     }
 
-    for candidate in ["/opt/homebrew/lib", "/usr/local/lib"] {
-        if is_dir(Path::new(candidate)) {
-            out.push(format!("cargo:rustc-link-search=native={candidate}"));
-        }
-    }
-
     for direct_var in ["ZSTD_LIB_DIR", "ZLIB_LIB_DIR"] {
         if let Some(dir) = env_lookup(direct_var).map(PathBuf::from)
             && is_dir(&dir)
@@ -55,8 +49,19 @@ pub fn collect_codegen_build_directives(
         }
     }
 
+    let target_arch = env_lookup("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let brew_candidates: &[&str] = match target_arch.as_str() {
+        "x86_64" => &["/usr/local/lib"],
+        "aarch64" => &["/opt/homebrew/lib"],
+        _ => &["/opt/homebrew/lib", "/usr/local/lib"],
+    };
+    for candidate in brew_candidates {
+        if is_dir(Path::new(candidate)) {
+            out.push(format!("cargo:rustc-link-search=native={candidate}"));
+        }
+    }
+
     if let Some(vcpkg_root) = env_lookup("VCPKG_ROOT").map(PathBuf::from) {
-        let target_arch = env_lookup("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
         let triplet = if target_arch == "aarch64" {
             "arm64-windows"
         } else {
@@ -147,11 +152,18 @@ mod tests {
         );
         assert!(!x64_missing.iter().any(|l| l.contains("x64-windows")));
 
+        valid_dirs.insert(PathBuf::from("/usr/local/lib"));
         valid_dirs.insert(PathBuf::from("/vcpkg/installed/x64-windows/lib"));
         let x64_found = collect_codegen_build_directives(
             &|k| env_map.get(k).map(|v| String::from(*v)),
             &|p: &Path| valid_dirs.contains(p),
         );
+        assert!(x64_found.contains(&String::from(
+            "cargo:rustc-link-search=native=/usr/local/lib"
+        )));
+        assert!(!x64_found.contains(&String::from(
+            "cargo:rustc-link-search=native=/opt/homebrew/lib"
+        )));
         let expected_x64_vcpkg = format!(
             "cargo:rustc-link-search=native={}",
             Path::new("/vcpkg")

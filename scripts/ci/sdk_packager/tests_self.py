@@ -33,7 +33,10 @@ from sdk_packager.manifest_checksums import (
     embed_wasm_cross_sysroots,
     extract_tar_safely,
     find_optional_tool,
+    is_relocatable_wasm_ld_compatible,
+    parse_lld_major_version,
     prioritize_windows_msvc_path,
+    query_rustc_llvm_info,
 )
 
 
@@ -112,6 +115,7 @@ class PackageReleaseSdkSelfTest(unittest.TestCase):
                     tmp / "missing",
                     True,
                     {"LLVM_SYS_201_PREFIX": str(llvm_prefix), "PATH": ""},
+                    verify_standalone=False,
                 ),
                 pref_ld,
             )
@@ -120,15 +124,114 @@ class PackageReleaseSdkSelfTest(unittest.TestCase):
                 mock.patch.object(pathlib.Path, "is_file", return_value=False),
                 mock.patch("shutil.which", return_value=None),
             ):
-                self.assertIsNone(discover_host_wasm_ld(None, False, {"PATH": ""}))
-            with (
-                mock.patch.object(pathlib.Path, "is_file", return_value=False),
-                mock.patch("shutil.which", return_value="/mock/wasm-ld"),
-            ):
+                self.assertIsNone(discover_host_wasm_ld(None, False, {"PATH": ""}, verify_standalone=False))
+            with mock.patch("shutil.which", return_value=str(explicit_ld)):
                 self.assertEqual(
-                    discover_host_wasm_ld(None, False, {"PATH": "/mock"}),
-                    pathlib.Path("/mock/wasm-ld"),
+                    discover_host_wasm_ld(
+                        None,
+                        False,
+                        {"PATH": str(tmp)},
+                        verify_standalone=False,
+                        std_dirs=(),
+                    ),
+                    explicit_ld,
                 )
+
+            # Standalone `wasm-ld` validation & `rustc` LLVM major compatibility branches:
+            self.assertEqual(parse_lld_major_version("LLD 23.1.8 (compatible with GNU linkers)"), 23)
+            self.assertIsNone(parse_lld_major_version("unknown version"))
+
+            fake_sysroot = tmp / "rust_sys"
+            rl_bin = fake_sysroot / "lib" / "rustlib" / "host-triple" / "bin"
+            rl_bin.mkdir(parents=True)
+            rl_lld = rl_bin / ("rust-lld.exe" if os.name == "nt" else "rust-lld")
+            rl_lld.write_bytes(b"LLD23")
+
+            with mock.patch("subprocess.run", side_effect=OSError("no rustc")):
+                self.assertEqual(query_rustc_llvm_info({}), (None, None))
+                self.assertFalse(is_relocatable_wasm_ld_compatible(rl_lld, os.name == "nt", 23, {}))
+
+            def _rustc_info_mock(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                """Simulates `rustc -vV` and `rustc --print sysroot` responses.
+
+                Args:
+                    cmd: Command vector.
+                    **_kw: Ignored keyword options.
+
+                Returns:
+                    Simulated `CompletedProcess[str]`.
+                """
+                if "-vV" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "rustc 1.101.0\nLLVM version: 23.1.8\n", "")
+                return subprocess.CompletedProcess(cmd, 0, f"{fake_sysroot}\n", "")
+
+            with mock.patch("subprocess.run", side_effect=_rustc_info_mock):
+                self.assertEqual(query_rustc_llvm_info({}), (23, fake_sysroot))
+
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["rustc"], 1, "", ""),
+            ):
+                self.assertEqual(query_rustc_llvm_info({}), (None, None))
+
+            empty_sysroot = tmp / "no_dir_sysroot"
+
+            def _rustc_bad_sys_mock(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                """Simulates `rustc -vV` without LLVM line and nonexistent sysroot path.
+
+                Args:
+                    cmd: Command vector.
+                    **_kw: Ignored keyword options.
+
+                Returns:
+                    Simulated `CompletedProcess[str]`.
+                """
+                if "-vV" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "rustc 1.101.0\nhost: x\n", "")
+                return subprocess.CompletedProcess(cmd, 0, f"{empty_sysroot}\n", "")
+
+            with mock.patch("subprocess.run", side_effect=_rustc_bad_sys_mock):
+                self.assertEqual(query_rustc_llvm_info({}), (None, None))
+
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["wasm-ld"], 134, "", "dyld error"),
+            ):
+                self.assertFalse(is_relocatable_wasm_ld_compatible(rl_lld, True, 23, {}))
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["wasm-ld"], 0, "LLD 20.1.8\n", ""),
+            ):
+                self.assertFalse(is_relocatable_wasm_ld_compatible(rl_lld, False, 23, {}))
+                self.assertTrue(is_relocatable_wasm_ld_compatible(rl_lld, False, None, {}))
+                self.assertTrue(is_relocatable_wasm_ld_compatible(rl_lld, False, 20, {}))
+
+            with (
+                mock.patch(
+                    "sdk_packager.manifest_checksums.query_rustc_llvm_info",
+                    return_value=(23, fake_sysroot),
+                ),
+                mock.patch(
+                    "sdk_packager.manifest_checksums.is_relocatable_wasm_ld_compatible",
+                    return_value=True,
+                ),
+            ):
+                self.assertEqual(discover_host_wasm_ld(None, os.name == "nt", {"PATH": ""}), rl_lld)
+
+            bare_sysroot = tmp / "bare_rust_sys"
+            bare_sysroot.mkdir()
+            with (
+                mock.patch(
+                    "sdk_packager.manifest_checksums.query_rustc_llvm_info",
+                    return_value=(23, bare_sysroot),
+                ),
+                mock.patch(
+                    "sdk_packager.manifest_checksums.is_relocatable_wasm_ld_compatible",
+                    return_value=False,
+                ),
+                mock.patch("shutil.which", return_value=None),
+            ):
+                self.assertIsNone(discover_host_wasm_ld(None, os.name == "nt", {"PATH": ""}))
 
             ov_wt = tmp / "custom-wasmtime"
             ov_wt.write_bytes(b"WT")

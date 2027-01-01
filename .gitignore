@@ -10,6 +10,7 @@
 /target/
 **/target/
 /.wasm-cache/
+/.llvm-osx64-cache/
 **/*.rs.bk
 *.pdb
 Cargo.lock.bk

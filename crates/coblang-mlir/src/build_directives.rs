@@ -4,18 +4,36 @@
 
 use std::path::Path;
 
-/// Collects Cargo `rerun-if-changed` and Homebrew `rustc-link-search=native=...` directives.
+/// Returns architecture-compatible fallback library directories (`/opt/homebrew/lib` vs `/usr/local/lib`).
 ///
 /// # Arguments
 ///
+/// * `target_arch` - Cargo `CARGO_CFG_TARGET_ARCH` string (`"x86_64"`, `"aarch64"`, or `""`).
+#[must_use]
+pub fn fallback_homebrew_dirs_for_arch(target_arch: &str) -> &'static [&'static str] {
+    match target_arch {
+        "x86_64" => &["/usr/local/lib"],
+        "aarch64" => &["/opt/homebrew/lib"],
+        _ => &["/opt/homebrew/lib", "/usr/local/lib"],
+    }
+}
+
+/// Collects Cargo `rerun-if-changed` and architecture-filtered Homebrew `rustc-link-search=native=...` directives.
+///
+/// # Arguments
+///
+/// * `target_arch` - Cargo `CARGO_CFG_TARGET_ARCH` string.
 /// * `is_dir` - Directory-existence predicate for candidate library directories.
 #[must_use]
-pub fn collect_mlir_build_directives(is_dir: &dyn Fn(&Path) -> bool) -> Vec<String> {
+pub fn collect_mlir_build_directives_for_arch(
+    target_arch: &str,
+    is_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<String> {
     let mut out = vec![
         String::from("cargo:rerun-if-changed=build.rs"),
         String::from("cargo:rerun-if-changed=src/build_directives.rs"),
     ];
-    for candidate in ["/opt/homebrew/lib", "/usr/local/lib"] {
+    for candidate in fallback_homebrew_dirs_for_arch(target_arch) {
         if is_dir(Path::new(candidate)) {
             out.push(format!("cargo:rustc-link-search=native={candidate}"));
         }
@@ -23,10 +41,21 @@ pub fn collect_mlir_build_directives(is_dir: &dyn Fn(&Path) -> bool) -> Vec<Stri
     out
 }
 
-/// Collects `coblang-mlir` Cargo build directives using the host filesystem.
+/// Collects Cargo `rerun-if-changed` and Homebrew `rustc-link-search=native=...` directives.
+///
+/// # Arguments
+///
+/// * `is_dir` - Directory-existence predicate for candidate library directories.
+#[must_use]
+pub fn collect_mlir_build_directives(is_dir: &dyn Fn(&Path) -> bool) -> Vec<String> {
+    collect_mlir_build_directives_for_arch("", is_dir)
+}
+
+/// Collects `coblang-mlir` Cargo build directives using the host environment and filesystem.
 #[must_use]
 pub fn collect_mlir_build_directives_from_env() -> Vec<String> {
-    collect_mlir_build_directives(&Path::is_dir)
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    collect_mlir_build_directives_for_arch(&target_arch, &Path::is_dir)
 }
 
 #[cfg(test)]
@@ -34,9 +63,12 @@ pub fn collect_mlir_build_directives_from_env() -> Vec<String> {
 mod tests {
     use std::path::Path;
 
-    use super::{collect_mlir_build_directives, collect_mlir_build_directives_from_env};
+    use super::{
+        collect_mlir_build_directives, collect_mlir_build_directives_for_arch,
+        collect_mlir_build_directives_from_env, fallback_homebrew_dirs_for_arch,
+    };
 
-    /// Verifies `collect_mlir_build_directives` when Homebrew directories are present and absent.
+    /// Verifies `collect_mlir_build_directives` across all target architectures and directory states.
     ///
     /// # Panics
     ///
@@ -49,6 +81,21 @@ mod tests {
         let one_dir =
             collect_mlir_build_directives(&|p: &Path| p == Path::new("/opt/homebrew/lib"));
         assert!(one_dir.contains(&String::from(
+            "cargo:rustc-link-search=native=/opt/homebrew/lib"
+        )));
+        assert_eq!(
+            fallback_homebrew_dirs_for_arch("x86_64"),
+            &["/usr/local/lib"]
+        );
+        assert_eq!(
+            fallback_homebrew_dirs_for_arch("aarch64"),
+            &["/opt/homebrew/lib"]
+        );
+        let x64_dirs = collect_mlir_build_directives_for_arch("x86_64", &|_| true);
+        assert!(x64_dirs.contains(&String::from(
+            "cargo:rustc-link-search=native=/usr/local/lib"
+        )));
+        assert!(!x64_dirs.contains(&String::from(
             "cargo:rustc-link-search=native=/opt/homebrew/lib"
         )));
     }

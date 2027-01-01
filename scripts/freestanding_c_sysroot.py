@@ -1248,7 +1248,9 @@ def discover_llvm_tool(
         "/usr/lib/llvm-20/bin",
         "/usr/lib/llvm-23/bin",
         "C:/llvm-mlir-20-x64/bin",
+        "C:/llvm-mlir-20-arm64/bin",
         "C:/llvm-mlir-23-x64/bin",
+        "C:/llvm-mlir-23-arm64/bin",
         "C:/Program Files/LLVM/bin",
     ):
         prefixes.append(pathlib.Path(fixed))

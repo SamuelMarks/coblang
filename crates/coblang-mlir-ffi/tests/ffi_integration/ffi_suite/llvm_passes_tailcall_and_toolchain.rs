@@ -1081,6 +1081,19 @@ fn mock_host_link_directives_coverage() -> Result<()> {
         "msvc",
     )?;
     assert!(shared_msvc.contains(&String::from("cargo:rustc-link-lib=MLIR-C")));
+
+    assert_eq!(
+        coblang_mlir_ffi::toolchain_config::fallback_unix_lib_dirs_for_arch("x86_64"),
+        &["/usr/local/lib"]
+    );
+    assert_eq!(
+        coblang_mlir_ffi::toolchain_config::fallback_unix_lib_dirs_for_arch("aarch64"),
+        &["/opt/homebrew/lib"]
+    );
+    assert_eq!(
+        coblang_mlir_ffi::toolchain_config::fallback_unix_lib_dirs_for_arch(""),
+        &["/opt/homebrew/lib", "/usr/local/lib"]
+    );
     Ok(())
 }
 
