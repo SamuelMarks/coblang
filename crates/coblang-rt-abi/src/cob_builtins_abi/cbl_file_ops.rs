@@ -71,7 +71,45 @@ pub(super) fn active_param_len(param_idx: usize) -> usize {
     })
 }
 
-/// Executes a host shell command via `sh -c` and returns its exit code (`SYSTEM`).
+/// Execution scheduling mode classified for a native `CALL "SYSTEM"` shell command.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemExecMode {
+    /// Run synchronously in the foreground and return the child exit status.
+    Foreground,
+    /// Spawn detached in the background (trailing single `&`) and reap on run-unit teardown.
+    Background,
+}
+
+/// Normalizes a native `CALL "SYSTEM"` command string across POSIX and Windows (`cmd.exe`)
+/// and classifies whether a trailing single `&` requests asynchronous background execution.
+///
+/// # Arguments
+///
+/// * `command_str` - Trimmed command text passed to [`SYSTEM`].
+/// * `is_windows` - `true` to normalize leading `./prog` relative executable paths for `cmd.exe`.
+/// * `is_file_fn` - Filesystem probe testing whether a candidate executable path exists.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn prepare_native_system_command(
+    command_str: &str,
+    is_windows: bool,
+    is_file_fn: &dyn Fn(&std::path::Path) -> bool,
+) -> (String, SystemExecMode) {
+    let trimmed = command_str.trim_end();
+    let (core_cmd, mode) = match trimmed.strip_suffix('&') {
+        Some(prefix) if !prefix.ends_with('&') => (prefix.trim_end(), SystemExecMode::Background),
+        _ => (trimmed, SystemExecMode::Foreground),
+    };
+    let normalized = if is_windows {
+        crate::fileio_abi::normalize_windows_pipe_command_with_probe(core_cmd, is_file_fn)
+    } else {
+        String::from(core_cmd)
+    };
+    (normalized, mode)
+}
+
+/// Executes a host shell command (`sh -c` on Unix, `cmd.exe /D /S /C` on Windows) and returns its exit code (`SYSTEM`).
 ///
 /// # Arguments
 ///
@@ -101,19 +139,21 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
     }
     #[cfg(not(target_family = "wasm"))]
     {
+        let (prepared_cmd, exec_mode) =
+            prepare_native_system_command(&command_str, cfg!(windows), &std::path::Path::is_file);
         #[cfg(windows)]
         let mut child = {
             use std::os::windows::process::CommandExt as _;
 
             let mut c = Command::new("cmd");
             c.args(["/D", "/S", "/C"])
-                .raw_arg(format!("\"{command_str}\""));
+                .raw_arg(format!("\"{prepared_cmd}\""));
             c
         };
         #[cfg(not(windows))]
         let mut child = {
             let mut c = Command::new("sh");
-            c.arg("-c").arg(&command_str);
+            c.arg("-c").arg(&prepared_cmd);
             c
         };
         if let Ok(raw_path) = std::env::var("PATH")
@@ -123,16 +163,37 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
                 raw_path.replace("$PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
             child.env("PATH", sanitized);
         }
+        let overrides: Vec<(String, String)> = with_global_runtime(|rt| {
+            rt.env_overrides()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        });
+        for (k, v) in overrides {
+            child.env(k, v);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             let _ignored = child.process_group(0);
         }
-        child
-            .status()
-            .ok()
-            .and_then(|status| status.code())
-            .unwrap_or(1)
+        match exec_mode {
+            SystemExecMode::Background => {
+                child
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                child.spawn().map_or(1, |spawned| {
+                    crate::wasm_host_abi::register_native_background_child(spawned);
+                    0
+                })
+            }
+            SystemExecMode::Foreground => child
+                .status()
+                .ok()
+                .and_then(|status| status.code())
+                .unwrap_or(1),
+        }
     }
 }
 

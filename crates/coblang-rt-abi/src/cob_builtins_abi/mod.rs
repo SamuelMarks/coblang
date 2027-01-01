@@ -36,6 +36,9 @@ pub use self::cbl_file_ops::{
     CBL_WRITE_FILE, CBL_XOR, SYSTEM,
 };
 
+#[cfg(not(target_family = "wasm"))]
+pub use self::cbl_file_ops::{SystemExecMode, prepare_native_system_command};
+
 pub use self::cbl_mem_bit_str::{
     C_CALLEDBY, C_COPY, C_DELETE, C_FILEINFO, C_GETPID, C_MAKEDIR, C_NARG, C_PARAMSIZE,
     C_PRINTABLE, C_SLEEP, CBL_CHANGE_DIR, CBL_CHECK_FILE_EXIST, CBL_COPY_FILE, CBL_CREATE_DIR,

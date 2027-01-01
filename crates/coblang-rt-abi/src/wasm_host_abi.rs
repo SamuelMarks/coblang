@@ -1146,15 +1146,41 @@ pub fn try_native_replay_waitpid(child_pid: i32) -> Option<i32> {
     Some(code & 0xFF)
 }
 
-/// Waits for any remaining unwaited children spawned by [`try_native_replay_fork`] during run-unit teardown.
+/// Returns the process-wide list of background `CALL "SYSTEM"` child processes awaiting teardown reaping.
+#[cfg(not(target_family = "wasm"))]
+fn native_bg_children_slot() -> &'static Mutex<Vec<std::process::Child>> {
+    /// Lazily initialized registry of active background `SYSTEM` child processes on native hosts.
+    static SLOT: OnceLock<Mutex<Vec<std::process::Child>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers a background `CALL "SYSTEM"` child process to be reaped during run-unit teardown.
+///
+/// # Arguments
+///
+/// * `child` - Spawned background child process handle.
+#[cfg(not(target_family = "wasm"))]
+pub fn register_native_background_child(child: std::process::Child) {
+    native_bg_children_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(child);
+}
+
+/// Waits for any remaining unwaited children spawned by [`try_native_replay_fork`] or background `SYSTEM` calls during run-unit teardown.
 #[cfg(not(target_family = "wasm"))]
 pub fn reap_unwaited_native_fork_children() {
-    let pending: Vec<std::process::Child> = {
+    let mut pending: Vec<std::process::Child> = {
         let mut map = native_fork_children_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         core::mem::take(&mut *map).into_values().collect()
     };
+    pending.extend(core::mem::take(
+        &mut *native_bg_children_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    ));
     for mut child in pending {
         let _waited = child.wait();
     }

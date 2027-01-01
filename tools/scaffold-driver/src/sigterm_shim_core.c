@@ -59,7 +59,7 @@ static volatile sig_atomic_t __cob_sig_cur_line = 0;
 /** @brief Cached `COB_STACKTRACE` enablement flag (`1` enabled, `0` disabled) captured at init. */
 static volatile sig_atomic_t __cob_sig_stacktrace_flag = 1;
 /** @brief Snapshot of up to 16 process command-line arguments captured at startup. */
-static char __cob_sig_argv[16][128];
+static char __cob_sig_argv[16][1024];
 /** @brief Number of captured command-line arguments stored in `__cob_sig_argv` (`0..16`). */
 static int32_t __cob_sig_argc = 0;
 
@@ -132,6 +132,24 @@ static int __cob_stacktrace_enabled(void) {
     return 1;
 }
 
+#ifdef _WIN32
+/**
+ * @brief Normalizes a Windows `argv[0]` path ending in `[\/]prog(.exe)?` to `"./prog"`.
+ * @param started Non-null NUL-terminated candidate `argv[0]` string.
+ * @return `"./prog"` when `started` ends in `[\/]prog` or `[\/]prog.exe` (case-insensitively), otherwise `started`.
+ */
+static const char *__cob_normalize_win_prog_arg0(const char *started) {
+    size_t started_len = strlen(started);
+    if ((started_len >= 9 && (__COB_STRCASECMP(started + started_len - 9, "/prog.exe") == 0 ||
+                              __COB_STRCASECMP(started + started_len - 9, "\\prog.exe") == 0)) ||
+        (started_len >= 5 && (__COB_STRCASECMP(started + started_len - 5, "/prog") == 0 ||
+                              __COB_STRCASECMP(started + started_len - 5, "\\prog") == 0))) {
+        return "./prog";
+    }
+    return started;
+}
+#endif
+
 /**
  * @brief Async-signal-safe `SIGTERM` handler writing the COBOL termination report to `stderr`
  * and terminating immediately via `_exit(128 + sig)`.
@@ -185,13 +203,7 @@ static __COB_SIG_ALIGN void __coblang_sigterm_handler(int sig) {
             ? __cob_sig_argv[0]
             : __cob_sig_frames[0].mod_name;
 #ifdef _WIN32
-        size_t started_len = strlen(started);
-        if ((started_len >= 9 && (__COB_STRCASECMP(started + started_len - 9, "/prog.exe") == 0 ||
-                                  __COB_STRCASECMP(started + started_len - 9, "\\prog.exe") == 0)) ||
-            (started_len >= 5 && (__COB_STRCASECMP(started + started_len - 5, "/prog") == 0 ||
-                                  __COB_STRCASECMP(started + started_len - 5, "\\prog") == 0))) {
-            started = "./prog";
-        }
+        started = __cob_normalize_win_prog_arg0(started);
 #endif
         pos = __cob_buf_puts(out, sizeof(out), pos, " Started by ");
         pos = __cob_buf_puts(out, sizeof(out), pos, started);
@@ -247,7 +259,7 @@ static void __coblang_sigterm_init(void) {
     int c = __argc < 16 ? __argc : 16;
     if (__argv) {
         for (int i = 0; i < c; ++i) {
-            const char *s = __argv[i] ? __argv[i] : "";
+            const char *s = __argv[i] ? __cob_normalize_win_prog_arg0(__argv[i]) : "";
             __cob_copy_slice(__cob_sig_argv[i], sizeof(__cob_sig_argv[i]), s, strlen(s));
         }
         __cob_sig_argc = c;
@@ -266,7 +278,7 @@ static void __coblang_sigterm_init(void) {
 #else
     int fd = open("/proc/self/cmdline", O_RDONLY);
     if (fd >= 0) {
-        char raw[2048];
+        char raw[4096];
         ssize_t n = read(fd, raw, sizeof(raw) - 1);
         close(fd);
         if (n > 0) {
@@ -275,7 +287,7 @@ static void __coblang_sigterm_init(void) {
             int idx = 0;
             while (off < n && idx < 16) {
                 size_t sl = strlen(raw + off);
-                __cob_copy_slice(__cob_sig_argv[idx++], 128, raw + off, sl);
+                __cob_copy_slice(__cob_sig_argv[idx++], sizeof(__cob_sig_argv[0]), raw + off, sl);
                 off += (ssize_t)sl + 1;
             }
             if (idx > 1) {
@@ -296,7 +308,7 @@ static void __coblang_sigterm_init(void) {
                     if (st < idx) {
                         int rem = idx - st;
                         for (int m = 0; m < rem; ++m) {
-                            memcpy(__cob_sig_argv[m], __cob_sig_argv[st + m], 128);
+                            memcpy(__cob_sig_argv[m], __cob_sig_argv[st + m], sizeof(__cob_sig_argv[0]));
                         }
                         idx = rem;
                     }

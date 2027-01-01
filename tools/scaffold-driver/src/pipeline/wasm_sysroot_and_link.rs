@@ -382,7 +382,7 @@ pub fn build_msvc_cl_companion_args(
             } else if tok.starts_with('/') {
                 args.push(String::from(tok));
             } else if !is_known_gnu_companion_cflag(tok) {
-                args.push(String::from("/D"));
+                args.push(String::from("/FI__coblang_invalid_cflag__.h"));
             }
         }
     }

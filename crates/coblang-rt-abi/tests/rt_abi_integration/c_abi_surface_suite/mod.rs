@@ -1062,6 +1062,45 @@ fn cbl_bitwise_case_justify_and_system_abi() -> Result<()> {
         assert_eq!(SYSTEM(c"exit 0".as_ptr().cast::<u8>()), 0);
         let cmd_argv: [*mut c_void; 1] = [c"exit 0".as_ptr().cast_mut().cast::<c_void>()];
         assert_eq!(cob_call(c"SYSTEM".as_ptr(), 1, cmd_argv.as_ptr()), 0);
+        {
+            use coblang_rt::cob_builtins_abi::{SystemExecMode, prepare_native_system_command};
+            use coblang_rt_core::accept_env::EnvDisplayTarget;
+
+            assert_eq!(
+                prepare_native_system_command("./prog  PARENT &", true, &|p| {
+                    p == std::path::Path::new(".\\prog.exe")
+                }),
+                (
+                    String::from(".\\prog.exe  PARENT"),
+                    SystemExecMode::Background
+                )
+            );
+            assert_eq!(
+                prepare_native_system_command("exit 0 && exit 0", false, &|_| false),
+                (String::from("exit 0 && exit 0"), SystemExecMode::Foreground)
+            );
+            assert_eq!(
+                prepare_native_system_command("echo trailing &&", false, &|_| false),
+                (String::from("echo trailing &&"), SystemExecMode::Foreground)
+            );
+            with_global_runtime(|rt| {
+                rt.display_staging_mut().push_raw(b"COBLANG_SYS_BG_VAR");
+                rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentName);
+                rt.display_staging_mut().push_raw(b"1");
+                rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentValue);
+            });
+            assert_eq!(SYSTEM(c"exit 0 &".as_ptr().cast::<u8>()), 0);
+            cob_tidy();
+
+            with_global_runtime(|rt| {
+                rt.display_staging_mut().push_raw(b"BAD\0ENV");
+                rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentName);
+                rt.display_staging_mut().push_raw(b"1");
+                rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentValue);
+            });
+            assert_eq!(SYSTEM(c"exit 0 &".as_ptr().cast::<u8>()), 1);
+            cob_tidy();
+        }
 
         let src = [0x0F_u8, 0xAA_u8];
         let mut dst = [0xF0_u8, 0x55_u8];

@@ -210,7 +210,7 @@ fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
         &[],
     );
     assert!(cl_opt.iter().any(|a| a == "/O2"));
-    assert!(cl_opt.iter().any(|a| a == "/D"));
+    assert!(cl_opt.iter().any(|a| a == "/FI__coblang_invalid_cflag__.h"));
     assert!(!cl_opt.iter().any(|a| a == "/Z7"));
 
     let shim_c = format_portable_ctor_shim_c_source(
