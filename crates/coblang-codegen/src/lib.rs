@@ -33,9 +33,9 @@ pub use debug_info::{
 pub use linker::{
     LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, UnixLinkerSpec,
     collect_coff_object_c_exports, ensure_valid_child_temp_env, ensure_valid_child_temp_env_with,
-    extract_coff_defined_c_exports, format_combined_command_error, has_runtime_lib,
-    invoke_msvc_linker, invoke_system_linker, invoke_unix_linker, locate_runtime_lib_dir,
-    resolve_output_path,
+    extract_coff_defined_c_exports, format_combined_command_error, has_runtime_dso,
+    has_runtime_lib, invoke_msvc_linker, invoke_system_linker, invoke_unix_linker,
+    locate_runtime_dso_dir, locate_runtime_lib_dir, resolve_output_path,
 };
 pub use llvm_bridge::{
     CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,

@@ -710,3 +710,62 @@ fn cross_isa_session_delegation_and_wrapped_job_branches() -> Result<()> {
     fs::remove_dir_all(&tmp)?;
     Ok(())
 }
+
+/// Verifies `execute_cobcrun_driver` resolves `bin/coblang_rt.dll` when `COBLANG_RT_LIB_DIR` points at `<sdk>/lib`.
+///
+/// # Errors
+///
+/// Returns `CoblangError` if temporary directory setup or stub compilation fails.
+///
+/// # Panics
+///
+/// Panics if `execute_cobcrun_driver` fails to resolve the split SDK runtime DSO directory.
+#[test]
+fn split_windows_sdk_cobcrun_runtime_dso_resolution() -> Result<()> {
+    use coblang_scaffold_driver::execute_cobcrun_driver;
+
+    let tmp = make_temp_dir()?;
+    let sess_rs = tmp.join("sess_stub.rs");
+    let sess_sh = tmp.join(format!("sess_stub{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &sess_rs,
+        "fn main() { print!(\"SESS_OUT\"); std::process::exit(7); }\n",
+    )?;
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&sess_rs)
+            .arg("-o")
+            .arg(&sess_sh)
+            .status()?
+            .success()
+    );
+    let split_sdk = tmp.join("split_win_sdk");
+    fs::create_dir_all(split_sdk.join("bin"))?;
+    fs::create_dir_all(split_sdk.join("lib"))?;
+    fs::write(split_sdk.join("bin").join("coblang_rt.dll"), b"MZ")?;
+    fs::write(split_sdk.join("lib").join("coblang_rt.dll.lib"), b"IMPLIB")?;
+    let split_env = vec![
+        (
+            String::from("COBLANG_RT_LIB_DIR"),
+            split_sdk.join("lib").display().to_string(),
+        ),
+        (
+            String::from("COBLANG_TARGET_COBCRUN_SESSION"),
+            sess_sh.display().to_string(),
+        ),
+    ];
+    let (mut split_out, mut split_err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        execute_cobcrun_driver(
+            &svec(&["PROG"]),
+            &split_env,
+            &tmp,
+            &mut split_out,
+            &mut split_err,
+        ),
+        7
+    );
+    assert_eq!(String::from_utf8_lossy(&split_out), "SESS_OUT");
+    fs::remove_dir_all(&tmp)?;
+    Ok(())
+}

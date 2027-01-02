@@ -218,10 +218,7 @@ def run_post_package_smoke_test(
         prioritize_windows_msvc_path(env)
         env["PATH"] = f"{sdk_bin}{os.pathsep}{env.get('PATH', '')}"
         env["COBLANG_RT_LIB_DIR"] = str(sdk_lib)
-        if win_tgt:
-            # Copy coblang_rt.dll.lib next to coblang_rt.dll or keep COBLANG_RT_LIB_DIR=sdk_lib while sdk_bin is on PATH.
-            env["COBLANG_RT_LIB_DIR"] = str(sdk_lib)
-        else:
+        if not win_tgt:
             env["LD_LIBRARY_PATH"] = f"{sdk_lib}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}".rstrip(os.pathsep)
             env["DYLD_LIBRARY_PATH"] = f"{sdk_lib}{os.pathsep}{env.get('DYLD_LIBRARY_PATH', '')}".rstrip(os.pathsep)
 
@@ -313,6 +310,8 @@ def run_post_package_smoke_test(
                 f"smoke test `cobcrun-shim SUBMOD` failed ({r2.returncode}): stdout={r2.stdout!r} stderr={r2.stderr!r}"
             )
 
+        no_override_env = dict(env)
+        no_override_env.pop("COBLANG_RT_LIB_DIR", None)
         hello_dbg = work_dir / f"hello_dbg{exe_ext}"
         c3 = subprocess.run(
             [
@@ -325,7 +324,7 @@ def run_post_package_smoke_test(
                 str(hello_dbg),
             ],
             cwd=work_dir,
-            env=env,
+            env=no_override_env,
             capture_output=True,
             text=True,
             check=False,

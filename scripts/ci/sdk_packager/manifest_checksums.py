@@ -232,9 +232,10 @@ def is_relocatable_wasm_ld_compatible(
             shutil.copy2(candidate, isolated)
             if not win_tgt:
                 isolated.chmod(isolated.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            probe_env = {k: v for k, v in env.items() if k.upper() in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP")}
             proc = subprocess.run(
                 [str(isolated), "--version"],
-                env=env,
+                env=probe_env,
                 capture_output=True,
                 text=True,
                 check=False,

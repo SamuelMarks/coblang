@@ -203,7 +203,14 @@ class PackageReleaseSdkSelfTest(unittest.TestCase):
                 return_value=subprocess.CompletedProcess(["wasm-ld"], 0, "LLD 20.1.8\n", ""),
             ):
                 self.assertFalse(is_relocatable_wasm_ld_compatible(rl_lld, False, 23, {}))
-                self.assertTrue(is_relocatable_wasm_ld_compatible(rl_lld, False, None, {}))
+                self.assertTrue(
+                    is_relocatable_wasm_ld_compatible(
+                        rl_lld,
+                        False,
+                        None,
+                        {"SYSTEMROOT": "C:/Windows", "PATH": "C:/unbundled"},
+                    )
+                )
                 self.assertTrue(is_relocatable_wasm_ld_compatible(rl_lld, False, 20, {}))
 
             with (

@@ -3,7 +3,7 @@
 use super::cobcrun_loader_part2::execute_wasm_shell_run_cmd;
 
 use super::native_link_and_shims::{
-    resolve_runtime_lib_dir, resolve_wasm_extra_libs_and_objs, resolve_wasm_link_output_path,
+    resolve_runtime_dso_dir, resolve_wasm_extra_libs_and_objs, resolve_wasm_link_output_path,
 };
 
 use super::wasm_sysroot_and_link::resolve_effective_wasm_exec_model;
@@ -656,7 +656,7 @@ pub(super) fn dispatch_native_cobcrun_session(
 ) -> u8 {
     let (target_name, exec_target) = targets;
     let (stdout, stderr) = io_streams;
-    let Ok(rt_dir) = resolve_runtime_lib_dir(env_vars) else {
+    let Ok(rt_dir) = resolve_runtime_dso_dir(env_vars) else {
         let _ignored = write!(stderr, "libcob: error: runtime library not found{LF}");
         return 1;
     };

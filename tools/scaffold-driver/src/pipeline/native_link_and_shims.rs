@@ -38,8 +38,8 @@ use coblang_codegen::{
     CodegenEmissionOptions, DebugInfoEmissionConfig, LinkArtifactKind,
     build_dwarf_compile_unit_spec, collect_llvm_module_wasm_exports, emit_debug_info_for_format,
     emit_llvm_ir_text, emit_target_assembly, emit_target_object_with_options,
-    host_default_target_triple, locate_runtime_lib_dir, resolve_output_path,
-    translate_to_llvm_module,
+    host_default_target_triple, locate_runtime_dso_dir, locate_runtime_lib_dir,
+    resolve_output_path, translate_to_llvm_module,
 };
 
 #[cfg(not(windows))]
@@ -479,7 +479,7 @@ pub(super) fn run_compiled_job(
     }
 
     if parsed.mode == CompilationMode::BuildExecutable {
-        return resolve_runtime_lib_dir(env_vars).and_then(|rt_dir| {
+        return resolve_runtime_dso_dir(env_vars).and_then(|rt_dir| {
             let env_lookup = |k: &str| {
                 env_vars
                     .iter()
@@ -808,22 +808,40 @@ pub(super) fn emit_or_stage_llvm_artifact(
     Ok(())
 }
 
-/// Resolves the directory containing `libcoblang_rt.{dylib,so}` using `env_vars` and workspace target paths.
+/// Distinguishes link-time (`-L` / `/LIBPATH:`) vs dynamic-load-time (`dlopen` / `LoadLibraryExW` / `PATH`)
+/// `coblang_rt` directory queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuntimeDirQuery {
+    /// Directory containing `libcoblang_rt.{dylib,so,a}` or `coblang_rt{.dll,}.lib` for linking.
+    LinkLibrary,
+    /// Directory containing `libcoblang_rt.{dylib,so}` or `coblang_rt.dll` for runtime execution.
+    DynamicLibrary,
+}
+
+/// Resolves the `coblang_rt` directory matching `query` from `env_vars`, `current_exe`, and workspace target paths.
 ///
 /// # Arguments
 ///
 /// * `env_vars` - Environment `(KEY, VALUE)` pairs (`COBLANG_RT_LIB_DIR`).
+/// * `query` - [`RuntimeDirQuery::LinkLibrary`] vs [`RuntimeDirQuery::DynamicLibrary`].
 ///
 /// # Errors
 ///
-/// Returns [`coblang_common::CoblangError::LinkerInvocation`] when `libcoblang_rt` cannot be located.
-pub(super) fn resolve_runtime_lib_dir(env_vars: &[(String, String)]) -> Result<PathBuf> {
+/// Returns [`coblang_common::CoblangError::LinkerInvocation`] when `coblang_rt` cannot be located.
+fn resolve_runtime_dir_for(
+    env_vars: &[(String, String)],
+    query: RuntimeDirQuery,
+) -> Result<PathBuf> {
+    let locator = match query {
+        RuntimeDirQuery::LinkLibrary => locate_runtime_lib_dir,
+        RuntimeDirQuery::DynamicLibrary => locate_runtime_dso_dir,
+    };
     let raw_override = match env_vars.iter().find(|(k, _)| k == "COBLANG_RT_LIB_DIR") {
         Some((_, v)) => Some(v.clone()),
         None => std::env::var("COBLANG_RT_LIB_DIR").ok(),
     };
     if let Some(ov) = raw_override.as_deref().filter(|v| !v.is_empty()) {
-        return locate_runtime_lib_dir(Some(Path::new(ov)), None, &[]);
+        return locator(Some(Path::new(ov)), None, &[]);
     }
     let exe_path = std::env::current_exe().ok();
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
@@ -833,7 +851,33 @@ pub(super) fn resolve_runtime_lib_dir(env_vars: &[(String, String)]) -> Result<P
         root.join("target/llvm-cov-target/debug"),
     ];
 
-    locate_runtime_lib_dir(None, exe_path.as_deref(), &workspace_target)
+    locator(None, exe_path.as_deref(), &workspace_target)
+}
+
+/// Resolves the link-time directory containing `libcoblang_rt.{dylib,so,a}` or `coblang_rt{.dll,}.lib`.
+///
+/// # Arguments
+///
+/// * `env_vars` - Environment `(KEY, VALUE)` pairs (`COBLANG_RT_LIB_DIR`).
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::LinkerInvocation`] when `libcoblang_rt` cannot be located.
+pub(super) fn resolve_runtime_lib_dir(env_vars: &[(String, String)]) -> Result<PathBuf> {
+    resolve_runtime_dir_for(env_vars, RuntimeDirQuery::LinkLibrary)
+}
+
+/// Resolves the runtime directory containing `libcoblang_rt.{dylib,so}` or `coblang_rt.dll`.
+///
+/// # Arguments
+///
+/// * `env_vars` - Environment `(KEY, VALUE)` pairs (`COBLANG_RT_LIB_DIR`).
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::LinkerInvocation`] when loadable `coblang_rt` cannot be located.
+pub(super) fn resolve_runtime_dso_dir(env_vars: &[(String, String)]) -> Result<PathBuf> {
+    resolve_runtime_dir_for(env_vars, RuntimeDirQuery::DynamicLibrary)
 }
 
 /// Invokes the system linker for `CompileModule` (`-m`) or `BuildExecutable` (`-x`), returning the output path.

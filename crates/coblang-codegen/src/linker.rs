@@ -11,15 +11,18 @@ use coblang_common::{
     SanitizerSet, StackReserveBytes, TargetArch,
 };
 
-/// Candidate filenames identifying a built `coblang_rt` runtime directory on Unix and Windows MSVC.
-const RUNTIME_LIB_FILENAMES: [&str; 6] = [
+/// Candidate link-time library filenames identifying a `coblang_rt` link directory (`-L` / `/LIBPATH:`).
+const RUNTIME_LIB_FILENAMES: [&str; 5] = [
     "libcoblang_rt.dylib",
     "libcoblang_rt.so",
     "libcoblang_rt.a",
     "coblang_rt.dll.lib",
-    "coblang_rt.dll",
     "coblang_rt.lib",
 ];
+
+/// Candidate dynamic shared-object / DLL filenames identifying a loadable `coblang_rt` directory (`dlopen` / `LoadLibraryExW`).
+const RUNTIME_DSO_FILENAMES: [&str; 3] =
+    ["libcoblang_rt.dylib", "libcoblang_rt.so", "coblang_rt.dll"];
 
 /// Output binary kind produced by the system linker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -301,51 +304,80 @@ fn append_msvc_runtime_libs(
     }
 }
 
-/// Checks whether `dir` contains a built `libcoblang_rt` dynamic or static library.
+/// Checks whether `dir` contains at least one regular file listed in `filenames`.
+///
+/// # Arguments
+///
+/// * `dir` - Candidate directory path.
+/// * `filenames` - Candidate runtime artifact basenames to probe inside `dir`.
+#[must_use]
+fn dir_has_any_runtime_file(dir: &Path, filenames: &[&str]) -> bool {
+    filenames.iter().any(|name| dir.join(name).is_file())
+}
+
+/// Checks whether `dir` contains a link-time `coblang_rt` library (`libcoblang_rt.{dylib,so,a}` or `coblang_rt{.dll,}.lib`).
 ///
 /// # Arguments
 ///
 /// * `dir` - Candidate directory path.
 #[must_use]
 pub fn has_runtime_lib(dir: &Path) -> bool {
-    RUNTIME_LIB_FILENAMES
-        .iter()
-        .any(|name| dir.join(name).is_file())
+    dir_has_any_runtime_file(dir, &RUNTIME_LIB_FILENAMES)
 }
 
-/// Resolves the directory containing `libcoblang_rt.{dylib,so,a}`.
+/// Checks whether `dir` contains a dynamically loadable `coblang_rt` shared binary (`libcoblang_rt.{dylib,so}` or `coblang_rt.dll`).
 ///
-/// Searches `override_dir` (e.g. `COBLANG_RT_LIB_DIR`), then `exe_path`'s parent and grandparent
-/// (`target/<profile>` vs `target/<profile>/deps`), then `fallback_dirs`.
+/// # Arguments
+///
+/// * `dir` - Candidate directory path.
+#[must_use]
+pub fn has_runtime_dso(dir: &Path) -> bool {
+    dir_has_any_runtime_file(dir, &RUNTIME_DSO_FILENAMES)
+}
+
+/// Resolves the directory containing a `coblang_rt` artifact matching `filenames`.
+///
+/// Searches `override_dir` (including `<override>/{lib,bin}` and sibling `../{lib,bin}` when
+/// `override_dir` points at an unpacked SDK `bin` or `lib` folder), then `exe_path` ancestors,
+/// and finally `fallback_dirs`.
 ///
 /// # Arguments
 ///
 /// * `override_dir` - Optional explicit directory from `COBLANG_RT_LIB_DIR`.
 /// * `exe_path` - Optional current executable path (`std::env::current_exe().ok()`).
 /// * `fallback_dirs` - Additional candidate directories (e.g. workspace `target/debug`).
+/// * `filenames` - Acceptable runtime artifact basenames (`RUNTIME_LIB_FILENAMES` or `RUNTIME_DSO_FILENAMES`).
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::LinkerInvocation`] if no candidate directory contains `libcoblang_rt`.
-pub fn locate_runtime_lib_dir(
+/// Returns [`CoblangError::LinkerInvocation`] if no candidate directory contains a matching file.
+fn locate_runtime_artifact_dir(
     override_dir: Option<&Path>,
     exe_path: Option<&Path>,
     fallback_dirs: &[PathBuf],
+    filenames: &[&str],
 ) -> Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(ov) = override_dir
-        && has_runtime_lib(ov)
-    {
-        return Ok(ov.to_path_buf());
-    }
     if let Some(ov) = override_dir {
+        if dir_has_any_runtime_file(ov, filenames) {
+            return Ok(ov.to_path_buf());
+        }
         candidates.push(ov.to_path_buf());
+        candidates.push(ov.join("lib"));
+        candidates.push(ov.join("bin"));
+        if ov.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("lib") || name.eq_ignore_ascii_case("bin")
+        }) {
+            candidates.push(ov.with_file_name("lib"));
+            candidates.push(ov.with_file_name("bin"));
+        }
     }
     if let Some(exe) = exe_path {
         for anc in exe.ancestors().skip(1).take(5) {
             candidates.push(anc.to_path_buf());
             candidates.push(anc.join("deps"));
             candidates.push(anc.join("lib"));
+            candidates.push(anc.join("bin"));
             let rt_pkg_dir = anc.join("build").join("coblang-rt-abi");
             if let Ok(entries) = std::fs::read_dir(rt_pkg_dir) {
                 for entry in entries.flatten() {
@@ -358,7 +390,7 @@ pub fn locate_runtime_lib_dir(
 
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for dir in &candidates {
-        for name in RUNTIME_LIB_FILENAMES {
+        for name in filenames {
             let p = dir.join(name);
             if let Ok(meta) = std::fs::metadata(&p)
                 && meta.is_file()
@@ -383,6 +415,60 @@ pub fn locate_runtime_lib_dir(
             searched.join(", ")
         ),
     })
+}
+
+/// Resolves the directory containing link-time `libcoblang_rt.{dylib,so,a}` or `coblang_rt{.dll,}.lib`.
+///
+/// Searches `override_dir` (e.g. `COBLANG_RT_LIB_DIR`), then `exe_path`'s parent and grandparent
+/// (`target/<profile>`, `target/<profile>/deps`, or `<sdk>/lib`), then `fallback_dirs`.
+///
+/// # Arguments
+///
+/// * `override_dir` - Optional explicit directory from `COBLANG_RT_LIB_DIR`.
+/// * `exe_path` - Optional current executable path (`std::env::current_exe().ok()`).
+/// * `fallback_dirs` - Additional candidate directories (e.g. workspace `target/debug`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if no candidate directory contains a linkable `coblang_rt` library.
+pub fn locate_runtime_lib_dir(
+    override_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    fallback_dirs: &[PathBuf],
+) -> Result<PathBuf> {
+    locate_runtime_artifact_dir(
+        override_dir,
+        exe_path,
+        fallback_dirs,
+        &RUNTIME_LIB_FILENAMES,
+    )
+}
+
+/// Resolves the directory containing the dynamically loadable `libcoblang_rt.{dylib,so}` or `coblang_rt.dll`.
+///
+/// Handles split Windows SDK layouts where `coblang_rt.dll` resides in `<sdk>/bin` while import
+/// libraries (`coblang_rt.dll.lib`, `coblang_rt.lib`) reside in `<sdk>/lib`.
+///
+/// # Arguments
+///
+/// * `override_dir` - Optional explicit directory from `COBLANG_RT_LIB_DIR`.
+/// * `exe_path` - Optional current executable path (`std::env::current_exe().ok()`).
+/// * `fallback_dirs` - Additional candidate directories (e.g. workspace `target/debug`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if no candidate directory contains a loadable `coblang_rt` shared binary.
+pub fn locate_runtime_dso_dir(
+    override_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    fallback_dirs: &[PathBuf],
+) -> Result<PathBuf> {
+    locate_runtime_artifact_dir(
+        override_dir,
+        exe_path,
+        fallback_dirs,
+        &RUNTIME_DSO_FILENAMES,
+    )
 }
 
 /// Computes the concrete output file path for `-o` (handling directory `-o .` targets and default extensions).
